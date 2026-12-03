@@ -1,0 +1,965 @@
+use crate::{combat::DeathReason, json::list, rng::Rng, state::ContentState};
+use serde_json::{Map, Value, json};
+use std::any::TypeId;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Debug;
+
+pub fn choice_id(entry: &Value) -> Option<&str> {
+    let key = entry["key"].as_str()?.strip_prefix("choice:")?;
+    Some(entry["data"]["effectId"].as_str().unwrap_or(key))
+}
+
+/// Battle's official morph pairing grants the other equipped items' bond IDs.
+pub fn equipment_bond_grants<'a>(
+    input: &'a Value,
+    effect: &'a Value,
+) -> impl Iterator<Item = &'a str> {
+    let items = list(&input["items"])
+        .iter()
+        .filter_map(|item| item.as_str().or_else(|| item["id"].as_str()))
+        .map(|id| &effect["equipment"][id]);
+    let paired = items.clone().any(|item| item["membership_source"] == true);
+    items
+        .filter(move |item| paired && item["membership_source"] != true)
+        .filter_map(|item| item["membership_bonus"].as_str())
+        .filter(|id| !effect["synergies"][id].is_null())
+}
+
+#[derive(Debug, PartialEq)]
+pub struct EffectBuff {
+    pub key: String,
+    pub mods: Value,
+    pub flags: Value,
+}
+
+#[derive(Debug, Default)]
+pub struct PlayerEffects {
+    pub buffs: Vec<Vec<EffectBuff>>,
+    pub layers: BondLayers,
+    pub uses_ground_path_tiles: bool,
+    pub state: ContentState,
+    /// Effects whose listeners resolve the owning seat before reading this state.
+    pub seat_state: ContentState,
+}
+
+pub const BOND_LAYER_CAP: f64 = 999.;
+
+/// One player's live bond state and settlement in first-gain order.
+///
+/// The client keeps two counts per bond (`GarrisonBond.stackPersistCnt` and `.stackTmpCnt`) and their sum
+/// `stackCnt = min(persist + tmp, 999)`. `AddBondCount(bondId, count, isTmp, out result)` adds to one of the two
+/// (only while the bond is active), clamps it to [0, 999] and rewrites the sum. The in-battle layer read
+/// `AutoChessAssignBondStackCntToBB._GetBondStackCnt` calls `ScenePlayerData.GetBondStackCount`, which returns
+/// `stackCnt` (offset 0x28), so every bond effect reads fixed + temporary layers. `live` is that sum.
+#[derive(Debug, Default)]
+pub struct BondLayers {
+    enabled: bool,
+    bonds: BTreeMap<String, (bool, f64)>,
+    temp: BTreeMap<String, f64>,
+    gained: Map<String, Value>,
+    used: BTreeMap<(String, String), f64>,
+}
+
+impl BondLayers {
+    /// `bonds[id].tempLayers` carries temporary layers already held when the battle starts (联防 after the
+    /// player's own battle).
+    pub fn new(bonds: &Value, enabled: bool) -> Self {
+        let rows = || bonds.as_object().into_iter().flatten();
+        let temp = rows()
+            .filter(|(_, b)| b["active"] == true)
+            .filter_map(|(id, b)| {
+                let n = b["tempLayers"].as_f64()?.floor().clamp(0., BOND_LAYER_CAP);
+                (n > 0.).then(|| (id.clone(), n))
+            })
+            .collect();
+        let bonds = rows()
+            .map(|(id, b)| {
+                (
+                    id.clone(),
+                    (
+                        b["active"] == true,
+                        b["layers"].as_f64().unwrap_or(0.).max(0.),
+                    ),
+                )
+            })
+            .collect();
+        Self {
+            enabled,
+            bonds,
+            temp,
+            ..Self::default()
+        }
+    }
+
+    /// Fixed (persistent) layers only.
+    pub fn fixed(&self, id: &str) -> f64 {
+        self.bonds.get(id).map_or(0., |b| b.1)
+    }
+
+    /// Temporary layers held in this battle.
+    pub fn temp(&self, id: &str) -> f64 {
+        self.temp.get(id).copied().unwrap_or(0.)
+    }
+
+    /// Add temporary layers (`AddBondCount` with `isTmp`): only to an active bond, only while this battle
+    /// can gain layers, clamped to [0, 999]. Returns the change.
+    pub fn add_temp(&mut self, id: &str, amount: f64) -> f64 {
+        if !self.enabled || !amount.is_finite() || !self.is_active(id) {
+            return 0.;
+        }
+        let before = self.temp(id);
+        let after = (before + amount.floor()).clamp(0., BOND_LAYER_CAP);
+        if after == before {
+            return 0.;
+        }
+        if after > 0. {
+            self.temp.insert(id.into(), after);
+        } else {
+            self.temp.remove(id);
+        }
+        after - before
+    }
+
+    /// The temporary layers still held, for the settlement (`tempLayerGains`).
+    pub fn temp_layers(&self) -> &BTreeMap<String, f64> {
+        &self.temp
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.bonds.values().filter(|(active, _)| *active).count()
+    }
+
+    pub fn is_active(&self, id: &str) -> bool {
+        self.bonds.get(id).is_some_and(|b| b.0)
+    }
+
+    pub fn gains_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// What the bond effects read in battle: fixed + temporary layers, capped at 999 (`stackCnt`).
+    pub fn live(&self, id: &str) -> f64 {
+        let temp = self.temp(id);
+        let fixed = self.fixed(id);
+        if temp > 0. {
+            (fixed + temp).min(BOND_LAYER_CAP.max(fixed))
+        } else {
+            fixed
+        }
+    }
+
+    /// Room for fixed layers: the client clamps the persistent count on its own.
+    pub fn room(&self, id: &str) -> f64 {
+        let fixed = self
+            .bonds
+            .get(id)
+            .map(|b| b.1)
+            .or_else(|| self.gained.get(id)?.as_f64())
+            .unwrap_or(0.);
+        (BOND_LAYER_CAP - fixed).max(0.)
+    }
+
+    pub fn request(
+        &self,
+        id: &str,
+        amount: f64,
+        require_active: bool,
+        cap: Option<(&str, f64)>,
+    ) -> f64 {
+        if !self.enabled
+            || id.is_empty()
+            || !amount.is_finite()
+            || self.room(id) == 0.
+            || (require_active && !self.is_active(id))
+        {
+            return 0.;
+        }
+        let mut n = amount.floor().max(0.);
+        if let Some((source, limit)) = cap.filter(|(_, limit)| limit.is_finite()) {
+            let used = self
+                .used
+                .get(&(source.into(), id.into()))
+                .copied()
+                .unwrap_or(0.);
+            n = n.min((limit.floor() - used).max(0.));
+        }
+        n
+    }
+
+    pub fn settle(
+        &mut self,
+        id: &str,
+        requested: f64,
+        adjusted: f64,
+        room: f64,
+        cap: Option<(&str, f64)>,
+    ) -> f64 {
+        if !(adjusted > 0. && adjusted.is_finite()) {
+            return 0.;
+        }
+        let added = adjusted.min(room);
+        if added <= 0. {
+            return 0.;
+        }
+        let prev = self.gained.get(id).and_then(Value::as_f64).unwrap_or(0.);
+        self.gained.insert(id.into(), json!(prev + added));
+        if let Some(b) = self.bonds.get_mut(id) {
+            b.1 += added;
+        }
+        if let Some((source, _)) = cap.filter(|(_, limit)| limit.is_finite()) {
+            *self.used.entry((source.into(), id.into())).or_default() += requested;
+        }
+        added
+    }
+}
+
+#[derive(Debug)]
+pub struct BleedSynergy {
+    pub members: Vec<bool>,
+    pub temp_per_kill: f64,
+    pub kill_temp_layers: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HitModifiers {
+    pub weak_hit: bool,
+    pub weak_enemy_hit: bool,
+    pub weak_enemy_calculation: bool,
+    pub additional_arts: Option<AdditionalArts>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AdditionalArts {
+    pub base: f64,
+    pub per_layer: f64,
+    pub bond: &'static str,
+    pub tag: &'static str,
+}
+
+#[derive(Debug, Default)]
+struct DeploymentSp(Vec<f64>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HookLease(u64);
+
+struct HookOwners {
+    owners: Vec<Option<HookLease>>,
+    remove: fn(&mut ContentState, &[Option<HookLease>], HookLease),
+}
+
+impl Debug for HookOwners {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.owners.fmt(f)
+    }
+}
+
+#[derive(Debug, Default)]
+struct HookLeases {
+    next: u64,
+    installing: Option<HookLease>,
+    by_type: BTreeMap<TypeId, HookOwners>,
+}
+
+fn add_typed_hook<T: Debug + 'static>(state: &mut ContentState, hook: T) {
+    let hooks = state.get_or_default::<Vec<T>>();
+    let len = hooks.len();
+    hooks.push(hook);
+    if let Some(leases) = state.get_mut::<HookLeases>() {
+        let kind = TypeId::of::<T>();
+        let current = leases.installing;
+        if current.is_some() || leases.by_type.contains_key(&kind) {
+            let entry = leases.by_type.entry(kind).or_insert_with(|| HookOwners {
+                owners: vec![None; len],
+                remove: |state, owners, lease| {
+                    if let Some(hooks) = state.get_mut::<Vec<T>>() {
+                        let mut owners = owners.iter();
+                        hooks.retain(|_| owners.next().is_none_or(|owner| *owner != Some(lease)));
+                    }
+                },
+            });
+            entry.owners.push(current);
+        }
+    }
+}
+
+fn unload_typed_hooks(state: &mut ContentState, lease: HookLease) {
+    let leases = state.get_or_default::<HookLeases>();
+    let mut by_type = std::mem::take(&mut leases.by_type);
+    by_type.retain(|_, entry| {
+        if entry.owners.contains(&Some(lease)) {
+            (entry.remove)(state, &entry.owners, lease);
+            entry.owners.retain(|owner| *owner != Some(lease));
+        }
+        entry.owners.iter().any(Option::is_some)
+    });
+    state.get_or_default::<HookLeases>().by_type = by_type;
+}
+
+impl PlayerEffects {
+    pub fn add_hook<T: Debug + 'static>(&mut self, hook: T) {
+        add_typed_hook(&mut self.state, hook);
+    }
+
+    pub fn add_seat_hook<T: Debug + 'static>(&mut self, hook: T) {
+        add_typed_hook(&mut self.seat_state, hook);
+    }
+
+    /// Scope typed listener registrations made by an existing installer.
+    pub fn lease_hooks(&mut self, install: impl FnOnce(&mut Self)) -> HookLease {
+        let leases = self.state.get_or_default::<HookLeases>();
+        leases.next += 1;
+        let lease = HookLease(leases.next);
+        let prior = leases.installing.replace(lease);
+        let prior_seat = self
+            .seat_state
+            .get_or_default::<HookLeases>()
+            .installing
+            .replace(lease);
+        install(self);
+        self.state.get_or_default::<HookLeases>().installing = prior;
+        self.seat_state.get_or_default::<HookLeases>().installing = prior_seat;
+        lease
+    }
+
+    pub fn unload_hooks(&mut self, lease: HookLease) {
+        unload_typed_hooks(&mut self.state, lease);
+        unload_typed_hooks(&mut self.seat_state, lease);
+    }
+
+    pub fn sort_hooks_by_key<T: Debug + 'static, K: Ord>(&mut self, key: impl Fn(&T) -> K) {
+        let owners = self
+            .state
+            .get_mut::<HookLeases>()
+            .and_then(|leases| leases.by_type.get_mut(&TypeId::of::<T>()));
+        let Some(owners) = owners else {
+            self.hooks_mut::<T>().sort_by_key(key);
+            return;
+        };
+        let owners = std::mem::take(&mut owners.owners);
+        let hooks = self.state.get_or_default::<Vec<T>>();
+        let mut ordered: Vec<_> = std::mem::take(hooks).into_iter().zip(owners).collect();
+        ordered.sort_by_key(|(hook, _)| key(hook));
+        let (hooks, owners) = ordered.into_iter().unzip::<_, _, Vec<T>, Vec<_>>();
+        self.state.insert(hooks);
+        if let Some(entry) = self
+            .state
+            .get_or_default::<HookLeases>()
+            .by_type
+            .get_mut(&TypeId::of::<T>())
+        {
+            entry.owners = owners;
+        }
+    }
+
+    pub fn hooks<T: Debug + 'static>(&self) -> &[T] {
+        self.state.get::<Vec<T>>().map_or(&[], Vec::as_slice)
+    }
+
+    pub fn hooks_mut<T: Debug + 'static>(&mut self) -> &mut [T] {
+        self.state
+            .get_mut::<Vec<T>>()
+            .map_or(&mut [], Vec::as_mut_slice)
+    }
+
+    pub fn seat_hooks<T: Debug + 'static>(&self) -> &[T] {
+        self.seat_state.get::<Vec<T>>().map_or(&[], Vec::as_slice)
+    }
+
+    pub fn seat_hooks_mut<T: Debug + 'static>(&mut self) -> &mut [T] {
+        self.seat_state
+            .get_mut::<Vec<T>>()
+            .map_or(&mut [], Vec::as_mut_slice)
+    }
+
+    pub fn grant_deployment_sp(&mut self, unit: usize, amount: f64) {
+        let values = &mut self.state.get_or_default::<DeploymentSp>().0;
+        values.resize(self.buffs.len(), 0.);
+        values[unit] = amount;
+    }
+
+    pub fn deployment_sp(&self, unit: usize) -> f64 {
+        self.state
+            .get::<DeploymentSp>()
+            .and_then(|v| v.0.get(unit))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn hit_modifiers_mut(&mut self, unit: usize) -> &mut HitModifiers {
+        let modifiers = self.state.get_or_default::<Vec<HitModifiers>>();
+        modifiers.resize(self.buffs.len(), HitModifiers::default());
+        &mut modifiers[unit]
+    }
+
+    pub fn hit_modifiers(&self, unit: usize) -> HitModifiers {
+        let mut modifiers = self
+            .state
+            .get::<Vec<HitModifiers>>()
+            .and_then(|v| v.get(unit))
+            .copied()
+            .unwrap_or_default();
+        modifiers.weak_hit |= self
+            .hooks::<WeakEquipment>()
+            .iter()
+            .any(|hook| hook.0 == unit);
+        modifiers
+    }
+
+    /// Legacy listeners must be routed explicitly before they can share a field.
+    pub fn supports_shared_field(&self) -> bool {
+        !self.state.has_other_types(&[
+            TypeId::of::<DeploymentSp>(),
+            TypeId::of::<Vec<HitModifiers>>(),
+            TypeId::of::<Vec<ColdOnDamage>>(),
+            TypeId::of::<Vec<WeakEquipment>>(),
+            TypeId::of::<DamageShare>(),
+            TypeId::of::<BleedSynergy>(),
+            TypeId::of::<Vec<OpeningExit>>(),
+            TypeId::of::<Vec<ReviveOnExit>>(),
+        ])
+    }
+
+    /// Project native hit reactions onto battle actor IDs. Deployment grants stay in player-local state.
+    pub fn append_shared_hit_effects(&mut self, other: &mut Self, first_actor: usize) {
+        if let Some(source) = other.state.get::<Vec<HitModifiers>>() {
+            let modifiers = self.state.get_or_default::<Vec<HitModifiers>>();
+            modifiers.resize(first_actor, HitModifiers::default());
+            modifiers.extend_from_slice(source);
+        }
+        if let Some(hooks) = other.state.get_mut::<Vec<WeakEquipment>>() {
+            let combined = self.state.get_or_default::<Vec<WeakEquipment>>();
+            combined.extend(
+                std::mem::take(hooks)
+                    .into_iter()
+                    .map(|hook| WeakEquipment(hook.0 + first_actor)),
+            );
+        }
+        if let Some(hooks) = other.state.get_mut::<Vec<ColdOnDamage>>() {
+            let combined = self.state.get_or_default::<Vec<ColdOnDamage>>();
+            combined.extend(std::mem::take(hooks).into_iter().map(|mut hook| {
+                hook.unit += first_actor;
+                hook
+            }));
+        }
+    }
+
+    pub fn layer_gains(&self) -> Value {
+        Value::Object(self.layers.gained.clone())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WeakEquipment(pub usize);
+
+#[derive(Clone, Copy, Debug)]
+pub struct DeathInRangeSp(pub usize, pub f64);
+
+#[derive(Clone, Copy, Debug)]
+pub struct OpeningExit(pub usize);
+
+#[derive(Debug)]
+pub struct DamageShare {
+    pub members: Vec<bool>,
+    pub ratio: f64,
+    pub thorns: Option<Thorns>,
+}
+
+#[derive(Debug)]
+pub struct Thorns {
+    pub layer_key: &'static str,
+    pub base_damage: f64,
+    pub damage_per_layer: f64,
+    pub last_at: Vec<f64>,
+    pub spacing: f64,
+    pub fragile: Option<(f64, f64)>,
+}
+
+#[derive(Debug)]
+pub struct SkillEndSp {
+    pub bond: String,
+    members: Vec<bool>,
+    base_prob: f64,
+    prob_per_stack: f64,
+    milestone: Option<f64>,
+    member_sp: f64,
+    milestone_sp: f64,
+}
+
+impl SkillEndSp {
+    pub fn new(
+        bond: &str,
+        members: Vec<bool>,
+        base_prob: f64,
+        prob_per_stack: f64,
+        milestone: Option<f64>,
+        member_sp: f64,
+        milestone_sp: f64,
+    ) -> Self {
+        Self {
+            bond: bond.into(),
+            members,
+            base_prob,
+            prob_per_stack,
+            milestone,
+            member_sp,
+            milestone_sp,
+        }
+    }
+    /// Call only for an alive operator's non-death skill end. Apply the two gains separately.
+    /// act1autochess_bond_eff_swift ON_SKILL_FINISH: one Dice real_prob first, then the member +normal_sp
+    /// and (after AlwaysNext) the layer >= power_bond_stack_cnt +power_sp, so both gains share that roll.
+    /// No draw when neither gain applies.
+    pub fn on_skill_end(&self, unit: usize, layers: f64, rng: &mut Rng) -> [f64; 2] {
+        let chance = (self.base_prob + self.prob_per_stack * layers).clamp(0.0, 1.0);
+        let member = self.members.get(unit) == Some(&true);
+        let milestone = self.milestone.is_some_and(|level| layers >= level);
+        if !(member || milestone) || rng.draw() >= chance {
+            return [0.0, 0.0];
+        }
+        [
+            if member { self.member_sp } else { 0.0 },
+            if milestone { self.milestone_sp } else { 0.0 },
+        ]
+    }
+}
+
+#[derive(Debug)]
+pub struct AttackShield {
+    unit: usize,
+    key: String,
+    chance: f64,
+}
+
+impl AttackShield {
+    pub fn new(unit: usize, key: String, chance: f64) -> Self {
+        Self { unit, key, chance }
+    }
+    pub fn on_attack(&self, unit_index: usize, on_field: bool, rng: &mut Rng) -> Option<&str> {
+        (self.unit == unit_index && on_field && rng.draw() < self.chance).then_some(&self.key)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DamageEvent {
+    pub source: Option<usize>,
+    pub credit: Option<usize>,
+    pub target: usize,
+    pub target_id: usize,
+    pub enemy: bool,
+    pub target_alive: bool,
+    pub has_hp: bool,
+    pub amount: f64,
+    pub is_gauge: bool,
+    pub is_hp_loss: bool,
+}
+
+#[derive(Debug)]
+pub struct ConcealOnDamage {
+    unit: usize,
+    duration: f64,
+    used: bool,
+}
+
+impl ConcealOnDamage {
+    pub fn new(unit: usize, duration: f64) -> Self {
+        Self {
+            unit,
+            duration,
+            used: false,
+        }
+    }
+    pub fn on_damage(&mut self, event: DamageEvent) -> Option<f64> {
+        if self.used
+            || event.target != self.unit
+            || event.amount.is_nan()
+            || event.amount <= 0.0
+            || !event.target_alive
+            || event.is_hp_loss
+        {
+            return None;
+        }
+        self.used = true;
+        Some(self.duration)
+    }
+}
+
+#[derive(Debug)]
+enum ReviveTrigger {
+    Guaranteed {
+        unit: Option<usize>,
+        left: i64,
+    },
+    Roll {
+        eligible: Vec<bool>,
+        bond: &'static str,
+        probability: (f64, f64),
+        sp: f64,
+        last_attempt: Vec<Option<f64>>,
+    },
+}
+
+#[derive(Debug)]
+pub struct ReviveOnExit {
+    priority: u8,
+    trigger: ReviveTrigger,
+}
+
+impl ReviveOnExit {
+    /// Ground operators entering after the roster snapshot can also trigger a field-wide roll.
+    pub fn add_ground_operator(&mut self, actor: usize) {
+        if let ReviveTrigger::Roll {
+            eligible,
+            last_attempt,
+            ..
+        } = &mut self.trigger
+        {
+            eligible.resize(actor + 1, false);
+            last_attempt.resize(actor + 1, None);
+            eligible[actor] = true;
+        }
+    }
+
+    pub fn guaranteed(priority: u8, unit: Option<usize>, left: i64) -> Self {
+        Self {
+            priority,
+            trigger: ReviveTrigger::Guaranteed { unit, left },
+        }
+    }
+
+    pub fn roll(
+        priority: u8,
+        eligible: Vec<bool>,
+        bond: &'static str,
+        probability: (f64, f64),
+        sp: f64,
+    ) -> Self {
+        let last_attempt = vec![None; eligible.len()];
+        Self {
+            priority,
+            trigger: ReviveTrigger::Roll {
+                eligible,
+                bond,
+                probability,
+                sp,
+                last_attempt,
+            },
+        }
+    }
+
+    pub fn priority(&self) -> u8 {
+        self.priority
+    }
+    pub fn sp_on_exit(&self, unit: usize, reason: DeathReason) -> f64 {
+        match &self.trigger {
+            ReviveTrigger::Roll { eligible, sp, .. }
+                if reason == DeathReason::Killed && eligible.get(unit) == Some(&true) =>
+            {
+                *sp
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Call in priority order after exit bookkeeping. Mark a successful free deploy with `record_deploy`.
+    pub fn on_exit(
+        &mut self,
+        unit: usize,
+        reason: DeathReason,
+        alive: bool,
+        removed: bool,
+        at: f64,
+        layers: &BondLayers,
+        rng: &mut Rng,
+    ) -> bool {
+        if alive || removed {
+            return false;
+        }
+        match &mut self.trigger {
+            ReviveTrigger::Guaranteed {
+                unit: recipient,
+                left,
+            } => {
+                reason == DeathReason::Killed
+                    && *left > 0
+                    && recipient.is_none_or(|index| unit == index)
+            }
+            ReviveTrigger::Roll {
+                eligible,
+                bond,
+                probability: (base, per_layer),
+                last_attempt,
+                ..
+            } => {
+                let chance = (*base + *per_layer * layers.live(bond)).clamp(0., 1.);
+                if reason != DeathReason::Killed
+                    || eligible.get(unit) != Some(&true)
+                    || last_attempt[unit] == Some(at)
+                    || rng.draw() >= chance
+                {
+                    return false;
+                }
+                last_attempt[unit] = Some(at);
+                true
+            }
+        }
+    }
+
+    pub fn record_deploy(&mut self) {
+        if let ReviveTrigger::Guaranteed { left, .. } = &mut self.trigger {
+            *left -= 1;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ColdOnDamage {
+    unit: usize,
+    duration: f64,
+    seen: HashSet<usize>,
+}
+
+impl ColdOnDamage {
+    pub fn first(unit: usize, duration: f64) -> Self {
+        Self {
+            unit,
+            duration,
+            seen: HashSet::new(),
+        }
+    }
+    pub fn on_damage(&mut self, event: DamageEvent) -> Option<(usize, f64)> {
+        if !event.enemy || event.amount.is_nan() || event.amount <= 0.0 {
+            return None;
+        }
+        let triggered = (event.source == Some(self.unit) || event.credit == Some(self.unit))
+            && self.seen.insert(event.target_id);
+        triggered.then_some((self.unit, self.duration))
+    }
+}
+
+/// A map effect is identified by real alias keys, not by its display name or band ID.
+pub fn is_map_grant(buff: &Value) -> bool {
+    buff["key"] == "auto_chess_change_map"
+        && buff["p"].as_object().is_some_and(|params| {
+            params.keys().any(|key| {
+                (key.starts_with("char_") || key.starts_with("trap_")) && key.contains('#')
+            })
+        })
+}
+
+/// Resolve the player's match-wide preset list in the order the reference reads it.
+pub fn match_bands<'a>(player: &'a Value, data: &'a Value) -> impl Iterator<Item = &'a str> {
+    let bands = crate::json::list(&player["contentInfo"]["matchBands"]);
+    let bands = if bands.is_empty() {
+        std::slice::from_ref(&player["bandId"])
+    } else {
+        bands
+    };
+    bands.iter().filter_map(|band| {
+        let id = band.as_str()?;
+        Some(data["presets"][id]["effectRef"].as_str().unwrap_or(id))
+    })
+}
+
+pub fn medic_band(data: &Value, id: &str) -> bool {
+    const BAND: &str = "band_amedic";
+    id == BAND || data["presets"][id]["effectRef"] == BAND
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_bands_uses_explicit_list_or_falls_back_to_the_opening_band() {
+        let data = json!({"presets":{"alias":{"effectRef":"band_amedic"}}});
+        let mut player = json!({"bandId":"alias"});
+        assert!(match_bands(&player, &data).eq(["band_amedic"]));
+        player["contentInfo"]["matchBands"] = json!(["other", "alias", "other"]);
+        assert!(match_bands(&player, &data).eq(["other", "band_amedic", "other"]));
+    }
+
+    #[test]
+    fn marked_attack_draws_even_with_certain_result() {
+        let mut rng = Rng::new(7);
+        let untouched = rng.0;
+        let shield = AttackShield {
+            unit: 1,
+            key: "command:shield:3".into(),
+            chance: 1.0,
+        };
+        assert_eq!(shield.on_attack(0, true, &mut rng), None);
+        assert_eq!(shield.on_attack(1, false, &mut rng), None);
+        assert_eq!(rng.0, untouched);
+        assert_eq!(
+            shield.on_attack(1, true, &mut rng),
+            Some("command:shield:3")
+        );
+        assert_ne!(rng.0, untouched);
+    }
+
+    #[test]
+    fn revive_attempt_and_success_use_distinct_state() {
+        let mut rng = Rng::new(7);
+        let mut layers = BondLayers::new(&json!({"bond":{"active":true,"layers":0}}), true);
+        let mut counted = ReviveOnExit {
+            priority: 13,
+            trigger: ReviveTrigger::Guaranteed {
+                unit: Some(0),
+                left: 1,
+            },
+        };
+        let mut rolled = ReviveOnExit {
+            priority: 10,
+            trigger: ReviveTrigger::Roll {
+                eligible: vec![true],
+                bond: "bond",
+                probability: (0., 0.01),
+                sp: 5.0,
+                last_attempt: vec![None],
+            },
+        };
+        assert!(!counted.on_exit(
+            0,
+            DeathReason::Retreat,
+            false,
+            false,
+            0.0,
+            &layers,
+            &mut rng
+        ));
+        assert!(counted.on_exit(0, DeathReason::Killed, false, false, 0.0, &layers, &mut rng));
+        assert!(counted.on_exit(0, DeathReason::Killed, false, false, 0.0, &layers, &mut rng));
+        counted.record_deploy();
+        assert!(!counted.on_exit(0, DeathReason::Killed, false, false, 0.0, &layers, &mut rng));
+        assert_eq!(rolled.sp_on_exit(0, DeathReason::Killed), 5.0);
+        assert!(!rolled.on_exit(
+            0,
+            DeathReason::Retreat,
+            false,
+            false,
+            0.0,
+            &layers,
+            &mut rng
+        ));
+        assert!(!rolled.on_exit(0, DeathReason::Killed, false, false, 0.0, &layers, &mut rng));
+        layers.settle("bond", 100., 100., 999., None);
+        assert!(rolled.on_exit(0, DeathReason::Killed, false, false, 0.0, &layers, &mut rng));
+        let after_roll = rng.0;
+        assert!(!rolled.on_exit(0, DeathReason::Killed, false, false, 0.0, &layers, &mut rng));
+        assert_eq!(rng.0, after_roll);
+    }
+
+    #[test]
+    fn swift_gains_share_one_roll() {
+        let swift = SkillEndSp::new(
+            "swiftShip",
+            vec![true, false],
+            0.5,
+            0.0,
+            Some(40.0),
+            12.0,
+            15.0,
+        );
+        let mut both = 0;
+        for seed in 1..400 {
+            let mut rng = Rng::new(seed);
+            let start = rng.0;
+            match swift.on_skill_end(0, 40.0, &mut rng) {
+                [12.0, 15.0] => both += 1,
+                [0.0, 0.0] => {}
+                other => {
+                    panic!("split gains {other:?}");
+                }
+            }
+            let mut again = Rng::new(seed);
+            again.draw();
+            assert_eq!(rng.0, again.0, "one draw per skill end (start {start})");
+        }
+        assert!(both > 0);
+        // A non-member at 40+ layers rolls once for +15; below 40 it does not roll at all.
+        let mut rng = Rng::new(9);
+        let gains = swift.on_skill_end(1, 40.0, &mut rng);
+        assert!(gains == [0.0, 15.0] || gains == [0.0, 0.0]);
+        let mut rng = Rng::new(9);
+        assert_eq!(swift.on_skill_end(1, 39.0, &mut rng), [0.0, 0.0]);
+        assert_eq!(rng.0, Rng::new(9).0);
+    }
+
+    #[test]
+    fn skill_layer_gains_use_live_milestone_and_per_source_budget() {
+        let mut effects = PlayerEffects::default();
+        effects.state.insert(SkillEndSp::new(
+            "swiftShip",
+            vec![true, false],
+            1.0,
+            0.0,
+            Some(999.0),
+            2.0,
+            3.0,
+        ));
+        effects.layers =
+            BondLayers::new(&json!({"swiftShip":{"active":true,"layers":998.0}}), true);
+        let mut rng = Rng::new(7);
+        assert_eq!(
+            effects.state.get::<SkillEndSp>().unwrap().on_skill_end(
+                1,
+                effects.layers.live("swiftShip"),
+                &mut rng
+            ),
+            [0.0, 0.0]
+        );
+        let cap = Some(("unit0", 2.0));
+        let requested = effects.layers.request("swiftShip", 2., true, cap);
+        assert_eq!(requested, 2.);
+        effects.layers.settle(
+            "swiftShip",
+            requested,
+            requested,
+            effects.layers.room("swiftShip"),
+            cap,
+        );
+        assert_eq!(effects.layers.request("swiftShip", 1., true, cap), 0.);
+        assert_eq!(effects.layer_gains(), json!({"swiftShip": 1.0}));
+        assert_eq!(
+            effects.state.get::<SkillEndSp>().unwrap().on_skill_end(
+                1,
+                effects.layers.live("swiftShip"),
+                &mut rng
+            ),
+            [0.0, 3.0]
+        );
+    }
+
+    #[test]
+    fn damage_hooks_use_instance_and_credit_rules() {
+        let mut first = ColdOnDamage::first(0, 2.);
+        let hit = DamageEvent {
+            source: None,
+            credit: Some(0),
+            target: 2,
+            target_id: 3,
+            enemy: true,
+            target_alive: true,
+            has_hp: false,
+            amount: 1.0,
+            is_gauge: false,
+            is_hp_loss: false,
+        };
+        assert_eq!(first.on_damage(hit), Some((0, 2.0)));
+        assert_eq!(first.on_damage(hit), None);
+        let mut disguise = ConcealOnDamage {
+            unit: 2,
+            duration: 15.0,
+            used: false,
+        };
+        assert_eq!(
+            disguise.on_damage(DamageEvent {
+                is_hp_loss: true,
+                ..hit
+            }),
+            None
+        );
+        assert_eq!(disguise.on_damage(hit), Some(15.0));
+        assert_eq!(disguise.on_damage(hit), None);
+    }
+}

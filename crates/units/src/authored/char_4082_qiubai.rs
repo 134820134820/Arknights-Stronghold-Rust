@@ -1,0 +1,359 @@
+use super::*;
+use serde_json::json;
+use simcore_engine::engine::{
+    AttackType, Battle, Buff, Calculation, DamageEvent, Flag,
+};
+use std::{collections::BTreeMap, rc::Rc};
+
+const S1: &str = "skchr_qiubai_1";
+const S2: &str = "skchr_qiubai_2";
+const S3: &str = "skchr_qiubai_3";
+const SNOW: &str = "qiubai:snow";
+pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
+
+#[derive(Debug, Clone, Copy)]
+struct Qiubai {
+    skill: &'static str,
+    gap_key: &'static str,
+    gap: f64,
+    both: f64,
+    module_scale: f64,
+    first_bind: f64,
+    bind_chance: f64,
+    bind_time: f64,
+    crowd_count: usize,
+    crowd_speed: f64,
+    feather_time: f64,
+    feather_scale: f64,
+    sword_start: f64,
+    sword_end: f64,
+    snow_speed: f64,
+    snow_cap: usize,
+}
+
+#[derive(Debug, Default)]
+struct QiubaiState {
+    seen: BTreeMap<usize, u32>,
+    snow: usize,
+}
+
+pub(super) fn configure(
+    unit: &mut UnitContent,
+    d: &Value,
+    skill: &mut SkillContent,
+) -> Result<(), String> {
+    let sd = &d["skill"];
+    let bb = &sd["bb"];
+    let t0 = &d["namedTalents"][0]["bb"];
+    let t1 = &d["namedTalents"][1]["bb"];
+    let tb = &d["traitBb"];
+    let v = |k, fallback| n(bb, k, fallback);
+    match skill.id.as_str() {
+        S1 => {
+            skill.kind = SkillKind::Instant;
+            skill.attack.enabled = true;
+        }
+        S2 => {
+            skill.range = grid(&sd["rangeGrid"]);
+            skill.attack.enabled = skill.range.is_some();
+            attack_bonus(skill, bb);
+        }
+        S3 => {
+            skill.range = grid(&sd["rangeGrid"]);
+            // Season S3 description: two additional targets.
+            skill.max_targets = Some(3);
+            attack_bonus(skill, bb);
+            skill.attack.enabled = true;
+            skill.attack.damage = Some(DamageType::Arts);
+            skill.attack.ignore_ranged_scale = true;
+            skill.attack.ranged_scale_at_launch = true;
+        }
+        _ => unreachable!(),
+    }
+    let upgraded = num(&t0["atk_scale_t"]);
+    unit.kit_config = Some(Rc::new(Qiubai {
+        skill: *SKILLS.iter().find(|&&id| id == skill.id).unwrap(),
+        gap_key: if upgraded.is_some() {
+            "qiubai_e_002_t[damage]"
+        } else {
+            "qiubai_talent_1[damage]"
+        },
+        gap: upgraded.unwrap_or_else(|| n(t0, "atk_scale", 0.)),
+        both: if upgraded.is_some() {
+            n(t0, "value", 1.)
+        } else {
+            1.
+        },
+        module_scale: n(tb, "atk_scale_m", 0.),
+        first_bind: n(t1, "duration_advanced", 0.),
+        bind_chance: n(t1, "prob", 0.),
+        bind_time: n(t1, "duration", 0.),
+        crowd_count: n(t0, "cnt", 0.) as usize,
+        crowd_speed: n(t0, "attack_speed", 0.),
+        feather_time: v("duration", 2.),
+        feather_scale: v("aoe_scale", 1.),
+        sword_start: v("sword_begin_atk_scale", 1.),
+        sword_end: v("sword_end_atk_scale", 1.),
+        snow_speed: v("attack_speed", 0.),
+        snow_cap: v("max_stack_cnt", 0.) as usize,
+    }));
+    unit.install_owned_hooks = Some(install_qiubai);
+    Ok(())
+}
+
+fn damage(
+    b: &mut Battle,
+    i: usize,
+    j: usize,
+    kind: DamageType,
+    scale: f64,
+    tags: Vec<&'static str>,
+    attack_type: AttackType,
+) {
+    let mut d = DamageEvent::new(Some(i), kind, b.actors()[i].s.atk * scale);
+    d.attack_type = attack_type;
+    d.tags = tags;
+    if attack_type == AttackType::Addition {
+        d.calculation = Calculation::Precomputed;
+    } else {
+        d.is_skill = true;
+    }
+    b.deal_damage(j, d);
+}
+
+fn schedule_gap(b: &mut Battle, i: usize, j: usize, c: Qiubai) {
+    let mut pending = Buff::new(c.gap_key, Value::Null);
+    pending.source = Some(i);
+    let seq = b.actors()[j].assign_buff_seq(&mut pending);
+    b.actor_mut(j).put(pending);
+    b.after_effect(0.1, false, move |b| {
+        let t = &b.actors()[j];
+        if !t
+            .buffs()
+            .iter()
+            .any(|buf| buf.key == c.gap_key && buf.seq == seq)
+        {
+            return;
+        }
+        b.actor_mut(j).remove(c.gap_key);
+        let t = &b.actors()[j];
+        let sluggish = t
+            .buffs()
+            .iter()
+            .any(|buff| matches!(buff.key.as_str(), "sluggish" | "sluggish[inf]"));
+        let bound = t.flag(Flag::Bind) || t.buffs().iter().any(|buff| buff.key == "bind");
+        if t.alive && t.hp() > 0. && (sluggish || bound) {
+            damage(
+                b,
+                i,
+                j,
+                DamageType::Arts,
+                c.gap * if sluggish && bound { c.both } else { 1. },
+                vec!["talent", "qiubai:gap"],
+                AttackType::Addition,
+            );
+        }
+    });
+}
+
+fn calculate(b: &mut Battle, j: usize, d: &mut DamageEvent) {
+    let i = b.hook_owner().unwrap();
+    if d.source != Some(i) {
+        return;
+    }
+    let Some(c) = b.actors()[i].unit_config::<Qiubai>().copied() else {
+        return;
+    };
+    let t = &b.actors()[j];
+    if !t.is_enemy() || !t.alive || t.hp() <= 0. {
+        return;
+    }
+    if c.gap > 0. {
+        schedule_gap(b, i, j, c);
+    }
+    let first = if c.first_bind > 0. {
+        let seq = b.actors()[i].deployment();
+        b.actor_mut(i)
+            .content_mut()
+            .get_or_default::<QiubaiState>()
+            .seen
+            .insert(j, seq)
+            != Some(seq)
+    } else {
+        false
+    };
+    if first {
+        b.status(i, j, Status::Bind, c.first_bind);
+    } else if c.bind_chance > 0. && b.rng_draw() < c.bind_chance {
+        b.status(i, j, Status::Bind, c.bind_time);
+    }
+}
+
+fn module_addition(b: &mut Battle, j: usize, d: &mut DamageEvent) {
+    let i = b.hook_owner().unwrap();
+    if d.source != Some(i) || d.tags.contains(&"lord:rider") {
+        return;
+    }
+    let Some(c) = b.actors()[i].unit_config::<Qiubai>() else {
+        return;
+    };
+    let target = &b.actors()[j];
+    if target.is_enemy() && target.alive && target.hp() > 0. {
+        damage(
+            b,
+            i,
+            j,
+            DamageType::Arts,
+            c.module_scale,
+            vec!["module", "addition", "lord:rider"],
+            AttackType::Addition,
+        );
+    }
+}
+
+fn feather(b: &mut Battle, i: usize, j: usize, c: Qiubai) {
+    b.status(i, j, Status::Bind, c.feather_time);
+    let seq = b.actors()[i].deployment();
+    b.after_effect(c.feather_time, false, move |b| {
+        if !b.actors()[i].alive || b.actors()[i].deployment() != seq {
+            return;
+        }
+        let (x, y) = b.actors()[j].position();
+        for target in 0..b.actors().len() {
+            let a = &b.actors()[target];
+            let (dx, dy) = (a.x - x, a.y - y);
+            if a.is_area_target() && !a.stealthed() && dx * dx + dy * dy <= 1.2 * 1.2 + 1e-9 {
+                let kind = if target == j {
+                    AttackType::Normal
+                } else {
+                    AttackType::Splash
+                };
+                damage(
+                    b,
+                    i,
+                    target,
+                    DamageType::Arts,
+                    c.feather_scale,
+                    vec!["skill"],
+                    kind,
+                );
+            }
+        }
+    });
+}
+
+fn install_qiubai(b: &mut Battle, i: usize) {
+    let c = *b.actors()[i].unit_config::<Qiubai>().unwrap();
+    if c.crowd_count != 0 && c.crowd_speed != 0. {
+        b.every_owned_effect(i, 0.25, false, move |b| {
+            if b.actors()[i].alive
+                && b.range_targets_in_index_order(i, false).len() >= c.crowd_count
+            {
+                let mut buff = Buff::new("qiubai:crowd", json!({"aspd":c.crowd_speed}));
+                buff.left = 0.4;
+                b.actor_mut(i).put(buff);
+            }
+            true
+        });
+    }
+    let h = b.hooks_mut();
+    h.on_damage_calculate.on_owned(i, 0, false, calculate);
+    if c.module_scale > 0. {
+        h.on_damage_calculate.on_owned(i, 0, false, module_addition);
+    }
+    h.on_attack_hit.on_owned(i, 0, false, |b, i, j, impact| {
+        if b.hook_owner() != Some(i) {
+            return;
+        }
+        if !impact.is_skill() || !b.actors()[j].alive {
+            return;
+        }
+        if let Some(c) = b.actors()[i]
+            .unit_config::<Qiubai>()
+            .copied()
+            .filter(|c| c.skill == S1)
+        {
+            feather(b, i, j, c);
+        }
+    });
+    h.on_skill_open.on_owned(i, 0, false, |b, i, k| {
+        if b.hook_owner() != Some(i) {
+            return;
+        }
+        if k.id == S3 {
+            b.actor_mut(i)
+                .content_mut()
+                .get_or_default::<QiubaiState>()
+                .snow = 0;
+        } else if k.id == S2 {
+            let c = *b.actors()[i].unit_config::<Qiubai>().unwrap();
+            for j in b.range_targets_in_index_order(i, true) {
+                damage(
+                    b,
+                    i,
+                    j,
+                    DamageType::Arts,
+                    c.sword_start,
+                    vec!["skill"],
+                    AttackType::Normal,
+                );
+            }
+        }
+    });
+    h.on_skill_tick.on_owned(i, 0, false, |b, i, k| {
+        if b.hook_owner() != Some(i) {
+            return;
+        }
+        if k.id == S2 {
+            for j in b.range_targets_in_index_order(i, true) {
+                b.status(i, j, Status::Sluggish, 0.25);
+            }
+        }
+    });
+    h.on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {
+        if b.hook_owner() != Some(i) {
+            return;
+        }
+        let a = &b.actors()[i];
+        let Some(c) = a.unit_config::<Qiubai>().copied() else {
+            return;
+        };
+        if c.skill == S2 && a.alive && a.hp() > 0. {
+            for j in b.range_targets_in_index_order(i, true) {
+                damage(
+                    b,
+                    i,
+                    j,
+                    DamageType::Phys,
+                    c.sword_end,
+                    vec!["skill"],
+                    AttackType::Normal,
+                );
+            }
+        }
+        if c.skill == S3 {
+            b.actor_mut(i).remove(SNOW);
+        }
+    });
+    // qiubai_s_3[atk_speed] ON_AFTER_ATTACK CreateBuff: when the attack ends (ops 2c 2a), not at its strike.
+    h.on_attack_end.on_owned(i, 0, false, |b, i| {
+        if b.hook_owner() != Some(i) {
+            return;
+        }
+        let a = &b.actors()[i];
+        let Some(c) = a
+            .unit_config::<Qiubai>()
+            .copied()
+            .filter(|c| a.active && c.skill == S3)
+        else {
+            return;
+        };
+        let a = b.actor_mut(i);
+        let st = a.content_mut().get_or_default::<QiubaiState>();
+        if st.snow < c.snow_cap {
+            st.snow += 1;
+            let speed = st.snow as f64 * c.snow_speed;
+            a.put(Buff::new(SNOW, json!({"aspd":speed})));
+        }
+    });
+}

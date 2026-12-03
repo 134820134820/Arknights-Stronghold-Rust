@@ -1,0 +1,134 @@
+// server/sim/content/kits/ops/ver-greyy2.js — greyy2
+use super::*;
+use simcore_engine::engine::{AttackType, Battle, DamageEvent, hooks::Hooks};
+use std::rc::Rc;
+
+pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_greyy2_2"];
+const S2: &str = "skchr_greyy2_2";
+/// [ASSUMED] upstream: no radius key; 1.0 holds the aimed tile.
+const BALL_R: f64 = 1.0;
+
+pub(super) fn configure(
+    unit: &mut UnitContent,
+    d: &Value,
+    skill: &mut SkillContent,
+) -> Result<(), String> {
+    let bb = &d["skill"]["bb"];
+    let tb = &d["traitBb"];
+    let t = &d["namedTalents"][0]["bb"];
+    if skill.id == S2 {
+        skill.kind = instant_kind(skill.charges);
+    } else {
+        attack_bonus(skill, bb);
+        push_mod(&mut skill.mods, "aspd", n(bb, "attack_speed", 0.0));
+    }
+    if n(tb, "attack@enable_third_attack", 0.) != 0. {
+        if let Some((count, _)) = &mut unit.profile.aftershocks {
+            *count = 2;
+        }
+    }
+    unit.kit_config = Some(Rc::new(Greyy2 {
+        slow_chance: n(t, "attack@prob", 0.0),
+        slow_for: n(t, "attack@sluggish", 0.0),
+        ball: (skill.id == S2).then(|| Ball {
+            interval: n(bb, "interval", 1.5).max(0.05),
+            duration: n(bb, "projectile_delay_time", 0.0),
+            scale: n(bb, "atk_scale", 0.0),
+            chance: n(bb, "prob", 0.0),
+            slow: n(bb, "sluggish", 0.0),
+        }),
+    }));
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Greyy2 {
+    slow_chance: f64,
+    slow_for: f64,
+    ball: Option<Ball>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Ball {
+    interval: f64,
+    duration: f64,
+    scale: f64,
+    chance: f64,
+    slow: f64,
+}
+
+/// The first attack instance after an impact begins is its main hit.
+
+fn config(battle: &Battle, i: usize) -> Option<Greyy2> {
+    battle.actors()[i].unit_config::<Greyy2>().copied()
+}
+
+fn pulse(battle: &mut Battle, i: usize, (x, y): (f64, f64), atk: &mut f64, b: Ball) {
+    if battle.actors()[i].alive && !battle.actors()[i].hidden {
+        *atk = battle.actors()[i].s.atk;
+    }
+    // [ASSUMED] upstream: 所有敌人 includes flying ones.
+    for e in battle.centre_foes_in_radius((x, y), BALL_R) {
+        battle.damage_non_attack(i, e, DamageType::Arts, *atk * b.scale);
+        if battle.actors()[e].alive && b.slow > 0.0 && battle.rng_draw() < b.chance {
+            battle.status(i, e, Status::Sluggish, b.slow);
+        }
+    }
+}
+
+// S2 onStart: the ball on the best ground target pulses now and every interval until the delay ends.
+fn launch_ball(battle: &mut Battle, i: usize) {
+    let Some(b) = config(battle, i).and_then(|c| c.ball) else {
+        return;
+    };
+    let Some(&aim) = battle
+        .current_range_targets(i, false, true, None, 1)
+        .first()
+    else {
+        return;
+    };
+    let at = (battle.actors()[aim].x, battle.actors()[aim].y);
+    let mut atk = battle.actors()[i].s.atk;
+    pulse(battle, i, at, &mut atk, b);
+    if !(b.duration > 0.0) {
+        return;
+    }
+    // [ASSUMED] upstream: the ball is not owned by her.
+    let mut elapsed = 0.0;
+    battle.every_effect(b.interval, false, move |battle| {
+        elapsed += b.interval;
+        if elapsed > b.duration + 1e-9 {
+            return false;
+        }
+        pulse(battle, i, at, &mut atk, b);
+        true
+    });
+}
+
+// Talent: a main hit on a live target rolls the 停顿.
+fn main_hit(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
+    let Some(i) = d.source.filter(|_| d.is_attack) else {
+        return;
+    };
+    let Some(c) = config(battle, i) else { return };
+    if d.attack_type == AttackType::Splash || d.tags.contains(&"chain") {
+        return;
+    }
+    let target_actor = &battle.actors()[target];
+    if !(c.slow_chance > 0.0 && c.slow_for > 0.0) || !target_actor.alive || !target_actor.is_enemy()
+    {
+        return;
+    }
+    if battle.rng_draw() < c.slow_chance {
+        battle.status(i, target, Status::Sluggish, c.slow_for);
+    }
+}
+
+pub(super) fn install(hooks: &mut Hooks) {
+    hooks.on_damage_hit.on(0, false, main_hit);
+    hooks.on_skill_open.on(0, false, |b, i, k| {
+        if k.id == S2 {
+            launch_ball(b, i);
+        }
+    });
+}

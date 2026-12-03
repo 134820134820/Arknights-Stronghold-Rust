@@ -1,0 +1,523 @@
+use super::*;
+use serde_json::json;
+use simcore_engine::engine::{
+    Actor, Battle, Buff, DT, DamageEvent, Flag, PushDirection, TileCoverage,
+};
+use simcore_model::{combat::Status, grid::Tile};
+use std::{collections::HashSet, rc::Rc};
+
+pub(super) const SKILLS: &[&str] = &["skchr_thumpy_1", "skchr_thumpy_2", "skchr_thumpy_3"];
+const GLUE_TRIGGER: &[[i32; 2]] = &[[0, 0], [0, 1], [1, 1], [-1, 1], [0, 2]];
+const BELT_TRIGGER: &[[i32; 2]] = &[[0, 0], [0, 1], [0, 2], [0, 3], [0, 4]];
+const SOLE: &str = "talent:thumpy:sole";
+const BARRIER: &str = "talent:thumpy:barrier";
+const BELT_BREAK: &str = "skill:thumpy:beltBreak";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Push,
+    Glue,
+    Belt,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Kit {
+    mode: Mode,
+    force: f64,
+    tiles: i32,
+    scale: f64,
+    interval: f64,
+    slow: f64,
+    rate: f64,
+    mass: f64,
+    taken: f64,
+    dealt: f64,
+    ratio: f64,
+    dec: f64,
+    rider: f64,
+    break_def: f64,
+    def: f64,
+    atk: f64,
+    shield: f64,
+    stacks: usize,
+    shield_cap: f64,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    marks: HashSet<usize>,
+    area: Option<Rc<Area>>,
+    acc: f64,
+}
+
+#[derive(Debug, Default)]
+struct Area {
+    tiles: Vec<Tile>,
+    carry: Vec<Tile>,
+    fwd: Tile,
+}
+
+pub(super) fn configure(
+    u: &mut UnitContent,
+    d: &Value,
+    s: &mut SkillContent,
+) -> Result<(), String> {
+    let mode = match s.id.as_str() {
+        "skchr_thumpy_1" => Mode::Push,
+        "skchr_thumpy_2" => Mode::Glue,
+        "skchr_thumpy_3" => Mode::Belt,
+        _ => return Err("invalid Thumpy skill".into()),
+    };
+    let bb = &d["skill"]["bb"];
+    let t0 = &d["namedTalents"][0]["bb"];
+    let t1 = &d["namedTalents"][1]["bb"];
+    s.kind = SkillKind::Duration;
+    if mode != Mode::Glue {
+        s.attack.enabled = true;
+        s.attack.hit_all_blocked = Some(true);
+    }
+    if mode != Mode::Push {
+        s.ally_targets = Some(false);
+        // the data's Official list when it has one (autocast: the owner's larger-area ACTIVE_RANGE withdrawn there)
+        if s.rule != SkillTrigger::Official {
+            s.rule = SkillTrigger::ActiveRange;
+            s.trigger_range = Some(if mode == Mode::Glue { GLUE_TRIGGER } else { BELT_TRIGGER }.to_vec());
+        }
+    }
+    for (key, bb_key) in [
+        ("atkPct", "atk"),
+        ("defPct", "def"),
+        ("blockCnt", "block_cnt"),
+    ] {
+        let value = n(bb, bb_key, 0.);
+        if value != 0. && (key != "blockCnt" || mode == Mode::Belt) {
+            push_mod(&mut s.mods, key, value);
+        }
+    }
+    u.kit_config = Some(Rc::new(Kit {
+        mode,
+        force: n(bb, "attack@force", 0.),
+        tiles: ((n(bb, "max_cnt", 5.) + 0.5).floor() as i32 - 1).max(0),
+        scale: n(bb, "atk_scale", 0.),
+        interval: n(bb, "interval", if mode == Mode::Glue { 0.7 } else { 1. }).max(0.05),
+        slow: n(bb, "sluggish", 0.),
+        rate: n(bb, "conveyor_speed", 0.) / 30. * 20., // CONVEYOR_FRAMES / CONVEYOR_FPS
+        mass: n(bb, "mass_level", 4.),
+        taken: n(t0, "ep_damage_scale", 1.),
+        dealt: n(&d["traitBb"], "ep_damage_scale", 1.),
+        ratio: n(t0, "ep_damage_ratio[trigger]", 0.),
+        dec: n(t0, "duration_dec", 0.),
+        rider: n(bb, "ep_damage_ratio[damage]", 0.),
+        break_def: n(bb, "thumpy[ep_break_water].def", 0.),
+        def: n(t1, "def", 0.),
+        atk: n(t1, "atk", 0.),
+        shield: n(t1, "shield_value", 0.),
+        stacks: n(t1, "max_stack_cnt", 1.).floor().max(1.) as usize,
+        shield_cap: n(t1, "scale", 3.),
+    }));
+    Ok(())
+}
+
+fn cfg(b: &Battle, unit: usize) -> Option<Kit> {
+    b.actors()[unit].unit_config::<Kit>().copied()
+}
+
+fn front(a: &Actor) -> Tile {
+    let p = a.tile();
+    let f = a.front_tile();
+    (f.0 - p.0, f.1 - p.1)
+}
+
+// glueTiles: spread from the last sprayed tile that has not spread yet.
+fn glue_tiles(b: &Battle, unit: usize, count: usize) -> Vec<Tile> {
+    let actor = &b.actors()[unit];
+    let home = actor.tile();
+    let (fr, fc) = front(actor);
+    let at = |(r, c): Tile| (home.0 + r * fc + c * fr, home.1 - r * fr + c * fc);
+    let usable = |tile| b.battlefield().ground_passable(tile);
+    let mut tiles = Vec::new();
+    let mut spread = Vec::new();
+    if usable(home) {
+        tiles.push(home);
+    }
+    let spray = |offsets: &[Tile], tiles: &mut Vec<Tile>, spread: &mut Vec<(Tile, bool)>| {
+        for &offset in offsets {
+            let tile = at(offset);
+            if spread.len() < count && usable(tile) && !tiles.contains(&tile) {
+                tiles.push(tile);
+                spread.push((offset, false));
+            }
+        }
+    };
+    if usable(at((0, 1))) {
+        spray(&[(0, 1), (-1, 1), (1, 1), (0, 2)], &mut tiles, &mut spread);
+    } else {
+        spray(&[(1, 0), (-1, 0)], &mut tiles, &mut spread);
+    }
+    while spread.len() < count {
+        let Some(((r, c), done)) = spread.iter_mut().rev().find(|entry| !entry.1) else {
+            break;
+        };
+        *done = true;
+        let (r, c) = (*r, *c);
+        spray(
+            &[(r - 1, c), (r + 1, c), (r, c + 1)],
+            &mut tiles,
+            &mut spread,
+        );
+    }
+    tiles
+}
+
+fn pulse(b: &mut Battle, unit: usize, k: Kit, area: &Area) {
+    if k.mode == Mode::Glue {
+        for id in 0.. {
+            let Some(e) = b.actors().get(id) else { break };
+            if e.is_enemy()
+                && e.alive
+                && !e.hidden
+                && !e.is_flying()
+                && !e.stealthed()
+                && !e.flag(Flag::Invulnerable)
+                && e.overlaps_tiles(&area.tiles, TileCoverage::Occupied)
+            {
+                b.status(unit, id, Status::Sluggish, k.slow);
+                if b.actors()[id].alive {
+                    pulse_hit(b, unit, id, k, true);
+                }
+            }
+        }
+    } else {
+        let mut targets = b.enemies_on_tiles(&area.tiles, TileCoverage::Collider, false);
+        for &id in b.actors()[unit].blocked_enemies() {
+            let e = &b.actors()[id];
+            if e.blocker() == Some(unit)
+                && e.is_area_target()
+                && !e.flag(Flag::Sleep)
+                && !e.is_flying()
+                && !targets.contains(&id)
+            {
+                targets.push(id);
+            }
+        }
+        for id in targets {
+            pulse_hit(b, unit, id, k, false);
+        }
+    }
+}
+
+fn pulse_hit(b: &mut Battle, unit: usize, target: usize, k: Kit, glue: bool) {
+    let mut hit = DamageEvent::new(
+        Some(unit),
+        DamageType::Phys,
+        b.actors()[unit].attack() * k.scale,
+    );
+    hit.is_skill = true;
+    hit.ignore_select = glue;
+    hit.tags = vec!["skill", if glue { "thumpy:glue" } else { "thumpy:belt" }];
+    b.deal_damage(target, hit);
+}
+
+// carry: a belt moves the centre, even if the enemy is stealthed, after normal movement.
+fn carry(b: &mut Battle, k: Kit, area: &Area) {
+    let step = k.rate * DT;
+    if step <= 0. {
+        return;
+    }
+    let (fr, fc) = (f64::from(area.fwd.0), f64::from(area.fwd.1));
+    for id in 0..b.actors().len() {
+        let e = &b.actors()[id];
+        let tile_at = |x: f64, y: f64| ((y + 0.5).floor() as i32, (x + 0.5).floor() as i32);
+        let (x, y) = e.position();
+        let tile = (y.round_ties_even() as i32, x.round_ties_even() as i32); // tileKeyOf
+        if !e.is_enemy()
+            || !e.alive
+            || e.hidden
+            || e.is_flying()
+            || e.blocker().is_some()
+            || e.flag(Flag::SelfBound)
+            || e.mass() > k.mass
+            || !area.carry.contains(&tile)
+        {
+            continue;
+        }
+        let (mut nx, mut ny) = (x - fc * step, y - fr * step);
+        if !b.battlefield().ground_passable(tile_at(nx, ny)) {
+            let tile = tile_at(x, y); // carry uses Math.round for the wall clamp, not tileKeyOf.
+            if fc != 0. {
+                nx = f64::from(tile.1) - fc * (0.5 - 0.2); // BELT_EDGE
+            } else {
+                ny = f64::from(tile.0) - fr * (0.5 - 1e-3); // carry's vertical edge
+            }
+            if (nx - x) * -fc + (ny - y) * -fr <= 0. {
+                continue;
+            }
+        }
+        b.reposition_enemy(id, (nx, ny));
+    }
+}
+
+fn erosion(b: &mut Battle, unit: usize, target: usize, ratio: f64, tags: Vec<&'static str>) {
+    if ratio <= 0. {
+        return;
+    }
+    let mut hit = DamageEvent::new(
+        Some(unit),
+        DamageType::Element,
+        b.actors()[unit].attack() * ratio,
+    );
+    hit.element = Some("erosion");
+    hit.tags = tags;
+    b.deal_damage(target, hit);
+}
+
+fn stack(
+    b: &mut Battle,
+    actor: usize,
+    key: &str,
+    mods: Value,
+    limit: usize,
+    source: Option<usize>,
+) {
+    let a = b.actor_mut(actor);
+    let mut buff = a
+        .buffs()
+        .iter()
+        .find(|f| f.key == key)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut f = Buff::new(key, mods);
+            f.stacks = 0;
+            f.source = source;
+            f
+        });
+    buff.stacks = (buff.stacks + 1).min(limit);
+    a.put(buff);
+}
+
+pub(super) fn install(h: &mut Hooks) {
+    h.on_deploy.on(0, false, |b, unit, _| {
+        if cfg(b, unit).is_some() {
+            b.actor_mut(unit)
+                .content_mut()
+                .get_or_default::<State>()
+                .marks
+                .clear();
+        }
+    });
+    h.on_death.on(0, false, |b, unit| {
+        if cfg(b, unit).is_some() {
+            b.actor_mut(unit)
+                .content_mut()
+                .get_or_default::<State>()
+                .marks
+                .clear();
+        }
+    });
+    h.on_main_attack_hit.on(0, false, |b, unit, target, hit| {
+        let Some(k) = cfg(b, unit) else { return };
+        if k.mode == Mode::Push
+            && hit.is_skill()
+            && b.actors()[target].is_enemy()
+            && b.actors()[target].alive
+        {
+            b.push_enemy(unit, target, k.force, PushDirection::Away, false);
+        }
+    });
+    h.on_skill_open.on(0, false, |b, unit, _| {
+        let Some(k) = cfg(b, unit) else { return };
+        let mut area = Area::default();
+        match k.mode {
+            Mode::Glue => area.tiles = glue_tiles(b, unit, k.tiles as usize),
+            Mode::Belt => {
+                let a = &b.actors()[unit];
+                let home = a.tile();
+                let (fr, fc) = front(a);
+                area.fwd = (fr, fc);
+                area.tiles.push(home);
+                for step in 1..=k.tiles {
+                    let tile = (home.0 + step * fr, home.1 + step * fc);
+                    if b.battlefield().inside(tile) {
+                        area.tiles.push(tile);
+                    }
+                    if b.battlefield().ground_passable(tile) {
+                        area.carry.push(tile);
+                    }
+                }
+            }
+            Mode::Push => return,
+        }
+        let state = b.actor_mut(unit).content_mut().get_or_default::<State>();
+        state.area = Some(Rc::new(area));
+        state.acc = 0.;
+        run_area(b, unit, k, true);
+    });
+    h.on_skill_tick.on_kit::<Kit>(|b, unit, _| {
+        if let Some(k) = cfg(b, unit).filter(|k| k.mode != Mode::Push) {
+            run_area(b, unit, k, false);
+        }
+    });
+    h.on_before_skill_cleanup.on(0, false, |b, unit| {
+        if cfg(b, unit).is_some() {
+            b.actor_mut(unit)
+                .content_mut()
+                .get_or_default::<State>()
+                .area = None;
+        }
+    });
+    h.on_element_hit.on(20, false, |b, target, hit| {
+        if let Some(k) = cfg(b, target) {
+            hit.multiplier *= k.taken;
+        }
+    });
+    h.on_element_hit.on(0, false, |b, target, hit| {
+        if let Some(unit) = hit.source.filter(|&i| b.actors()[i].blocked_count() > 0)
+            && let Some(k) = cfg(b, unit)
+            && b.actors()[target].is_enemy()
+        {
+            hit.multiplier *= k.dealt;
+        }
+    });
+    h.on_damaged
+        .on(10, false, |b, source, target, kind, amount, _, _| {
+            if let Some(unit) = source.filter(|&i| cfg(b, i).is_some())
+                && amount > 0.
+                && kind != DamageType::Element
+                // thumpy[t_1]: IfTarget(MODIFIER_TARGET, unit type ENEMY)
+                && b.actors()[target].is_field_enemy()
+            {
+                b.actor_mut(unit)
+                    .content_mut()
+                    .get_or_default::<State>()
+                    .marks
+                    .insert(target);
+            }
+        });
+    h.on_damaged
+        .on(-10, false, |b, source, target, kind, amount, _, _| {
+            let Some(unit) = source else { return };
+            let Some(k) = cfg(b, unit) else { return };
+            let e = &b.actors()[target];
+            if kind != DamageType::Phys || amount <= 0. || !e.is_enemy() || e.hp() <= 0. {
+                return;
+            }
+            if let Some(mut lock) = e.buffs().iter().find(|f| f.key == "erosionBurst").cloned() {
+                if k.dec > 0. {
+                    lock.left = (lock.left - k.dec).max(0.);
+                    b.actor_mut(target).put(lock);
+                }
+            } else {
+                erosion(b, unit, target, k.ratio, vec!["talent", "thumpy:theory"]);
+            }
+        });
+    h.on_damaged
+        .on(0, false, |b, source, target, kind, amount, _, _| {
+            let Some(source) = source.filter(|&i| b.actors()[i].is_operator()) else {
+                return;
+            };
+            let e = &b.actors()[target];
+            if kind != DamageType::Phys
+                || amount <= 0.
+                || !e.is_enemy()
+                || e.is_flying()
+                || e.hp() <= 0.
+            {
+                return;
+            }
+            for unit in 0..b.actors().len() {
+                let a = &b.actors()[unit];
+                if unit == source || !a.alive || a.hidden {
+                    continue;
+                }
+                if let Some(k) = cfg(b, unit).filter(|k| k.mode == Mode::Glue && k.rider > 0.)
+                    && let Some(area) = a.content().get::<State>().and_then(|s| s.area.as_ref())
+                    && b.actors()[target].overlaps_tiles(&area.tiles, TileCoverage::Occupied)
+                {
+                    erosion(b, unit, target, k.rider, vec!["skill", "thumpy:glue"]);
+                }
+            }
+        });
+    h.on_element_burst.on(0, false, |b, _, _, target, element| {
+        if element != "erosion" || !b.actors()[target].is_enemy() {
+            return;
+        }
+        for unit in 0..b.actors().len() {
+            let a = &b.actors()[unit];
+            if !a.alive || a.hidden {
+                continue;
+            }
+            let Some(k) = cfg(b, unit) else { continue };
+            let Some(s) = a.content().get::<State>() else {
+                continue;
+            };
+            let marked = s.marks.contains(&target);
+            let e = &b.actors()[target];
+            let on_belt = k.mode == Mode::Belt
+                && k.break_def != 0.
+                && s.area.as_ref().is_some_and(|area| {
+                    e.blocker() == Some(unit)
+                        || !e.is_flying() && e.overlaps_tiles(&area.tiles, TileCoverage::Collider)
+                });
+            if marked {
+                if k.def != 0. || k.atk != 0. {
+                    let mut data = serde_json::Map::new();
+                    if k.def != 0. {
+                        data.insert("defFlat".into(), json!(k.def));
+                    }
+                    if k.atk != 0. {
+                        data.insert("atkFlat".into(), json!(k.atk));
+                    }
+                    stack(b, unit, SOLE, Value::Object(data), k.stacks, None);
+                }
+                if k.shield > 0. {
+                    let a = b.actor_mut(unit);
+                    let mut shield = a
+                        .buffs()
+                        .iter()
+                        .find(|f| f.key == BARRIER)
+                        .cloned()
+                        .unwrap_or_else(|| Buff::new(BARRIER, Value::Null));
+                    shield.set_absorption(
+                        (shield.absorption() + k.shield).min(k.shield_cap * a.max_hp()),
+                    );
+                    a.put(shield);
+                }
+            }
+            if on_belt {
+                stack(
+                    b,
+                    target,
+                    BELT_BREAK,
+                    json!({"defFlat": k.break_def}),
+                    1_000_000,
+                    Some(unit),
+                );
+            }
+        }
+    });
+}
+
+fn run_area(b: &mut Battle, unit: usize, k: Kit, start: bool) {
+    // Leave the active area visible to nested damaged / elementBurst callbacks during pulses.
+    let state = b.actor_mut(unit).content_mut().get_or_default::<State>();
+    let Some(area) = state.area.clone() else {
+        return;
+    };
+    let mut pulses = u32::from(start);
+    if !start {
+        state.acc += DT;
+        while state.acc + 1e-9 >= k.interval {
+            state.acc -= k.interval;
+            pulses += 1;
+        }
+    }
+    if !start && k.mode == Mode::Belt {
+        carry(b, k, &area);
+    }
+    for _ in 0..pulses {
+        if !b.actors()[unit].alive {
+            break;
+        }
+        pulse(b, unit, k, &area);
+    }
+}

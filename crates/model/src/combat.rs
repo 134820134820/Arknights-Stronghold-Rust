@@ -1,0 +1,382 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DamageType {
+    Phys,
+    Arts,
+    True,
+    Heal,
+    None,
+    Element,
+    Elemental,
+}
+
+impl DamageType {
+    /// Input tables normally contain the normalized form from the JS exporter.
+    pub fn from_data(raw: &str) -> Option<Self> {
+        Some(match raw.to_ascii_lowercase().as_str() {
+            value if value.starts_with("phys") => Self::Phys,
+            value if value.starts_with("mag") => Self::Arts,
+            "arts" => Self::Arts,
+            "true" | "real" | "pure" => Self::True,
+            "heal" | "healing" => Self::Heal,
+            "none" | "no" | "no_damage" => Self::None,
+            "element" => Self::Element,
+            "elemental" => Self::Elemental,
+            _ => return None,
+        })
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Phys => "phys",
+            Self::Arts => "arts",
+            Self::True => "true",
+            Self::Heal => "heal",
+            Self::None => "none",
+            Self::Element => "element",
+            Self::Elemental => "elemental",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Projectile {
+    None,
+    Beam,
+    Arrow,
+    Bolt,
+    Bomb,
+    Lob,
+    Orb,
+    Drone,
+    Boomerang,
+}
+
+impl Projectile {
+    pub const BOOMERANG_SPEED: f64 = 15.;
+
+    pub fn from_data(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "" | "none" => Self::None,
+            "beam" => Self::Beam,
+            "arrow" => Self::Arrow,
+            "bolt" => Self::Bolt,
+            "bomb" => Self::Bomb,
+            "lob" => Self::Lob,
+            "orb" => Self::Orb,
+            "drone" => Self::Drone,
+            "boomerang" => Self::Boomerang,
+            _ => return None,
+        })
+    }
+
+    pub const fn speed(self) -> Option<f64> {
+        Some(match self {
+            Self::None | Self::Beam => return None,
+            Self::Arrow => 14.,
+            Self::Bolt => 11.,
+            Self::Bomb | Self::Lob => 8.,
+            Self::Orb => 10.,
+            Self::Drone => 16.,
+            Self::Boomerang => Self::BOOMERANG_SPEED,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TargetPriority {
+    #[default]
+    Default,
+    Fly,
+    Elite,
+    LowDef,
+    HighDef,
+    LowHp,
+    Nearest,
+    Farthest,
+    Heaviest,
+    NotBurst,
+    Ranged,
+}
+
+impl TargetPriority {
+    pub fn from_data(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "" | "default" => Self::Default,
+            "fly" | "FLY_FIRST" => Self::Fly,
+            "lowDef" | "LOW_DEF" | "lowestDef" => Self::LowDef,
+            "lowHp" | "lowestHp" => Self::LowHp,
+            "nearest" => Self::Nearest,
+            "farthest" => Self::Farthest,
+            "heaviest" => Self::Heaviest,
+            "notBurst" => Self::NotBurst,
+            "ranged" | "RANGED" => Self::Ranged,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillTrigger {
+    Default,
+    Never,
+    TakeDamage,
+    SpFull,
+    Search,
+    CustomRange,
+    SkillRange,
+    ActiveRange,
+    WholeField,
+    /// The client's list (AutoChessBattleTrigger): any of SkillContent::trigger_conditions.
+    Official,
+}
+
+impl SkillTrigger {
+    pub fn from_data(raw: &str) -> Option<Self> {
+        Some(match raw.to_ascii_uppercase().as_str() {
+            "DEFAULT" => Self::Default,
+            "NEVER" | "MANUAL" => Self::Never,
+            "TAKE_DAMAGE" => Self::TakeDamage,
+            "SP_FULL" | "ALWAYS" => Self::SpFull,
+            "SEARCH" => Self::Search,
+            "SKILL_RANGE" => Self::SkillRange,
+            "ACTIVE_RANGE" => Self::ActiveRange,
+            "GDGLOW_SKILL_2" => Self::WholeField,
+            "OFFICIAL" => Self::Official,
+            value if value.starts_with("CUSTOM_RANGE") => Self::CustomRange,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerCondition {
+    Always,
+    OnTakeDamage,
+    AttackRangeEnemy,
+    SkillRangeEnemy,
+    CustomRangeEnemy,
+    AttackRangeAlly,
+    SkillRangeAlly,
+    CustomRangeAlly,
+    CombatOrAttack,
+    GlobalRangeEnemy,
+    InvalidInSkill,
+}
+
+impl TriggerCondition {
+    pub fn from_data(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "ALWAYS" => Self::Always,
+            "ON_TAKE_DAMAGE" => Self::OnTakeDamage,
+            "ATTACK_RANGE_ENEMY" => Self::AttackRangeEnemy,
+            "SKILL_RANGE_ENEMY" => Self::SkillRangeEnemy,
+            "CUSTOM_RANGE_ENEMY" => Self::CustomRangeEnemy,
+            "ATTACK_RANGE_ALLY" => Self::AttackRangeAlly,
+            "SKILL_RANGE_ALLY" => Self::SkillRangeAlly,
+            "CUSTOM_RANGE_ALLY" => Self::CustomRangeAlly,
+            "COMBAT_OR_ATTACK" => Self::CombatOrAttack,
+            "GLOBAL_RANGE_ENEMY" => Self::GlobalRangeEnemy,
+            "INVALID_IN_SKILL" => Self::InvalidInSkill,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeathReason {
+    Absorbed,
+    ForcedExit,
+    Killed,
+    Leak,
+    Retreat,
+    Merchant,
+    Expired,
+    Raid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusImmunity {
+    Levitate,
+    Teleport,
+    Stun,
+    Silence,
+    Freeze,
+    Fear,
+    Sleep,
+    Palsy,
+}
+
+impl StatusImmunity {
+    pub fn from_data(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "stun" => Self::Stun,
+            "silence" => Self::Silence,
+            "frozen" => Self::Freeze,
+            "feared" => Self::Fear,
+            "sleep" => Self::Sleep,
+            "palsy" => Self::Palsy,
+            "levitate" => Self::Levitate,
+            name if ["teleport", "transmit", "exile"]
+                .iter()
+                .any(|kind| name.to_ascii_lowercase().contains(kind)) =>
+            {
+                Self::Teleport
+            }
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Attract,
+    Fear,
+    Sleep,
+    Levitate,
+    Groundbind,
+    DefDown,
+    Fragile,
+    Resist,
+    Weaken,
+    ArtsFragile,
+    ElementalFragile,
+    Stun,
+    Sluggish,
+    Slow,
+    Cold,
+    Freeze,
+    Stealth,
+    Reveal,
+    Tremble,
+    Disarm,
+    Silence,
+    Camou,
+    Bind,
+    Palsy,
+    Taunt,
+}
+
+impl Status {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Stun => "stun",
+            Self::Attract => "attract",
+            Self::Fear => "fear",
+            Self::Sleep => "sleep",
+            Self::Sluggish => "sluggish",
+            Self::Slow => "slow",
+            Self::Levitate => "levitate",
+            Self::Groundbind => "groundbind",
+            Self::DefDown => "defDown",
+            Self::Fragile => "fragile",
+            Self::Resist => "resist",
+            Self::Weaken => "weaken",
+            Self::ArtsFragile => "artsFragile",
+            Self::ElementalFragile => "elemFragile",
+            Self::Cold => "cold",
+            Self::Freeze => "freeze",
+            Self::Stealth => "stealth",
+            Self::Reveal => "reveal",
+            Self::Tremble => "tremble",
+            Self::Disarm => "disarm",
+            Self::Silence => "silence",
+            Self::Camou => "camou",
+            Self::Bind => "bind",
+            Self::Palsy => "palsy",
+            Self::Taunt => "taunt",
+        }
+    }
+
+    pub const fn is_status_resistible(self) -> bool {
+        matches!(
+            self,
+            Self::Stun
+                | Self::Freeze
+                | Self::Cold
+                | Self::Fear
+                | Self::Attract
+                | Self::Tremble
+                | Self::Groundbind
+        )
+    }
+
+    pub const fn is_abnormal(self) -> bool {
+        !matches!(
+            self,
+            Self::Stealth
+                | Self::Reveal
+                | Self::Camou
+                | Self::Fragile
+                | Self::Resist
+                | Self::Weaken
+                | Self::ElementalFragile
+                | Self::ArtsFragile
+                | Self::Taunt
+                | Self::DefDown
+        )
+    }
+
+    /// Some statuses are emitted by legacy paths as standalone buffs.
+    pub fn abnormal_buff_key(key: &str) -> bool {
+        matches!(
+            key,
+            "stun"
+                | "freeze"
+                | "cold"
+                | "sleep"
+                | "silence"
+                | "fear"
+                | "attract"
+                | "tremble"
+                | "bind"
+                | "levitate"
+                | "groundbind"
+                | "disarm"
+                | "palsy"
+                | "sluggish"
+                | "slow"
+        )
+    }
+
+    pub const fn immunity(self) -> Option<StatusImmunity> {
+        match self {
+            Self::Stun => Some(StatusImmunity::Stun),
+            Self::Silence => Some(StatusImmunity::Silence),
+            Self::Freeze => Some(StatusImmunity::Freeze),
+            Self::Fear | Self::Tremble => Some(StatusImmunity::Fear),
+            Self::Sleep => Some(StatusImmunity::Sleep),
+            Self::Palsy => Some(StatusImmunity::Palsy),
+            Self::Levitate => Some(StatusImmunity::Levitate),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_aliases_keep_their_combat_meanings() {
+        assert_eq!(DamageType::from_data("MAGIC"), Some(DamageType::Arts));
+        assert_eq!(DamageType::from_data("PURE"), Some(DamageType::True));
+        assert_eq!(
+            TargetPriority::from_data("lowestDef"),
+            Some(TargetPriority::LowDef)
+        );
+        assert_eq!(
+            TargetPriority::from_data("FLY_FIRST"),
+            Some(TargetPriority::Fly)
+        );
+        assert_eq!(
+            SkillTrigger::from_data("always"),
+            Some(SkillTrigger::SpFull)
+        );
+        assert_eq!(
+            SkillTrigger::from_data("CUSTOM_RANGE_2"),
+            Some(SkillTrigger::CustomRange)
+        );
+        assert_eq!(SkillTrigger::from_data("unsupported-trigger"), None);
+        assert_eq!(Projectile::from_data(""), Some(Projectile::None));
+    }
+}

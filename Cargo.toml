@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/match"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+simcore-season = { path = "crates/season" }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+simcore = { path = "." }
+simcore-engine = { path = "crates/engine" }
+simcore-model = { path = "crates/model" }
+simcore-units = { path = "crates/units" }
+simcore-effects = { path = "crates/effects" }
+simcore-enemies = { path = "crates/enemies" }
+simcore-stages = { path = "crates/stages" }
+
+[package]
+autoexamples = false
+name = "simcore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+simcore-season.workspace = true
+simcore-engine.workspace = true
+simcore-model.workspace = true
+simcore-units.workspace = true
+simcore-effects.workspace = true
+simcore-enemies.workspace = true
+simcore-stages.workspace = true
+serde_json.workspace = true
+
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"

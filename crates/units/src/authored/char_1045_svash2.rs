@@ -1,0 +1,595 @@
+use super::*;
+use serde_json::json;
+use simcore_engine::engine::{Actor, Attr, Battle, Buff, DamageEvent, StatusEvent};
+use simcore_engine::engine::{SpGainOptions, SpSource};
+use std::rc::Rc;
+const S1: &str = "skchr_svash2_1";
+const S2: &str = "skchr_svash2_2";
+const S3: &str = "skchr_svash2_3";
+pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
+const EYES: [&str; 3] = [
+    "token_10057_svash2_eagle1",
+    "token_10057_svash2_eagle2",
+    "token_10057_svash2_eagle3",
+];
+#[derive(Clone, Debug)]
+struct Kit {
+    eye: &'static str,
+    grid: Range,
+    bb: Value,
+    open: Value,
+    snow: Value,
+    cut: f64,
+    default_slash: bool,
+}
+#[derive(Debug, Default)]
+struct Waiting {
+    base: Option<f64>,
+    shield: f64,
+    casts: usize,
+}
+#[derive(Clone, Copy, Debug)]
+struct Co {
+    unit: usize,
+    seq: u32,
+    cd: f64,
+}
+#[derive(Debug, Default)]
+struct Active {
+    swapped: bool,
+    once: bool,
+    given: bool,
+    co: Option<Co>,
+    dp: f64,
+    reveal: f64,
+}
+pub(super) fn configure(
+    u: &mut UnitContent,
+    d: &Value,
+    sk: &mut SkillContent,
+) -> Result<(), String> {
+    let bb = &d["skill"]["bb"];
+    let g = grid(&d["skill"]["rangeGrid"]).unwrap_or_else(|| vec![[0, 0], [0, 1]]);
+    let default_slash = sk.id == S2;
+    let eye = match sk.id.as_str() {
+        S1 => {
+            sk.kind = instant_kind(sk.charges);
+            sk.rule = SkillTrigger::SpFull;
+            EYES[0]
+        }
+        S2 => {
+            sk.kind = SkillKind::Charges;
+            if !default_slash {
+                sk.range = Some(g.clone());
+                sk.max_targets = Some(n(bb, "max_target", 6.) as usize);
+                sk.attack.enabled = true;
+                sk.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
+            }
+            EYES[1]
+        }
+        S3 => {
+            sk.kind = SkillKind::Duration;
+            sk.range = Some(g.clone());
+            sk.trigger_range = Some(g.clone());
+            sk.attack.enabled = true;
+            sk.attack.can_hit_fly = Some(true);
+            sk.attack.attack_scale = Some(n(bb, "bird_atk_scale", 1.));
+            EYES[2]
+        }
+        _ => unreachable!(),
+    };
+    u.install_owned_hooks = Some(install_owner);
+    u.kit_config = Some(Rc::new(Kit {
+        eye,
+        grid: g,
+        bb: bb.clone(),
+        open: d["namedTalents"][0]["bb"].clone(),
+        snow: d["namedTalents"][1]["bb"].clone(),
+        cut: n(&d["moduleTalents"], "value", 0.).abs(),
+        default_slash,
+    }));
+    u.board_token = Some(|_, u, _| {
+        if !EYES.contains(&u.id.as_str()) {
+            return Ok(false);
+        }
+        u.profile.no_attack = true;
+        u.skill = None;
+        u.initial_token_flags
+            .after
+            .push(("trait:untargetable", json!({"untargetable":true})));
+        Ok(true)
+    });
+    Ok(())
+}
+fn eye_cost(a: &Actor, c: &Kit) -> f64 {
+    a.summon_definition(c.eye)
+        .map_or(14., |d| n(&d["stats"], "cost", 14.))
+}
+fn preferred(a: &Actor) -> bool {
+    matches!(a.profession(), Some("WARRIOR" | "CASTER" | "SNIPER"))
+}
+fn waiting(b: &Battle, i: usize) -> Vec<usize> {
+    (0..b.actors().len())
+        .filter(|&j| {
+            j != i
+                && b.actors()[j].is_waiting_operator()
+                && b.actors()[j].field_seat() == b.actors()[i].field_seat()
+        })
+        .collect()
+}
+fn pick(b: &Battle, waiting: &[usize], eye: f64) -> (Option<usize>, Vec<usize>) {
+    let mut order = waiting.to_vec();
+    order.sort_by(|&a, &z| cost(b, a).total_cmp(&cost(b, z)).then(a.cmp(&z)));
+    let (left, right) = order.split_at(order.partition_point(|&a| cost(b, a) < eye));
+    let nearest = right
+        .iter()
+        .copied()
+        .find(|&a| preferred(&b.actors()[a]))
+        .or(right.first().copied())
+        .or_else(|| {
+            left.iter()
+                .copied()
+                .min_by(|&a, &z| cost(b, z).total_cmp(&cost(b, a)).then(a.cmp(&z)))
+        });
+    (nearest, left.to_vec())
+}
+fn cost(b: &Battle, i: usize) -> f64 {
+    b.actors()[i].base_deployment_cost()
+}
+fn original(b: &Battle, i: usize) -> f64 {
+    b.actors()[i]
+        .content
+        .get::<Waiting>()
+        .and_then(|w| w.base)
+        .unwrap_or_else(|| cost(b, i))
+}
+fn cut(b: &mut Battle, i: usize, amount: f64) {
+    if amount <= 0. {
+        return;
+    }
+    let old = cost(b, i);
+    let a = b.actor_mut(i);
+    a.content_mut()
+        .get_or_default::<Waiting>()
+        .base
+        .get_or_insert(old);
+    a.set_base_deployment_cost((old - amount).max(0.));
+}
+fn swap(b: &mut Battle, i: usize, mut list: Vec<usize>) {
+    if list.len() < 2 {
+        return;
+    }
+    list.sort_by(|&a, &z| original(b, z).total_cmp(&original(b, a)).then(a.cmp(&z)));
+    let hi = list
+        .iter()
+        .copied()
+        .find(|&a| preferred(&b.actors()[a]))
+        .unwrap_or(list[0]);
+    let lo = list.into_iter().rev().find(|&a| a != hi).unwrap();
+    b.actor_mut(i)
+        .content_mut()
+        .get_or_default::<Active>()
+        .swapped = true;
+    let (ch, cl) = (original(b, hi), original(b, lo));
+    if ch == cl {
+        return;
+    }
+    for (j, next) in [(hi, cl), (lo, ch)] {
+        let discount = original(b, j) - cost(b, j);
+        let a = b.actor_mut(j);
+        if let Some(w) = a.content_mut().get_mut::<Waiting>() {
+            if w.base.is_some() {
+                w.base = Some(next)
+            }
+        }
+        a.set_base_deployment_cost((next - discount).max(0.));
+    }
+}
+fn fragile(b: &mut Battle, i: usize, j: usize, c: &Kit) {
+    let v = n(&c.bb, "damage_scale", 1.) - 1.;
+    if v > 0. && b.actors()[j].alive && b.actors()[j].is_enemy() {
+        let mut e = StatusEvent::new(Status::Fragile, n(&c.bb, "weak[limit]", 2.));
+        e.value = Some(v);
+        b.apply_status(Some(i), j, e);
+    }
+}
+fn slash(b: &mut Battle, i: usize, c: &Kit) {
+    let amount = b.actors()[i].s.atk * n(&c.bb, "atk_scale", 1.);
+    for j in b
+        .revealed_grid_targets(i, &c.grid)
+        .into_iter()
+        .take(n(&c.bb, "max_target", 6.).max(1.) as usize)
+    {
+        let mut e = DamageEvent::new(Some(i), DamageType::Phys, amount);
+        e.is_skill = true;
+        e.tags = vec!["skill", "svash2"];
+        b.deal_damage(j, e);
+        if b.actors()[j].alive {
+            for status in [Status::Cold, Status::Reveal] {
+                b.status(i, j, status, n(&c.bb, "cold", 0.));
+            }
+        }
+    }
+}
+fn gifted(b: &Battle, i: usize, j: usize, c: &Kit) -> bool {
+    b.actors()[j].is_operator() && (i == j || cost(b, j) < eye_cost(&b.actors()[i], c))
+}
+fn gift(b: &mut Battle, i: usize, j: usize, c: &Kit) {
+    b.gain_skill_points(
+        j,
+        n(&c.open, "sp", 0.),
+        SpSource::Talent,
+        SpGainOptions::default(),
+    );
+    let atk = n(&c.open, "atk", 0.);
+    if atk != 0. {
+        let mut buff = Buff::new("svash2:open", json!({"atkPct":atk}));
+        buff.source = Some(i);
+        b.actor_mut(j).put(buff);
+    }
+}
+fn co(b: &Battle, i: usize) -> Option<Co> {
+    b.actors()[i]
+        .content
+        .get::<Active>()?
+        .co
+        .filter(|c| b.actors()[c.unit].alive && b.actors()[c.unit].deployment() == c.seq)
+}
+fn strike(b: &mut Battle, i: usize, unit: usize, c: &Kit) -> bool {
+    let list = b.revealed_grid_targets(unit, &c.grid);
+    let Some(&main) = list.iter().min() else {
+        return false;
+    };
+    let p = b.actors()[main].tile();
+    let dir = b.actors()[unit].dir.clone();
+    for j in list {
+        if j != main && !b.actors()[j].body_on_attack_line(p, &dir) {
+            continue;
+        }
+        let a = &b.actors()[i];
+        let mut e = DamageEvent::new(
+            Some(i),
+            DamageType::Phys,
+            a.s.atk * n(&c.bb, "bird_atk_scale", 1.) * a.mul(Attr::AtkScaleMul),
+        );
+        e.is_skill = true;
+        e.is_attack = true;
+        b.deal_damage(j, e);
+        fragile(b, i, j, c);
+    }
+    true
+}
+fn install_owner(b: &mut Battle, owner: usize) {
+    let kit = b.actors()[owner].unit_config::<Kit>().unwrap();
+    let (s3, has_cut) = (kit.eye == EYES[2], kit.cut > 0.);
+    let h = b.hooks_mut();
+    h.on_battle_start.on_owned(owner, 0, false, |b| {
+        let i = b.hook_owner().unwrap();
+        let Some(c) = b.actors()[i].unit_config::<Kit>().cloned() else {
+            return;
+        };
+        if b.actors()[i].alive {
+            for j in 0..b.actors().len() {
+                if b.actors()[j].alive
+                    && b.actors()[i].field_seat() == b.actors()[j].field_seat()
+                    && gifted(b, i, j, &c)
+                {
+                    gift(b, i, j, &c)
+                }
+            }
+        }
+    });
+    h.on_deploy.on_owned(owner, 0, false, |b, j, initial| {
+        if !b.actors()[j].is_operator() {
+            return;
+        }
+        let i = b.hook_owner().unwrap();
+        if b.actors()[i].field_seat() != b.actors()[j].field_seat() {
+            return;
+        }
+        let Some(c) = b.actors()[i].unit_config::<Kit>().cloned() else {
+            return;
+        };
+        if !initial && (i == j || b.actors()[i].alive) && gifted(b, i, j, &c) {
+            gift(b, i, j, &c)
+        }
+    });
+    h.on_death_context.on_owned(owner, 0, false, |b, j, _, _, _| {
+        if !b.actors()[j].is_operator() || !b.actors()[j].redeployment_at().is_finite() {
+            return;
+        }
+        let i = b.hook_owner().unwrap();
+        if b.actors()[i].field_seat() != b.actors()[j].field_seat() {
+            return;
+        }
+        let Some(c) = b.actors()[i].unit_config::<Kit>() else {
+            return;
+        };
+        let m = n(&c.open, "respawn_time", 1.);
+        if m > 0. && m < 1. && (i == j || b.actors()[i].alive) && gifted(b, i, j, c) {
+            let t = b.time();
+            b.actor_mut(j).scale_redeployment_delay(t, m);
+        }
+    });
+    let i = owner;
+    let Some(c) = b.actors()[i].unit_config::<Kit>().cloned() else {
+        return;
+    };
+    b.every_owned_effect(owner, 0.25, false, move |b| {
+        if !b.actors()[i].alive || b.actors()[i].hidden {
+            return true;
+        }
+        let m = if b.time() - b.actors()[i].deployed_at() >= n(&c.snow, "interval", 15.) - 1e-9 {
+            2.
+        } else {
+            1.
+        };
+        for j in 0..b.actors().len() {
+            let a = &b.actors()[j];
+            if !a.alive || !a.is_operator() || !super::group_tag::has_group_tag(a, "kjerag")
+            {
+                continue;
+            }
+            let mut mods = json!({});
+            for (key, v) in [
+                ("defFlat", n(&c.snow, "def", 0.)),
+                (
+                    "hpRegenRatio",
+                    n(&c.snow, "hp_recovery_per_sec_by_max_hp_ratio", 0.),
+                ),
+            ] {
+                if v != 0. {
+                    mods[key] = json!(v * m)
+                }
+            }
+            let mut aura = Buff::new("svash2:snow", mods);
+            aura.left = 0.5;
+            b.actor_mut(j).put(aura);
+        }
+        true
+    });
+    let h = b.hooks_mut();
+    h.on_before_status.on_owned(owner, 0, false, |b, _, j, e| {
+        if e.status == Status::Freeze && b.actors()[j].buffs.iter().any(|x| x.key == "svash2:snow")
+        {
+            e.cancel = true
+        }
+    });
+    if s3 {
+        // target choice: S3 Attack (AnimatedActionToOwnerAbility) selects before every spell (_selectTargetTiming 1), so it runs with the engine's selection.
+        h.on_select_attack_targets
+            .on_owned(owner, 10, false, |b, i, targets| {
+                if b.hook_owner() != Some(i) {
+                    return;
+                }
+                let Some(&main) = targets.first() else { return };
+                if !b.actors()[i].active
+                    || !b.actors()[i]
+                        .unit_config::<Kit>()
+                        .is_some_and(|c| c.eye == EYES[2])
+                {
+                    return;
+                }
+                let p = b.actors()[main].tile();
+                let dir = &b.actors()[i].dir;
+                let line = b
+                    .range_targets_in_index_order(i, false)
+                    .into_iter()
+                    .filter(|&j| j != main && b.actors()[j].body_on_attack_line(p, dir))
+                    .collect::<Vec<_>>();
+                if !line.is_empty() {
+                    targets.truncate(1);
+                    targets.extend(line);
+                }
+            });
+        h.on_deploy.on_owned(owner, 0, false, |b, j, initial| {
+            if !b.actors()[j].is_operator() {
+                return;
+            }
+            let i = b.hook_owner().unwrap();
+            if b.actors()[i].field_seat() != b.actors()[j].field_seat() {
+                return;
+            }
+            let Some(c) = b.actors()[i].unit_config::<Kit>().cloned() else {
+                return;
+            };
+            if !initial
+                && i != j
+                && b.actors()[i].alive
+                && b.actors()[i].active
+                && c.eye == EYES[2]
+                && co(b, i).is_none()
+            {
+                let grant = Co {
+                    unit: j,
+                    seq: b.actors()[j].deployment(),
+                    cd: b.actors()[i].attack_cooldown(),
+                };
+                let a = b.actor_mut(i).content_mut().get_or_default::<Active>();
+                if !(a.once && a.given) {
+                    a.co = Some(grant);
+                    a.given = true;
+                }
+            }
+        });
+    }
+    h.on_deploy.on_owned(owner, 0, false, |b, j, initial| {
+        if !b.actors()[j].is_operator() {
+            return;
+        }
+        let i = b.hook_owner().unwrap();
+        if b.actors()[i].field_seat() != b.actors()[j].field_seat() {
+            return;
+        }
+        let Some(c) = b.actors()[i].unit_config::<Kit>().cloned() else {
+            return;
+        };
+        if let Some(w) = b.actor_mut(j).content_mut().get_mut::<Waiting>() {
+            let base = w.base.take();
+            let (shield, casts) = if initial {
+                (0., 0)
+            } else {
+                (std::mem::take(&mut w.shield), std::mem::take(&mut w.casts))
+            };
+            if let Some(base) = base {
+                b.actor_mut(j).set_base_deployment_cost(base);
+            }
+            if shield > 0. {
+                let mut buff = Buff::new("svash2:barrier", Value::Null);
+                buff.set_absorption(shield);
+                b.actor_mut(j).put(buff);
+            }
+            for _ in 0..casts {
+                slash(b, j, &c)
+            }
+        }
+    });
+    if has_cut {
+        h.on_battle_start.on_owned(owner, 0, false, |b| {
+            let i = b.hook_owner().unwrap();
+            let Some(c) = b.actors()[i].unit_config::<Kit>().cloned() else {
+                return;
+            };
+            if b.actors()[i].deployment() > 0 {
+                if let Some(j) = (0..b.actors().len())
+                    .filter(|&j| {
+                        j != i
+                            && b.actors()[j].is_operator()
+                            && b.actors()[i].field_seat() == b.actors()[j].field_seat()
+                    })
+                    .min_by(|&a, &z| cost(b, a).total_cmp(&cost(b, z)).then(a.cmp(&z)))
+                {
+                    cut(b, j, c.cut)
+                }
+            }
+        });
+    }
+    h.on_skill_open.on_owned(owner, 0, false, |b, i, s| {
+        if b.hook_owner() != Some(i) {
+            return;
+        }
+        let Some(c) = b.actors()[i].unit_config::<Kit>().cloned() else {
+            return;
+        };
+        let list = waiting(b, i);
+        if s.id == S3 {
+            b.add_dp(i, n(&c.bb, "svash2_s_3[start_cost].cost", 0.));
+            let a = b.actor_mut(i).content_mut().get_or_default::<Active>();
+            a.once = !a.swapped;
+            a.given = false;
+            a.dp = 0.;
+            a.reveal = 0.25;
+            a.co = None;
+            if !a.swapped {
+                swap(b, i, list)
+            }
+            return;
+        }
+        if s.id == S2 && !c.default_slash {
+            return;
+        }
+        if s.id == S1 {
+            b.add_dp(i, n(&c.bb, "cost", 0.));
+        } else {
+            slash(b, i, &c);
+        }
+        let (nearest, left) = pick(b, &list, eye_cost(&b.actors()[i], &c));
+        if let Some(j) = nearest {
+            cut(
+                b,
+                j,
+                n(
+                    &c.bb,
+                    if s.id == S1 {
+                        "svash2_s_1[deck].cost"
+                    } else {
+                        "cost"
+                    },
+                    0.,
+                ),
+            );
+            if s.id == S1 {
+                let v = b.actors()[i].max_hp() * n(&c.bb, "svash2_s_1[deck].shield", 0.);
+                b.actor_mut(j)
+                    .content_mut()
+                    .get_or_default::<Waiting>()
+                    .shield = v;
+            }
+        }
+        if s.id == S2 {
+            for j in left {
+                let w = b.actor_mut(j).content_mut().get_or_default::<Waiting>();
+                w.casts = (w.casts + 1).min(n(&c.bb, "max_stack_cnt", 2.).max(1.) as usize);
+            }
+        }
+    });
+    h.on_attack_hit
+        .on_owned(owner, 0, false, |b, i, j, impact| {
+            if b.hook_owner() != Some(i) {
+                return;
+            }
+            if !impact.is_skill() || !b.actors()[j].alive {
+                return;
+            }
+            let Some(c) = b.actors()[i].unit_config::<Kit>().cloned() else {
+                return;
+            };
+            if c.eye == EYES[2] {
+                fragile(b, i, j, &c)
+            } else if c.eye == EYES[1] && !c.default_slash {
+                b.status(i, j, Status::Cold, n(&c.bb, "cold", 0.));
+            }
+        });
+    if s3 {
+        h.on_skill_tick.on_owned(owner, 0, false, |b, i, s| {
+            if b.hook_owner() != Some(i) {
+                return;
+            }
+            if s.id != S3 {
+                return;
+            }
+            let c = b.actors()[i].unit_config::<Kit>().unwrap().clone();
+            let a = b.actor_mut(i).content_mut().get_or_default::<Active>();
+            let iv = n(&c.bb, "svash2_s_3[cost].interval", 2.).max(0.1);
+            a.dp += 1. / 30.;
+            a.reveal += 1. / 30.;
+            let reveal = a.reveal >= 0.25 - 1e-9;
+            if reveal {
+                a.reveal = 0.
+            }
+            let mut dp = 0.;
+            while a.dp >= iv - 1e-9 {
+                a.dp -= iv;
+                dp += n(&c.bb, "svash2_s_3[cost].cost", 1.);
+            }
+            if dp != 0. {
+                b.add_dp(i, dp);
+            }
+            let mut holder = co(b, i);
+            if let Some(h) = &mut holder {
+                h.cd = (h.cd - 1. / 30.).max(0.);
+                if h.cd <= 1e-9 && strike(b, i, h.unit, &c) {
+                    h.cd = b.actors()[i].interval();
+                }
+            }
+            b.actor_mut(i).content_mut().get_or_default::<Active>().co = holder;
+            if reveal {
+                for source in std::iter::once(i).chain(holder.map(|h| h.unit)) {
+                    for j in b.revealed_grid_targets(source, &c.grid) {
+                        // skchr_svash2_3 BirdAura / BirdAura_Self _activeBuffs svash2_s_3[inv_imu]: lifeTimeType 1,
+                        // durationKey invi_duration, blackboard invi_duration 1 — each application lasts 1 s.
+                        b.status(i, j, Status::Reveal, 1.0);
+                    }
+                }
+            }
+        });
+        h.on_skill_end.on_owned(owner, 0, false, |b, i, _| {
+            if b.hook_owner() != Some(i) {
+                return;
+            }
+            if let Some(a) = b.actor_mut(i).content_mut().get_mut::<Active>() {
+                a.co = None
+            }
+        });
+    }
+}

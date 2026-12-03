@@ -1,0 +1,528 @@
+use super::*;
+use simcore_engine::engine::{SpGainOptions, SpSource};
+use serde_json::json;
+use simcore_engine::engine::{
+    Actor, Battle, Buff, Calculation, DT, DamageCancellation, DamageEvent, Flag, StatusEvent,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
+
+const S1: &str = "skchr_logos_1";
+const S2: &str = "skchr_logos_2";
+const S3: &str = "skchr_logos_3";
+const REND: &str = "logos:soulRend";
+const LOCK_IDLE: f64 = 0.1;
+pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
+
+#[derive(Clone, Copy, Debug)]
+enum Mechanic {
+    Execute {
+        threshold: f64,
+        damage: f64,
+    },
+    Lock {
+        cadence: f64,
+        base: f64,
+        delta: f64,
+        max: usize,
+        slow: f64,
+    },
+    SlowShots {
+        scale: f64,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Logos {
+    mechanic: Mechanic,
+    lex_chance: f64,
+    lex_scale: f64,
+    lex_slow: f64,
+    lex_element: f64,
+    lex_count: usize,
+    rend_duration: f64,
+    rend_res: f64,
+    rend_addition: f64,
+    apoptosis: f64,
+    elite_sp: f64,
+}
+
+#[derive(Debug, Default)]
+struct Executions {
+    tried: HashSet<usize>,
+    spared: HashSet<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Lock {
+    target: usize,
+    hits: usize,
+}
+
+#[derive(Debug, Default)]
+struct Locks {
+    lock: Option<Lock>,
+    attacked_at: Option<f64>,
+}
+
+#[derive(Debug)]
+struct Slowed {
+    original: f64,
+    holders: HashSet<usize>,
+}
+
+#[derive(Debug, Default)]
+struct SlowedShots(HashMap<u64, Slowed>);
+
+pub(super) fn configure(
+    unit: &mut UnitContent,
+    d: &Value,
+    skill: &mut SkillContent,
+) -> Result<(), String> {
+    let bb = &d["skill"]["bb"];
+    let t0 = &d["namedTalents"][0]["bb"];
+    let t1 = &d["namedTalents"][1]["bb"];
+    let mechanic = match skill.id.as_str() {
+        S1 => {
+            skill.kind = SkillKind::Toggle;
+            skill.range = grid(&d["skill"]["rangeGrid"]);
+            attack_bonus(skill, bb);
+            Mechanic::Execute {
+                threshold: n(bb, "attack@kill_atk_scale", 0.),
+                damage: n(bb, "attack@kill_damage", 9_999_999.),
+            }
+        }
+        S2 => {
+            skill.kind = SkillKind::Duration;
+            skill.attack.enabled = true;
+            skill.attack.projectile = Some(Projectile::Beam);
+            let base = n(bb, "attack@atk_scale_base", 1.);
+            skill.attack.attack_scale = Some(base);
+            push_mod(&mut skill.mods, "resFlat", n(bb, "magic_resistance", 0.));
+            Mechanic::Lock {
+                cadence: n(bb, "attack@cooldown", 0.5),
+                base,
+                delta: n(bb, "attack@atk_scale_delta", 0.),
+                max: n(bb, "attack@max_stack_cnt", 0.).max(0.) as usize,
+                slow: n(bb, "attack@move_speed", 0.),
+            }
+        }
+        _ => {
+            skill.kind = SkillKind::Duration;
+            skill.range = grid(&d["skill"]["rangeGrid"]);
+            skill.max_targets = Some(n(bb, "attack@max_target", 1.).max(1.) as usize);
+            attack_bonus(skill, bb);
+            Mechanic::SlowShots {
+                scale: n(bb, "projectile_move_scale", 1.),
+            }
+        }
+    };
+    unit.kit_config = Some(Rc::new(Logos {
+        mechanic,
+        lex_chance: n(t0, "prob", 0.),
+        lex_scale: n(t0, "atk_scale", 0.),
+        lex_slow: n(t0, "sluggish", 0.),
+        lex_element: n(t0, "element_atk_scale", 0.),
+        lex_count: n(t0, "emit_count", 1.).max(1.) as usize,
+        rend_duration: n(t1, "duration", 0.),
+        rend_res: n(t1, "magic_resistance", 0.),
+        rend_addition: n(t1, "atk_addition", 0.),
+        apoptosis: n(&d["moduleTalents"], "ep_damage_ratio", 0.),
+        elite_sp: n(&d["traitBb"], "sp", 0.),
+    }));
+    Ok(())
+}
+
+fn pick(battle: &mut Battle, candidates: &[usize]) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let index = (battle.rng_draw() * candidates.len() as f64) as usize;
+    candidates.get(index).copied()
+}
+
+fn lexicon(battle: &mut Battle, unit: usize, cfg: Logos) {
+    if cfg.lex_chance <= 0. || cfg.lex_scale <= 0. {
+        return;
+    }
+    if !battle.actors()[unit].is_alive() || battle.rng_draw() >= cfg.lex_chance {
+        return;
+    }
+    for _ in 0..cfg.lex_count {
+        if !battle.actors()[unit].is_alive() {
+            continue;
+        }
+        let candidates = battle.range_targets_in_index_order(unit, false);
+        let Some(target) = pick(battle, &candidates) else {
+            continue;
+        };
+        let attack = battle.actors()[unit].attack();
+        let mut arts = DamageEvent::new(Some(unit), DamageType::Arts, attack * cfg.lex_scale);
+        arts.calculation = Calculation::Precomputed;
+        arts.tags = vec!["talent", "logosLexicon"];
+        battle.deal_damage(target, arts);
+        if battle.actors()[target].is_alive() && cfg.lex_slow > 0. {
+            battle.apply_status(
+                Some(unit),
+                target,
+                StatusEvent::new(Status::Sluggish, cfg.lex_slow),
+            );
+        }
+        let enemy = &battle.actors()[target];
+        if cfg.lex_element > 0.
+            && enemy.is_alive()
+            && enemy.hp() > 0.
+            && enemy
+                .buffs()
+                .iter()
+                .any(|buff| buff.key == "apoptosisBurst")
+        {
+            let mut hit = DamageEvent::new(
+                Some(unit),
+                DamageType::Elemental,
+                battle.actors()[unit].attack() * cfg.lex_element,
+            );
+            hit.element = Some("apoptosis");
+            hit.calculation = Calculation::Precomputed;
+            hit.tags = vec!["talent", "logosLexicon"];
+            battle.deal_damage(target, hit);
+        }
+    }
+}
+
+fn execute(battle: &mut Battle, unit: usize, target: usize, damage: f64, cfg: Logos) {
+    let remaining = battle.actors()[target].hp();
+    let mut hit = DamageEvent::new(None, DamageType::True, damage);
+    hit.credit = Some(unit);
+    hit.is_skill = true;
+    hit.ignored_cancellations = &[
+        DamageCancellation::Dodge,
+        DamageCancellation::Block,
+        DamageCancellation::Miss,
+    ];
+    hit.ignore_select = true;
+    hit.tags = vec!["skill", "execute"];
+    battle.deal_damage(target, hit);
+    if battle.actors()[target].is_alive() {
+        battle
+            .actor_mut(unit)
+            .content_mut()
+            .get_or_default::<Executions>()
+            .spared
+            .insert(target);
+    } else {
+        lexicon(battle, unit, cfg);
+    }
+    let mut candidates = battle.range_targets_in_index_order(unit, false);
+    candidates.retain(|&enemy| enemy != target);
+    if let Some(enemy) = pick(battle, &candidates) {
+        let mut hit = DamageEvent::new(Some(unit), DamageType::Arts, remaining);
+        hit.is_skill = true;
+        hit.tags = vec!["skill", "logosPerish"];
+        battle.deal_damage(enemy, hit);
+    }
+}
+
+fn lock_key(unit: usize) -> String {
+    format!("logos:lockSlow:{}", unit + 1)
+}
+
+fn unlock(battle: &mut Battle, unit: usize) {
+    let previous = battle
+        .actor_mut(unit)
+        .content_mut()
+        .get_or_default::<Locks>()
+        .lock
+        .take();
+    if let Some(lock) = previous {
+        battle.actor_mut(lock.target).remove(&lock_key(unit));
+    }
+}
+
+fn edit_shots(battle: &mut Battle, unit: usize, scale: Option<f64>, clear: bool) {
+    let tiles: HashSet<_> = battle.range_tiles_of(unit).collect();
+    let foes: Vec<_> = battle.actors().iter().map(Actor::is_enemy).collect();
+    let mut state = std::mem::take(&mut battle.content_mut().get_or_default::<SlowedShots>().0);
+    let mut seen = HashSet::new();
+    battle.edit_projectiles(|shot| {
+        if !shot.source.is_some_and(|source| foes[source]) {
+            return true;
+        }
+        let in_range =
+            tiles.contains(&((shot.y + 0.5).floor() as i32, (shot.x + 0.5).floor() as i32));
+        if clear && in_range && shot.removable {
+            return false;
+        }
+        seen.insert(shot.id);
+        if let Some(scale) = scale.filter(|_| in_range && shot.speed_changeable) {
+            let entry = state.entry(shot.id).or_insert_with(|| Slowed {
+                original: shot.speed,
+                holders: HashSet::new(),
+            });
+            entry.holders.insert(unit);
+            shot.speed = entry.original * scale;
+            shot.max_age = shot.max_age.max(shot.age + 1.);
+        } else if let Some(entry) = state.get_mut(&shot.id)
+            && entry.holders.remove(&unit)
+            && entry.holders.is_empty()
+        {
+            shot.speed = entry.original;
+            state.remove(&shot.id);
+        }
+        true
+    });
+    state.retain(|id, _| seen.contains(id));
+    battle.content_mut().get_or_default::<SlowedShots>().0 = state;
+}
+
+pub(super) fn install(hooks: &mut Hooks) {
+    hooks
+        .on_skill_open
+        .on(0, false, |battle, unit, skill| match skill.id.as_str() {
+            S1 => battle
+                .actor_mut(unit)
+                .content_mut()
+                .get_or_default::<Executions>()
+                .tried
+                .clear(),
+            S2 => {
+                unlock(battle, unit);
+                battle
+                    .actor_mut(unit)
+                    .content_mut()
+                    .insert(Locks::default());
+            }
+            _ => {}
+        });
+    hooks.on_skill_tick.on_kit::<Logos>(|battle, unit, _| {
+        let actor = &battle.actors()[unit];
+        let Some(cfg) = actor.unit_config::<Logos>().copied() else {
+            return;
+        };
+        match cfg.mechanic {
+            Mechanic::Execute { threshold, damage } => {
+                let threshold = actor.attack() * threshold;
+                let range = battle.range_targets_in_index_order(unit, false);
+                battle
+                    .actor_mut(unit)
+                    .content_mut()
+                    .get_or_default::<Executions>()
+                    .tried
+                    .retain(|target| range.contains(target));
+                for target in range {
+                    let enemy = &battle.actors()[target];
+                    if !enemy.is_alive() || enemy.hp() <= 0. || enemy.hp() >= threshold {
+                        continue;
+                    }
+                    let state = battle
+                        .actor_mut(unit)
+                        .content_mut()
+                        .get_or_default::<Executions>();
+                    if !state.spared.contains(&target) && state.tried.insert(target) {
+                        execute(battle, unit, target, damage, cfg);
+                        if !battle.actors()[unit].is_alive() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Mechanic::Lock { cadence, .. } => {
+                let can_act = actor.can_act();
+                let now = battle.time();
+                let Some(state) = actor.content().get::<Locks>() else {
+                    return;
+                };
+                let at = state.attacked_at;
+                let break_lock = state.lock.is_some_and(|lock| {
+                    !can_act
+                        || !battle.actors()[lock.target].is_alive()
+                        || at.is_some_and(|last| now - last > cadence + LOCK_IDLE + 1e-9)
+                });
+                let cooldown = at.map_or_else(
+                    || actor.attack_cooldown().min(cadence),
+                    |last| {
+                        let left = last + cadence - now;
+                        if left > 1e-6 { left + DT } else { 0. }
+                    },
+                );
+                if break_lock {
+                    unlock(battle, unit);
+                }
+                if can_act {
+                    battle.actor_mut(unit).set_attack_timing(cooldown, None);
+                }
+            }
+            Mechanic::SlowShots { scale } => edit_shots(battle, unit, Some(scale), false),
+        }
+    });
+    hooks.on_before_skill_cleanup.on(0, false, |battle, unit| {
+        let actor = &battle.actors()[unit];
+        match actor.unit_config::<Logos>().map(|cfg| cfg.mechanic) {
+            Some(Mechanic::Lock { .. }) => unlock(battle, unit),
+            Some(Mechanic::SlowShots { .. }) => {
+                let clear = actor.is_alive() && !actor.flag(Flag::Disarm);
+                edit_shots(battle, unit, None, clear);
+            }
+            _ => {}
+        }
+    });
+    hooks
+        .on_before_attack
+        .on(0, false, |battle, unit, targets, _, _| {
+            let actor = &battle.actors()[unit];
+            if !actor.active
+                || !actor
+                    .unit_config::<Logos>()
+                    .is_some_and(|cfg| matches!(cfg.mechanic, Mechanic::Lock { .. }))
+            {
+                return;
+            }
+            let Some(&first) = targets.first() else {
+                return;
+            };
+            let target = actor
+                .content()
+                .get::<Locks>()
+                .and_then(|s| s.lock)
+                .map(|lock| lock.target);
+            if let Some(target) =
+                target.filter(|target| battle.attack_range_candidates(unit).contains(target))
+            {
+                targets.clear();
+                targets.push(target);
+            } else {
+                unlock(battle, unit);
+                battle
+                    .actor_mut(unit)
+                    .content_mut()
+                    .get_or_default::<Locks>()
+                    .lock = Some(Lock {
+                    target: first,
+                    hits: 0,
+                });
+                targets.truncate(1);
+            }
+        });
+    hooks.on_damage_hit.on(10, false, |battle, target, damage| {
+        let Some(source) = damage
+            .source
+            .filter(|_| damage.is_attack && damage.is_skill)
+        else {
+            return;
+        };
+        let actor = &battle.actors()[source];
+        if let Some(Mechanic::Lock { base, delta, .. }) =
+            actor.unit_config::<Logos>().map(|cfg| cfg.mechanic)
+            && actor.active
+            && base > 0.
+            && let Some(lock) = actor
+                .content()
+                .get::<Locks>()
+                .and_then(|s| s.lock)
+                .filter(|lock| lock.target == target)
+        {
+            damage.amount *= (base + delta * lock.hits as f64) / base;
+        }
+    });
+    hooks
+        .on_main_attack_hit
+        .on(0, false, |battle, unit, target, impact| {
+            let actor = &battle.actors()[unit];
+            let Some(Mechanic::Lock {
+                cadence, max, slow, ..
+            }) = actor.unit_config::<Logos>().map(|cfg| cfg.mechanic)
+            else {
+                return;
+            };
+            if !impact.is_skill() || !actor.active || !battle.actors()[target].is_alive() {
+                return;
+            }
+            let state = battle
+                .actor_mut(unit)
+                .content_mut()
+                .get_or_default::<Locks>();
+            if let Some(lock) = state.lock.as_mut().filter(|lock| lock.target == target) {
+                lock.hits = (lock.hits + 1).min(max);
+                let mut buff = Buff::new(
+                    &lock_key(unit),
+                    json!({"moveMul": (1. + slow * lock.hits as f64).max(0.)}),
+                );
+                buff.source = Some(unit);
+                buff.left = cadence + LOCK_IDLE + 0.2;
+                battle.actor_mut(target).put(buff);
+            }
+        });
+    hooks.on_attack.on(0, false, |battle, unit, targets, _, _| {
+        let Some(cfg) = battle.actors()[unit].unit_config::<Logos>().copied() else {
+            return;
+        };
+        for _ in targets {
+            lexicon(battle, unit, cfg);
+        }
+        if battle.actors()[unit].active && matches!(cfg.mechanic, Mechanic::Lock { .. }) {
+            let now = battle.time();
+            battle
+                .actor_mut(unit)
+                .content_mut()
+                .get_or_default::<Locks>()
+                .attacked_at = Some(now);
+        }
+    });
+    hooks
+        .on_damage_calculate
+        .on(10, false, |battle, target, damage| {
+            let Some(source) = damage.source else { return };
+            let Some(cfg) = battle.actors()[source].unit_config::<Logos>().copied() else {
+                return;
+            };
+            if battle.actors()[target].is_enemy()
+                && cfg.rend_duration > 0.
+                && (cfg.rend_addition > 0. || cfg.rend_res != 0.)
+            {
+                battle.apply_strongest(
+                    target,
+                    REND,
+                    cfg.rend_duration,
+                    cfg.rend_addition,
+                    json!({"resFlat":cfg.rend_res, "artsAttackAddition":cfg.rend_addition}),
+                    Some(source),
+                );
+            }
+        });
+    hooks
+        .on_damage_applied
+        .on(0, false, |battle, target, damage, amount, _| {
+            let Some(source) = damage.source.filter(|_| damage.kind == DamageType::Arts) else {
+                return;
+            };
+            let Some(cfg) = battle.actors()[source].unit_config::<Logos>() else {
+                return;
+            };
+            let enemy = &battle.actors()[target];
+            if cfg.apoptosis > 0. && enemy.is_enemy() && enemy.is_alive() && enemy.hp() > 0. {
+                let mut gauge =
+                    DamageEvent::new(Some(source), DamageType::Element, amount * cfg.apoptosis);
+                gauge.element = Some("apoptosis");
+                gauge.tags = vec!["trait", "logosCcrd"];
+                battle.deal_damage(target, gauge);
+            }
+        });
+    hooks
+        .on_damage_taken
+        .on(0, false, |battle, target, damage, _| {
+            let Some(source) = damage.source else { return };
+            let Some(cfg) = battle.actors()[source].unit_config::<Logos>() else {
+                return;
+            };
+            if cfg.elite_sp > 0.
+                && damage.kind != DamageType::Element
+                && !damage.tags.contains(&"hpLoss")
+                && (damage.is_attack || damage.tags.contains(&"logosLexicon"))
+                && battle.actors()[target].elite_or_boss()
+            {
+                battle.gain_skill_points(source, cfg.elite_sp, SpSource::Trait, SpGainOptions::default());
+            }
+        });
+}

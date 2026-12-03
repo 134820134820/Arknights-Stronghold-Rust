@@ -1,0 +1,1 @@
+lookup 100 "GAIN_BUFF" ["act3autochess_gar_effect_attrbybond_inrange", "act3autochess_gar_effect_attackslow_inrange", "act3autochess_gar_effect_ex_bond_cnt", "act3autochess_gar_effect_block_eprecoverspeed_inrange"] => install

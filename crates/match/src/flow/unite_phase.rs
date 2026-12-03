@@ -1,0 +1,69 @@
+use super::phases::Flow;
+use crate::{
+    array,
+    match_state::{Match, Phase},
+    unite::{UnitePlan, unite_battle_opts},
+};
+use serde_json::json;
+use simcore_model::rng::derive;
+
+impl Match {
+    pub fn unite_opts(&mut self, plan: &UnitePlan) -> simcore::field::FieldInput {
+        let limit = self.state.wave["timeLimit"].as_f64().unwrap_or(60.); // MatchUnite fallback
+        let (wave, players) = unite_battle_opts(
+            self,
+            plan,
+            limit,
+            |m, id, o| {
+                let seat = m.players.iter().position(|p| p.player_id == id).unwrap();
+                m.battle_input(seat, o.side, o.col_offset, o.carry, o.reached)
+            },
+            |m, id, o| {
+                let seat = m.players.iter().position(|p| p.player_id == id).unwrap();
+                let event = m.emit_effect(
+                    seat,
+                    "onBattleStart",
+                    json!({"input":o.input,
+                    "kind":o.kind,"round":o.round,"spawns":o.spawns}),
+                );
+                if let Some(spawns) = event["spawns"].as_array() {
+                    o.spawns.clone_from(spawns);
+                }
+                event.get("input").cloned()
+            },
+        );
+        let seed = derive(self.state.seed, &format!("u:{}", self.state.round));
+        let mut flags = self.gd.dp();
+        flags["layerGainsEnabled"] = json!(false);
+        let header = self.battle_header(json!({
+            "fieldId":"u","kind":"unite","seed":seed,
+            "rect":{"r0":9,"r1":12,"c0":0,"c1":20},"timeLimit":limit,
+            "routes":wave["routes"],"flags":flags,
+            "enemyOverrides":self.state.wave.get("overrides").cloned().unwrap_or_else(||json!({})),
+            "waveId":wave["templateId"]
+        }));
+        self.field(
+            header,
+            seed,
+            players,
+            self.sanitize_spawns(array(&wave["spawns"]), None),
+        )
+    }
+}
+
+impl Flow {
+    pub(crate) fn start_unite(&mut self, plan: UnitePlan) {
+        self.game.state.phase = Phase::Unite;
+        self.game.state.unite_plan = json!(plan);
+        let spec = self.game.unite_opts(&plan);
+        self.launch(vec![spec]);
+    }
+
+    pub(crate) fn finish_unite(&mut self) -> Result<(), String> {
+        let plan: UnitePlan = serde_json::from_value(self.game.state.unite_plan.clone())
+            .map_err(|e| format!("unite plan: {e}"))?;
+        let result = std::mem::take(&mut self.unite_result);
+        self.settle_normal(Some(&plan), Some(&result));
+        Ok(())
+    }
+}

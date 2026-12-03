@@ -1,0 +1,413 @@
+use super::*;
+use serde_json::json;
+use simcore_engine::engine::{Battle, Buff, Flag, PushDirection, SkillActivation};
+use simcore_engine::engine::{SpGainOptions, SpSource};
+use simcore_model::math::hypot;
+use std::rc::Rc;
+
+pub(super) const SKILLS: &[&str] = &["skchr_ray_1", "skchr_ray_2", "skchr_ray_3"];
+const BEAST: &str = "token_10034_ray_sndbst";
+
+#[derive(Debug, Clone, Copy)]
+struct Hunter {
+    mode: usize,
+    max: usize,
+    extra: usize,
+    scale: f64,
+    bat: f64,
+    reload: f64,
+    trance: f64,
+    cap: usize,
+    area_damage: f64,
+    collect: usize,
+    force: f64,
+    bind: f64,
+    sp: f64,
+    respawn: f64,
+}
+#[derive(Debug, Clone, Copy)]
+struct Beast {
+    life: f64,
+    collect: usize,
+    respawn: f64,
+}
+#[derive(Debug, Default)]
+struct Magazine {
+    ammo: usize,
+    bonus: usize,
+    reloading: bool,
+    fill: bool,
+    killed: bool,
+    beast: Option<usize>,
+    bullets: usize,
+    last_volley: Option<u32>,
+    target: Option<usize>,
+    stacks: usize,
+}
+fn magazine(b: &mut Battle, i: usize) -> &mut Magazine {
+    b.actor_mut(i).content_mut().get_or_default::<Magazine>()
+}
+
+pub(super) fn configure(
+    u: &mut UnitContent,
+    d: &Value,
+    k: &mut SkillContent,
+) -> Result<(), String> {
+    let mode = skill_index(SKILLS, &k.id).ok_or_else(|| format!("unknown kit skill {}", k.id))? + 1;
+    let s = &d["skill"];
+    let bb = &s["bb"];
+    let tb = &d["traitBb"];
+    let t = &d["namedTalents"];
+    let c = Hunter {
+        mode,
+        max: n(tb, "value", 8.).max(1.) as usize,
+        extra: n(tb, "extra_add", 0.).max(0.) as usize,
+        scale: n(tb, "atk_scale", 1.2),
+        bat: u.stats.bat,
+        reload: n(bb, "reload_interval", 0.),
+        trance: n(&t[1]["bb"], "atk", 0.),
+        cap: n(&t[1]["bb"], "max_stack_cnt", 3.).max(1.) as usize,
+        area_damage: n(&t[0]["bb"], "damage_scale", 0.),
+        collect: n(bb, "cnt", 1.).max(0.) as usize,
+        force: n(bb, "force", 1.),
+        bind: n(bb, "attack@unmove_duration", 2.),
+        sp: n(bb, "sp", 0.),
+        respawn: (1. + n(bb, "respawn_time", 0.)).max(0.),
+    };
+    match mode {
+        1 => {
+            k.kind = instant_kind(k.charges);
+            k.attack.enabled = true;
+            k.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
+        }
+        2 => {
+            k.kind = SkillKind::Toggle;
+            k.rule = SkillTrigger::SpFull;
+            push_mod(&mut k.mods, "atkPct", n(bb, "atk", 0.));
+            k.range = grid(&s["rangeGrid"]);
+        }
+        _ => {
+            k.kind = SkillKind::Duration;
+            k.attack.enabled = true;
+            k.attack.attack_scale = Some(n(bb, "attack@atk_scale", 1.));
+            k.range = grid(&s["rangeGrid"]);
+        }
+    }
+    u.kit_config = Some(Rc::new(c));
+    u.board_token = Some(sandbeast_kit);
+    Ok(())
+}
+fn sandbeast_kit(host: &UnitContent, u: &mut UnitContent, d: &Value) -> Result<bool, String> {
+    if u.id != BEAST {
+        return Ok(false);
+    }
+    let life = d["talents"]
+        .as_array()
+        .and_then(|a| a.iter().find_map(|t| t["bb"]["duration"].as_f64()))
+        .unwrap_or(25.);
+    let max = host
+        .kit_config
+        .as_ref()
+        .and_then(|x| x.downcast_ref::<Hunter>())
+        .map_or(8, |c| c.max);
+    u.profile.no_attack = true;
+    u.skill = None;
+    u.initial_token_flags
+        .after
+        .push(("ray:sandbeast", json!({"invulnerable":true,"noHeal":true})));
+    u.kit_config = Some(Rc::new(Beast {
+        life,
+        collect: n(&d["traitBb"], "value", max as f64).max(1.) as usize,
+        respawn: u.stats.respawn_time,
+    }));
+    Ok(true)
+}
+fn beast(b: &Battle, i: usize) -> Option<usize> {
+    b.actors()[i].content.get::<Magazine>()?.beast
+}
+fn area_keys(b: &Battle, i: usize) -> Vec<usize> {
+    beast(b, i).into_iter().collect()
+}
+fn reload_interval(b: &Battle, i: usize, c: Hunter) -> f64 {
+    (c.bat
+        + if c.mode == 3 && b.actors()[i].active {
+            c.reload
+        } else {
+            0.
+        })
+    .max(0.05)
+}
+fn start_reload(b: &mut Battle, i: usize, c: Hunter) {
+    let cd = reload_interval(b, i, c);
+    let m = magazine(b, i);
+    m.reloading = true;
+    if m.ammo == 0 {
+        m.bonus += c.extra;
+    }
+    b.actor_mut(i).set_attack_timing(cd, None);
+}
+fn finish_reload(m: &mut Magazine, c: Hunter) {
+    m.reloading = false;
+    m.ammo = (m.ammo + 1 + std::mem::take(&mut m.bonus)).min(c.max);
+}
+fn reset_trait(b: &mut Battle, i: usize, c: Hunter) {
+    let m = magazine(b, i);
+    m.ammo = c.max;
+    m.bonus = 0;
+    m.fill = false;
+    m.reloading = false;
+    m.stacks = 0;
+    m.target = None;
+}
+fn can_attack(b: &mut Battle, i: usize) -> bool {
+    let c = *b.actors()[i].unit_config::<Hunter>().unwrap();
+    let m = magazine(b, i);
+    if m.reloading {
+        finish_reload(m, c);
+    }
+    if m.fill && m.ammo < c.max {
+        start_reload(b, i, c);
+        return false;
+    }
+    m.fill = false;
+    if m.ammo == 0 || (m.ammo < c.max && acquire_candidates(b, i, None).is_empty()) {
+        start_reload(b, i, c);
+        return false;
+    }
+    true
+}
+fn deploy_beast(b: &mut Battle, i: usize, c: Beast) {
+    let Some(o) = b.actors()[i].summon_owner() else {
+        return;
+    };
+    let m = magazine(b, o);
+    m.beast = Some(i);
+    m.last_volley = None;
+    m.bullets = 0;
+    let tiles = b.range_tiles_of(i).collect();
+    b.set_extra_range(o, tiles);
+    b.start_token_countdown(i, c.life);
+}
+fn respawn_mul(b: &Battle, o: usize) -> f64 {
+    let a = &b.actors()[o];
+    let c = a.unit_config::<Hunter>().unwrap();
+    if a.active && c.mode == 2 {
+        c.respawn
+    } else {
+        1.
+    }
+}
+fn leave_beast(b: &mut Battle, i: usize, c: Beast) {
+    let Some((o, &hunter)) = summon_owner_config::<Hunter>(b, i) else {
+        return;
+    };
+    if beast(b, o) == Some(i) {
+        magazine(b, o).beast = None;
+        b.set_extra_range(o, vec![]);
+    }
+    let up = b.actors()[o].alive;
+    let m = magazine(b, o);
+    if hunter.mode == 2 && m.bullets > 0 && up {
+        let empty = if m.ammo == 0 { hunter.extra } else { 0 };
+        m.ammo = (m.ammo + empty + m.bullets.min(c.collect)).min(hunter.max);
+    }
+    m.bullets = 0;
+    b.respawn_hand_token_when(i, c.respawn, 0.25, respawn_mul);
+}
+fn special_hit(b: &mut Battle, o: usize, j: usize, c: Hunter) {
+    if !b.actors()[j].alive {
+        magazine(b, o).bonus += c.collect;
+        return;
+    }
+    let a = &b.actors()[o];
+    let e = &b.actors()[j];
+    let (dx, dy) = (e.x - a.x, e.y - a.y);
+    let dist = hypot(dx, dy);
+    let fwd = match a.dir.as_str() {
+        "UP" => dy,
+        "DOWN" => -dy,
+        "LEFT" => -dx,
+        _ => dx,
+    };
+    if dist >= 0.25 && fwd >= dist * std::f64::consts::FRAC_1_SQRT_2 {
+        b.push_enemy(o, j, c.force, PushDirection::FixedFacing, false);
+    } else {
+        b.push_enemy(o, j, c.force - 1., PushDirection::Away, false);
+    }
+}
+pub(super) fn install(h: &mut Hooks) {
+    h.install_unit.on(0, false, |b, i| {
+        if let Some(c) = b.actors()[i].unit_config::<Hunter>().copied() {
+            reset_trait(b, i, c);
+            b.set_attack_action(i, can_attack);
+            b.set_skill_trigger_areas(i, area_keys, true, None);
+        }
+    });
+    h.on_deploy.on(0, false, |b, i, _| {
+        if let Some(c) = b.actors()[i].unit_config::<Hunter>().copied() {
+            reset_trait(b, i, c);
+        } else if let Some(c) = b.actors()[i].unit_config::<Beast>().copied() {
+            deploy_beast(b, i, c);
+        }
+    });
+    h.on_death.on(-10, false, |b, i| {
+        if b.actors()[i].unit_config::<Hunter>().is_some() {
+            b.withdraw_owned_devices(i);
+        } else if let Some(c) = b.actors()[i].unit_config::<Beast>().copied() {
+            leave_beast(b, i, c);
+        }
+    });
+    // target choice: every attack mode selects before every spell (_selectTargetTiming 1), so it runs with the
+    // engine's selection.
+    h.on_select_attack_targets.on(10, false, |b, i, targets| {
+        let Some(t) = beast(b, i) else { return };
+        let mut all = b.attack_candidates(i, super::strike_targeting(b, i).0);
+        if targets.is_empty() || !all.iter().any(|&j| b.body_in_current_range(t, j)) {
+            return;
+        }
+        all.sort_by_key(|&j| {
+            if b.actors()[j].blocker() == Some(i) {
+                0
+            } else if b.body_in_current_range(t, j) {
+                1
+            } else {
+                2
+            }
+        });
+        all.truncate(targets.len());
+        *targets = all;
+    });
+    h.on_before_attack.on(-10, false, |b, i, targets, _, _| {
+        let Some(c) = b.actors()[i]
+            .unit_config::<Hunter>()
+            .copied()
+            .filter(|c| c.trance > 0.)
+        else {
+            return;
+        };
+        let Some(&j) = targets.first() else { return };
+        let m = magazine(b, i);
+        if m.target != Some(j) {
+            m.target = Some(j);
+            m.stacks = 0;
+        }
+        m.stacks = (m.stacks + 1).min(c.cap);
+        let v = Buff::new(
+            "talent:ray:trance",
+            json!({"atkPct":c.trance*m.stacks as f64}),
+        );
+        b.actor_mut(i).put(v);
+    });
+    h.on_attack_scale.on(0, false, |b, i, amount| {
+        if let Some(c) = b.actors()[i].unit_config::<Hunter>() {
+            *amount *= c.scale;
+        }
+    });
+    h.on_attack.on(0, false, |b, i, _, skill, _| {
+        if b.actors()[i]
+            .unit_config::<Hunter>()
+            .is_some_and(|c| c.mode != 1 || !skill)
+        {
+            let m = magazine(b, i);
+            m.ammo = m.ammo.saturating_sub(1);
+        }
+    });
+    h.on_damage_hit.on(0, false, |b, j, d| {
+        let Some(i) = d.source else { return };
+        if let Some(t) = beast(b, i)
+            && b.actors()[j].is_enemy()
+            && d.kind == DamageType::Phys
+            && b.body_in_current_range(t, j)
+        {
+            d.multiplier *= 1. + b.actors()[i].unit_config::<Hunter>().unwrap().area_damage;
+        }
+    });
+    h.on_damage_taken.on(0, false, |b, j, d, _| {
+        let Some(i) = d.source else { return };
+        if d.is_attack
+            && b.actors()[j].is_enemy()
+            && b.actors()[i]
+                .unit_config::<Hunter>()
+                .is_some_and(|c| c.mode == 2)
+            && beast(b, i).is_some_and(|t| b.body_in_current_range(t, j))
+        {
+            let m = magazine(b, i);
+            if d.source_attack.is_none() || d.source_attack != m.last_volley {
+                m.last_volley = d.source_attack;
+                m.bullets += 1;
+            }
+        }
+    });
+    h.on_attack_hit.on(0, false, |b, i, j, hit| {
+        if !hit.is_skill() {
+            return;
+        }
+        if let Some(c) = b.actors()[i].unit_config::<Hunter>().copied() {
+            if c.mode == 1 {
+                special_hit(b, i, j, c);
+            } else if c.mode == 3 && b.actors()[j].alive {
+                b.status(i, j, Status::Bind, c.bind);
+            }
+        }
+    });
+    h.on_skill_open.on(0, false, |b, i, _| {
+        if let Some(c) = b.actors()[i].unit_config::<Hunter>().copied() {
+            if c.mode == 1 {
+                if !b.force_attack(i, None, false) {
+                    b.end_skill(i);
+                    b.add_skill_charge(i);
+                }
+            } else if c.mode == 3 {
+                let m = magazine(b, i);
+                m.fill = true;
+                m.killed = false;
+                let cd = if m.reloading {
+                    b.actors()[i]
+                        .attack_cooldown()
+                        .min(reload_interval(b, i, c))
+                } else {
+                    0.
+                };
+                b.actor_mut(i).set_attack_timing(cd, None);
+            }
+        }
+    });
+    h.on_kill_victim.on(0, false, |b, killer, _| {
+        let Some(i) = killer else { return };
+        if b.actors()[i].active
+            && b.actors()[i]
+                .unit_config::<Hunter>()
+                .is_some_and(|c| c.mode == 3)
+        {
+            magazine(b, i).killed = true;
+        }
+    });
+    h.on_before_skill_cleanup.on(0, false, |b, i| {
+        if let Some(c) = b.actors()[i]
+            .unit_config::<Hunter>()
+            .copied()
+            .filter(|c| c.mode == 3)
+        {
+            let m = magazine(b, i);
+            m.fill = false;
+            if std::mem::take(&mut m.killed) && b.actors()[i].alive {
+                b.gain_skill_points(i, c.sp, SpSource::Init, SpGainOptions::IGNORE_LOCK);
+            }
+        }
+    });
+    on_kit_tick::<Hunter>(h, |b, _| {
+        for i in 0..b.actors().len() {
+            let a = &b.actors()[i];
+            if a.unit_config::<Hunter>().is_some_and(|c| c.mode == 1)
+                && a.can_act()
+                && a.content.get::<Magazine>().is_some_and(|m| m.ammo == 0)
+                && b.auto_skill_ready(i)
+                && !a.flag(Flag::Disarm)
+                && !a.flag(Flag::Silence)
+                && !acquire_candidates(b, i, None).is_empty()
+            {
+                b.activate_ready_skill(i, SkillActivation::Explicit);
+            }
+        }
+    });
+}

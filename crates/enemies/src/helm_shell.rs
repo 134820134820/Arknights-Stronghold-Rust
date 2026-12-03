@@ -1,0 +1,91 @@
+use super::*;
+use simcore_engine::engine::AttackType;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Target {
+    pub row: i32,
+    pub col: i32,
+    pub boss: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Params {
+    stun: f64,
+    damage: f64,
+    life: f64,
+    supply_exempt: bool,
+}
+
+pub(super) fn read(input: AbilityInput<'_>) -> Params {
+    Params {
+        stun: input.talent_or("killed.stun", 0.),
+        damage: input.talent_or("killed.value", 0.),
+        life: input.talent_or("killed.duration", 0.),
+        supply_exempt: input.record["supplyExempt"] == true,
+    }
+}
+
+fn pulse(b: &mut Battle, shell: usize, aim: Target, p: Params) {
+    let targets: Vec<_> = b
+        .actors()
+        .iter()
+        .enumerate()
+        .filter(|&(i, actor)| {
+            let (r, c) = actor.tile();
+            (r - aim.row).abs() <= 1
+                && (c - aim.col).abs() <= 1
+                && b.enemy_area_selectable(shell, i)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    for target in targets {
+        let mut hit = DamageEvent::new(None, DamageType::Phys, p.damage);
+        hit.credit = Some(aim.boss);
+        hit.attack_type = AttackType::Splash;
+        hit.can_dodge = false;
+        hit.ignore_select = true;
+        hit.tags.extend(["enemyAbility", "helmShell"]);
+        hit.on_applied(move |b, target, _| {
+            if b.actors()[target].is_alive() && p.stun > 0. {
+                b.status(aim.boss, target, Status::Stun, p.stun);
+            }
+        });
+        b.deal_damage(target, hit);
+    }
+}
+
+pub(super) const HOOKS: Hooks = Hooks {
+    spawn: Some(|b, i, ability| {
+        let a = b.actor_mut(i);
+        let p = ability.config::<Params>().unwrap();
+        super::helpers::set_token_hits(a, p.supply_exempt);
+        let mut guard = Buff::new("boss:shellGuard", Value::Null);
+        guard.flags = json!({"noDisplace":true});
+        guard.persist = true;
+        a.put(guard);
+    }),
+    tick: Some(|b, i, ability| {
+        let a = b.actor_mut(i);
+        let Some(&aim) = a.content().get::<Target>() else {
+            return;
+        };
+        let step = a.movement_speed() * 0.5 * DT;
+        if !a.step_toward((f64::from(aim.col), f64::from(aim.row)), step) {
+            return;
+        }
+        let p = *ability.config::<Params>().unwrap();
+        if p.damage > 0. && p.life > 0. {
+            pulse(b, i, aim, p);
+            let mut left = p.life - 1.;
+            if left > 1e-6 {
+                b.every_effect(1., false, move |b| {
+                    pulse(b, i, aim, p);
+                    left -= 1.;
+                    left > 1e-6
+                });
+            }
+        }
+        b.kill_wave_actor(i, None);
+    }),
+    ..Hooks::EMPTY
+};

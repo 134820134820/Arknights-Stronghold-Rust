@@ -1,0 +1,224 @@
+use super::helpers::fair_order;
+use super::*;
+use simcore_engine::engine::BuffTicker;
+
+const DOOM_CLIP: f64 = 2.667;
+#[derive(Debug)]
+pub(super) struct Params {
+    lasso: Value,
+    doom: Value,
+    resist: f64,
+    attacks: usize,
+    targets: usize,
+}
+pub(super) fn read(input: AbilityInput<'_>) -> Params {
+    Params {
+        lasso: input.skill("Lasso").clone(),
+        doom: input.skill("Doom").clone(),
+        resist: input.talent_or("Madness.damage_resistance", 0.),
+        attacks: input.talent_or("Madness.enemy_smdeer_mad[attack].max_cnt", 1.) as usize,
+        targets: input.talent_or("Madness.enemy_smdeer_mad[skill].max_target", 1.) as usize,
+    }
+}
+#[derive(Debug)]
+struct Deer {
+    low: bool,
+    acc: f64,
+    held: f64,
+    lasso: f64,
+    doom: f64,
+    turn: usize,
+}
+#[derive(Debug)]
+struct Surge(usize);
+
+fn lasso(b: &mut Battle, i: usize, targets: &[usize], p: &Params, low: bool) {
+    let bb = &p.lasso["bb"];
+    let n = if low {
+        p.targets
+    } else {
+        num(bb, "max_target", 1.) as usize
+    };
+    let duration = num(bb, "projectile_life_time", 0.);
+    for &j in targets.iter().take(n) {
+        b.status(i, j, Status::Stun, duration);
+        let mut buff = Buff::new("boss:surge", Value::Null);
+        buff.left = duration;
+        buff.ticker = Some(BuffTicker {
+            interval: 1.,
+            acc: 0.,
+            data: num(bb, "atk_scale", 0.),
+            tick: |b, target, buff| {
+                let Some(&Surge(source)) = b.actors()[target].content().get::<Surge>() else {
+                    b.record_missing_field(target, "content.surge.source");
+                    return;
+                };
+                let Some(ticker) = buff.ticker else {
+                    b.record_missing_field(target, "buff.ticker.data");
+                    return;
+                };
+                let mut event = DamageEvent::new(
+                    Some(source),
+                    DamageType::Arts,
+                    b.actors()[source].attack() * ticker.data,
+                );
+                event.can_dodge = false;
+                event.tags.push("enemyAbility");
+                b.deal_damage(target, event);
+            },
+        });
+        let a = b.actor_mut(j);
+        a.content_mut().insert(Surge(i));
+        a.put(buff);
+    }
+}
+
+fn attack(b: &mut Battle, i: usize, targets: &[usize], n: usize) {
+    let mut cols = Vec::new();
+    for &target in targets {
+        let col = b.actors()[target].tile().1;
+        if !cols.contains(&col) {
+            cols.push(col);
+        }
+        if cols.len() >= n {
+            break;
+        }
+    }
+    let [first, last, ..] = b.battlefield().rect;
+    for col in cols {
+        for (k, row) in (first..=last).rev().enumerate() {
+            b.after_effect(k as f64 * 0.2, false, move |b| {
+                if !b.actors()[i].is_alive() {
+                    return;
+                }
+                let allies: Vec<_> = b
+                    .actors()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.is_alive() && !a.is_enemy() && !a.is_device())
+                    .map(|(j, _)| j)
+                    .collect();
+                for target in allies {
+                    if b.actors()[target].tile() == (row, col) && b.enemy_area_selectable(i, target)
+                    {
+                        let mut event =
+                            DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack());
+                        event.is_attack = true;
+                        b.deal_damage(target, event);
+                    }
+                }
+            });
+        }
+    }
+    let now = b.time();
+    b.actor_mut(i).record_attack(now);
+}
+
+pub(super) const HOOKS: Hooks = Hooks {
+    spawn: Some(|b, i, ability| {
+        let Some(p) = ability.config::<Params>() else {
+            b.record_missing_field(i, "ability.deer.params");
+            return;
+        };
+        let a = b.actor_mut(i);
+        super::helpers::bound_leader(a);
+        a.content_mut().insert(Deer {
+            low: false,
+            acc: f64::INFINITY,
+            held: 0.,
+            lasso: num(&p.lasso, "initCooldown", 0.),
+            doom: num(&p.doom, "initCooldown", 0.),
+            turn: 0,
+        });
+    }),
+    tick_hidden: true,
+    attack_profile: Some(|_, _| EnemyAttackProfile {
+        suppress: true,
+        ..Default::default()
+    }),
+    tick: Some(|b, i, ability| {
+        let Some(p) = ability.config::<Params>() else {
+            b.record_missing_field(i, "ability.deer.params");
+            return;
+        };
+        let now = b.time();
+        let a = b.actor_mut(i);
+        let ratio = a.effective_hp_ratio();
+        let can_cast = a.can_cast_enemy_skill(now, false);
+        let interval = a.interval();
+        let Some(st) = a.content_mut().get_mut::<Deer>() else {
+            b.record_missing_field(i, "content.deer");
+            return;
+        };
+        let entering = !st.low && ratio < 0.5;
+        st.low |= entering;
+        if can_cast {
+            st.acc += DT;
+        }
+        let ready = can_cast && st.acc >= interval && now >= st.held;
+        let may_lasso = !p.lasso.is_null() && st.lasso <= 1e-9;
+        let may_doom = !p.doom.is_null() && st.doom <= 1e-9;
+        let low = st.low;
+        let mut turn = st.turn;
+        if entering {
+            let mut buff = Buff::new(
+                "boss:madness",
+                json!({"physTakenMul":1.-p.resist,"artsTakenMul":1.-p.resist}),
+            );
+            buff.persist = true;
+            a.put(buff);
+        }
+        if ready {
+            let targets = fair_order(b, i, &mut turn);
+            if !targets.is_empty() {
+                let use_lasso = may_lasso
+                    && (!may_doom
+                        || match num(&p.lasso, "priority", 0.)
+                            .total_cmp(&num(&p.doom, "priority", 0.))
+                        {
+                            std::cmp::Ordering::Equal => b.rng_draw() < 0.5,
+                            order => order.is_gt(),
+                        });
+                let lasso_targets = use_lasso.then(|| fair_order(b, i, &mut turn));
+                let Some(st) = b.actor_mut(i).content_mut().get_mut::<Deer>() else {
+                    b.record_missing_field(i, "content.deer");
+                    return;
+                };
+                st.acc = 0.;
+                st.turn = turn;
+                if let Some(lasso_targets) = lasso_targets {
+                    st.held = now;
+                    st.lasso = num(&p.lasso, "cooldown", 0.).max(DT);
+                    lasso(b, i, &lasso_targets, p, low);
+                } else if may_doom {
+                    st.held = now + DOOM_CLIP;
+                    st.doom = (num(&p.doom, "cooldown", 0.) + DOOM_CLIP).max(DT);
+                    let scale = num(&p.doom["bb"], "atk_scale", 0.);
+                    let targets: Vec<_> = (0..b.actors().len())
+                        .filter(|&j| b.enemy_area_selectable(i, j))
+                        .collect();
+                    for j in targets {
+                        let amount = b.actors()[i].attack() * scale;
+                        if amount > 0. {
+                            let mut event = DamageEvent::new(Some(i), DamageType::Arts, amount);
+                            event.can_dodge = false;
+                            event.is_skill = true;
+                            event.tags.push("enemyAbility");
+                            b.deal_damage(j, event);
+                        }
+                    }
+                    b.lose_boss_life(num(&p.doom["bb"], "value", 0.).abs());
+                } else {
+                    attack(b, i, &targets, if low { p.attacks } else { 1 });
+                }
+            }
+        }
+        let Some(st) = b.actor_mut(i).content_mut().get_mut::<Deer>() else {
+            b.record_missing_field(i, "content.deer");
+            return;
+        };
+        st.lasso -= DT;
+        st.doom -= DT;
+    }),
+    ..Hooks::EMPTY
+};

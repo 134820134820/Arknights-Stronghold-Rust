@@ -1,0 +1,10 @@
+[package]
+name = "simcore-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+simcore-season.workspace = true
+simcore-model.workspace = true
+serde_json.workspace = true

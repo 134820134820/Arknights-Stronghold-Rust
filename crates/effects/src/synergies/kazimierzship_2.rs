@@ -1,0 +1,300 @@
+use super::*;
+use simcore_engine::engine::{AttackType, Battle, Buff, Calculation, DamageEvent};
+use simcore_model::combat::{DamageType, DeathReason, Status};
+
+const BOND: &str = "kazimierzShip";
+const TAG: &str = "bond:kazimierz";
+
+#[derive(Debug)]
+struct Kazimierz {
+    members: Vec<usize>,
+    per_deploy: f64,
+    base_cap: f64,
+    cap_per_layer: f64,
+    deploys: u32,
+    pending: bool,
+    rider: Option<(f64, LayerScale)>,
+    hand: Vec<usize>,
+    legacy: Option<Legacy>,
+    /// Last ON_SKILL_CAST_SUCCEED time of each member (roster index), for the [ex_damage] window.
+    cast_at: std::collections::HashMap<usize, f64>,
+}
+
+#[derive(Debug)]
+struct Legacy {
+    interval: f64,
+    radius: f64,
+    pulse: f64,
+    stun: f64,
+    pure: f64,
+}
+
+pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
+    let legacy = ctx.effect_id == "bondeffect_kazimierz";
+    if !matches!(
+        ctx.effect_id,
+        "bondeffect_kazimierz" | "bondeffect_kazimierz_2"
+    ) {
+        return Err(unsupported("Kazimierz effect combination", ctx.effect_id));
+    }
+    let members = ctx
+        .definitions
+        .iter()
+        .enumerate()
+        .filter(|(_, unit)| ctx.member(unit))
+        .map(|(i, _)| i)
+        .collect();
+    let p = ctx.p;
+    let power = meets_count(ctx.bond, ctx.def, n(&p["power_bond_char_cnt"]));
+    effects.seat_state.insert(Kazimierz {
+        members,
+        per_deploy: n(&p["atk_when_born"]),
+        base_cap: n(&p["base_max_atk_when_born"]),
+        cap_per_layer: n(&p["max_atk_when_born_per_stack"]),
+        deploys: 0,
+        pending: false,
+        rider: (power && !legacy).then(|| {
+            (
+                n(&p["ex_damage_duration"]),
+                LayerScale::read(
+                    p,
+                    "ex_atk_scale_base",
+                    "ex_atk_scale_per_stack",
+                    "ex_atk_scale_max",
+                ),
+            )
+        }),
+        hand: if power && !legacy {
+            hand_slots(ctx.player, BOND, true)
+        } else {
+            Vec::new()
+        },
+        legacy: (power && legacy).then(|| Legacy {
+            interval: n(&p["damage_interval"]),
+            radius: n(&p["range_radius"]),
+            pulse: n(&p["damage_atk_scale"]),
+            stun: n(&p["stun"]),
+            pure: n(&p["pure_atk_scale"]),
+        }),
+        cast_at: Default::default(),
+    });
+    Ok(())
+}
+
+fn layers(effects: &PlayerEffects) -> f64 {
+    effects.layers.live(BOND)
+}
+
+fn refresh(b: &mut Battle, seat: usize) {
+    let (effects, roster) = b.player_effect_roster(seat);
+    let Some(k) = effects.seat_state.get::<Kazimierz>() else {
+        return;
+    };
+    let bonus =
+        (k.per_deploy * f64::from(k.deploys)).min(k.base_cap + k.cap_per_layer * layers(effects));
+    if bonus > 0. {
+        for i in k.members.clone() {
+            let mut buff = Buff::new(TAG, json!({"atkPct": bonus}));
+            buff.persist = true;
+            b.actor_mut(roster.start + i).put(buff);
+        }
+    }
+}
+
+fn add_damage(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64) {
+    let Some(source) = hit.source else { return };
+    let Some((effects, local)) = b.owner_effects(source) else {
+        return;
+    };
+    let enemy = &b.actors()[target];
+    // act3autochess_bond_eff_kazimierz_power[ex_damage] ON_AFTER_OUTPUT_DAMAGE: element damage and damage over
+    // time pass too (crate::non_addition_damage).
+    if !enemy.is_enemy() || !enemy.alive || !crate::non_addition_damage(hit) {
+        return;
+    }
+    let Some((window, scale)) = effects
+        .seat_state
+        .get::<Kazimierz>()
+        .filter(|state| state.members.contains(&local))
+        .and_then(|state| state.rider.as_ref())
+    else {
+        return;
+    };
+    let carrier = &b.actors()[source];
+    let cast_at = effects.seat_state.get::<Kazimierz>().and_then(|k| k.cast_at.get(&local).copied());
+    if !rider_window_open(b.time(), carrier.deployed_at(), cast_at, *window) {
+        return;
+    }
+    let scale = scale.value(layers(effects));
+    if scale > 0. {
+        let mut rider = DamageEvent::new(Some(source), DamageType::True, scale * carrier.attack());
+        rider.attack_type = AttackType::Addition;
+        rider.tags = vec!["addition", TAG];
+        b.deal_damage(target, rider);
+    }
+}
+
+/// act3autochess_bond_eff_kazimierz_power: ON_BUFF_START and ON_SKILL_CAST_SUCCEED each CreateBuff [ex_damage]
+/// (overrideType EXTEND, durationKey ex_damage_duration). The rider is on while that buff lives, i.e. within
+/// the window after the later of the deployment and the last skill cast. EXTEND restarts the full duration.
+fn rider_window_open(now: f64, deployed_at: f64, cast_at: Option<f64>, window: f64) -> bool {
+    let opened = cast_at.map_or(deployed_at, |cast| cast.max(deployed_at));
+    window > 0. && now <= opened + window + 1e-9
+}
+
+fn legacy_pulse(b: &mut Battle, seat: usize) -> bool {
+    let (effects, roster) = b.player_effect_roster(seat);
+    let Some(state) = effects.seat_state.get::<Kazimierz>() else {
+        return false;
+    };
+    let Some(cfg) = state.legacy.as_ref() else {
+        return false;
+    };
+    let (radius, pulse, stun) = (cfg.radius, cfg.pulse, cfg.stun);
+    for local in state.members.clone() {
+        let source = roster.start + local;
+        let carrier = &b.actors()[source];
+        if !carrier.alive || carrier.hidden || !carrier.is_blocking() {
+            continue;
+        }
+        let (x, y) = carrier.position();
+        let amount = pulse * carrier.attack();
+        // act2autochess_bond_eff_kazimierz[ex][damage] AOEDamage has enableAdvancedOptions false: no target-free test
+        // at all, so untargetable, sleeping and stealthed enemies are hit too (foes_in_radius excluded them).
+        let targets: Vec<_> = (0..b.actors().len())
+            .filter(|&j| crate::located_enemy(&b.actors()[j]) && b.actors()[j].body_near(x, y, radius))
+            .collect();
+        for target in targets {
+            if b.actors()[target].alive {
+                let mut hit = DamageEvent::new(Some(source), DamageType::True, amount);
+                hit.can_dodge = false;
+                hit.tags.push(TAG);
+                b.deal_damage(target, hit);
+                if stun > 0. && b.actors()[target].alive {
+                    b.status(source, target, Status::Stun, stun);
+                }
+            }
+        }
+    }
+    true
+}
+
+fn legacy_rider(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64) {
+    let Some(source) = hit.source else { return };
+    let Some((effects, local)) = b.owner_effects(source) else {
+        return;
+    };
+    if hit.attack_type != AttackType::Normal
+        || hit.kind == DamageType::Element
+        || hit.tags.iter().any(|tag| matches!(*tag, TAG | "hpLoss"))
+        || !b.actors()[target].is_enemy()
+        || !b.actors()[target].alive
+        || b.actors()[source].is_blocking()
+    {
+        return;
+    }
+    let Some(scale) = effects
+        .seat_state
+        .get::<Kazimierz>()
+        .filter(|state| state.members.contains(&local))
+        .and_then(|state| state.legacy.as_ref())
+        .map(|cfg| cfg.pure)
+        .filter(|&scale| scale > 0.)
+    else {
+        return;
+    };
+    let mut rider = DamageEvent::new(None, DamageType::True, scale * b.actors()[source].attack());
+    rider.credit = Some(source);
+    rider.attack_type = AttackType::Addition;
+    rider.calculation = Calculation::Precomputed;
+    rider.can_dodge = false;
+    rider.tags.push(TAG);
+    b.deal_damage(target, rider);
+}
+
+pub(super) fn install_timer(b: &mut Battle, seat: usize) {
+    if let Some(cfg) = b.field_effects(seat).seat_state.get::<Kazimierz>().and_then(|s| s.legacy.as_ref())
+        && cfg.interval > 0.
+        && cfg.pulse > 0.
+    {
+        b.every_effect(cfg.interval, false, move |b| legacy_pulse(b, seat));
+    }
+}
+
+pub(super) fn install_hooks(h: &mut Hooks) {
+    h.on_effect_setup.on(0, true, |b| {
+        b.hooks_mut()
+            .on_death_context
+            .on(0, false, |b, unit, reason, _, _| {
+                let actor = &b.actors()[unit];
+                if reason != DeathReason::Killed
+                    || !actor.is_waiting_operator()
+                    || !actor.unit_content().is_some_and(|op| {
+                        op.deployment_position
+                            == Some(simcore_model::unit_content::DeploymentPosition::Melee)
+                    })
+                {
+                    return;
+                }
+                let Some((effects, local)) = b.owner_effects(unit) else {
+                    return;
+                };
+                let Some(cfg) = effects
+                    .seat_state
+                    .get::<Kazimierz>()
+                    .filter(|cfg| cfg.members.contains(&local))
+                else {
+                    return;
+                };
+                let tile = actor.tile();
+                for slot in cfg.hand.clone() {
+                    if b.spawn_bench_operator(unit, slot, tile).is_some() {
+                        break;
+                    }
+                }
+            });
+    });
+    h.on_effect_setup.on(0, true, |b| {
+        b.hooks_mut().on_deploy.on(0, false, |b, i, _| {
+            let seat = b.field_slot(i);
+            if b.actors()[i].is_operator()
+                && let Some(k) = b.field_effects_mut(seat).seat_state.get_mut::<Kazimierz>()
+            {
+                k.deploys += 1;
+                refresh(b, seat);
+            }
+        });
+        b.hooks_mut().on_skill_open.on(1000, false, |b, unit, skill| {
+            if !crate::cast_succeeds(skill) {
+                return;
+            }
+            let now = b.time();
+            if let Some((effects, local)) = b.owner_effects_mut(unit)
+                && let Some(k) = effects.seat_state.get_mut::<Kazimierz>()
+                && k.rider.is_some()
+                && k.members.contains(&local)
+            {
+                k.cast_at.insert(local, now);
+            }
+        });
+        b.hooks_mut().on_damage_taken.on(0, false, legacy_rider);
+        b.hooks_mut().on_damage_taken.on(0, false, add_damage);
+
+    });
+    h.on_bond_layer_gain
+        .on(-100, false, |b, player, bond, _, _, _, _| {
+            if bond == BOND
+                && let Some(seat) = b.player_slot(player)
+                && let Some(k) = b.field_effects_mut(seat).seat_state.get_mut::<Kazimierz>()
+                && !k.pending
+            {
+                k.pending = true;
+                b.after_effect(0., false, move |b| {
+                    if let Some(k) = b.field_effects_mut(seat).seat_state.get_mut::<Kazimierz>() {
+                        k.pending = false;
+                    }
+                    refresh(b, seat);
+                });
+            }
+        });
+}

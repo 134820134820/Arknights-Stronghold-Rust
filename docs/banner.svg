@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="148" viewBox="0 0 840 148" role="img" aria-label="Arknights Stronghold Rust">
+  <style>
+    .bg { fill: #f8fafc; stroke: #d0d7de; }
+    .rail { fill: #0284c7; }
+    .amber { fill: #d97706; }
+    .corner { stroke: #0284c7; stroke-width: 1.5; fill: none; opacity: 0.75; }
+    .grid-line { stroke: #cbd5e1; stroke-width: 1; }
+    .tile-hi { fill: #e2e8f0; }
+    .gate-red { fill: #ef4444; opacity: 0.85; }
+    .gate-blue { fill: #0284c7; opacity: 0.9; }
+    .op-tri { fill: #0f172a; opacity: 0.78; }
+    .op-ring { stroke: #0284c7; stroke-width: 1.2; fill: none; opacity: 0.7; }
+    .tag { font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0284c7; letter-spacing: 1.4px; }
+    .h1 { font: 800 28px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; letter-spacing: 0.6px; }
+    .h1-rust { font: 800 28px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #b7410e; letter-spacing: 0.6px; }
+    .sub { font: 500 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; stroke: #30363d; }
+      .rail { fill: #38bdf8; }
+      .amber { fill: #f59e0b; }
+      .corner { stroke: #38bdf8; }
+      .grid-line { stroke: #21262d; }
+      .tile-hi { fill: #161b22; }
+      .gate-red { fill: #f87171; opacity: 0.9; }
+      .gate-blue { fill: #38bdf8; opacity: 0.95; }
+      .op-tri { fill: #e6edf3; opacity: 0.88; }
+      .op-ring { stroke: #38bdf8; opacity: 0.75; }
+      .tag { fill: #38bdf8; }
+      .h1 { fill: #f0f6fc; }
+      .h1-rust { fill: #f97316; }
+      .sub { fill: #8b949e; }
+    }
+  </style>
+
+  <rect x="0.5" y="0.5" width="839" height="147" rx="8" class="bg"/>
+  <rect x="0.5" y="0.5" width="4.5" height="147" rx="2" class="rail"/>
+
+  <polyline points="820,10 830,10 830,20" class="corner"/>
+  <polyline points="820,138 830,138 830,128" class="corner"/>
+  <polyline points="20,138 12,138 12,130" class="corner"/>
+
+  <!-- Right-side minimalist 8x5 Stronghold board grid -->
+  <g transform="translate(566, 14)">
+    <rect x="30" y="0" width="30" height="24" class="tile-hi"/>
+    <rect x="60" y="0" width="30" height="24" class="tile-hi"/>
+    <rect x="150" y="0" width="30" height="24" class="tile-hi"/>
+    <rect x="90" y="48" width="30" height="24" class="tile-hi"/>
+    <rect x="120" y="48" width="30" height="24" class="tile-hi"/>
+    <rect x="60" y="96" width="30" height="24" class="tile-hi"/>
+    <rect x="150" y="96" width="30" height="24" class="tile-hi"/>
+
+    <g class="grid-line">
+      <line x1="0" y1="0" x2="240" y2="0"/>
+      <line x1="0" y1="24" x2="240" y2="24"/>
+      <line x1="0" y1="48" x2="240" y2="48"/>
+      <line x1="0" y1="72" x2="240" y2="72"/>
+      <line x1="0" y1="96" x2="240" y2="96"/>
+      <line x1="0" y1="120" x2="240" y2="120"/>
+      <line x1="0" y1="0" x2="0" y2="120"/>
+      <line x1="30" y1="0" x2="30" y2="120"/>
+      <line x1="60" y1="0" x2="60" y2="120"/>
+      <line x1="90" y1="0" x2="90" y2="120"/>
+      <line x1="120" y1="0" x2="120" y2="120"/>
+      <line x1="150" y1="0" x2="150" y2="120"/>
+      <line x1="180" y1="0" x2="180" y2="120"/>
+      <line x1="210" y1="0" x2="210" y2="120"/>
+      <line x1="240" y1="0" x2="240" y2="120"/>
+    </g>
+
+    <rect x="4" y="52" width="22" height="16" rx="2" class="gate-red"/>
+    <rect x="214" y="52" width="22" height="16" rx="2" class="gate-blue"/>
+
+    <g transform="translate(105, 60)">
+      <circle cx="0" cy="0" r="8" class="op-ring"/>
+      <polygon points="-5,0 4,-4.5 4,4.5" class="op-tri"/>
+    </g>
+    <g transform="translate(135, 36)">
+      <circle cx="0" cy="0" r="8" class="op-ring"/>
+      <polygon points="0,5 -4.5,-4 4.5,-4" class="op-tri"/>
+    </g>
+    <g transform="translate(165, 84)">
+      <circle cx="0" cy="0" r="8" class="op-ring"/>
+      <polygon points="0,-5 -4.5,4 4.5,4" class="op-tri"/>
+    </g>
+  </g>
+
+  <!-- Left minimalist typography -->
+  <rect x="30" y="34" width="6" height="6" class="amber"/>
+  <text x="44" y="41" class="tag">PRTS // SIMCORE</text>
+  <text x="30" y="85" class="h1">ARKNIGHTS STRONGHOLD <tspan class="h1-rust">RUST</tspan></text>
+  <text x="30" y="114" class="sub">明日方舟「卫戍协议：规程·序列Ⅰ」纯 Rust 模拟器核心</text>
+</svg>
