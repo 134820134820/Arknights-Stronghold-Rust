@@ -1,13 +1,13 @@
-// No JS kit (fid3 or upstream dev). 聆风猎手 enemy_2135_shkrbt, from the real game:
-// - skill Blink: cooldown 30, initCooldown 0, blackboard cooldown 30;
-// - template enemy_shkrbt_blink_check (CommonAbilities/BlinkCheck, always on) ON_TAKE_DAMAGE: not blocked, no
-//   enemy_shkrbt_cooldown buff -> nearest reachable tile to the damage source (MODIFIER_SOURCE; _checkOnSameTile, not
-//   tile_end) -> TriggerEnemySkill Blink (interrupts the current action, clears palsy);
-// - template enemy_shkrbt_blink: enemy_shkrbt_cooldown for `cooldown` s on itself, BlinkNode to that tile;
-// - Blink's EnemySkill has _ignoreSilence 0 (silence stops it).
-// [ASSUMED]: the source has to be a living unit of the other side; "reachable" = ground-passable for a walker, nearest
-// to the attacker (its own tile first), ties by row then column; the route's end tile stands for tile_end; it re-paths
-// from the new tile.
+// When damaged while unblocked, the
+// hunter can blink toward its attacker.
+// It starts ready and each blink starts a
+// 30 s cooldown. Silence prevents blinking.
+// A successful blink interrupts the current
+// action and clears palsy. The simulation
+// requires a living opponent and picks the
+// walkable tile closest to it, breaking ties
+// by row then column. Exclude the route end,
+// then resume the route from the landing tile.
 use super::*;
 
 const COOLDOWN: &str = "enemy_shkrbt_cooldown";
@@ -61,7 +61,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         cd.left = cooldown;
         actor.put(cd);
         actor.remove("palsy");
-        // Blink EnemySkill _resetMainAbilityCdWhenCastEnd 1: the normal attack is ready after the blink.
+        // The hunter can attack immediately after blinking.
         actor.reset_attack_cooldown();
         actor.set_position(to);
         actor.clear_route();

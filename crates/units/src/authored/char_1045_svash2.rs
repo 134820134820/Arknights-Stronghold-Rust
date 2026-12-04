@@ -1,11 +1,12 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Attr, Battle, Buff, DamageEvent, StatusEvent};
-use simcore_engine::engine::{SpGainOptions, SpSource};
+use simcore_engine::engine::{Actor, Attr, Battle, Buff, DamageEvent, Flag, StatusEvent};
+use simcore_engine::engine::{DT, SpGainOptions, SpSource};
 use std::rc::Rc;
 const S1: &str = "skchr_svash2_1";
 const S2: &str = "skchr_svash2_2";
 const S3: &str = "skchr_svash2_3";
+const BIRD_CHECK_INTERVAL: f64 = 0.034;
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const EYES: [&str; 3] = [
     "token_10057_svash2_eagle1",
@@ -33,6 +34,7 @@ struct Co {
     unit: usize,
     seq: u32,
     cd: f64,
+    next_check: f64,
 }
 #[derive(Debug, Default)]
 struct Active {
@@ -136,13 +138,6 @@ fn pick(b: &Battle, waiting: &[usize], eye: f64) -> (Option<usize>, Vec<usize>) 
 fn cost(b: &Battle, i: usize) -> f64 {
     b.actors()[i].base_deployment_cost()
 }
-fn original(b: &Battle, i: usize) -> f64 {
-    b.actors()[i]
-        .content
-        .get::<Waiting>()
-        .and_then(|w| w.base)
-        .unwrap_or_else(|| cost(b, i))
-}
 fn cut(b: &mut Battle, i: usize, amount: f64) {
     if amount <= 0. {
         return;
@@ -155,35 +150,26 @@ fn cut(b: &mut Battle, i: usize, amount: f64) {
         .get_or_insert(old);
     a.set_base_deployment_cost((old - amount).max(0.));
 }
-fn swap(b: &mut Battle, i: usize, mut list: Vec<usize>) {
+fn swap(b: &mut Battle, mut list: Vec<usize>) {
     if list.len() < 2 {
         return;
     }
-    list.sort_by(|&a, &z| original(b, z).total_cmp(&original(b, a)).then(a.cmp(&z)));
-    let hi = list
+    list.sort_by(|&a, &z| {
+        b.actors()[a]
+            .redeployment_cost()
+            .total_cmp(&b.actors()[z].redeployment_cost())
+    });
+    let (&lo, right) = list.split_first().unwrap();
+    let hi = right
         .iter()
+        .rev()
         .copied()
         .find(|&a| preferred(&b.actors()[a]))
-        .unwrap_or(list[0]);
-    let lo = list.into_iter().rev().find(|&a| a != hi).unwrap();
-    b.actor_mut(i)
-        .content_mut()
-        .get_or_default::<Active>()
-        .swapped = true;
-    let (ch, cl) = (original(b, hi), original(b, lo));
-    if ch == cl {
-        return;
-    }
-    for (j, next) in [(hi, cl), (lo, ch)] {
-        let discount = original(b, j) - cost(b, j);
-        let a = b.actor_mut(j);
-        if let Some(w) = a.content_mut().get_mut::<Waiting>() {
-            if w.base.is_some() {
-                w.base = Some(next)
-            }
-        }
-        a.set_base_deployment_cost((next - discount).max(0.));
-    }
+        .unwrap_or(*right.last().unwrap());
+    let from_left = b.actors()[lo].raw_deployment_cost();
+    let from_right = b.actors()[hi].raw_deployment_cost();
+    b.actor_mut(hi).set_card_cost_override(from_left);
+    b.actor_mut(lo).set_card_cost_override(from_right);
 }
 fn fragile(b: &mut Battle, i: usize, j: usize, c: &Kit) {
     let v = n(&c.bb, "damage_scale", 1.) - 1.;
@@ -235,15 +221,58 @@ fn co(b: &Battle, i: usize) -> Option<Co> {
         .co
         .filter(|c| b.actors()[c.unit].alive && b.actors()[c.unit].deployment() == c.seq)
 }
+fn bird_targets(b: &Battle, center: usize, grid: &[[i32; 2]], ally: bool) -> Vec<usize> {
+    let actors = b.actors();
+    let origin = &actors[center];
+    let mut in_range = b.side_units_in_grid(center, Some(grid), Some(true), 0, false);
+    in_range.retain(|&j| actors[j].is_selectable_foe());
+    let mut blocked = origin
+        .blocked_enemies()
+        .iter()
+        .copied()
+        .filter(|&j| actors[j].is_selectable_foe());
+    // Check for an eligible target in range first. The emitter can then aim at a camouflaged enemy.
+    if ally
+        && !blocked
+            .clone()
+            .chain(in_range.iter().copied())
+            .any(|j| !actors[j].flag(Flag::Camou))
+    {
+        return Vec::new();
+    }
+    let main = blocked.next().or_else(|| {
+        in_range.iter().copied().min_by_key(|&j| {
+            // Compare target weights in 0.1-wide buckets, then use spawn order for ties.
+            const LIMIT: f64 = 100_000_000.;
+            let remaining = b.remaining(j).clamp(-LIMIT, LIMIT);
+            let weight = (10. * (remaining - actors[j].s.taunt * LIMIT)).floor() as i64;
+            (weight, j)
+        })
+    });
+    let Some(main) = main else { return Vec::new() };
+    let tile = actors[main].tile();
+    std::iter::once(main)
+        .chain(in_range.into_iter().filter(|&j| {
+            j != main && actors[j].body_on_attack_line(tile, &origin.dir)
+        }))
+        .collect()
+}
+
 fn strike(b: &mut Battle, i: usize, unit: usize, c: &Kit) -> bool {
-    let list = b.revealed_grid_targets(unit, &c.grid);
-    let Some(&main) = list.iter().min() else {
+    let updated = b.uses_regulation_hotfix();
+    let list = if updated {
+        bird_targets(b, unit, &c.grid, true)
+    } else {
+        b.revealed_grid_targets(unit, &c.grid)
+    };
+    let main = if updated { list.first() } else { list.iter().min() };
+    let Some(&main) = main else {
         return false;
     };
-    let p = b.actors()[main].tile();
+    let tile = b.actors()[main].tile();
     let dir = b.actors()[unit].dir.clone();
     for j in list {
-        if j != main && !b.actors()[j].body_on_attack_line(p, &dir) {
+        if !updated && j != main && !b.actors()[j].body_on_attack_line(tile, &dir) {
             continue;
         }
         let a = &b.actors()[i];
@@ -356,20 +385,18 @@ fn install_owner(b: &mut Battle, owner: usize) {
         }
     });
     if s3 {
-        // target choice: S3 Attack (AnimatedActionToOwnerAbility) selects before every spell (_selectTargetTiming 1), so it runs with the engine's selection.
+        // Select S3 targets anew for each strike.
         h.on_select_attack_targets
             .on_owned(owner, 10, false, |b, i, targets| {
-                if b.hook_owner() != Some(i) {
+                if b.hook_owner() != Some(i) || !b.actors()[i].active {
+                    return;
+                }
+                let Some(c) = b.actors()[i].unit_config::<Kit>().filter(|c| c.eye == EYES[2]) else { return };
+                if b.uses_regulation_hotfix() {
+                    *targets = bird_targets(b, i, &c.grid, false);
                     return;
                 }
                 let Some(&main) = targets.first() else { return };
-                if !b.actors()[i].active
-                    || !b.actors()[i]
-                        .unit_config::<Kit>()
-                        .is_some_and(|c| c.eye == EYES[2])
-                {
-                    return;
-                }
                 let p = b.actors()[main].tile();
                 let dir = &b.actors()[i].dir;
                 let line = b
@@ -403,7 +430,8 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 let grant = Co {
                     unit: j,
                     seq: b.actors()[j].deployment(),
-                    cd: b.actors()[i].attack_cooldown(),
+                    cd: 1.,
+                    next_check: b.time() + DT + BIRD_CHECK_INTERVAL,
                 };
                 let a = b.actor_mut(i).content_mut().get_or_default::<Active>();
                 if !(a.once && a.given) {
@@ -480,8 +508,9 @@ fn install_owner(b: &mut Battle, owner: usize) {
             a.dp = 0.;
             a.reveal = 0.25;
             a.co = None;
-            if !a.swapped {
-                swap(b, i, list)
+            if a.once {
+                a.swapped = true;
+                swap(b, list)
             }
             return;
         }
@@ -566,8 +595,10 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 b.add_dp(i, dp);
             }
             let mut holder = co(b, i);
-            if let Some(h) = &mut holder {
-                h.cd = (h.cd - 1. / 30.).max(0.);
+            if let Some(h) = &mut holder && b.time() + 1e-9 >= h.next_check {
+                // summon_bird checks after each Buff trigger, starting at its own one-second threshold.
+                h.next_check += BIRD_CHECK_INTERVAL;
+                h.cd = (h.cd - BIRD_CHECK_INTERVAL).max(0.);
                 if h.cd <= 1e-9 && strike(b, i, h.unit, &c) {
                     h.cd = b.actors()[i].interval();
                 }
@@ -576,8 +607,8 @@ fn install_owner(b: &mut Battle, owner: usize) {
             if reveal {
                 for source in std::iter::once(i).chain(holder.map(|h| h.unit)) {
                     for j in b.revealed_grid_targets(source, &c.grid) {
-                        // skchr_svash2_3 BirdAura / BirdAura_Self _activeBuffs svash2_s_3[inv_imu]: lifeTimeType 1,
-                        // durationKey invi_duration, blackboard invi_duration 1 — each application lasts 1 s.
+                        // Each application of the S3
+                        // invulnerability lasts one second.
                         b.status(i, j, Status::Reveal, 1.0);
                     }
                 }

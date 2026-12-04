@@ -400,8 +400,8 @@ pub(super) fn injury(
                     }
                 }
             }
-            // oxi_s_2_guard_manager FilterDamageCancellation _acceptUncancelled, MISS/HIT_FAILED: a dodged hit
-            // still reaches the reaction (its damage scale then works on 0).
+            // A dodged hit still triggers this reaction,
+            // although scaling its zero damage leaves zero.
             if *damage > 0. || dodged {
                 after.extend(
                     (reaction.apply)(battle, target, event, damage).map(InjuryCleanup::Callback),

@@ -8,7 +8,7 @@ pub(super) const SKILLS: &[&str] = &["skchr_demkni_1", "skchr_demkni_2", "skchr_
 
 const DT: f64 = 1. / 30.;
 const AURA_INTERVAL: f64 = 0.25;
-// skchr_demkni_2 Heal ability _preDelay.
+// Delay before S2 heals its targets.
 const MEDICINE_DELAY: f64 = 0.533;
 const SUIT: &str = "saria:suit";
 
@@ -63,9 +63,9 @@ pub(super) fn configure(
     }
     let medicine = (skill.id == SKILLS[1]).then(|| n(bb, "heal_scale", 1.0));
     if medicine.is_some() {
-        // skchr_demkni_2 "治疗附近一定范围内的所有友军": the cast itself is a Heal ability (AdvancedSelector ALLY,
-        // _limitTargetNum 0, _preDelay 0.533), not a skill attack on an enemy; the kit casts it from the battle tick
-        // when an injured ally is in range and heals on skill open.
+        // An injured ally in range can trigger S2 independently
+        // of an enemy target. The cast heals all eligible
+        // nearby allies after its 0.533 s wind-up.
         skill.kind = SkillKind::Instant;
         skill.rule = SkillTrigger::Default;
         skill.range = Some(area.clone());
@@ -226,8 +226,8 @@ fn install_saria(b: &mut Battle, i: usize) {
             state.medicine_casts += 1;
             let cast = state.medicine_casts;
             state.pending_medicine = Some(cast);
-            // skchr_demkni_2 Heal ability _preDelay 0.533: the heal lands after the cast animation if she is still up
-            // and was not stunned meanwhile.
+            // The heal lands after 0.533 s if the caster remains
+            // deployed and avoids stun during the wind-up.
             b.after_effect(MEDICINE_DELAY, false, move |b| {
                 let pending = b.actors()[i]
                     .content()

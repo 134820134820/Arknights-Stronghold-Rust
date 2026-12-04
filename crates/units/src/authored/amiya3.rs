@@ -156,8 +156,8 @@ fn install_owner(b: &mut Battle, owner: usize) {
                     count += 1;
                 }
                 if b.actors()[j].alive && c.duration > 0. {
-                    // skill_attribute_modifiers.tsv skchr_amiya3_2 MeleeAttack _activeBuffs amiya3_s_2[debuff]: ATTACK_SPEED
-                    // ADDITION and MOVE_SPEED MULTIPLIER in the same buff.
+                    // S2 applies flat attack-speed and percentage
+                    // movement-speed changes together on hit.
                     let mut f = Buff::new(
                         "amiya3:s2",
                         serde_json::json!({"aspd":c.aspd, "movePct": -c.slow}),

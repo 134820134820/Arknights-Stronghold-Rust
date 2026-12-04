@@ -188,7 +188,7 @@ pub struct Buff {
     pub key: String,
     abnormal: bool,
     pub(super) catalogue_status: bool,
-    /// A status whose time 抵抗 runs faster (the client's Buff.m_isStatusResistable; see Battle::resist_scale).
+    /// Whether resistance shortens this status's duration.
     pub(super) resistible: bool,
     status_alias: Option<&'static str>,
     fear: Option<fear::Stamp>,
@@ -249,9 +249,9 @@ struct Held {
     source: Option<usize>,
     tail: Option<Box<Held>>,
 }
-// The waiting grants of a strongest-wins effect: every grant that does not hold it now, each with its own end (review
-// astra-6 [P2]: a grant that would end before the holder must stay, so that withdrawing the holder early can fall back
-// on it). Order does not matter; the next holder is picked by held_take_best.
+// The waiting grants of a strongest-wins effect: every grant that does not hold it now, each with its own end
+// (a grant that would end before the holder must stay, so withdrawing the holder early can fall back on it).
+// Order does not matter; the next holder is picked by held_take_best.
 /// Add a waiting grant at `now`: the ended ones go, and so does the earlier grant of the same source (a source's new grant
 /// replaces its old one — 同源刷新); a source-less grant replaces an equal one that ends no later.
 fn held_push(tail: Option<Box<Held>>, mut incoming: Box<Held>, now: f64) -> Option<Box<Held>> {
@@ -509,7 +509,7 @@ pub struct Actor {
     windup_on: bool,
     /// The attack interval the cooldown was set to at the last model-2 cast (0: none), for reperiod_cooldown.
     cd_period: f64,
-    /// A model-2 cast not yet ended (its deployment): the attack-end hook is still to come (ON_AFTER_ATTACK).
+    /// The current deployment still has an unfinished attack with an attack-end event pending.
     pub(crate) cast_open: Option<u32>,
     pub(crate) attack_streak: Option<u32>,
     attack_state_until: f64,
@@ -854,7 +854,7 @@ impl Actor {
         .max(0.)
     }
     pub fn interval(&self) -> f64 {
-        // BattleFormula.CalculateAttackInterval: base attack time ÷ (clamp(attack speed, 10, 600) / 100)
+        // Divide base attack time by attack speed as a fraction of 100, clamping speed to 10 through 600.
         self.s.bat * 100. / self.s.aspd.clamp(10., 600.)
     }
     pub fn add(&self, k: Attr) -> f64 {
@@ -927,7 +927,7 @@ impl Actor {
                 Attr::BatMul,
             )
             .max(0.),
-            // an integer attribute: Attributes.GetValueRoundToInt → FP.Round, ties to even
+            // Round integer attributes to the nearest integer, with ties to even.
             block: simcore_model::math::round_half_even(layers(
                 b.block.max(0.),
                 Attr::BlockCnt,
@@ -936,9 +936,9 @@ impl Actor {
                 Attr::BlockMul,
             ))
             .max(0.),
-            // MOVE_SPEED ≥ 0.1, the raw value included (AttributesData metadata): the six season enemies whose data
-            // speed is 0 (aclionk, acweb, achest, the three vtsk) also get 0.1 — the client keeps them in place by
-            // their route (aclionk: start = end, one WAIT_FOR_SECONDS 999 checkpoint) or by spawning them without one
+            // Even a base movement speed of zero is raised to 0.1.
+            // Stationary enemies stay in place because they
+            // have no route or wait at their starting tile.
             speed: layers(
                 b.speed.max(0.1),
                 Attr::MoveFlat,
@@ -1192,8 +1192,8 @@ struct Shot {
     x: f64,
     y: f64,
     speed: f64,
-    /// The launch speed: speed / base_speed is the movement's time scale (Projectile.OnTick advances currentTime by
-    /// GetTimeScale x deltaTime, so a slowed projectile also ages slower and keeps its range).
+    /// Scale both movement and elapsed projectile time by speed relative to launch speed.
+    /// Slowing a projectile extends its lifetime while preserving its range.
     base_speed: f64,
     age: f64,
     max_age: f64,
@@ -1202,8 +1202,8 @@ struct Shot {
     /// A straight projectile that hits what it meets on the way (Battle::enemy_line_projectile).
     sweep: Option<Sweep>,
 }
-/// Path collision of a straight projectile: the 0.3-style selector radius, the units already hit (a unit is hit once
-/// per projectile, Projectile.DealHitTarget), and what a hit does (true ends the projectile there).
+/// Each straight projectile checks for contact within its hit radius and hits each
+/// unit at most once. The hit outcome determines whether the projectile continues.
 struct Sweep {
     radius: f64,
     hit: Vec<usize>,
@@ -1255,6 +1255,7 @@ pub struct Battle {
     final_phase: Option<FinalPhase>,
     field: TeamField,
     unite: bool,
+    regulation_hotfix: bool,
     fault: Option<String>,
     registry: Registry,
     hooks: hooks::Hooks,
@@ -1323,7 +1324,8 @@ fn check_combinations(actors: &[Actor]) -> SimResult<()> {
 }
 
 pub type LoadUnit = fn(&Value, &str) -> Result<UnitContent, String>;
-pub type LoadEffects = fn(&Value, &Value, &[&Value], &Value, bool) -> Result<PlayerEffects, String>;
+pub type LoadEffects =
+    fn(&Value, &Value, &[&Value], &Value, bool, bool) -> Result<PlayerEffects, String>;
 pub type InstallLateGarrisons =
     fn(&mut Battle, usize, &Value, &Value, &Value, bool) -> SimResult<()>;
 pub type LoadStage = fn(DeviceOwners, &Value, &Grid) -> Result<Box<dyn StageRules>, String>;
@@ -1345,6 +1347,9 @@ impl Battle {
     }
     pub fn actors(&self) -> &[Actor] {
         &self.actors
+    }
+    pub fn uses_regulation_hotfix(&self) -> bool {
+        self.regulation_hotfix
     }
     pub fn actor_mut(&mut self, index: usize) -> &mut Actor {
         &mut self.actors[index]
@@ -1409,7 +1414,7 @@ impl Battle {
         {
             return Err("missing tile terrain".into());
         }
-        let mut grid = Grid::for_field(spec.rect, &data.stage["cells"])?;
+        let mut grid = Grid::for_stage(spec.rect, data.stage)?;
         grid.load_enemy_starts(list(&data.stage["tileSpecialByCell"]));
         let final_field = spec.kind.is_final();
         let owners = DeviceOwners {
@@ -1455,6 +1460,9 @@ impl Battle {
                 ("crate", _) | (_, "trap_1105_accrate") => {
                     if inside {
                         let p = (num(d, "row", 0.) as i32, num(d, "col", 0.) as i32);
+                        if !grid.combat_tile(p) {
+                            continue;
+                        }
                         let device = Actor::new(
                             d["key"].as_str().ok_or("device key")?.into(),
                             p,
@@ -1478,7 +1486,10 @@ impl Battle {
                 }
                 ("platform" | "mound", _) => {
                     if inside {
-                        grid.set_platform(tile(&json!([d["row"], d["col"]]))?);
+                        let p = tile(&json!([d["row"], d["col"]]))?;
+                        if grid.combat_tile(p) {
+                            grid.set_platform(p);
+                        }
                     }
                 }
                 ("blower", _) if d["reach"] != true || d["raw"]["rangeTiles"].is_array() => {}
@@ -1497,6 +1508,7 @@ impl Battle {
         }
         let mut field = TeamField::from_input(spec)?;
         let shared = field.players.len() > 1;
+        let regulation_hotfix = spec.version() == simcore_season::Season::VERSION;
         let mut actors = vec![];
         let buff_seq = Rc::new(Cell::new(0));
         let mut primary_effects = PlayerEffects::default();
@@ -1536,8 +1548,14 @@ impl Battle {
             };
             let rows = list(&data.roster["unit"]["units"][slot]);
             let defs = rows.iter().map(|r| &r["definition"]).collect::<Vec<_>>();
-            let mut static_buffs =
-                (registry.effects)(pl, effect, &defs, spec.mode, spec.layer_gains)?;
+            let mut static_buffs = (registry.effects)(
+                pl,
+                effect,
+                &defs,
+                spec.mode,
+                spec.layer_gains,
+                regulation_hotfix,
+            )?;
             effects_use_ground_paths |= static_buffs.uses_ground_path_tiles;
             if shared && !static_buffs.supports_shared_field() {
                 return Err(format!(
@@ -1562,6 +1580,9 @@ impl Battle {
                     input["dir"].as_str().unwrap_or("RIGHT"),
                     input["abs"] == true,
                 );
+                if grid.inside(p) && !grid.combat_tile(p) {
+                    return Err(format!("unit on prep slot {p:?}"));
+                }
                 let mut u = Actor::from_unit_base(c, p, r["definition"]["name"].clone());
                 u.buff_seq = Rc::clone(&buff_seq);
                 if input["kind"] != "token" {
@@ -1785,6 +1806,7 @@ impl Battle {
             owner: field.players[0].id.clone(),
             field,
             unite: spec.kind == BattleKind::Unite,
+            regulation_hotfix,
             total,
             killed: 0,
             leaked: 0,
@@ -1952,7 +1974,7 @@ impl Battle {
         hp: f64,
     ) -> Option<usize> {
         let next = self.actors.len();
-        if !self.grid.inside(tile) || self.reserved(tile, Some(next)) {
+        if !self.grid.combat_tile(tile) || self.reserved(tile, Some(next)) {
             return None;
         }
         let hp = if hp.is_finite() && hp > 0. { hp } else { 100. };
@@ -2020,8 +2042,11 @@ impl Battle {
             self.actors[i].removed = true;
             return false;
         }
-        if !mobile && self.reserved(tile, Some(i)) {
+        if !mobile && (!self.grid.combat_tile(tile) || self.reserved(tile, Some(i))) {
             return false;
+        }
+        if !mobile && !self.actors[i].is_summon() && !self.actors[i].is_device() {
+            self.clear_deployment_overlap(tile);
         }
         let now = self.time();
         let c = self.actors[i].op.clone().unwrap();
@@ -2061,6 +2086,7 @@ impl Battle {
         } else {
             f64::NEG_INFINITY
         };
+        self.card_cost_deployment_event(i, true);
         self.refresh_range(i);
         self.reset_unit_runtime(i);
         if let Some(k) = &c.skill {
@@ -2326,7 +2352,7 @@ impl Battle {
                 if !u.buffs[at].left.is_finite() {
                     continue;
                 }
-                // Buff._PreprocessDeltaTime: a resistible status's time runs faster under 抵抗.
+                // Resistance shortens the remaining time for eligible statuses.
                 let step = if u.buffs[at].resistible {
                     DT / self.resist_scale(i)
                 } else {
@@ -2738,7 +2764,7 @@ mod max_hp_rescale_tests {
 
     #[test]
     fn hp_sync_divides_before_multiplying() {
-        // Entity.OnAttributeDirty: hp / old max, then × new max
+        // Preserve the fraction of HP remaining when maximum HP changes.
         let mut a = unit(3.);
         a.set_current_hp(1.);
         a.put(Buff::new("x", json!({"hpFlat": 4.})));

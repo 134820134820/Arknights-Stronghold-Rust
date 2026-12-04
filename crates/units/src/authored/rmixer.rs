@@ -235,7 +235,7 @@ fn install_mixer(b: &mut Battle, i: usize) {
             buff.stacks = (buff.stacks + 1).min(c.max_stacks);
             b.actor_mut(i).put(buff);
         });
-    // rmixer_t2 ON_AFTER_ATTACK (FilterAbilityName -> IfNot ...): when her own attack ends (ops 2c 2a), not at its strike.
+    // Trigger the talent when her own attack ends, after the strike.
     h.on_attack_end.on_owned(i, 0, false, |b, i| {
         if b.hook_owner() != Some(i) {
             return;
@@ -306,7 +306,7 @@ fn install_mixer(b: &mut Battle, i: usize) {
             });
     }
     if c.reveal {
-        // rmixer_equip_1_x_p1 buff rmixer_e_002_tr: AuraAbility, lifeTimeType 2 -> refreshed every tick.
+        // Refresh the module aura every simulation tick.
         super::tier1::reveal_aura(b, i);
     }
     let h = b.hooks_mut();

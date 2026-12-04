@@ -4,9 +4,9 @@ use super::*;
 pub(super) enum Params {
     Defense { radius: f64, amount: f64 },
     Resistance { amount: f64 },
-    // 炫目刀技厨师 enemy_10229_agactr_2 (no fid3 kit): AuraAttributeUp.range_radius 2.5, .magic_resistance 25,
-    // .attack_speed 50; handbook 「使自身周围一定范围内地面敌人的攻击速度和法术抗性提升」. Prefab ability, no template:
-    // [ASSUMED] the same 0.5 s pulse, flat adds, the holder excluded, as the other stat auras.
+    // The chef grants nearby ground enemies +25 resistance and +50
+    // attack speed within 2.5 tiles. The simulation pulses every
+    // 0.5 s, applies flat bonuses and excludes the chef itself.
     Chef { radius: f64, res: f64, aspd: f64 },
 }
 
@@ -58,7 +58,7 @@ fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
         return;
     };
     let actor = &mut battle.actors_mut()[source];
-    // defdrn / mrfly carry a SilenceableTalent; the chef's AuraAttributeUp is a plain Talent (silence does not stop it).
+    // Silence disables the drones' auras. The chef continues granting its aura while silenced.
     let silenceable = !matches!(*params, Params::Chef { .. });
     if (silenceable && actor.flag(Flag::Silence)) || !half_second_pulse(actor) {
         return;

@@ -50,8 +50,8 @@ struct Ethan {
 
 // [ASSUMED] upstream: a 1 s arts tick of the blackboard damage, base calculation.
 fn poison_tick(battle: &mut Battle, bearer: usize, buff: &Buff) {
-    // the shared poison template: NoSourceDamage MAGICAL, _attackType BUFF, _setOriginalSource false — no source, no
-    // credit (bond riders keyed on a source do not answer it)
+    // Poison deals periodic Arts damage without an attributed attacker. It grants
+    // no kill credit and cannot trigger bond effects that require an attacker.
     if buff.source.is_some() && battle.actors()[bearer].alive {
         let mut dmg = DamageEvent::new(None, DamageType::Arts, buff.ticker.unwrap().data);
         dmg.attack_type = simcore_engine::engine::AttackType::Buff;

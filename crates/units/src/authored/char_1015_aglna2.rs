@@ -185,7 +185,7 @@ fn extra_damage(b: &mut Battle, target: usize, hit: &DamageEvent) {
     }
     let scale = if e.mass() <= c.light { c.hi } else { c.lo };
     if scale > 0. {
-        // AdvancedApplyDamage MAGICAL, _attackType ADDITION.
+        // This hit deals additional Arts damage.
         let mut rider = DamageEvent::new(Some(unit), DamageType::Arts, a.attack() * scale);
         rider.attack_type = AttackType::Addition;
         rider.tags.extend(["talent", EXTRA, "addition"]);
@@ -450,7 +450,7 @@ fn tick_s3(b: &mut Battle, unit: usize, c: &Angelina) {
                     "aglna2:airSlow",
                     MOVE_CHECK * 2.,
                     c.air_slow,
-                    // projectile_chr_aglna2_s3_aura buff aglna2_s_3[slow]: MOVE_SPEED MULTIPLIER (formulaItem 1).
+                    // S3 slows movement by a percentage that adds to other movement-speed modifiers.
                     json!({"movePct": -c.air_slow}),
                     Some(unit),
                 );
@@ -520,8 +520,8 @@ pub(super) fn install(h: &mut Hooks) {
             event.cancel = true;
         }
     });
-    // target choice: the S3 attack mode selects before every spell (_selectTargetTiming 1), so it runs with the
-    // engine's selection.
+    // Select S3 targets
+    // anew for each strike.
     h.on_select_attack_targets.on(0, false, |b, unit, targets| {
         let a = &b.actors()[unit];
         let Some(c) = a

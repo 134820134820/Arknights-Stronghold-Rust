@@ -263,6 +263,7 @@ fn decode_fields<'a>(
                         "bat",
                         "aspd",
                         "rangeRadius",
+                        "rawRangeRadius",
                         "massLevel",
                         "lpr",
                         "blockCnt",
@@ -271,6 +272,13 @@ fn decode_fields<'a>(
                 )?;
                 for (k, v) in o["stats"].as_object().into_iter().flatten() {
                     number(v, &format!("enemyOverrides.stats.{k}"), |_| true)?;
+                }
+                // V3 achunt wave overrides preserve both forms of the same radius.
+                let stats = &o["stats"];
+                if let Some(raw) = stats.get("rawRangeRadius") {
+                    if raw.as_f64().is_none() || raw.as_f64() != stats["rangeRadius"].as_f64() {
+                        return Err("spec value enemyOverrides.stats.rawRangeRadius".into());
+                    }
                 }
             }
         }
@@ -604,8 +612,23 @@ mod tests {
         assert_eq!(decode(&spec).unwrap_err(), "spec value rect");
     }
 
-    // leader-layer class: a leader field with two players gains layers (AddBondStackCount accepts the boss battle
-    // state, each player its own); a 联防 field never does.
+    #[test]
+    fn mirrored_enemy_range_override_keeps_the_runtime_radius_authoritative() {
+        let mut spec = json!({"kind":"normal","seed":1,"stageId":"test",
+            "rect":{"r0":9,"r1":12,"c0":0,"c1":10},"players":[{"playerId":"p"}],
+            "enemyOverrides":{"enemy_9017_achunt":{"stats":{"rangeRadius":0.8,"rawRangeRadius":0.8}}}});
+        assert_eq!(check(&spec), Ok(()));
+        for radius in [json!(0.9), Value::Null] {
+            spec["enemyOverrides"]["enemy_9017_achunt"]["stats"]["rangeRadius"] = radius;
+            assert_eq!(
+                check(&spec),
+                Err("spec value enemyOverrides.stats.rawRangeRadius".into())
+            );
+        }
+    }
+
+    // Players on the same leader field each gain
+    // their own layers. A support field grants none.
     #[test]
     fn leader_layer_class_shared_leader_field_may_gain_layers_unite_may_not() {
         let mut spec = json!({"kind":"boss","seed":1,"stageId":"test",

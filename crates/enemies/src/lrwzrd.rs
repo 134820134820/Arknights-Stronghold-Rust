@@ -1,14 +1,14 @@
 use super::*;
 
 const SOUL: &str = "enemy_1428_lrsoul";
-const SOUL_CAP: u32 = 3; // template [captureSoul]: fewer than 3 stacks.
-const PICKUP: f64 = 0.25; // prefab Talent/CaptureSoul collider.
-const BEAM_LIFE: f64 = 8.; // projectile lifeTime.
-const PRE_DELAY: f64 = 0.2; // Skill/Laser _preDelay.
-const BEAM_WIDTH: f64 = 0.65; // LaserHitBehaviour _laserWidth.
-const BEAM_LENGTH: f64 = 15.; // HarpoonMovement _extendLenth.
-const REHIT: f64 = 1.; // SimpleProjectile _keepAlreadyHitTime.
-const BOOST_STEP: f64 = 1.; // [atk_boost] triggerInterval.
+const SOUL_CAP: u32 = 3; // Vortices can be collected until three stacks are held.
+const PICKUP: f64 = 0.25; // Maximum pickup distance in tiles.
+const BEAM_LIFE: f64 = 8.; // Time the beam remains active.
+const PRE_DELAY: f64 = 0.2; // Delay before the beam appears.
+const BEAM_WIDTH: f64 = 0.65; // Width of the beam in tiles.
+const BEAM_LENGTH: f64 = 15.; // Distance the beam reaches.
+const REHIT: f64 = 1.; // Minimum time between hits on the same target.
+const BOOST_STEP: f64 = 1.; // Interval between attack bonus updates.
 const CAST: &str = "reg:lrwzrdLaser";
 const BOOST: &str = "enemy_lrwzrd[atk_boost]";
 
@@ -47,8 +47,8 @@ struct Souls {
     beam: Option<Beam>,
 }
 
-// CROSS_ONLY_WITH_HATRED_DES over a global range, blocker first: the engine's enemy target order
-// (blocker, taunt, latest deployed) among the allies on its tile row or column.
+// Prefer the blocker. Otherwise, among allies on the same row or column,
+// prefer higher taunt and then the most recently deployed.
 fn laser_target(battle: &Battle, enemy: usize) -> Option<usize> {
     let (r, c) = battle.actors()[enemy].tile();
     let mut list: Vec<usize> = (0..battle.actors().len())
@@ -87,8 +87,8 @@ fn beam_step(battle: &mut Battle, enemy: usize, p: &Params) {
     };
     beam.elapsed += DT;
     if beam.elapsed >= BEAM_LIFE - 1e-9 {
-        // [clear_buff] at the cast end drops the held vortices; EnemySkill._OnCastFinish starts the 15 s cooldown
-        // here (the 8 s cast: _preDelay 0.2 + _escapeTime 7.8; the timer does not run while casting).
+        // At the end of the eight-second cast, discard all held vortices and
+        // start the full 15 s cooldown. The cast includes 0.2 s of preparation.
         state.stacks = 0;
         actor
             .content_mut()
@@ -104,8 +104,8 @@ fn beam_step(battle: &mut Battle, enemy: usize, p: &Params) {
     let boost = beam
         .cap
         .min(p.step * ((beam.elapsed + 1e-9) / BOOST_STEP).floor());
-    // [atk_boost] is an ATK MULTIPLIER (formulaItem 1): it joins the other ATK percentages in one sum
-    // (Attributes._CalculateAttributeValue), so it is a buff on the atkPct slot, not a factor on attack().
+    // Add the vortex ATK bonus to other percentage
+    // ATK bonuses before calculating the attack.
     let mut atk_boost = Buff::new(BOOST, json!({"atkPct": boost}));
     atk_boost.persist = true;
     battle.actor_mut(enemy).put(atk_boost);
@@ -138,8 +138,8 @@ fn tick(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
     };
     let now = battle.time();
     let ready = tick_cooldown(battle.actor_mut(enemy), p.initial);
-    // Talent/CaptureSoul: vortices touching the 0.25 aura (a passive aura, also while casting; the stacks taken
-    // during a cast are dropped with the others at its end).
+    // Collect vortices within 0.25 tiles even during the cast.
+    // Vortices collected then expire with the other stacks at cast end.
     let (x, y) = battle.actors()[enemy].position();
     let hidden = battle.actors()[enemy].is_hidden();
     for j in 0..battle.actors().len() {
@@ -151,7 +151,7 @@ fn tick(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
             break;
         }
         let other = &battle.actors()[j];
-        // CaptureSoul's selector has targetMotion 1 (ground): a vortex in the air is not taken.
+        // Only vortices on the ground can be collected.
         if j != enemy
             && other.key() == SOUL
             && other.is_alive()
@@ -192,7 +192,7 @@ fn tick(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
         (0., if dy < 0. { -1. } else { 1. })
     };
     let actor = battle.actor_mut(enemy);
-    // Paused while casting (EnemySkill.Tick), set at the cast end in beam_step.
+    // Pause the cooldown throughout the cast and restart it at beam end.
     actor.content_mut().insert(SkillCooldown(f64::INFINITY));
     let mut cast = Buff::new(CAST, Value::Null);
     cast.persist = true;

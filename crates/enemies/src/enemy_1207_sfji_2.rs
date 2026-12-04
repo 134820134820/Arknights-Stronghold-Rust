@@ -70,8 +70,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         let count = (blades.count + blades.spent_adjustment * spent)
             .floor()
             .clamp(1., 20.) as usize;
-        // enemy_dead_spawn[sfji] SummonEnemiesFollowMyRoute: _randomOffsetBound 0.5, _useRandomDelay,
-        // _randomDelayRange 0.7, as the other DeadSpawn enemies (split.rs); not one row at once.
+        // On death, children follow the parent's route. Each rolls its own offset
+        // of up to half a tile on each axis and its own delay of up to 0.7 s.
         super::split::scatter(battle, source, count);
     }),
     ..Hooks::EMPTY

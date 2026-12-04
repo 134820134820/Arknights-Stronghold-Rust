@@ -18,9 +18,9 @@ fn is_opening_temp(p: &Value) -> bool {
         && s(&p["bond_add_type"]) == "by_count"
 }
 
-/// 烈夏 garrison_13 「<战斗开始时>使已激活的【乌萨斯】临时层数+4」: the client reads `bond_add_as_tmp`
-/// (`AutoChessGarrisonManager._CalBondAddCountPerBond`) and adds temporary layers, which every bond effect then
-/// reads as part of the bond's layer count. Applied before the bonds install so their opening values include it.
+/// At battle start, 烈夏 adds four temporary layers to
+/// active Ursus. Apply them before calculating opening bond
+/// effects so the starting bonuses include those layers.
 pub(crate) fn opening_temp_layers(
     player: &Value,
     definitions: &[&Value],

@@ -8,8 +8,8 @@ pub(super) struct Params {
     scale: f64,
     damage: DamageType,
 }
-// dlancer reads rush.dlancer_t[trigger].*, firstattack.*; mmstck the same template under
-// Rush.enemy_mmstck_t[trigger].*, FirstAttack.* (enemy_mmstck_t_atk deals MAGICAL, dlancer_t_atk PHYSICAL).
+// The two enemies share charge timing and scaling rules.
+// The lancer strikes for physical damage and the stick wielder deals Arts damage.
 pub(super) fn read(a: AbilityInput<'_>) -> Params {
     let mmstck = a.key.starts_with("enemy_1413_mmstck");
     let t = |key: &str| {

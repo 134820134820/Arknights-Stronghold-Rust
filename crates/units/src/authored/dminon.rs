@@ -169,7 +169,7 @@ fn spread(b: &mut Battle, _: usize, buff: &Buff, hit: &DamageEvent, _: f64, _: b
     };
     let source = &b.actors()[source];
     let actor = &b.actors()[unit];
-    // dminon_s_3[spread]: IfTarget(MODIFIER_SOURCE, unit type ENEMY, WALK_ONLY)
+    // Only walking enemies can trigger the spread.
     if !source.is_field_enemy()
         || !up(source)
         || source.is_flying()

@@ -145,7 +145,7 @@ fn dream(b: &mut Battle, i: usize, c: Titi) {
     let amount = a.attack() * c.dream_scale * talent_scale(a, c);
     for j in b.operator_count().. {
         let Some(e) = b.actors().get(j) else { break };
-        // titi_t_1: the enemy_sleeping buff only on a unit of type ENEMY (IfTarget BUFF_OWNER, ENEMY)
+        // The talent applies sleep only to enemies.
         if e.is_field_enemy() && e.is_alive() && !e.is_hidden() && e.flag(Flag::Sleep) {
             talent_damage(b, i, j, amount, "titiDream");
         }
@@ -534,7 +534,7 @@ pub(super) fn install(h: &mut Hooks) {
             Mode::S1 if b.rng_draw() < c.chance => {
                 b.status(i, j, Status::Sleep, c.hit_sleep);
             }
-            // titi_s_3[attack_sleep]: IfTarget(BUFF_OWNER, unit type ENEMY)
+            // S3's attack can inflict sleep only on an enemy.
             Mode::S3 if b.actors()[j].is_field_enemy() => {
                 b.status(i, j, Status::Sleep, c.hit_sleep);
             }

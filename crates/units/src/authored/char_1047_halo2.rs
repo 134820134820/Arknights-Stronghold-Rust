@@ -160,7 +160,7 @@ fn install_halo(b: &mut Battle, i: usize) {
     let s1 = a.skill_definition().is_some_and(|k| k.id == S1);
     let (keep_locks, share, sp) = (c.keep_locks, c.share, c.sp);
     let h = b.hooks_mut();
-    // target choice: S3 RangedAttack selects before every spell (_selectTargetTiming 1), so it runs with the engine's selection.
+    // Select S3 targets anew for each strike.
     if keep_locks {
         h.on_select_attack_targets
             .on_owned(i, 0, false, |b, i, targets| {

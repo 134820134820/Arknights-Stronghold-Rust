@@ -17,8 +17,8 @@ pub(super) fn death(battle: &mut Battle, parent: usize, ability: &EnemyAbility, 
     }
 }
 
-// Template enemy_dead_spawn[*] SummonEnemiesFollowMyRoute: _randomOffsetBound 0.5, _useRandomDelay,
-// _randomDelayRange 0.7. Each child draws its own x, y offset and delay.
+// Each child follows the parent's route with its own random
+// offset of up to half a tile per axis and delay of up to 0.7 s.
 pub(super) fn scatter(battle: &mut Battle, parent: usize, count: usize) {
     let (x, y) = battle.actors()[parent].position();
     for _ in 0..count {

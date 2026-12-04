@@ -295,8 +295,8 @@ fn install_nymph(b: &mut Battle, owner: usize) {
                 element.tags = vec!["skill"];
                 b.deal_damage(j, element);
             }
-            // nymph_s_1[ep_damage] ON_BUFF_START: CheckCharSkillAffecting(source) -> FilterEPBreakRecoveryType(DARK)
-            // -> AdvancedApplyDamage ELEMENT, extra_ep_damage_scale x ATK, attack type BUFF.
+            // During the skill, a target recovering from a necrosis burst takes
+            // extra elemental damage equal to extra_ep_damage_scale times ATK.
             let a = &b.actors()[i];
             if extra > 0.
                 && impact.is_skill()

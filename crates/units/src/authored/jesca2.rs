@@ -332,7 +332,7 @@ pub(super) fn install(h: &mut Hooks) {
                 });
             }
             if c.reveal {
-                // jesca2_equip_1_x_p1 buff jesca2_e_002_t: AuraAbility, lifeTimeType 2 -> refreshed every tick.
+                // Refresh the module aura every simulation tick.
                 super::tier1::reveal_aura(b, i);
             }
             b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {

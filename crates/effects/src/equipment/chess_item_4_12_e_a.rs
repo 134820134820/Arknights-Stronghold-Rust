@@ -8,7 +8,7 @@ pub(super) fn apply(unit: usize, _: &str, _: &str, p: &Value, effects: &mut Play
             unit,
             scale,
             condition: Condition::HardControl,
-            // act3autochess_equip_acarm144_global_buff: DamageScale.
+            // This bonus applies after mitigation.
             stage: Stage::DamageScale,
         });
     }

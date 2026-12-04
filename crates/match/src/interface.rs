@@ -108,7 +108,7 @@ fn prep_actions(m: &Match, seat: usize) -> Vec<Value> {
     {
         out.push(json!(["levelUp"]));
     }
-    // V2 price hooks write the quote into their event. Evaluate all slots on one isolated view.
+    // Price hooks write the quote into their event. Evaluate all slots on one isolated view.
     let mut quotes = None;
     for (i, row) in ps.shop.slots.iter().enumerate() {
         if (shop_open || row["kind"] == "item")

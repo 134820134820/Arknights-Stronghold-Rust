@@ -306,7 +306,7 @@ fn slow(b: &mut Battle, i: usize, j: usize) {
     };
     if step <= 0.
         || duration <= 0.
-        // slow_down VertifyTarget: checkUnitType, unitTypeMask ENEMY (an enemy-side trap is not slowed)
+        // Only enemies can be slowed. Enemy-side devices are excluded.
         || !b.actors()[j].is_field_enemy()
         || b.actors()[j].is_boss()
         || !b.actors()[j].alive

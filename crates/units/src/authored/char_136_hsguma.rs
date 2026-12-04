@@ -15,7 +15,7 @@ const MODULE: &str = "hsguma:module";
 // tier4.js AURA and AURA_DUR.
 const AURA_PERIOD: f64 = 0.2;
 const AURA_DURATION: f64 = 0.25;
-// skchr_hsguma_3 ChannelingMeleeAttack: first cut after _preDelay, then one every _triggerDelta.
+// Time the first shield cut from skill start and subsequent cuts from the preceding one.
 const SAW_FIRST: f64 = 0.4;
 const SAW_EVERY: f64 = 1.0;
 
@@ -50,10 +50,10 @@ pub(super) fn configure(
             push_mod(&mut skill.mods, "defPct", n(bb, "def", 0.));
         }
         S3 => {
-            // skchr_hsguma_3 "对前方一格的所有敌人使用盾牌进行切割": the skill's ability is a
-            // ChannelingMeleeAttack (_triggerDelta 1, _preDelay 0.4, _atkScale 1, physical) whose
-            // BlockedOrAdvancedSelector takes every ground enemy (_targetMotion 1, _limitTargetNum 0) in her box range;
-            // the normal attack does not run meanwhile.
+            // S3 suspends normal attacks. Starting 0.4
+            // s into the skill, the shield cuts every
+            // ground enemy in the forward box once per
+            // second for physical damage equal to ATK.
             attack_bonus(skill, bb);
             push_mod(&mut skill.mods, "defPct", n(bb, "def", 0.));
             skill.attack.enabled = true;

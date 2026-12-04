@@ -1,5 +1,5 @@
+use crate::session::Session;
 use serde_json::{Value, json};
-use simcore_match::session::Session;
 use simcore_model::rng::Rng;
 use simcore_season::Season;
 use std::{collections::BTreeMap, time::Instant};

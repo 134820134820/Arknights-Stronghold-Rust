@@ -22,7 +22,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         *elapsed -= 1.;
         let amount = *ability.config::<f64>().unwrap();
         if amount > 0. {
-            // rager_periodic_damage_nomodi: template periodic_damage_without_modify (_damageWithoutModify, a label only).
+            // Apply periodic damage to the bearer.
             let mut hit = DamageEvent::periodic(amount, None);
             hit.tags.push(simcore_engine::engine::DAMAGE_WITHOUT_MODIFY);
             battle.deal_damage(source, hit);

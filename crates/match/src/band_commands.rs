@@ -14,6 +14,14 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 
+pub(crate) fn retain_surviving_chests(marks: &mut Vec<Value>, result: &Value) {
+    marks.retain(|mark| {
+        !array(&result["commandChests"])
+            .iter()
+            .any(|chest| !truthy(&chest["alive"]) && mark["id"] == chest["id"])
+    });
+}
+
 pub fn params_of(buff: &Value) -> Map<String, Value> {
     entries(&buff["bb"])
         .chain(entries(&buff["bbStr"]))
@@ -143,11 +151,7 @@ impl Match {
     }
 
     pub fn reconcile_command_chests(&mut self, seat: usize, result: &Value) {
-        self.players[seat].command_marks.retain(|m| {
-            !array(&result["commandChests"])
-                .iter()
-                .any(|c| !truthy(&c["alive"]) && m["id"] == c["id"])
-        });
+        retain_surviving_chests(&mut self.players[seat].command_marks, result);
     }
 
     pub fn command_targets(&self, seat: usize, skill: &Value) -> Vec<Value> {

@@ -15,7 +15,7 @@ fn aura_key(source: usize) -> String {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    // enemy_ubba_damage_resistance (disableOverride 1, one per source) ends with its source.
+    // Each source grants a separate resistance buff that ends when the source leaves.
     spawn: Some(|battle, i, _| super::helpers::drop_aura_on_departure(battle, i, aura_key)),
     tick: Some(tick),
     tick_hidden: true,

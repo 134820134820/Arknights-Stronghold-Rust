@@ -57,14 +57,14 @@ pub struct UnitContent {
 #[derive(Clone, Copy, Debug)]
 pub struct Windup {
     pub melee: bool,
-    /// What the attack hooks made of this attack at its cast start (AttackState._StartAttack: OnBeforeAttack runs
-    /// before the targets are taken and CastToTarget): the strike uses it as it is.
+    /// The strike uses the attack profile selected when the cast began.
+    /// Target-changing effects run before the targets are locked.
     pub prepared: PreparedAttack,
-    /// `_interuptIfTargetDead`: the wait ends once every locked target is dead.
+    /// When true, end the pre-cast wait early if every locked target dies.
     pub interrupt: bool,
     /// The actor's deployment (`seq`) the cast belongs to.
     pub seq: u32,
-    /// The record's `_selectTargetTiming` (AttackTiming::select).
+    /// When this attack selects its targets.
     pub select: u8,
     pub three: Option<ThreePlayback>,
 }

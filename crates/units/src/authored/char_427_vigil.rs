@@ -385,7 +385,7 @@ fn cast(b: &mut Battle, o: usize, c: Owner) {
         }
         Cast::Gift { heal, gift } => {
             if heal > 0. && b.actors()[w].alive {
-                // vigil_wolf_s_2 / vigil_wolf_t_1[listener] HealViaMaxHpRatio _ignoreHealFree true.
+                // This percentage-of-max-HP heal bypasses ordinary healing restrictions.
                 let options = HealOptions {
                     ignore_heal_free: true,
                     ..HealOptions::SELF

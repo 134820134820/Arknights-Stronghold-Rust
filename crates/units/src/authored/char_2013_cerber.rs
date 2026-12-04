@@ -66,8 +66,8 @@ pub(super) fn configure(
         skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
         skill.attack.hit_status = Some(status(Status::Bind, n(bb, "duration", 0.)));
     } else if skill.id == S2 {
-        // "攻击间隔缩短": base_attack_time is a ratio of the interval (batMod), the highest-DEF enemy first.
-        // skill_attribute_modifiers.tsv skchr_cerber_2 cerber_s_2: BASE_ATTACK_TIME FINAL_SCALER (layer entry).
+        // S2 prioritizes the highest-defense enemy and multiplies
+        // the base attack interval by base_attack_time.
         bat_layered(
             &d["skill"],
             &mut skill.mods,

@@ -1,8 +1,8 @@
 use super::*;
 
 const POWER: &str = "enemy_chghmr_buff";
-const CLIP: f64 = 2.767; // PowerHit clip Skill.
-const EVENT: f64 = 1.9; // its OnAttack.
+const CLIP: f64 = 2.767; // Total duration of the heavy strike.
+const EVENT: f64 = 1.9; // Time until the heavy strike lands.
 
 #[derive(Debug, Default)]
 struct Armed(bool);
@@ -25,7 +25,7 @@ fn strike(b: &mut Battle, i: usize, j: usize, cast: f64, atk: f64) {
         return;
     }
     let actor = b.actor_mut(i);
-    // The cast end removes the mark (ActionToOwner FinishBuffsById on event 4).
+    // The heavy strike's mark expires at cast end.
     actor.content_mut().get_or_default::<Armed>().0 = false;
     let mut buff = Buff::new(POWER, json!({"atkPct": atk}));
     buff.persist = true;
@@ -39,7 +39,7 @@ fn strike(b: &mut Battle, i: usize, j: usize, cast: f64, atk: f64) {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    // ON_OWNER_BLOCKEE_CHANGED gives the mark whatever the silence; only the cast waits for the silence to end.
+    // Becoming blocked applies the mark even while silenced. The cast waits until silence ends.
     blocked: Some(|b, i, _, _| {
         b.actor_mut(i).content_mut().get_or_default::<Armed>().0 = true;
     }),

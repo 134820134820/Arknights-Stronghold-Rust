@@ -44,8 +44,8 @@ fn knock_out(battle: &mut Battle, target: usize) {
         if mark.unit == local && !mark.used {
             // Consume the mark before the exit can run other handlers.
             mark.used = true;
-            // act3autochess_band22_buff ON_TAKE_DAMAGE starts with AutoChessCheckSwitchWithHand; without a
-            // bench operator to switch in, the rest of the list (InstantKill included) does not run.
+            // The lethal effect requires a bench operator to switch in. With no
+            // eligible replacement, the current operator survives this effect.
             let Some(reserve) = mark.reserve else {
                 continue;
             };

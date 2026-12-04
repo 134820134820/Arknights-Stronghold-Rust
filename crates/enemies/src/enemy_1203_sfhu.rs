@@ -39,7 +39,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     death: Some(|battle, i, ability, _| {
         let p = ability.config::<Params>().unwrap();
-        // DeadSpawn talent: generic enemy_dead_spawn (_randomOffsetBound 0.5, _randomDelayRange 0.7), as split.rs.
+        // Each child spawns within half a tile on each axis after its own delay of up to 0.7 s.
         super::split::scatter(battle, i, p.children);
         let actor = &battle.actors()[i];
         if actor.flag(Flag::Silence) {

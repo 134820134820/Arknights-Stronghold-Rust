@@ -23,8 +23,8 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 pub(super) const HOOKS: Hooks = Hooks {
     requires_child: true,
     hit_out: Some(|battle, _, target, ability, event| {
-        // enemy_dfello_damge_up ON_CALCULATE_DAMAGE: AssignCurrentBlockNumToBB (TARGET) then AtkScaleUp by
-        // |block_cnt x scale_ratio + add_on| (_finalAbs), i.e. on the attack before DEF / RES.
+        // Before mitigation, scale the attack by the absolute value
+        // of the target's block count times scale_ratio plus add_on.
         if event.is_attack {
             let p = ability.config::<Params>().unwrap();
             let blocked = battle.actors()[target].blocked_count() as f64;

@@ -124,8 +124,8 @@ pub(super) fn hurt(
     enemy_hit(battle, source, target, amount, kind, &[]);
 }
 
-/// Damage a straight enemy projectile deals to a unit it meets: an ability hit that arrives as a ranged projectile
-/// (the bolt / bomb is a projectile: applyWay RANGED), so melee-only defences (e.g. 薇薇安娜's 散华) do not take it.
+/// Contact with the bolt or bomb deals ranged ability
+/// damage. Melee-only defenses do not intercept it.
 pub(super) fn projectile_hit(
     battle: &mut Battle,
     source: usize,
@@ -221,7 +221,7 @@ fn apply_elem(
     battle.deal_damage(target, damage);
 }
 
-const ASPD_MIN: f64 = 20.; // AttributesData ATTACK_SPEED [AttributeMeta] lower bound.
+const ASPD_MIN: f64 = 20.; // Lower bound for base attack speed.
 pub(super) fn aspd_floor(actor: &mut Actor, raw_zero_aspd: bool, extra_aspd: f64) {
     if !raw_zero_aspd {
         return;
@@ -337,8 +337,8 @@ pub(super) fn double_hit(
     battle.deal_damage(target, event);
 }
 
-// Prefab AuraAbility _removeBuffWhenAbilityDetached 1: when the aura source leaves the field (killed, leaked,
-// absorbed) its own per-source aura buff ends at once on everyone, not when the refresh window runs out.
+// An aura ends on all its recipients as soon as its source leaves the field,
+// including by death, leak or absorption. Other sources retain their grants.
 pub(super) fn drop_aura_on_departure(battle: &mut Battle, source: usize, key: fn(usize) -> String) {
     #[derive(Debug)]
     struct AuraKey(fn(usize) -> String);
@@ -359,9 +359,9 @@ pub(super) fn drop_aura_on_departure(battle: &mut Battle, source: usize, key: fn
         });
 }
 
-// Action node IgnoreAllButMoveCp(_ignore true) on a unit: it skips its route's non-move checkpoints for the rest of
-// its life. A tick hook owned by the unit itself (so nothing depends on whoever set it) skips its WAIT legs.
-// [ASSUMED] season routes have no other non-move checkpoint than WAIT.
+// A unit that skips route waits keeps moving through
+// those checkpoints for the rest of its life. Removing
+// the source of that effect does not restore the waits.
 pub(super) fn ignore_route_waits(battle: &mut Battle, unit: usize) {
     #[derive(Debug)]
     struct IgnoringWaits;

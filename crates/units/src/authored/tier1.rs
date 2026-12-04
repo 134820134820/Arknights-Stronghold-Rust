@@ -46,7 +46,7 @@ pub(super) const AURA_REVEAL: f64 = 2. * DT + 0.05;
 /// so an enemy entering the range was revealed one tick late (jsbase: tier2-29140015-14 @828 and three more).
 /// It is held only while the enemy is in range and the source is on the field: an enemy that left the range, or every
 /// one when the source fell or left, loses this source's reveal at once (svrash / udflow / jesca2 / rmixer aura
-/// prefabs: the buff goes when the target leaves the range and when the ability is detached; review astra-7 [11]).
+/// rules: the buff goes when the target leaves the range and when the ability is detached).
 pub(super) fn reveal_aura(b: &mut Battle, i: usize) {
     b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
         let Some(i) = b.hook_owner() else { return };

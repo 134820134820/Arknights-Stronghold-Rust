@@ -318,7 +318,7 @@ pub(super) fn install(h: &mut Hooks) {
             .is_some_and(|skill| skill.id == S2)
         {
             b.hooks_mut()
-                // target choice: S2 MultiRangedAttack selects before every spell (_selectTargetTiming 1), so it runs with the engine's selection.
+                // Select S2 targets anew for each strike.
                 .on_select_attack_targets
                 .on_owned(i, 0, false, |b, i, targets| {
                     if b.hook_owner() != Some(i) {

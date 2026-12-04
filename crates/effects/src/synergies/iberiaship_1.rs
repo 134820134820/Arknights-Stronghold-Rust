@@ -78,16 +78,16 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
     });
 }
 
-/// AOEDamage `_modifierKey` of the splash; CheckModifierContainsKey iberia_p_damage + IfNot stops only the splash
-/// roll for a hit that is itself a splash (its [dot] stack and slow still come).
+/// Splash hits can apply the damage-over-time stack
+/// and slow, but cannot trigger another splash roll.
 const SPLASH_KEY: &str = "iberia_p_damage";
 
 fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
     let Some(source) = damage.source else { return };
     let enemy = &battle.actors()[target];
-    // Filters as crate::non_addition_damage: element damage, damage over time and splashes pass. [ASSUMED] this
-    // bond's own [dot] damage (TAG) stays out: its AdvancedApplyDamage sets _skipModifierEvent, whose effect is
-    // not read (would it skip ON_TAKE_DAMAGE?).
+    // Elemental damage, damage over time and splashes
+    // can qualify. The simulation excludes this bond's
+    // own periodic damage from triggering itself.
     let is_splash = damage.tags.contains(&SPLASH_KEY);
     if !enemy.is_enemy()
         || !enemy.alive
@@ -96,11 +96,11 @@ fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
     {
         return;
     }
-    // IfElse CheckUnitAlive(MODIFIER_SOURCE): a living source runs the branch as itself (FilterCharacterBondIds on it;
-    // GetCharBondIds' profession mask 0x27f leaves TOKEN out, so a living summon has no bonds and sets nothing off);
-    // otherwise the fail branch runs the same nodes for MODIFIER_ORIGINAL_SOURCE. The bond check, the [enemy_cd]
-    // cooldown and the credit all use the unit picked here (review astra-7 Rust 8). [ASSUMED] the original source
-    // of a summon's damage is its owner; a dead member's own late hit has no living original source.
+    // A living attacker uses its own bonds and cooldown against this enemy.
+    // A living summon has no bonds. For a missing or dead attacker,
+    // the simulation tries the original source, treating a summon's
+    // owner as its original source. A dead member's own delayed hit
+    // has no living fallback. Credit goes to the selected source.
     let owner = if battle.actors()[source].alive {
         source
     } else {
@@ -140,7 +140,7 @@ fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
         return;
     }
     stacks.cooldown.insert(owner, now + 0.2); // installIberia per-attacker, per-target cooldown in seconds
-    stacks.dot = (stacks.dot + 1).min(10); // [dot] buff template maxStackCnt
+    stacks.dot = (stacks.dot + 1).min(10); // Maximum number of damage-over-time stacks on one target.
     stacks.until = now + duration;
     stacks.attack = attack;
     stacks.power = power;
@@ -172,7 +172,7 @@ fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
             .map(|(i, _)| i)
             .collect();
         if let Some(i) = pick_splash_target(&candidates, target, &mut || battle.rng_draw()) {
-            // AOEDamage _damageType MAGICAL, _attackType SPLASH, _modifierKey iberia_p_damage.
+            // The splash deals Arts damage and cannot trigger another splash roll.
             let mut splash = DamageEvent::new(Some(owner), DamageType::Arts, amount);
             splash.attack_type = AttackType::Splash;
             splash.tags.extend([TAG, SPLASH_KEY]);
@@ -196,11 +196,11 @@ struct Riders {
     splash: bool,
 }
 
-/// What a qualifying hit does besides the [dot] stack. In act3autochess_bond_eff_iberia[enemy] ON_TAKE_DAMAGE
-/// the [speed] slow, the Dice and the AOEDamage come after FilterByBlackboardValue is_power GT 0, so below
-/// the 6-member tier there is no slow and no roll. The roll comes even when the splash finds no other target.
-/// After the slow come CheckModifierContainsKey iberia_p_damage + IfNot, then the Dice: a hit that is itself this
-/// bond's splash (`may_splash` false) takes the [dot] stack and the slow but draws no number.
+/// Every qualifying hit adds a periodic damage stack.
+/// At the six-member tier it also slows the victim
+/// and rolls for splash, even if no other enemy
+/// is nearby. Splash hits themselves still add
+/// the stack and slow, but consume no random draw.
 fn riders(power: bool, may_splash: bool, probability: f64, draw: &mut impl FnMut() -> f64) -> Riders {
     if !power {
         return Riders {
@@ -226,8 +226,8 @@ fn pick_with(
 ) -> Option<usize> {
     let picked = match mode {
         RandomPick::Weighted => {
-            // FilterUtil RANDOM: one random weight per candidate (also for a single one), the smallest first,
-            // weights within one 0.001 bucket ordered by instance id (actor order here).
+            // Draw one weight per candidate, even for a single candidate. Lowest
+            // weight wins, with actor order breaking ties within each 0.001 bucket.
             let mut best: Option<(f64, usize)> = None;
             for &c in candidates {
                 let bucket = (draw() / 0.001).floor();

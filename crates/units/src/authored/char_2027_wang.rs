@@ -252,10 +252,10 @@ fn schedule_return(b: &mut Battle, i: usize, j: usize, delay: f64) {
             }
             (spent, w.ammo)
         });
-        // S3 "额外至多部署3枚棋子并消耗等量弹药": the skill's bullets follow her own count (`sk.ammoLeft = w.ammo`), one
-        // ammoUsed per bullet spent — the client counts consumed bullets (act1autochess_bond_eff_laterano reads
-        // AssignAmmoSkillConsumedCountToBB, a count, not an event per drop), as every other ammo skill here emits one
-        // per bullet. The end comes when the count runs out.
+        // S3 can deploy up to three extra pieces, spending
+        // one round per piece. Report each round spent
+        // separately so ammo-based bonds count all of them.
+        // The skill ends when ammunition runs out.
         if active
             && spent > 0
             && let Some(k) = b.actors()[i].skill_definition().cloned()
@@ -286,7 +286,7 @@ fn refresh_slow(b: &mut Battle, target: usize, buff: &Buff) {
     if vals.is_empty() {
         a.remove(SLOW);
     } else {
-        // template wang_stone2_s: MOVE_SPEED MULTIPLIER, so the values sum in movePct; the engine applies the 0.1 floor.
+        // Movement-speed percentages from the stones add together. The minimum resulting speed is 0.1.
         let sum: f64 = vals.iter().map(|x| x.0).sum();
         if buff.mods()["movePct"].as_f64() != Some(sum) {
             let mut changed = Buff::new(SLOW, json!({"movePct":sum}));

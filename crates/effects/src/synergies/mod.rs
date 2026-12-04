@@ -233,14 +233,17 @@ pub(super) fn install(
         if replacement.is_some()
             && effect_id != original
             && !matches!(
-                (id, effect_id),
-                ("yanShip", _)
-                    | ("sargonShip", "bondeffect_sargon")
-                    | ("kjeragShip", "bondeffect_kjerag")
-                    | ("victoriaShip", "bondeffect_victoria_2")
-                    | ("kazimierzShip", "bondeffect_kazimierz")
-                    | ("siracusaShip", "bondeffect_siracusa")
-                    | ("egirShip", "bondeffect_egir_2")
+                (id, original, effect_id),
+                ("yanShip", _, _)
+                    | ("sargonShip", _, "bondeffect_sargon")
+                    | ("kjeragShip", _, "bondeffect_kjerag")
+                    // V3_1_1 makes the wind and stealth effects the defaults and reverses the two strategies.
+                    | ("kjeragShip", "bondeffect_kjerag", "bondeffect_kjerag_2")
+                    | ("victoriaShip", _, "bondeffect_victoria_2")
+                    | ("kazimierzShip", _, "bondeffect_kazimierz")
+                    | ("siracusaShip", _, "bondeffect_siracusa")
+                    | ("siracusaShip", "bondeffect_siracusa", "bondeffect_siracusa_2")
+                    | ("egirShip", _, "bondeffect_egir_2")
             )
         {
             return Err(unsupported("synergy effect override", effect_id));
@@ -250,7 +253,7 @@ pub(super) fn install(
             .find(|b| b["key"] == "env_gbuff_new")
             .ok_or_else(|| unsupported("synergy definition", id))?;
         let p = &bb["p"];
-        // Fixed + temporary layers (BondLayers::live), as the client's layer read returns.
+        // Bond effects use the sum of fixed and temporary layers.
         let layers = effects.layers.live(id);
 
         handler(

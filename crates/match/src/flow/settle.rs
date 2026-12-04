@@ -36,6 +36,26 @@ pub(crate) fn battle_coins(result: &Value) -> f64 {
     number(&result["coins"]).trunc().max(0.)
 }
 
+fn round_coins(normal: &Value, aid: &Value) -> f64 {
+    let mut coins = battle_coins(normal) + battle_coins(aid);
+    // Both fields report the same persistent chest. Its last observed outcome settles the round.
+    for chest in array(&aid["commandChests"]) {
+        if !chest["id"].is_null()
+            && (chest["alive"] == false || chest["paid"].as_f64().unwrap_or(0.) > 0.)
+            && let Some(first) = array(&normal["commandChests"])
+                .iter()
+                .find(|c| c["id"] == chest["id"])
+        {
+            coins -= first["paid"].as_f64().unwrap_or(0.);
+        }
+    }
+    coins
+}
+
+pub(crate) fn perfect_normal(result: &Value) -> bool {
+    result["perfect"] != false && count_leaks(result) == 0
+}
+
 pub(crate) fn settle_bounties(ps: &mut PlayerState, mut coins: f64, perfect: bool) {
     if perfect {
         coins += ps
@@ -101,7 +121,7 @@ impl Match {
             if !self.state.unite_result_view.is_null() {
                 self.state.unite_result_view["losses"][&id] = json!(loss);
             }
-            let perfect = r["perfect"] != false && counted == 0;
+            let perfect = perfect_normal(&r);
             ps.lp -= loss;
             stat_add(ps, "lpLost", loss);
             stat_add(ps, "leaks", counted as f64);
@@ -122,7 +142,7 @@ impl Match {
                 stat_add(ps, "dmgDealt", number(&up["damageDealt"]));
             }
             ps.credited_kills += credited_kills_of(&r) + credited_kills_of(up);
-            settle_bounties(ps, battle_coins(&r) + battle_coins(up), perfect);
+            settle_bounties(ps, round_coins(&r, up), perfect);
 
             for (bond, n) in entries(&r["layerGains"]) {
                 if self.gd.bond(bond).is_none() || self.gd.no_stack(bond) {

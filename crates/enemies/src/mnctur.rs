@@ -143,7 +143,7 @@ fn tick(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
             let (tx, ty) = battle.actors()[target].tile();
             let to = (f64::from(ty), f64::from(tx));
             let actor = battle.actor_mut(enemy);
-            // EnemySkill.Tick: no count while the ability casts (the mark); _OnCastFinish sets the full cooldown.
+            // The cooldown stays paused while marked and restarts at full when the cast ends.
             actor.content_mut().insert(SkillCooldown(f64::INFINITY));
             let mut mark = Buff::new(MARK, Value::Null);
             mark.left = BEGIN;

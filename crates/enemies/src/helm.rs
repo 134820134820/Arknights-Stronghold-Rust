@@ -149,8 +149,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         if guard {
             state.low = true;
         }
-        // acstmk_t_1 ON_BUFF_TRIGGER: IfElse(FilterByTargetHpRatio LT hp_ratio) creates acstmk_t_1[core], else
-        // FinishBuffsById acstmk_t_1[core]: back at or above the threshold the cut ends (a heal could re-arm it).
+        // The damage reduction lasts only below the HP threshold.
+        // Returning to or above it ends the reduction.
         if unguard {
             state.low = false;
         }

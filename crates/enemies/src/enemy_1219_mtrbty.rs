@@ -79,7 +79,7 @@ fn hit(
         return;
     }
     state.spent = true;
-    // HeadShot mode RangedAttack (_metadata blackboardPrefix headshot_, _atkScaleKey atk_scale): an attack scale, before DEF/RES.
+    // Headshots scale the attack before defense or resistance applies.
     event.amount *= params.scale;
     if let Some(def) = actor.enemy_definition() {
         actor.set_enemy_attack_form(def.dmg_type, true);

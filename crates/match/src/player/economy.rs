@@ -238,10 +238,11 @@ impl Match {
             if truthy(&slots[i]["frozen"]) || slots[i]["id"].as_str().is_some_and(has_bond) {
                 continue;
             }
+            let filter = |id: &str, _: &_| has_bond(id);
             let opts = RollOptions {
                 max_tier: ps.shop.level,
                 extra: &extra,
-                filter: Some(&|id, _| has_bond(id)),
+                filter: Some(&filter),
                 ..Default::default()
             };
             if let Some(id) = self.pool.roll(&mut self.rng.shop, &opts) {

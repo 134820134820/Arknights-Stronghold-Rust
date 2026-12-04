@@ -211,7 +211,7 @@ fn reborn(battle: &mut Battle, unit: usize) {
         .content_mut()
         .get_or_default::<TalentState>()
         .reborn = true;
-    // etlchi_t_2[heal] HealViaMaxHpRatio _ignoreHealFree true.
+    // This percentage-of-max-HP heal bypasses ordinary healing restrictions.
     battle.heal_with_options(
         unit,
         unit,
@@ -516,7 +516,7 @@ fn install_entlechia(b: &mut Battle, owner: usize) {
             }
         });
     hooks
-        // target choice: default and S3 attacks select before every spell (_selectTargetTiming 1), so it runs with the engine's selection.
+        // Default attacks and S3 choose fresh targets for each strike.
         .on_select_attack_targets
         .on_owned(owner, 0, false, |b, source, targets| {
             redirect(b, source, targets);

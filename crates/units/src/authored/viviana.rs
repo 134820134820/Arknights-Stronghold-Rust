@@ -377,10 +377,10 @@ pub(super) fn install(hooks: &mut Hooks) {
             && enemy.hp() > 0.
             && enemy.in_burn_burst()
         {
-            // vvana_e_002_trait: ON_OUTPUT_DAMAGE, modifier without the key vvana_e_002_trait[damage] ("vvanaAftD"),
-            // target in FIRE burst recovery -> AdvancedApplyDamage ELEMENT, _attackType ADDITION, _modifierKey
-            // vvana_e_002_trait[damage]. ADDITION (not BUFF): the bond riders that skip ADDITION (奥术, 卡西米尔,
-            // 伊比利亚, 炎) do not answer it, which ends the 奥术 <-> rider loop (hotfix v1, hook depth on_damaged).
+            // When this operator hits a target recovering from a burn
+            // burst, add elemental damage. A hit from this bonus cannot
+            // trigger itself. Arcane, Kazimierz, Iberia and Yan effects
+            // that exclude additional damage also ignore the bonus.
             let mut rider = DamageEvent::new(
                 Some(source),
                 DamageType::Elemental,

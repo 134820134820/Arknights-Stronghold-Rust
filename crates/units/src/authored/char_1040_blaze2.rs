@@ -118,7 +118,7 @@ pub(super) fn configure(
         radius: n(bb, "range_radius", 1.5),
         duration: n(bb, "max_duration", 20.),
         interval: n(bb, "interval", 1.).max(0.1),
-        // template blaze2_s_2[on_tile] CreateBuff blaze2_s_2[slow]: MOVE_SPEED MULTIPLIER (movePct v).
+        // S2's tile slow adds to other movement-speed percentages.
         move_mul: n(bb, "move_speed", 0.),
         hp_cost: n(
             bb,
@@ -286,15 +286,15 @@ fn revive(b: &mut Battle, i: usize, buff: &Buff) {
     for j in b.foes_in_radius(at, NEARBY_RADIUS) {
         b.status(i, j, Status::Stun, c.stun);
     }
-    // blaze2_e_003_t[inverse] ON_BUFF_TRIGGER ModifySp(sp): '生命回满后复活...且自身回复8点技力'.
+    // On reviving at full HP, restore eight SP.
     if c.revive_sp > 0. {
         b.gain_skill_points(i, c.revive_sp, SpSource::Talent, SpGainOptions::default());
     }
 }
 
-// blaze2_e_003_t[inverse] ON_TAKE_DAMAGE: IsDamage, owner in mode 1 (downed), source on the enemy side ->
-// FixedValueDamage MAGICAL ATK x damage_scale on the source (assignRealDamageToBB) -> ApplyElementDamage FIRE, fixed,
-// that real damage x ep_damage_ratio ('相当于法术伤害30%的灼燃损伤'). A hit the barrier absorbs still counts.
+// While downed, counter an enemy hit with Arts damage
+// scaled from ATK, even if the barrier absorbs the hit.
+// Apply burn buildup based on the actual Arts damage dealt.
 fn downed_counter(b: &mut Battle, i: usize, hit: &DamageEvent) {
     let Some(c) = b.actors()[i].unit_config::<Blaze>().copied() else {
         return;
@@ -456,11 +456,11 @@ fn install_owned(b: &mut Battle, owner: usize) {
                 return;
             }
             let c = *a.unit_config::<Blaze>().unwrap();
-            // ON_BEFORE_EP_BREAK_START runs first: blaze2_t_1's heal and blaze2_e_002_t_2's ATK buff; the melt
-            // damage is blaze2_t_1's ON_EP_BREAK_START (AdvancedApplyDamage from her current ATK), so it already
-            // has this burst's +10% ATK.
+            // Heal and apply the module's ATK bonus before resolving
+            // the burst damage. The hit therefore benefits from
+            // the 10% ATK increase granted by that same burst.
             if !state(b, i).downed {
-                // blaze2_t_1 HealViaMaxHpRatio _ignoreHealFree true (only the downed state blocks it).
+                // The talent can heal through healing restrictions unless the operator is downed.
                 let options = HealOptions {
                     ignore_heal_free: true,
                     ..HealOptions::SELF

@@ -1,9 +1,16 @@
 use super::super::*;
 
 const BURN_BURST: &str = "burnBurst";
+const RAMPAGE_BURST: &str = "rampageBurst";
 
 #[derive(Debug)]
 struct BurstCredit(Option<usize>);
+
+#[derive(Debug)]
+struct Rampage {
+    damage: f64,
+    credit: Option<usize>,
+}
 
 #[derive(Debug, Default)]
 struct Gauges {
@@ -11,6 +18,7 @@ struct Gauges {
     erosion: f64,
     necrosis: f64,
     apoptosis: f64,
+    rampage: f64,
     pending: bool,
 }
 
@@ -26,6 +34,7 @@ impl Actor {
             "neural" => self.content.get::<Gauges>().map_or(0., |g| g.neural),
             "erosion" => self.content.get::<Gauges>().map_or(0., |g| g.erosion),
             "necrosis" => self.content.get::<Gauges>().map_or(0., |g| g.necrosis),
+            "rampage" => self.content.get::<Gauges>().map_or(0., |g| g.rampage),
             _ => 0.,
         }
     }
@@ -36,6 +45,7 @@ impl Actor {
             + self.element_gauge("necrosis")
             + self.element_gauge("apoptosis")
             + self.element_gauge("erosion")
+            + self.element_gauge("rampage")
     }
 
     pub fn largest_gauge(&self) -> f64 {
@@ -44,6 +54,7 @@ impl Actor {
             .max(self.element_gauge("necrosis"))
             .max(self.element_gauge("apoptosis"))
             .max(self.element_gauge("erosion"))
+            .max(self.element_gauge("rampage"))
     }
 
     pub fn reset_element_gauges(&mut self) {
@@ -53,11 +64,16 @@ impl Actor {
             g.erosion = 0.;
             g.necrosis = 0.;
             g.apoptosis = 0.;
+            g.rampage = 0.;
         }
     }
 
     pub fn in_burn_burst(&self) -> bool {
         self.buffs.iter().any(|buff| buff.key == BURN_BURST)
+    }
+
+    pub fn in_rampage_burst(&self) -> bool {
+        self.buffs.iter().any(|buff| buff.key == RAMPAGE_BURST)
     }
 
     fn burst_locked(&self) -> bool {
@@ -103,6 +119,7 @@ impl Battle {
             reduce("necrosis", &mut g.necrosis);
             reduce("apoptosis", &mut g.apoptosis);
             reduce("erosion", &mut g.erosion);
+            reduce("rampage", &mut g.rampage);
         }
         removed
     }
@@ -197,6 +214,74 @@ impl Battle {
         self.deal_damage(target, damage);
     }
 
+    // Rampage elemental burst lock buff for ally and enemy targets.
+    fn rampage_burst(&mut self, target: usize, credit: Option<usize>) {
+        let enemy = self.actors[target].is_enemy_entity();
+        let mut lock = Buff::new(RAMPAGE_BURST, json!({"aspd": if enemy {20} else {50}}));
+        lock.flags = json!({"burstLock": true});
+        lock.left = 15.;
+        lock.ticker = Some(BuffTicker {
+            interval: 1.,
+            acc: 0.,
+            data: 0.,
+            tick: Self::rampage_tick,
+        });
+        let actor = &mut self.actors[target];
+        let install = !enemy && actor.content.get::<Rampage>().is_none();
+        actor.fields.content.insert(Rampage {
+            damage: if enemy { 160. } else { 100. },
+            credit,
+        });
+        actor.put(lock);
+        // shortcut: use supported attack volleys and active casts as ability events until per-ability palsy metadata is available.
+        if install {
+            self.hooks_mut()
+                .on_attack
+                .on_owned(target, 0, false, |b, i, _, _, _| {
+                    if b.hook_owner() == Some(i) {
+                        b.rampage_ability(i);
+                    }
+                });
+            self.hooks_mut()
+                .on_skill_start
+                .on_owned(target, 0, false, |b, i, _| {
+                    if b.hook_owner() == Some(i) {
+                        b.rampage_ability(i);
+                    }
+                });
+        }
+    }
+
+    fn rampage_ability(&mut self, i: usize) {
+        let a = &mut self.actors[i];
+        if !a.is_enemy_entity() && a.in_rampage_burst() {
+            if let Some(state) = a.fields.content.get_mut::<Rampage>() {
+                state.damage = (state.damage + 50.).min(600.);
+            }
+        }
+    }
+
+    fn rampage_tick(&mut self, target: usize, _: &Buff) {
+        let actor = &mut self.actors[target];
+        let enemy = actor.is_enemy_entity();
+        let state = actor.fields.content.get_mut::<Rampage>().unwrap();
+        if enemy {
+            state.damage += 130.;
+        }
+        let kind = if enemy {
+            DamageType::Elemental
+        } else {
+            DamageType::True
+        };
+        let mut damage = DamageEvent::new(None, kind, state.damage);
+        damage.credit = state.credit;
+        damage.element = Some("rampage");
+        damage.attack_type = AttackType::Buff;
+        damage.tags = vec!["burst", "rampage", "dot"];
+        damage.no_sp = true;
+        self.deal_damage(target, damage);
+    }
+
     pub fn apply_palsy(&mut self, source: Option<usize>, target: usize, stacks: usize) {
         let mut event = StatusEvent::new(Status::Palsy, f64::INFINITY);
         event.value = Some(stacks as f64);
@@ -229,7 +314,7 @@ impl Battle {
         let Some(element) = event.element else { return };
         if !matches!(
             element,
-            "burn" | "neural" | "apoptosis" | "erosion" | "necrosis"
+            "burn" | "neural" | "apoptosis" | "erosion" | "necrosis" | "rampage"
         ) {
             self.fault
                 .get_or_insert_with(|| format!("unsupported element gauge {element}"));
@@ -278,6 +363,7 @@ impl Battle {
             "neural" => t.fields.content.get_or_default::<Gauges>().neural = fill,
             "erosion" => t.fields.content.get_or_default::<Gauges>().erosion = fill,
             "necrosis" => t.fields.content.get_or_default::<Gauges>().necrosis = fill,
+            "rampage" => t.fields.content.get_or_default::<Gauges>().rampage = fill,
             _ => t.burn = fill,
         }
         self.on_modifier_applied(
@@ -297,7 +383,9 @@ impl Battle {
         }
         t.fields.content.get_or_default::<Gauges>().pending = true;
         self.notify_element_burst(event.source, event.credit, target, element);
-        if self.actors[target].alive && element == "apoptosis" {
+        if self.actors[target].alive && element == "rampage" {
+            self.rampage_burst(target, event.credit);
+        } else if self.actors[target].alive && element == "apoptosis" {
             self.apoptosis_burst(target, event.credit);
         } else if self.actors[target].alive && element == "necrosis" {
             self.necrosis_burst(target, event.credit);

@@ -539,9 +539,9 @@ fn effective(b: &mut Battle, i: usize) -> Option<Hammer> {
     }
     Some(h)
 }
-/// act1autochess_acarm079_buff: AssignValueToBB hammer_cnt = 1 (CONSTANT), +1 for each special hammer kind the
-/// player holds (AutoChessCheckHasEquip on hammer_1..5), then atk_final = atk_per_hammer x hammer_cnt as ATK
-/// MULTIPLIER. The ultimate hammer counts itself. One modifier per carried ultimate hammer.
+/// Each ultimate hammer grants atk_per_hammer times one plus the number of
+/// distinct special hammer kinds the player holds. The ultimate hammer counts
+/// its own kind. Each carried ultimate hammer grants its bonus independently.
 fn ultimate_atk(per_hammer: f64, kinds: usize, ultimates: usize) -> f64 {
     per_hammer * (kinds + 1) as f64 * ultimates as f64
 }
@@ -734,8 +734,8 @@ fn pegasus(b: &mut Battle, target: usize, hit: &DamageEvent, amount: f64) {
                 DamageType::True,
                 b.actors()[unit].s.atk * item.scale,
             );
-            // act3autochess_equip_acarm156_global_buff FixedValueDamage PURE, _attackType ADDITION: bond riders that
-            // skip ADDITION damage (奥术, 卡西米尔, 伊比利亚, 炎) do not answer it.
+            // This item deals additional true damage. Arcane, Kazimierz, Iberia and
+            // Yan effects that exclude additional damage do not trigger from it.
             event.attack_type = simcore_engine::engine::AttackType::Addition;
             event.tags.extend(["item", "item:pegasus", "addition"]);
             b.deal_damage(target, event);

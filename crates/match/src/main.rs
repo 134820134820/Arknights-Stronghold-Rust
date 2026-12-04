@@ -1,5 +1,4 @@
-#[path = "../../../examples/support/random.rs"]
-mod random;
+use simcore_match::random;
 
 use serde::Deserialize;
 use serde_json::{Value, json};

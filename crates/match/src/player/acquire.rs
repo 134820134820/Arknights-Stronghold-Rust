@@ -332,9 +332,10 @@ impl Match {
             let extra = diy_entries(ps, false);
             for _ in 0..int(&ro["count"]).unwrap_or(0) {
                 for tier in (1..=t).rev() {
+                    let filter = |id: &str, _: &_| !list.iter().any(|s| s == id);
                     let opts = RollOptions {
                         tier: Some(tier),
-                        filter: Some(&|id, _| !list.iter().any(|s| s == id)),
+                        filter: Some(&filter),
                         extra: &extra,
                         ..Default::default()
                     };

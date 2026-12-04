@@ -100,8 +100,8 @@ impl Battle {
             .max(0.)
     }
 
-    /// act3autochess_bond_eff_ursus ON_TARGET_KILLED: a member that knocks out any other unit adds
-    /// temp_bond_stack_cnt (+ the garrison_23 extra) temporary 【乌萨斯】 layers.
+    /// When an Ursus member knocks out another unit, grant
+    /// temp_bond_stack_cnt temporary layers plus any garrison_23 bonus.
     pub(crate) fn gain_kill_temp_layers(&mut self, killer: usize, victim: usize) {
         let unit = self.actors[killer]
             .token

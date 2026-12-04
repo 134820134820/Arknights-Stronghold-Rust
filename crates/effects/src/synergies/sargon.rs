@@ -235,11 +235,11 @@ fn boosted(b: &Battle, seat: usize, start: usize, enemy: usize) -> bool {
 fn slow(b: &mut Battle, enemy: usize, value: f64, boosted: bool) {
     let value = if boosted { value + value } else { value };
     if value > 0. {
-        // [tile_buff][slow] creates [slow_down] (template slow_down -> slow_down[internal]): value = slow_down,
-        // move_speed = attack_speed = -value x cur_stack_cnt (max_stack_cnt 1), both AttributeModifierWithBB
-        // MULTIPLIER: the additive percentage layers movePct / aspdPct, summed with the target's other
-        // MULTIPLIER modifiers (not a final x (1 - value), and not an attack-interval change).
-        // The SLOW_DOWN attribute (MULTIPLIER) has no engine counterpart.
+        // The tile slow reduces movement and
+        // attack speed by the same percentage.
+        // It has at most one stack and adds to
+        // other percentage modifiers for each stat.
+        // It leaves the base attack interval unchanged.
         b.apply_strongest(
             enemy,
             "slowdown",

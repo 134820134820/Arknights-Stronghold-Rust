@@ -5,6 +5,10 @@ use std::{
 };
 pub type Tile = (i32, i32);
 
+pub fn prep_slot(key: Option<&str>) -> bool {
+    matches!(key, Some("tile_achand" | "tile_acbag"))
+}
+
 pub fn rotate_offset((row, col): Tile, facing: &str) -> Tile {
     match facing {
         "UP" => (col, -row),
@@ -56,6 +60,7 @@ impl FieldRect {
 #[derive(Debug)]
 pub struct Grid {
     pub rect: [i32; 4],
+    prep_slots: [bool; N],
     cells: Vec<u8>,
     enemy_starts: Vec<Tile>,
     special_cells: [bool; N],
@@ -85,6 +90,7 @@ impl Grid {
         Ok(Self {
             rect: rect.0,
             cells,
+            prep_slots: [false; N],
             enemy_starts: Vec::new(),
             special_cells: [false; N],
             obstacle: [0; N],
@@ -92,6 +98,38 @@ impl Grid {
             routes: Default::default(),
         })
     }
+
+    pub fn for_stage(rect: FieldRect, stage: &Value) -> Result<Self, String> {
+        let mut grid = Self::for_field(rect, &stage["cells"])?;
+        match stage.get("prepSlots") {
+            Some(indices) => {
+                for idx in indices.as_array().ok_or("invalid prepSlots")? {
+                    let i = idx
+                        .as_u64()
+                        .filter(|&i| i < N as u64)
+                        .ok_or("invalid prep slot")? as usize;
+                    grid.prep_slots[i] = true;
+                    grid.cells[i] &= !(4 | 16 | 64);
+                }
+            }
+            None if stage["tileKeys"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|k| prep_slot(k.as_str()))) =>
+            {
+                return Err(
+                    "legacy field with prep slots requires resolving the original season pack"
+                        .into(),
+                );
+            }
+            None => {}
+        }
+        Ok(grid)
+    }
+
+    pub fn combat_tile(&self, p: Tile) -> bool {
+        self.inside(p) && !self.prep_slots[key(p)]
+    }
+
     pub fn inside(&self, (r, c): Tile) -> bool {
         r >= self.rect[0] && r <= self.rect[1] && c >= self.rect[2] && c <= self.rect[3]
     }
@@ -137,7 +175,7 @@ impl Grid {
     }
     /// A destination for deliberate flight has ground or air passage and no stage marker.
     pub fn fly_destination(&self, p: Tile) -> bool {
-        self.inside(p) && self.cells[key(p)] & (1 | 128) != 0 && !self.special_cells[key(p)]
+        self.combat_tile(p) && self.cells[key(p)] & (1 | 128) != 0 && !self.special_cells[key(p)]
     }
 
     /// Raw build permission, independent of height, walkability and temporary obstacles.

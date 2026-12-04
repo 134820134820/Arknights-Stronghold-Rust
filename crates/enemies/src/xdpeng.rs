@@ -19,7 +19,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         a.content_mut().insert(DroppedEgg(true));
         let mut buff = Buff::new(
             "ab:noEgg",
-            // enemy_xdpeng_t[speed]: MOVE_SPEED FINAL_SCALER from speed.move_speed 2 (x2, ProcessFinalScaler).
+            // The speed boost doubles movement speed.
             json!({"moveMul": helpers::final_scaler(*ability.config::<f64>().unwrap())}),
         );
         buff.persist = true;

@@ -34,8 +34,8 @@ struct MeansStack {
     source: usize,
 }
 
-/// demetr_t1[def_dec]: one parent buff per source on each enemy (CheckContainsBuff/AssignBuffBlackboardFromOthers
-/// with _checkBuffSource), each with its own stacks and duration.
+/// Each source tracks its own stacks and
+/// duration of defense reduction on each enemy.
 #[derive(Debug, Default, Clone)]
 struct MeansStacks(Vec<MeansStack>);
 

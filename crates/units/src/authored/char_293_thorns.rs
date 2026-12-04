@@ -235,7 +235,7 @@ fn observe_spikes(b: &mut Battle, i: usize, _: &Buff, d: &DamageEvent, _: f64, _
     }
     state.spike_at = now;
     let cast = state.spike_cast;
-    // skchr_thorns_2 Thorn _preDelay.
+    // Delay before the S2 counterattack lands.
     b.after_effect(0.5, false, move |b| emit_spikes(b, i, deployment, cast));
 }
 

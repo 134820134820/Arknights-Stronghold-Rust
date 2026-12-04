@@ -58,8 +58,8 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
         atk_per_layer: n(&p["atk_per_stack"]),
         hp: n(&p["hp_base"]),
         hp_per_layer: n(&p["hp_per_stack"]),
-        // act3autochess_bond_eff_ursus_power holds the ON_TAKE_DAMAGE split (DamageScale and [bleed]);
-        // that buff exists only at power_bond_char_cnt. Below it the split is zero.
+        // Splitting incoming damage into immediate damage
+        // and bleed requires the powered Ursus tier.
         cut: if power {
             n(&p["damage_one_minus_base"])
         } else {
@@ -95,10 +95,10 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
     Ok(())
 }
 
-/// act3autochess_gar_effect_ursusexbondcnt (garrison_23) on ON_BUFF_START writes ex_bond_cnt and
-/// ex_bond_cnt[power] into the player's global ursus_extra_bond_stack_cnt keys, each only when larger than
-/// the stored value. The bond's ON_TARGET_KILLED adds the key of its own tier (bond_char_cnt GE
-/// power_bond_char_cnt) to the temporary layers it grants. Nothing lowers the stored value.
+/// Each kill grants the extra temporary layers for the
+/// current Ursus tier. Track the largest garrison bonus
+/// seen separately for each tier. A smaller subsequent
+/// grant leaves the previous maximum in effect.
 pub(super) fn add_kill_extra(effects: &mut PlayerEffects, normal: f64, power: f64) {
     let Some(ursus) = effects.seat_state.get_mut::<Ursus>() else {
         return;
@@ -153,8 +153,8 @@ pub(super) fn install_hooks(h: &mut Hooks) {
 }
 
 fn defer_damage(b: &mut Battle, target: usize, hit: &mut DamageEvent) {
-    // act3autochess_bond_eff_ursus_power ON_TAKE_DAMAGE: FilterDamageModifer (cancelled) -> CheckUnitAlive
-    // MODIFIER_SOURCE -> not PURE: damage with no source, or from a source no longer alive, is not split.
+    // Only uncancelled, non-true damage from a living source
+    // can be split. Damage without a source stays intact.
     let Some(source) = hit.source.filter(|&s| b.actors()[s].alive) else {
         return;
     };

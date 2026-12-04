@@ -52,7 +52,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             return;
         }
         let scale = ability.config::<Params>().unwrap().scale;
-        // HeadShot mode RangedAttack (_metadata blackboardPrefix headshot_, _atkScaleKey atk_scale): an attack scale, before DEF/RES.
+        // Headshots scale the attack before defense or resistance applies.
         damage.amount *= scale;
         let (r, c) = battle.actors()[target].tile();
         let targets = battle

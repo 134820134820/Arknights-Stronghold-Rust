@@ -15,6 +15,24 @@ struct Lethania {
     power: bool,
     pending: bool,
     bb: Value,
+    bleeding: [Bleeding; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Bleeding {
+    interval: f64,
+    ratio: f64,
+}
+
+impl Bleeding {
+    fn from_enemy(record: &Value) -> Self {
+        let talents = &record["talents"]["bb"];
+        // Old packs did not carry the two summon definitions.
+        Self {
+            interval: number(&talents["Bleeding.interval"]).unwrap_or(1.),
+            ratio: number(&talents["Bleeding.hp_ratio"]).unwrap_or(0.1),
+        }
+    }
 }
 
 impl Lethania {
@@ -47,6 +65,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
         power: meets_count(ctx.bond, ctx.def, n(&bb["power_bond_char_cnt"])),
         pending: false,
         bb: bb.clone(),
+        bleeding: [NOTE, CHORUS].map(|id| Bleeding::from_enemy(&ctx.def["summons"][id])),
     };
     let mods = lethania.mods(ctx.layers);
     for &i in &lethania.members {
@@ -147,18 +166,20 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
         .min(number(&bb["summon_prob_max"]).unwrap_or(1.));
     let big = (n(&bb["big_prob_base"]) + n(&bb["big_prob_per_stack"]) * layers)
         .min(number(&bb["big_prob_max"]).unwrap_or(1.));
+    let bleeding = lethania.bleeding;
     if b.rng_draw() >= chance {
         return;
     }
     let chorus = power && b.rng_draw() < big;
+    let bleeding = bleeding[usize::from(chorus)];
     let def = summon_definition(chorus);
     if center_tile(&b.actors()[victim]).is_none() {
         return;
     }
-    // [summoner] SummonEnemyWithRuntimeRoute _summonOnNearestPassableTile=true. [ASSUMED] from the field name
-    // (SummonEnemyWithRuntimeRoute not read): the walkable tile of the field nearest to where the enemy fell
-    // (its own tile when walkable; a flier downed over high ground lands next to it), ties by row then column.
-    // Upstream 096122f3 (2) measures Manhattan distance; Euclidean from the body position here.
+    // Summon on the walkable tile nearest the fallen enemy's position.
+    // The simulation measures straight-line distance and breaks ties by row
+    // then column. A ground enemy usually leaves its summon on its own tile,
+    // while a flier above high ground can leave one on an adjacent tile.
     let (x, y) = b.actors()[victim].position();
     let [r0, r1, c0, c1] = b.battlefield().rect;
     let grid = b.battlefield();
@@ -195,15 +216,16 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
     if chorus {
         aura(b, seat, None);
     }
-    // Both enemies.json templates use Bleeding.interval = 1 and Bleeding.hp_ratio = 0.1.
-    b.every_owned_effect(i, 1., false, move |b| {
-        if !b.actors()[i].alive {
-            return false;
-        }
-        let amount = b.actor_mut(i).effective_max_hp() * 0.1;
-        b.lose_hp(i, amount, Some(i), &["bond:lethania:bleed"]);
-        b.actors()[i].alive
-    });
+    if bleeding.interval > 0. && bleeding.ratio > 0. {
+        b.every_owned_effect(i, bleeding.interval, false, move |b| {
+            if !b.actors()[i].alive {
+                return false;
+            }
+            let amount = b.actor_mut(i).effective_max_hp() * bleeding.ratio;
+            b.lose_hp(i, amount, Some(i), &["bond:lethania:bleed"]);
+            b.actors()[i].alive
+        });
+    }
     refresh(b, seat);
 }
 

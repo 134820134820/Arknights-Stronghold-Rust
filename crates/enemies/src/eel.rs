@@ -180,9 +180,9 @@ fn in_radius(b: &Battle, j: usize, x: f64, y: f64, r: f64) -> bool {
 }
 
 fn dealt(b: &mut Battle, i: usize, target: usize, p: &Params) {
-    // aceel[trigger-atk-stack] ON_AFTER_OUTPUT_DAMAGE (attack family) casts Charge, whose SameTargetStackBuffAttachment
-    // adds one aceel[atk-stack] to the target. [ASSUMED] switching targets drops the old target's stacks (the
-    // attachment's name; its code was not read). Cap Charge.max_stack_cnt 5 (the buff's maxStackCnt is 6).
+    // Each attack that deals damage adds a stack on
+    // its target, up to five. The simulation drops
+    // the old target's stacks when switching targets.
     if p.chained > 0.
         && let Some(s) = b.actor_mut(i).content_mut().get_mut::<State>()
     {
@@ -274,9 +274,9 @@ pub(super) const HOOKS: Hooks = Hooks {
                 event.multiplier *= p.boosted;
             }
             if p.chained > 0. {
-                // aceel[self-stack] ON_CALCULATE_DAMAGE: AtkScaleUp by Charge.atk x the MAIN_TARGET's aceel[atk-stack]
-                // count + 1, before DEF / RES. The stack is added after the damage (dealt), so the first hit on a target
-                // is x1.
+                // Scale the attack before mitigation using the stacks
+                // already on its main target. The first hit gets no
+                // bonus because it adds its own stack only after damage.
                 let stacks = s.charge.filter(|(t, _)| *t == j).map_or(0., |(_, n)| n);
                 event.amount *= 1. + stacks * p.charge_bonus;
                 s.jump = Some((j, stacks));

@@ -121,7 +121,7 @@ fn install_highmo(b: &mut Battle, i: usize) {
                     && b.range_targets_in_index_order(i, false).contains(&victim)
                 {
                     let amount = a.max_hp() * config.kill_heal;
-                    // highmo_s_2[heal] HealViaMaxHpRatio _ignoreHealFree true.
+                    // This percentage-of-max-HP heal bypasses ordinary healing restrictions.
                     b.heal_with_options(
                         i,
                         i,

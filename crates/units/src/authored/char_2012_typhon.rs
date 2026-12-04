@@ -277,8 +277,8 @@ pub(super) fn install(h: &mut Hooks) {
             a.put(buff);
         }
     });
-    // target choice: the S3 attack mode selects before every spell (_selectTargetTiming 1), so the mark target goes with
-    // the engine's selection (S2's doubled shot too: the S2 mode keeps its targets, 0, and the cast runs it once).
+    // S3 selects its marked target for each strike. S2 chooses
+    // once per cast and retains the targets for its doubled shot.
     h.on_select_attack_targets.on(0, false, |b, i, targets| {
         let Some(c) = b.actors()[i].unit_config::<Typhon>().copied() else {
             return;

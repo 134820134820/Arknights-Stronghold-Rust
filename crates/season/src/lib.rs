@@ -35,7 +35,7 @@ pub struct Season {
 }
 
 impl Season {
-    pub const VERSION: &'static str = "act3autochess@V3_1";
+    pub const VERSION: &'static str = "act3autochess@V3_1_1";
 
     pub fn raw(&self) -> &Arc<Value> {
         self.modes.raw()

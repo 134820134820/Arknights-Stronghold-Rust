@@ -218,15 +218,15 @@ pub(super) fn inherit_bench_cuts(b: &mut Battle, unit: usize) {
 
 const CROSS: &[[i32; 2]] = &[[0, 0], [0, 1], [0, -1], [1, 0], [-1, 0]];
 
-/// garrison_142 / 144 (act3autochess_gar_effect_attrbybond_inrange), triggered by garrison_60 / 63
-/// (act2autochess_gar_event_onstart: ON_OWNER_POST_BORN -> AutoChessTriggerGarrisonAbility), i.e. once per
-/// deployment of the carrier. Each trigger reads the layers then (AutoChessAssignBondStackCntToBB, no
-/// _checkBondActive: an inactive bond's layers count too), steps = floor(layers / denominator), and when steps > 0
-/// CreateBuffInRange (range_id x-5) puts [attr] on the allies in range at that moment: LIMITED, durationKey
-/// attr_duration (30 s), disableOverride (each trigger its own instance). Nothing listens for later layer
-/// changes, range changes or the carrier leaving: the buffs are a snapshot. Upstream bb117230 (3).
-/// [ASSUMED] the opening deployment triggers once every opening unit is on the field (battle start), so the
-/// neighbours placed in the same opening are in range; summons on the tiles are not counted (operators only).
+/// On deployment, count the carrier's relevant bond
+/// layers, including inactive bonds. Each complete
+/// group of denominator layers grants nearby allied
+/// operators a stat bonus for attr_duration (30 s).
+/// Opening units count as already present for this check.
+/// Summons are excluded. Each deployment snapshots its own
+/// recipients and strength. Later movement, layer gains and
+/// removal of the carrier do not alter an existing grant,
+/// and grants from separate deployments can overlap.
 #[derive(Debug)]
 struct LayerAura {
     unit: usize,
@@ -261,8 +261,8 @@ fn fire_layer_aura(b: &mut Battle, seat: usize, start: usize, index: usize) {
     if aura.speed != 0. {
         mods.insert("aspd".into(), json!(aura.speed * steps));
     }
-    // Each carrier's [attr] is its own derived buff (disableOverride): the key carries the carrier, or a second
-    // carrier of the same garrison would replace the first one's buff on a shared neighbour (review astra-7 JS 14).
+    // Each carrier grants an independent bonus,
+    // so a neighbour in range of two carriers keeps both.
     let key = format!("{}:{}:{}", aura.key, carrier, aura.triggers);
     let duration = if aura.duration > 0. { aura.duration } else { f64::INFINITY };
     let targets: Vec<_> = b
@@ -496,10 +496,10 @@ fn garrison_tick(b: &mut Battle, _: f64) {
             }
         }
     }
-    // Each carrier shortens the locks of the same shared enemies, in seat order. act3autochess_gar_effect_
-    // block_eprecoverspeed creates its [attr] (EP_BREAK_RECOVER_SPEED MULTIPLIER) when triggered at ON_EP_BREAK_START
-    // (also ON_BUFF_ENABLE / ON_OWNER_BLOCKEE_CHANGED) and it is absent, reading the layers then, and finishes it at
-    // ON_EP_BREAK_FINISH: one value per break, taken from the layers at the break's start, not at battle start.
+    // Each carrier shortens elemental recovery for the same shared
+    // enemies in seat order. The reduction uses the layers when the bonus
+    // first applies to the broken enemy and lasts until that break ends.
+    // Each new break can therefore use a different layer count.
     let mut carriers = Vec::new();
     for (seat, (effects, _)) in b.player_effect_rosters().enumerate() {
         let hooks = effects.seat_hooks::<ErosionRecovery>();

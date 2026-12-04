@@ -68,3 +68,5 @@ fn shuffle<T>(rng: &mut Rng, list: &mut [T]) {
 fn map_piece(ps: &player_state::PlayerState, uid: u64) -> Option<&player_state::Piece> {
     ps.piece_at(ps.find(uid)?)
 }
+
+pub mod random;

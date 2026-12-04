@@ -214,7 +214,7 @@ fn install_dusk(b: &mut Battle, i: usize) {
         });
     }
     if third {
-        // target choice: every attack mode selects before every spell (_selectTargetTiming 1), so it runs with the engine's selection.
+        // Choose fresh targets for each strike in every attack mode.
         h.on_select_attack_targets
             .on_owned(i, 10, false, |b, i, targets| {
                 if b.hook_owner() == Some(i)

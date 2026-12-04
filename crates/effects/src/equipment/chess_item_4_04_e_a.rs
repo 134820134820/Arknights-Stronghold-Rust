@@ -13,9 +13,9 @@ pub(super) enum Condition {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stage {
-    /// AtkScaleUp: hit.amount, before mitigation.
+    /// Scale the attack before mitigation.
     AttackScale,
-    /// DamageScale: hit.multiplier, after mitigation.
+    /// Scale damage after mitigation.
     DamageScale,
 }
 
@@ -37,7 +37,7 @@ pub(super) fn apply(unit: usize, p: Option<&Value>, effects: &mut PlayerEffects)
                 step: number(&p["ex_interval"]).unwrap_or(0.5).max(0.1),
                 decay: n(&p["damage_scale_minus"]),
             },
-            // act2autochess_equip_acarm120_global_buff (and [ending]): DamageScale.
+            // Both the initial and fading bonus scale damage after mitigation.
             stage: Stage::DamageScale,
         });
     }
@@ -83,15 +83,15 @@ pub(super) fn install(hooks: &mut Hooks) {
     });
 }
 
-/// act2autochess_equip_acarm120_global_buff: at `interval` (15 s) the main buff creates [ending] and ends;
-/// [ending] has waitFirstTriggerInterval true and triggers every ex_interval (0.5 s), each time adding
-/// damage_scale_minus. So 15.0-15.5 s still has the full scale and the first step lands at 15.5 s.
+/// The full bonus lasts through the first fading interval. With a 15 s
+/// initial duration and 0.5 s between reductions, the first damage_scale_minus
+/// step falls at 15.5 s. Each subsequent interval applies another step.
 fn flag_decay_steps(elapsed: f64, window: f64, step: f64) -> f64 {
     ((elapsed - window) / step + 1e-9).floor()
 }
 
 impl ItemHit {
-    /// Each item sets `stage` from the node its template uses; the trigger condition does not decide it.
+    /// Each item specifies whether its bonus scales the attack or the resulting damage.
     fn apply(self, hit: &mut simcore_engine::engine::DamageEvent, factor: f64) {
         match self.stage {
             Stage::AttackScale => hit.amount *= factor,

@@ -246,7 +246,7 @@ pub struct SkillContent {
     pub sp_type: SpType,
     pub rule: SkillTrigger,
     pub trigger_range: Option<Range>,
-    /// SkillTrigger::Official: the client's list, its skill range (rangeId) and custom range (skillRangeDict).
+    /// Check the listed skill conditions using the skill's range and any custom range.
     pub trigger_conditions: Vec<TriggerCondition>,
     pub trigger_skill_range: Option<Range>,
     pub trigger_custom_range: Option<Range>,

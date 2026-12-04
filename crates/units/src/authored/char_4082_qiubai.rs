@@ -335,7 +335,7 @@ fn install_qiubai(b: &mut Battle, i: usize) {
             b.actor_mut(i).remove(SNOW);
         }
     });
-    // qiubai_s_3[atk_speed] ON_AFTER_ATTACK CreateBuff: when the attack ends (ops 2c 2a), not at its strike.
+    // Apply the S3 attack-speed stack at attack end, after the strike.
     h.on_attack_end.on_owned(i, 0, false, |b, i| {
         if b.hook_owner() != Some(i) {
             return;

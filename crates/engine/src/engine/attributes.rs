@@ -121,7 +121,8 @@ ids!(Flag, FLAG_KEYS,
     BurstLock => "burstLock",
     NoDisplace => "noDisplace",
     SelfBound => "selfBound",
-    // AbnormalFlag UNDEADABLE (6): a non-forced HP change cannot go below 1 (Entity.SetHpInternal, decomp8a l.304).
+    DeployOverlap => "deployOverlap",
+    // Non-forced HP loss leaves an undying unit with at least 1 HP.
     Undeadable => "undeadable",
 );
 

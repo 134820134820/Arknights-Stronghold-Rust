@@ -166,8 +166,8 @@ pub(super) fn install(hooks: &mut Hooks) {
                 }
             }
         });
-    // kichi_skchr_01[listener] / kichi_skchr_02[listener] ON_AFTER_ATTACK: when an attack under the skill ends (the
-    // cast's finish callback, ops 2c 2a; an interrupted attack ends too): S1 adds its ATK stack, S2 moves its flag on.
+    // At attack end, S1 adds an ATK stack and S2 advances its flag.
+    // An interrupted skill attack also counts as ended.
     hooks.on_attack_end.on(0, false, |battle, i| {
         let Some(skill) = battle.actors()[i]
             .unit_config::<Kichi>()

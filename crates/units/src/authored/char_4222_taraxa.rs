@@ -102,8 +102,8 @@ pub(super) fn install(h: &mut Hooks) {
         buff.flags = json!({"liftoff": true, "blockFly": true});
         let a = b.actor_mut(i);
         a.put(buff);
-        // chess_passive_attributes.tsv 风絮 模式通用能力 (S1 mode) taraxa_s1[atk_time]: BASE_ATTACK_TIME FINAL_SCALER bb
-        // attack@base_attack_time, so the base interval is multiplied by it (0.2: x0.2), not replaced by it.
+        // S1 multiplies the base attack interval by attack@base_attack_time.
+        // A value of 0.2 gives one fifth of the usual interval.
         if c.first && c.bat > 0. {
             a.put(Buff::new(
                 S1_BAT,

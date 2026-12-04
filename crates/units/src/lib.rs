@@ -170,6 +170,16 @@ pub fn from_data(record: &Value, mode: &str) -> Result<UnitContent, String> {
         .as_str()
         .ok_or("unit definition missing")?
         .to_owned();
+    if mode == "full"
+        && d["charId"] == "char_4152_morphs"
+        && (d["kitKey"] != "char_4152_morphs"
+            || !record["summons"]["token_10073_morphs_ghost"].is_object())
+    {
+        let skill = string(&d["skill"], "id", "<missing>");
+        return Err(format!(
+            "unsupported battle kit char_4152_morphs skill {skill} in {id}: Carlton behavior is unavailable"
+        ));
+    }
     let st = &d["stats"];
     let stat = |key: &str| n(st, key, f64::NAN);
     let stats = UnitStats {
@@ -452,6 +462,29 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn morphs_diy_does_not_fall_back_to_generic_in_full_battle_content() {
+        let mut record = json!({
+            "definition": {
+                "id": "chess_char_5_diy1_a", "charId": "char_4152_morphs",
+                "diyFor": "chess_char_5_diy1_a", "kitKey": null, "customKit": false,
+                "profession": "CASTER", "subProf": "soulcaster",
+                "stats": {"maxHp": 100, "atk": 10, "def": 20, "res": 0, "aspd": 100,
+                    "bat": 1.6, "blockCnt": 1, "cost": 20, "respawnTime": 66,
+                    "spRecovery": 1, "tauntLevel": 0, "massLevel": 0, "hpRecoveryPerSec": 0},
+                "rangeGrid": [[0, 0]], "skill": {}
+            }
+        });
+        for skill in ["skchr_morphs_1", "skchr_morphs_2", "skchr_morphs_3"] {
+            record["definition"]["skill"]["id"] = json!(skill);
+            let error = from_data(&record, "full").unwrap_err();
+            assert!(error.contains(&format!(
+                "unsupported battle kit char_4152_morphs skill {skill}"
+            )));
+            assert!(error.contains("chess_char_5_diy1_a"));
+        }
+    }
+
+    #[test]
     fn authored_kit_uses_resolved_key_and_selected_skill() {
         let mut record = json!({
             "definition": {
@@ -496,6 +529,51 @@ mod tests {
         assert_eq!(
             from_data(&record, "full").unwrap_err(),
             "unit authored passive kit chess_char_1_02_a"
+        );
+    }
+
+    #[test]
+    fn v3_operator_skills_load_their_blackboard_from_resolved_definitions() {
+        let mut record = json!({
+            "definition": {
+                "id": "chess_char_1_20_a", "kitKey": "char_4169_caledo",
+                "profession": "TANK", "subProf": "primprotector",
+                "stats": {"maxHp": 2454, "atk": 475, "def": 352, "res": 10, "aspd": 100,
+                    "bat": 1.6, "blockCnt": 3, "cost": 21, "respawnTime": 66,
+                    "spRecovery": 1, "tauntLevel": 0, "massLevel": 0, "hpRecoveryPerSec": 0},
+                "rangeGrid": [[0, 0]],
+                "skill": {"id": "skchr_caledo_2", "duration": 35, "bb": {
+                    "atk": 0.7, "max_hp": 0.6, "damage_resistance": 0.3,
+                    "attack@ep_damage_ratio": 0.25, "ep_damage_ratio": 0.15
+                }},
+                "namedTalents": [{"bb": {"hp_ratio_1": 0.02, "hp_ratio_2": 0.03}}]
+            }
+        });
+        let unit = from_data(&record, "full").unwrap();
+        assert!(unit.install_owned_hooks.is_some());
+        let skill = unit.skill.unwrap();
+        assert_eq!(skill.mods, [("atkPct".into(), 0.7), ("hpPct".into(), 0.6)]);
+        assert!(skill.attack.enabled);
+        assert_eq!(skill.attack.hit_all_blocked, Some(true));
+
+        let d = &mut record["definition"];
+        d["id"] = json!("chess_char_2_24_b");
+        d["kitKey"] = json!("char_4078_bdhkgt");
+        d["profession"] = json!("SNIPER");
+        d["subProf"] = json!("aoesniper");
+        d["skill"] = json!({"id": "skchr_bdhkgt_1", "duration": 30,
+            "bb": {"atk": 0.55, "attack_speed": 20}});
+        d["traitBb"] = json!({"def_penetrate_fixed": 100});
+        d["namedTalents"] = json!([{"bb": {"runtime_cost": -3, "atk": 0.15}}]);
+        let unit = from_data(&record, "full").unwrap();
+        assert!(unit.install_owned_hooks.is_some());
+        assert_eq!(unit.profile.splash_radius, 1.);
+        assert_eq!(unit.profile.projectile.speed(), Some(12.));
+        assert!(matches!(&unit.talents[0], Talent::Permanent { mods, .. }
+            if mods == &[("defIgnoreFlat".into(), 100.)]));
+        assert_eq!(
+            unit.skill.unwrap().mods,
+            [("atkPct".into(), 0.55), ("aspd".into(), 20.)]
         );
     }
 

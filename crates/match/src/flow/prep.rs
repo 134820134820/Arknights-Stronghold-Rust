@@ -43,6 +43,18 @@ impl Flow {
         if self.game.state.phase != Phase::Prep {
             return Ok(());
         }
+        self.apply_prep_end();
+        let round = self.game.state.round;
+        if round == self.game.gd.boss_round() {
+            self.start_final_assault(false)
+        } else if Some(round) == self.game.gd.hidden_round() {
+            self.start_final_assault(true)
+        } else {
+            self.start_combat()
+        }
+    }
+
+    pub(crate) fn apply_prep_end(&mut self) {
         self.game.set_deadline(None, false);
         let round = self.game.state.round;
         let alive = self.alive_seats();
@@ -58,11 +70,6 @@ impl Flow {
                 .iter()
                 .map(|&seat| self.game.activated_layers(seat))
                 .sum();
-            self.start_final_assault(false)
-        } else if Some(round) == self.game.gd.hidden_round() {
-            self.start_final_assault(true)
-        } else {
-            self.start_combat()
         }
     }
 }

@@ -9,15 +9,15 @@ struct Glove {
     cap: usize,
     stacks: usize,
     disposed: bool,
-    /// [atk_speed] ended this deployment (ON_APPLIED_MODIFIER IsDamage, HP delta < 0: FinishBuff).
+    /// Losing HP to a hit ends attack-speed stacking for this deployment.
     spent: bool,
-    /// A lent copy (autochess_share_equip_flag > 0): [atk_speed] is created by ON_BUFF_START only, never by
-    /// ON_OWNER_POST_BORN, so a redeployment does not bring it back once it ended.
+    /// A lent copy starts stacking when received. After its stacks
+    /// are lost, redeploying the holder does not restart them.
     lent: bool,
 }
 
 impl Glove {
-    /// One ON_BUFF_TRIGGER of [atk_speed]: +1 layer up to the cap while the buff lives. Returns whether it grew.
+    /// Each pulse adds one layer up to the cap. Returns whether the stack grew.
     fn tick(&mut self) -> bool {
         if self.spent || self.stacks >= self.cap {
             return false;
@@ -26,14 +26,14 @@ impl Glove {
         true
     }
 
-    /// Taking damage finishes [atk_speed]; only the next ON_OWNER_POST_BORN creates it again.
+    /// Taking damage ends stacking until the next deployment of an owned copy.
     fn hurt(&mut self) {
         self.stacks = 0;
         self.spent = true;
     }
 
-    /// A new deployment creates a fresh [atk_speed] from zero layers (own copy only: ON_OWNER_POST_BORN is
-    /// behind FilterByBlackboardValue autochess_share_equip_flag GT 0 + IfNot).
+    /// With an owned copy, each deployment starts a fresh stack
+    /// from zero. A lent copy only starts stacking when received.
     fn deployed(&mut self) {
         if self.lent {
             return;
@@ -179,8 +179,8 @@ mod tests {
         assert_eq!(glove.stacks, 20);
     }
 
-    // Round 7 item 9 (upstream 41341bca (2), which dropped the lent copy's stacking): act3autochess_equip_acarm132
-    // creates the lent copy's [atk_speed] at ON_BUFF_START, so it stacks; once hurt, a redeployment does not renew it.
+    // A lent copy can build attack speed. After taking damage,
+    // its carrier cannot restart that bonus by redeploying.
     #[test]
     fn round7_lent_glove_stacks_and_is_not_renewed_by_a_redeployment() {
         let mut effects = PlayerEffects::default();

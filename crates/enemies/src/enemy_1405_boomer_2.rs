@@ -2,7 +2,7 @@ use super::*;
 
 const BOMB_SPEED: f64 = 5.;
 const BOMB_LIFE: f64 = 10.;
-/// The arrival HitBehaviour's CircleCollider (not the blackboard projectile_range 1.1).
+/// Blast radius in tiles at the point of impact.
 const BLAST: f64 = 1.;
 const BOMB_AT: f64 = 0.567;
 const D2L: f64 = 1.467;
@@ -56,10 +56,10 @@ pub(super) const HOOKS: Hooks = Hooks {
                 return;
             }
             let amount = battle.actors()[source].attack() * scale;
-            // projectile_enemy_boomer: SectorFarthestPointMovement with a constant direction, _speed 5, _lifeTime 10;
-            // BoomerHitBehaviour _hitPasserby 1 with a 0.3 selector: it flies on and explodes on the first ally it meets,
-            // atk_scale x ATK physical to the allies within projectile_range (HitBehaviour, ignoreTargetFree 0).
-            // [ASSUMED] the bomb is gone after its explosion; the ATK at launch.
+            // The bomb flies straight at five tiles per second for up to ten
+            // seconds. On passing within 0.3 tiles of an ally, it explodes for
+            // atk_scale times launch ATK as physical damage to eligible allies
+            // within one tile. The simulation consumes the bomb on impact.
             for (dx, dy) in [(0., -1.), (0., 1.), (-1., 0.), (1., 0.)] {
                 battle.enemy_line_projectile(
                     source,

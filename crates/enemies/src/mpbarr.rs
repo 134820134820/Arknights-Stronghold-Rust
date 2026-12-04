@@ -1,11 +1,11 @@
-// No JS kit (fid3 or upstream dev). 内测版自助出餐终端 / 自助出餐终端原型机 enemy_10077_mpbarr(_2), from the real game:
-// - skill Spawn: cooldown 5, initCooldown 3, enemy_key enemy_10073_mpcar(_2);
-// - prefab Skills/Spawn: EnemySkill (silence stops it: _ignoreSilence 0) with AlwaysTrigger and a
-//   SummonEnemiesFollowMyRoute: 1 child at its own position (offset y -0.05), no delay, on its route, stops if the host
-//   dies, the child gets enemy_mpbarr_summon (IgnoreAllButMoveCp: it skips the route's non-move checkpoints);
-// - UnitMode _attack: EmptyActiveAbility with NeverTrigger (no attack while free); _combat: MeleeAttack (it hits its
-//   blocker), the ordinary melee path.
-// [ASSUMED]: the child is not counted in the wave totals (as every runtime summon here).
+// The food terminal starts with a 3 s cooldown and normally
+// summons every 5 s of cooldown. Silence prevents the cast.
+// A successful cast spawns one cart on the terminal's
+// route at its position, offset by -0.05 on the
+// vertical axis. The cart appears without an added
+// delay and skips route waits. The terminal attacks
+// its blocker in melee but cannot attack while free.
+// The simulation excludes summoned carts from wave totals.
 use super::*;
 
 #[derive(Debug)]
@@ -35,19 +35,19 @@ fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
         .content_mut()
         .insert(SkillCooldown((p.cooldown + CAST).max(DT)));
     battle.after_effect(SUMMON_AT, false, move |battle| {
-        // SummonEnemiesFollowMyRoute _stopSummonIfHostDead: nothing if the terminal died before the event.
+        // A terminal that dies before the summon produces no cart.
         if !battle.actors()[source].is_alive() {
             return;
         }
         let (x, y) = battle.actors()[source].position();
         if let Some(child) = battle.spawn_child_at(source, x, y - 0.05, WaveChildSpawn::default()) {
-            // enemy_mpbarr_summon (ON_BUFF_START IgnoreAllButMoveCp on BUFF_OWNER): the child's own rule for life.
+            // A cart skips route waits throughout its lifetime.
             super::helpers::ignore_route_waits(battle, child);
         }
     });
 }
 
-/// Clip Skill of enemy_10077_mpbarr: length and OnAttack time.
+/// Duration of the cast and time at which the cart appears.
 const CAST: f64 = 2.5;
 const SUMMON_AT: f64 = 0.9;
 

@@ -26,10 +26,10 @@ fn bolt(b: &mut Battle, source: usize, dx: f64, dy: f64, cast: f64) {
             .insert(Volley(f64::NAN, 0.));
         return;
     }
-    // projectile_enemy_gunsho: SimpleProjectile _lifeTime 10, FarthestPointMovement _speed 5 (straight on in the cast's
-    // direction, not homing), SelectorHitBehaviour _interval 0.03 _hitPasserby 1, selector 0.3 radius, _maxHitNum 1
-    // with _stopAfterMaxHit 1: the first ally it meets takes 100% ATK physical and the bolt is gone.
-    // [ASSUMED] the ATK at launch.
+    // The bolt flies straight at five tiles per second for
+    // up to ten seconds. Every 0.03 s it checks for an ally
+    // within 0.3 tiles. The first contact consumes the bolt
+    // and deals physical damage equal to its launch ATK.
     let amount = b.actors()[source].attack();
     b.enemy_line_projectile(
         source,
@@ -100,15 +100,15 @@ pub(super) const HOOKS: Hooks = Hooks {
         battle
             .actor_mut(source)
             .content_mut()
-            // EnemySkill: no cooldown count while the ability casts, the full cooldown from the cast end (decomp5ah).
+            // Cooldown starts at cast end and stays paused throughout the cast.
             .insert(SkillCooldown(
                 (num(skill, "cooldown", 0.) + CAST * k).max(DT),
             ));
-        // Prefab enemy_1403_gunsho Skills/CrossAttack: MultiRangedAttack, _additionalTimes 2 and _triggerDelta 0.1, so
-        // three projectile_enemy_gunsho 0.1 s apart; each flies at speed 5 (FarthestPointMovement) and hits the first
-        // ally on its line (SelectorHitBehaviour 0.3, _maxHitNum 1) for 100% ATK physical. A stun, silence or death
-        // before a bolt leaves cancels it ([ASSUMED] like any EnemySkill interrupt). [NOT READ] the cast's standing
-        // time (animation length).
+        // Fire three straight bolts 0.1 s apart.
+        // Each travels at five tiles per second and deals
+        // 100% ATK physical damage to the first ally within
+        // 0.3 tiles of its path. The simulation cancels
+        // unlaunched bolts on stun, silence or death.
         let cast = battle.time();
         let last = cast + FIRST_BOLT * k + 0.2;
         battle

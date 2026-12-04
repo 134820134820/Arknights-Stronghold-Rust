@@ -28,7 +28,7 @@ const LAYER_KEYS: &[(&str, [&str; 4])] = &[
     ),
 ];
 
-/// Ability components whose buffs sit on the skill's own unit (not an aura, a target, a projectile or a summon).
+/// These effects grant the skill's stat changes to the caster.
 const SELF_COMPONENTS: &[&str] = &[
     "ActiveBuffAbility",
     "BuffDuringSkill",
@@ -59,7 +59,7 @@ fn own(entry: &Value) -> bool {
         .is_some_and(|c| SELF_COMPONENTS.contains(&c))
 }
 
-/// FINAL_SCALER value → multiplier (SharedUtils.ProcessFinalScaler: v ≥ 0 ⇒ ×v, v < 0 ⇒ ×(1 + v)).
+/// A nonnegative final scale multiplies the stat directly. A negative scale multiplies it by one plus the value.
 pub fn final_scaler(v: f64) -> f64 {
     if v >= 0. { v } else { 1. + v }
 }
@@ -70,8 +70,8 @@ fn resolved(entry: &Value, v: f64) -> Option<(&'static str, f64)> {
     Some((key, if i == 3 { final_scaler(v) } else { v }))
 }
 
-/// The own-buff modifier the prefab gives blackboard `key` of `skill` (the unit's skill record) with value `v`:
-/// (mod key, value), the value already a multiplier for a final scaler. None when the prefab has none for that key.
+/// Find the stat change a skill grants its own user for the given blackboard key and value. Return the
+/// modifier and amount, with final scales expressed as multipliers. An unrecognized key grants no modifier.
 pub fn layer_mod(skill: &Value, key: &str, v: Option<f64>) -> Option<(&'static str, f64)> {
     let v = v.filter(|v| v.is_finite())?;
     let entry = skill["layers"].as_array()?.iter().find(|e| {
@@ -80,7 +80,7 @@ pub fn layer_mod(skill: &Value, key: &str, v: Option<f64>) -> Option<(&'static s
     resolved(entry, v)
 }
 
-/// The own-buff modifiers of `skill` whose value is written in the prefab itself (no blackboard key).
+/// Stat changes a skill grants its own user in fixed amounts.
 pub fn fixed_layer_mods(skill: &Value) -> Vec<(&'static str, f64)> {
     skill["layers"]
         .as_array()
@@ -91,9 +91,9 @@ pub fn fixed_layer_mods(skill: &Value) -> Vec<(&'static str, f64)> {
         .collect()
 }
 
-/// Talents, traits and modules: the modifier the character prefab gives blackboard `key` in the part whose name starts
-/// with `part` ("天赋 1", "天赋 2", "特性", "模组 uniequip_…"), from the unit record's `passiveLayers`, with value `v`.
-/// Any component (an aura's modifier is the one its targets get). None when the prefab has none.
+/// Find the stat change for the named talent, trait or module and its
+/// blackboard key. For an aura the change applies to its recipients.
+/// Return no modifier if that part has no matching bonus.
 pub fn passive_layer_mod(
     unit: &Value,
     part: &str,

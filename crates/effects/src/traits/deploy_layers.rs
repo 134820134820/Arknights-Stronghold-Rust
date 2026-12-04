@@ -35,12 +35,16 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
             | "garrison_57_b"
             | "garrison_67_a"
             | "garrison_67_b"
+            | "garrison_117_a"
+            | "garrison_117_b"
             | "garrison_132_a"
             | "garrison_132_b"
             | "garrison_162_a"
             | "garrison_162_b"
             | "garrison_225_a"
             | "garrison_225_b"
+            | "garrison_240_a"
+            | "garrison_240_b"
     ) {
         return false;
     }
@@ -103,5 +107,46 @@ pub(super) fn install_late(b: &mut Battle, unit: usize) {
                     fire(b, unit, true);
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updated_deploy_layer_traits_register_the_normal_deploy_hook() {
+        for (id, bond_type, bond_id, amount, cap) in [
+            ("garrison_117_a", "bond_by_id", "raidShip,indomShip", 4, 16),
+            ("garrison_240_b", "bond_self", "", 16, 48),
+        ] {
+            let params = json!({
+                "garrison_type":"garrison_add_bond",
+                "bond_type":bond_type,
+                "bond_id":bond_id,
+                "bond_add_type":"by_count",
+                "bond_add_count":amount,
+                "max_add_count_per_battle":cap
+            });
+            let context = Context {
+                player: &Value::Null,
+                data: &Value::Null,
+                p: &params,
+                input: &Value::Null,
+                payload: false,
+                id,
+                i: 0,
+                layer_gains: true,
+                regulation_hotfix: true,
+                late: false,
+            };
+            let mut effects = PlayerEffects::default();
+
+            assert!(apply(&context, &mut effects), "{id}");
+            assert!(matches!(
+                effects.seat_hooks::<DeployTrait>(),
+                [DeployTrait { unit: 0, grant: Grant::Layers(0), late: false }]
+            ));
+        }
     }
 }

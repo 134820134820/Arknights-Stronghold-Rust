@@ -119,7 +119,7 @@ pub struct StaticEnemy<'a> {
     pub resistance: f64,
 }
 
-/// MAP10's 盐坨子炮 (character_table trap_196_cnnon; prefab Torappu.Battle.Trap _sideType 2, an enemy-side trap).
+/// MAP10's 盐坨子炮 is an enemy-side device (trap_196_cnnon).
 pub const SALT_CANNON: &str = "trap_196_cnnon";
 
 /// Enemy-side map devices waiting for the battle start: the inline enemy definitions, the spawn input and the tile.
@@ -154,11 +154,11 @@ pub(super) fn salt_cannon(device: &Value, grid: &Grid) -> SimResult<Option<(Valu
     let definitions = json!({ (SALT_CANNON): {
         "key": SALT_CANNON,
         "maxHp": max_hp, "atk": number("atk")?, "def": number("def")?, "res": number("res")?,
-        // character_table trap_196_cnnon: massLevel 0, tauntLevel -1, blockCnt 0; it neither walks nor attacks normally.
+        // The cannon has weight zero, taunt -1 and zero block. It neither walks nor makes normal attacks.
         "massLevel": 0., "moveSpeed": 0., "dmgType": "none", "applyWay": "NONE", "lpr": 0.,
         "tauntLevel": -1., "notCountInTotal": true,
-        // Prefab GeneralAbilities/Passive cnnon_a[passive]: abnormalImmunes COLD, FROZEN, SILENCED, LEVITATE (the cold
-        // one is rejected by the ability, the status list has no cold key).
+        // The cannon is immune to cold,
+        // freeze, silence and levitation.
         "immune": ["frozen", "silence", "levitate"],
         "hooks": ["saltCannon"],
         "ability": {
@@ -685,10 +685,10 @@ impl Battle {
         });
         id
     }
-    /// A straight enemy projectile (FarthestPointMovement-style) from the source towards (tx, ty) and beyond, at
-    /// `speed` for `life` seconds, that hits what it meets: each frame the nearest ally within `radius` not hit yet
-    /// by it goes to `on_meet`, which returns whether the projectile ends there. It is an ordinary entry in the
-    /// battle's projectiles, so on_projectile_step effects (slowing, clearing, interception) see it.
+    /// Fire a projectile through the aim point at the given speed for its
+    /// lifetime. Each frame, check the nearest ally within its radius that
+    /// it has yet to hit. Contact can end its flight. Effects that slow,
+    /// clear or intercept ordinary projectiles also affect this one.
     pub fn enemy_line_projectile(
         &mut self,
         source: usize,

@@ -6,6 +6,79 @@ struct AttackAction(fn(&mut Battle, usize) -> bool);
 #[derive(Debug, Default)]
 struct DeploymentDiscount(f64);
 
+#[derive(Debug)]
+struct CardDeploymentCost {
+    raw: f64,
+    override_cost: Option<f64>,
+    pending_spawn: bool,
+    retry_on_finish: Option<u32>,
+}
+
+impl CardDeploymentCost {
+    fn new(raw: f64) -> Self {
+        Self {
+            raw,
+            override_cost: None,
+            pending_spawn: false,
+            retry_on_finish: None,
+        }
+    }
+
+    fn set_override(&mut self, cost: f64) {
+        self.override_cost = Some(cost);
+        self.pending_spawn = true;
+    }
+
+    fn cleanup(&mut self, card_found: bool) -> bool {
+        if card_found {
+            self.override_cost = None;
+        }
+        card_found
+    }
+
+    fn on_spawn(&mut self, deployment: u32, card_found: bool, retry: bool) {
+        if std::mem::take(&mut self.pending_spawn) {
+            let cleared = self.cleanup(card_found);
+            self.retry_on_finish = (retry && !cleared).then_some(deployment);
+        }
+    }
+
+    fn on_finish(&mut self, deployment: u32, card_found: bool) {
+        if self.retry_on_finish == Some(deployment) {
+            self.retry_on_finish = None;
+            self.cleanup(card_found);
+        }
+    }
+}
+
+#[cfg(test)]
+mod card_deployment_cost_tests {
+    use super::CardDeploymentCost;
+
+    #[test]
+    fn retry_only_on_the_failed_card_holders_finish_in_the_hotfix() {
+        for (retry, found_on_spawn, found_on_finish, expected) in [
+            (true, true, true, None),
+            (true, false, true, None),
+            (true, false, false, Some(22.)),
+            (false, false, true, Some(22.)),
+        ] {
+            let mut a = CardDeploymentCost::new(10.);
+            let mut b = CardDeploymentCost::new(22.);
+            a.set_override(22.);
+            b.set_override(10.);
+            a.on_spawn(1, found_on_spawn, retry);
+            assert_eq!(a.retry_on_finish, (retry && !found_on_spawn).then_some(1));
+            a.on_finish(2, true);
+            assert_eq!(a.override_cost, (!found_on_spawn).then_some(22.));
+            a.on_finish(1, found_on_finish);
+            a.on_spawn(3, true, retry);
+            assert_eq!(a.override_cost, expected);
+            assert_eq!(b.override_cost, Some(10.));
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct UnitRuntime {
     stored_energy: usize,
@@ -276,8 +349,40 @@ impl Actor {
     }
     pub fn set_base_deployment_cost(&mut self, cost: f64) {
         if let Some(unit) = self.op.as_mut() {
+            if self.fields.content.get::<CardDeploymentCost>().is_none() {
+                self.fields
+                    .content
+                    .insert(CardDeploymentCost::new(unit.stats.cost));
+            }
             Rc::make_mut(unit).stats.cost = cost.max(0.);
         }
+    }
+    /// Original card data, before raw overrides or runtime discounts.
+    pub fn raw_deployment_cost(&self) -> f64 {
+        self.content
+            .get::<CardDeploymentCost>()
+            .map_or_else(|| self.base_deployment_cost(), |card| card.raw)
+    }
+
+    pub fn set_card_cost_override(&mut self, cost: f64) {
+        if self.fields.content.get::<CardDeploymentCost>().is_none() {
+            self.fields
+                .content
+                .insert(CardDeploymentCost::new(self.base_deployment_cost()));
+        }
+        self.fields
+            .content
+            .get_mut::<CardDeploymentCost>()
+            .unwrap()
+            .set_override(cost);
+    }
+
+    /// Raw card cost after an override, before the card's ordinary cost modifiers.
+    pub fn card_base_deployment_cost(&self) -> f64 {
+        self.content.get::<CardDeploymentCost>().map_or_else(
+            || self.base_deployment_cost(),
+            |card| card.override_cost.unwrap_or(card.raw),
+        )
     }
     pub fn is_waiting_operator(&self) -> bool {
         self.op.is_some() && self.token.is_none() && !self.alive && !self.removed
@@ -287,9 +392,14 @@ impl Actor {
             self.respawn = now + (self.respawn - now).max(0.) * factor;
         }
     }
-    pub(super) fn redeployment_cost(&self) -> f64 {
+    pub fn redeployment_cost(&self) -> f64 {
         let discount = self.content.get::<DeploymentDiscount>().map_or(0., |d| d.0);
-        (self.op.as_ref().unwrap().stats.cost - discount) * self.mul(Attr::CostMul)
+        let override_delta = self
+            .content
+            .get::<CardDeploymentCost>()
+            .and_then(|card| card.override_cost.map(|cost| cost - card.raw))
+            .unwrap_or(0.);
+        (self.base_deployment_cost() + override_delta - discount).max(0.) * self.mul(Attr::CostMul)
     }
 
     /// Store one unit of attack energy when below the cap; true when stored.
@@ -308,6 +418,24 @@ impl Actor {
 }
 
 impl Battle {
+    pub(super) fn card_cost_deployment_event(&mut self, unit: usize, spawn: bool) {
+        let actor = &mut self.actors[unit];
+        let Some(cost) = actor.fields.content.get_mut::<CardDeploymentCost>() else {
+            return;
+        };
+        // A roster slot represents one card instance throughout its deployments.
+        let card_found = actor.op.is_some()
+            && !actor.removed
+            && actor
+                .field_owner
+                .is_some_and(|seat| self.field.players.get(seat).is_some());
+        if spawn {
+            cost.on_spawn(actor.seq, card_found, self.regulation_hotfix);
+        } else {
+            cost.on_finish(actor.seq, card_found);
+        }
+    }
+
     pub(super) fn discount_undeployed_guards(&mut self, source: usize, cut: f64, cap: f64) {
         let owner = self.actors[source].field_owner;
         for actor in &mut self.actors[..self.operator_end] {
@@ -718,9 +846,9 @@ impl Battle {
             .released_funnel = Some(state);
     }
 
-    /// A body attack during a released-drone skill sends the drone at the attack's main target when it is not
-    /// out (char_328_cammou S2 FunnelRemoteAttack). Its first hit comes one attack interval later, as at the
-    /// skill start before (the drone projectile's travel is not modelled).
+    /// During a drone skill, a body attack sends an idle drone to its
+    /// main target. The first drone hit follows one attack interval
+    /// later. The simulation omits drone projectile travel time.
     pub(super) fn unit_dispatch_released_funnel(&mut self, i: usize, target: Option<usize>) {
         let Some(j) = target else { return };
         if !self.actors[i].fields.active {

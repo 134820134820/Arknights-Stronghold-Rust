@@ -7,8 +7,8 @@ struct FearMark {
     tile: Tile,
     player: String,
     duration: f64,
-    /// Enemies (actor index) this mark has already feared. act3autochess_band19_buff keeps `triggered`
-    /// on each enemy's own buff blackboard, so every enemy is feared once when it first enters the tile.
+    /// Record enemies already feared by this mark.
+    /// Only the first entry onto its tile triggers fear for each enemy.
     feared: Vec<usize>,
 }
 
@@ -49,10 +49,10 @@ fn tick(battle: &mut Battle) {
                 .actors()
                 .iter()
                 .enumerate()
-                // act3autochess_band19_buff fires on ON_OWNER_ROOT_TILE_CHANGED and checks the enemy's position
-                // (AutoChessCheckPosition): its root tile, the tile its position stands in, not every tile its body
-                // covers. Upstream f2d9d038. [ASSUMED] AutoChessCheckPosition compares that root tile with the mark
-                // (not read); an enemy born on the tile without changing tiles is a gap the per-tick check fills.
+                // Test the tile containing the enemy's position against
+                // the mark. The simulation checks every tick so an
+                // enemy spawned directly on the mark can trigger it.
+                // Tiles covered only by the edge of the enemy do not count.
                 .filter(|(_, actor)| actor.alive && actor.is_enemy() && actor.tile() == tile)
                 .map(|(i, _)| i)
                 .collect();

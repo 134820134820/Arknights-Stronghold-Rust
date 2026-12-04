@@ -38,10 +38,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         };
         let p = &s["bb"];
         let scale = num(p, "atk_scale", 0.5);
-        // projectile_enemy_bdguad (class of review R2): FarthestPointMovement _speed 5, _lifeTime 10, BoomerHitBehaviour
-        // _hitPasserby 1 with a 0.3 selector: each shell flies along the aimed line and explodes on the first ally it
-        // meets (projectile_range, atk_scale x ATK physical). Rust before: an instant hit on the first ally within 6.
-        // [ASSUMED] ATK at the shot; gone after exploding.
+        // Each shell flies along the aimed line (speed 5, lifetime 10 s, 0.3 hit radius) and explodes on the first
+        // ally it meets (blast radius 1, atk_scale x ATK physical). Assumes ATK is sampled at shot time.
         let shot = move |b: &mut Battle| {
             if !b.actors()[i].is_alive() {
                 return;

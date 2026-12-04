@@ -110,8 +110,8 @@ fn raise(battle: &mut Battle, i: usize, config: &Spring) {
     actor.put(buff);
 }
 
-// actrpb_t_1 / actrpc_t_1: when the shield breaks, [renegerate] / [regenerate] is created with abnormalFlags SILENCED for
-// regenerate_duration (ON_BUFF_FINISH ClearEnemySp); actrpa_t_1[regenerate] has no silence.
+// Breaking the shield silences the upgraded variants for regenerate_duration and
+// clears their SP when regeneration ends. The base variant regenerates without silence.
 const REGENERATING: &str = "actrp:regenerating";
 
 fn drop_shield(b: &mut Battle, i: usize) {
@@ -274,8 +274,8 @@ fn special_attack(
     config: &Special,
     targets: &[(usize, u32)],
 ) {
-    // The special attack is an EnemySkill with _ignoreSilence 0: a silenced spring keeps its full count and casts
-    // on its first attack after the silence ends ([ASSUMED] attacks while silenced do not count past full).
+    // A silenced spring holds its charge at full. Its first
+    // attack after silence expires can spend that charge.
     let silenced = b.actors()[i].flag(Flag::Silence);
     let Some(state) = b.actor_mut(i).content_mut().get_mut::<ShieldState>() else {
         return;

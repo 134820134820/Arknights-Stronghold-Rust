@@ -1,16 +1,16 @@
-// No JS kit (fid3 or upstream dev). 开天汽水瓶 enemy_10146_nscola, from the real game:
-// - talent Passive.fixed_value_damage 120; Passive.enemy_nscola[speed].move_speed 0.3, .max_time 25, .interval 0.5;
-// - prefab Talents/Passive: PassiveBuffAbility with enemy_nscola[passive] (trigger interval 0.1) and
-//   enemy_nscola[speed] (MOVE_SPEED formulaItem 1 = MULTIPLIER; its blackboard keys are stripped of the buff key, so
-//   `interval` 0.5 is its trigger interval); neither is silenceable nor stunnable;
-// - enemy_nscola[passive]: value = fixed_value_damage x interval (0.1); each trigger NoSourceDamage PURE value,
-//   _damageWithoutModify, to the owner: 12 every 0.1 s (handbook 「持续损失生命」);
-// - enemy_nscola[speed] each trigger: UNMOVABLE, blocked or stunned → cur_time = 0, else cur_time + 1 while below
-//   max_time; then if not blocked: MOVE_SPEED MULTIPLIER = move_speed x cur_time.
-// The MULTIPLIER goes to movePct (summed with the other MULTIPLIERs, engine round 4).
+// The soda bottle takes periodic true
+// damage equal to 120 per second,
+// applied in steps of 12 every 0.1 s.
+// Every 0.5 s it gains a movement stack
+// if it can move freely, up to 25 stacks.
+// Immobilization, stun or blocking resets
+// the count. When unblocked, each stack adds
+// 30% movement speed, summed with its other
+// percentage movement bonuses. Silence and
+// stun do not stop either periodic check.
 use super::*;
 
-const DRAIN_INTERVAL: f64 = 0.1; // enemy_nscola[passive] triggerInterval / default interval.
+const DRAIN_INTERVAL: f64 = 0.1; // Time between self-damage ticks.
 const SPEED: &str = "enemy_nscola[speed]";
 
 #[derive(Debug)]
@@ -73,8 +73,8 @@ fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
         hit.ignore_select = true;
         hit.can_dodge = false;
         hit.tags.push("nscolaDrain");
-        // enemy_nscola[passive] NoSourceDamage: PURE, _attackType BUFF, _ignoreForSp, _damageWithoutModify (a label
-        // only; 脆弱 and cuts still change the 12, see DAMAGE_WITHOUT_MODIFY).
+        // Each pulse deals 12 true damage without granting SP.
+        // Fragility and damage reductions can still change the amount.
         hit.tags.push(simcore_engine::engine::DAMAGE_WITHOUT_MODIFY);
         hit.attack_type = simcore_engine::engine::AttackType::Buff;
         hit.no_sp = true;

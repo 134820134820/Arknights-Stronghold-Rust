@@ -17,9 +17,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         f.persist = true;
         e.put(f);
     }),
-    // Prefab enemy_10044_wintun: M1 (default) has an EmptyAbility _combat (no attack) and the talent
-    // wintun_m0_t[switch_mode]: ON_OWNER_BLOCKEE_CHANGED + CheckBlocked -> SwitchMode 1 (M2, not silenceable, no way
-    // back). Leaving M1 drops its passive wintun_m0_t[move_speed] (x3) at once, whether or not BlockedBoom then fires.
+    // The barrel opens at triple movement speed and cannot attack. Its first
+    // block permanently switches it to combat mode, even while silenced.
+    // The speed bonus ends immediately, whether or not the blocking explosion occurs.
     blocked: Some(|b, i, _, _| {
         b.actor_mut(i).remove("ab:barrel");
     }),

@@ -46,6 +46,8 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
                 "garrison_43_a" | "garrison_43_b" | "garrison_47_a" | "garrison_47_b"
             ) || (s(&p["bond_id"]) == "sargonShip"
                 && matches!(id, "garrison_42_a" | "garrison_42_b"))
+                || (s(&p["bond_id"]) == "swiftShip,skillfulShip"
+                    && matches!(id, "garrison_102_a" | "garrison_102_b"))
                 || (s(&p["bond_id"]) == "swiftShip"
                     && effects.seat_state.get::<SkillEndSp>().is_some()))
     };
@@ -74,4 +76,43 @@ pub(super) fn register(
         unit,
         grant: Grant::Layers(index),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updated_dual_bond_trait_registers_a_skill_grant() {
+        let params = json!({
+            "garrison_type":"garrison_add_bond",
+            "bond_type":"bond_by_id",
+            "bond_id":"swiftShip,skillfulShip",
+            "bond_add_type":"by_count",
+            "bond_add_count":1,
+            "max_add_count_per_battle":2
+        });
+        let context = Context {
+            player: &Value::Null,
+            data: &Value::Null,
+            p: &params,
+            input: &Value::Null,
+            payload: false,
+            id: "garrison_102_a",
+            i: 0,
+            layer_gains: true,
+            regulation_hotfix: true,
+            late: false,
+        };
+        let mut effects = PlayerEffects {
+            layers: BondLayers::new(&Value::Null, true),
+            ..PlayerEffects::default()
+        };
+
+        assert!(apply(&context, &mut effects));
+        assert!(matches!(
+            effects.seat_hooks::<SkillGrant>(),
+            [SkillGrant { unit: 0, grant: Grant::Layers(0) }]
+        ));
+    }
 }

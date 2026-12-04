@@ -44,13 +44,13 @@ pub struct PlayerEffects {
 
 pub const BOND_LAYER_CAP: f64 = 999.;
 
-/// One player's live bond state and settlement in first-gain order.
-///
-/// The client keeps two counts per bond (`GarrisonBond.stackPersistCnt` and `.stackTmpCnt`) and their sum
-/// `stackCnt = min(persist + tmp, 999)`. `AddBondCount(bondId, count, isTmp, out result)` adds to one of the two
-/// (only while the bond is active), clamps it to [0, 999] and rewrites the sum. The in-battle layer read
-/// `AutoChessAssignBondStackCntToBB._GetBondStackCnt` calls `ScenePlayerData.GetBondStackCount`, which returns
-/// `stackCnt` (offset 0x28), so every bond effect reads fixed + temporary layers. `live` is that sum.
+/// Track one player's bond layers in first-gain
+/// order for settlement. Each active bond
+/// holds separate fixed and temporary counts.
+/// Clamp each count independently between zero and
+/// 999 after a gain. During combat, effects use
+/// the sum of both counts, capped at 999. Gaining
+/// one kind of layer leaves the other count intact.
 #[derive(Debug, Default)]
 pub struct BondLayers {
     enabled: bool,
@@ -101,8 +101,8 @@ impl BondLayers {
         self.temp.get(id).copied().unwrap_or(0.)
     }
 
-    /// Add temporary layers (`AddBondCount` with `isTmp`): only to an active bond, only while this battle
-    /// can gain layers, clamped to [0, 999]. Returns the change.
+    /// Add temporary layers only while the bond is active and the battle permits
+    /// gains. Clamp the count to 0 through 999 and return the actual change.
     pub fn add_temp(&mut self, id: &str, amount: f64) -> f64 {
         if !self.enabled || !amount.is_finite() || !self.is_active(id) {
             return 0.;
@@ -137,7 +137,7 @@ impl BondLayers {
         self.enabled
     }
 
-    /// What the bond effects read in battle: fixed + temporary layers, capped at 999 (`stackCnt`).
+    /// Effects use the sum of fixed and temporary layers, capped at 999.
     pub fn live(&self, id: &str) -> f64 {
         let temp = self.temp(id);
         let fixed = self.fixed(id);
@@ -148,7 +148,7 @@ impl BondLayers {
         }
     }
 
-    /// Room for fixed layers: the client clamps the persistent count on its own.
+    /// Remaining capacity in the independent fixed-layer count.
     pub fn room(&self, id: &str) -> f64 {
         let fixed = self
             .bonds
@@ -505,10 +505,10 @@ impl SkillEndSp {
             milestone_sp,
         }
     }
-    /// Call only for an alive operator's non-death skill end. Apply the two gains separately.
-    /// act1autochess_bond_eff_swift ON_SKILL_FINISH: one Dice real_prob first, then the member +normal_sp
-    /// and (after AlwaysNext) the layer >= power_bond_stack_cnt +power_sp, so both gains share that roll.
-    /// No draw when neither gain applies.
+    /// At a living operator's skill end, roll once
+    /// for both the member's SP gain and the powered
+    /// layer bonus. Apply eligible gains separately,
+    /// member first. Skip the roll if neither applies.
     pub fn on_skill_end(&self, unit: usize, layers: f64, rng: &mut Rng) -> [f64; 2] {
         let chance = (self.base_prob + self.prob_per_stack * layers).clamp(0.0, 1.0);
         let member = self.members.get(unit) == Some(&true);

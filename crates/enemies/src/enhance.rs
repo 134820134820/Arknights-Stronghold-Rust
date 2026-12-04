@@ -12,9 +12,9 @@ struct Charge {
     elapsed: f64,
     spent: u32,
 }
-/// hlchgr_t[skill_trigger]: FilterByBuffStackCount hlchgr_t[stack_mark] LT _stackCountKey max_stack_cnt (talent
-/// SkillTrigger.max_stack_cnt 10) before TriggerEnemySkill ForeverEnhance; each enhance adds one stack_mark (STACK,
-/// maxStackCnt 100). So 10 enhancements.
+/// Each enhancement adds one stack and the
+/// talent stops triggering once it reaches
+/// max_stack_cnt, giving ten enhancements.
 const MAX_STACKS: u32 = 10;
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -47,8 +47,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             f.stacks = (stacks + n).min(MAX_STACKS as usize);
             let layers = f.stacks as f64;
             e.put(f);
-            // hlchgr_t[attribute_storage]: AttributeModifierWithBB MOVE_SPEED FINAL_SCALER from bb move_speed, which starts
-            // at 1 and gains move_speed_add per stack: one x(1 + 0.2 n) factor (moveMul), not a flat per stack.
+            // Each stack adds 0.2 to the movement-speed multiplier,
+            // giving one factor of 1 + 0.2 times the stack count.
             let mut s = Buff::new("ab:enhanceSpeed", json!({"moveMul": 1. + speed * layers}));
             s.persist = true;
             e.put(s);

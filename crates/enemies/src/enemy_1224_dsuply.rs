@@ -68,8 +68,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             .count();
         let stacks = valid_stacks(count, p.cap);
         let attack = p.attack * stacks;
-        // enemy_dsuply_t[aura] ON_CALCULATE_DAMAGE: ApplyElementDamage DARK with _multiplyWithBuffValidStackCnt on
-        // [attr_buff], so the apoptosis share is ep_damage_ratio x the valid stacks, like the ATK bonus.
+        // Each active aura stack contributes ep_damage_ratio
+        // to the apoptosis share, alongside its attack bonus.
         let rider = p.ratio * stacks;
         let buff_key = SUPPLY_BUFFS[p.slot];
         for actor in battle
@@ -90,7 +90,7 @@ pub(super) const HOOKS: Hooks = Hooks {
 mod tests {
     use super::valid_stacks;
 
-    // Class "stack-count aura": every effect the template multiplies by the valid stacks.
+    // Each active stack contributes to every bonus from this aura.
     #[test]
     fn issue_05_b_03_stack_aura_apoptosis_rider_multiplies_valid_stacks() {
         // Real talent: [attr_buff].atk 0.1, max_valid_stack_cnt 5, aura.ep_damage_ratio 0.1; creation ATK 1000.

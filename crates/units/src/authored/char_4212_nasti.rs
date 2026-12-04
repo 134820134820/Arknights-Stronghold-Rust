@@ -480,7 +480,7 @@ fn build_tick(
         ignore_heal_free: true,
         ..HealOptions::SELF
     };
-    // Not yet full: HP and maximum are both current (the client rescales HP when the maximum changes).
+    // Compare current HP to the current maximum, preserving the HP fraction after a maximum change.
     if level > 0
         && b.actors()[p].hp() < b.actors()[p].max_hp() - 1e-6
         && b.heal_with_options(

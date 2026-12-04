@@ -3,20 +3,20 @@ use simcore_engine::engine::{AttackType, EnemyShotTarget};
 use simcore_model::math::hypot;
 use std::{cell::Cell, rc::Rc};
 
-/// Eat selector: PhysicsRange CircleCollider2D m_Radius 1.0; PRTS 盐坨子炮 gives 1.1 with the enemy's own collider.
+/// Boarding reaches 1.1 tiles when the passenger's size is included.
 const BOARD_RADIUS: f64 = 1.1;
-/// Eat AdvancedSelectorWithMassRange _condType 1, _massLevel 3 (skill text: 重量小于等于3).
+/// Passengers must have weight three or less.
 const MAX_MASS: f64 = 3.;
 /// Eat talent blackboard max_cnt 1.
 const SEATS: usize = 1;
-/// projectile_trap_cnnon_small(_death) ParacurveMovement _speed.
+/// Flight speed of a launched passenger.
 const SHOT_SPEED: f64 = 5.;
-/// DurbusAbility _randomOffsetBound.
+/// Maximum landing offset on each axis.
 const RELEASE_HALF: f64 = 0.2;
-/// _buffsToReleasedPassenger cnnon_projectile_arrive lifeTime, excluded by the Eat validator.
+/// Time before a released passenger can board again.
 const REBOARD_AFTER: f64 = 0.1;
-/// enemy_database enemy_10043_sailor MoveSpeedUp.move_speed / speed_up_duration (template sailor_t[move_speed_up]:
-/// on cnnon_t[release], MOVE_SPEED FINAL_SCALER for speed_up_duration).
+/// A released sailor moves at twice normal
+/// speed for one second after landing.
 const SAILOR: (&str, f64, f64) = ("enemy_10043_sailor", 2., 1.);
 
 #[derive(Clone, Copy, Debug)]
@@ -60,7 +60,7 @@ struct Cannon {
 struct Arrived(f64);
 
 const UNTARGETABLE: &str = "cnnon_t[target_free]";
-/// cnnon_t[death] ON_BUFF_START: a UNIQUE buff under the override key "cripple" (重伤) keeps 矩 / 嵯峨's one out.
+/// While the cannon's injury protection is active, another cripple effect cannot replace it.
 pub const CRIPPLE_GUARD: &str = "cripple1";
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -75,7 +75,7 @@ fn spawn(b: &mut Battle, i: usize, ability: &EnemyAbility) {
     let actor = b.actor_mut(i);
     actor.content_mut().insert(Cannon { sp: p.init_sp.max(0.), ..Cannon::default() });
     let mut fixed = Buff::new("cnnon:fixed", Value::Null);
-    // cnnon_t[death] abnormalFlags [6] UNDEADABLE: the engine keeps every non-forced HP change at 1 or above.
+    // Non-forced HP changes leave the cannon with at least 1 HP.
     fixed.flags = json!({"noMove": true, "unblockable": true, "noDisplace": true, "undeadable": true});
     fixed.persist = true;
     actor.put(fixed);
@@ -95,16 +95,16 @@ fn spawn(b: &mut Battle, i: usize, ability: &EnemyAbility) {
             hp.amount = hp.amount.min(current - 1.);
         }
     });
-    // A direct HP loss (lose_hp, no damage event) is floored at 1 by the engine's UNDEADABLE and never runs the death
-    // branch: the execution lives on ON_TAKE_DAMAGE only.
+    // Direct HP loss stops at 1 HP. Only a damage
+    // event can start the cannon's death sequence.
 }
 
 fn state(b: &mut Battle, i: usize) -> &mut Cannon {
     b.actor_mut(i).content_mut().get_or_default::<Cannon>()
 }
 
-/// cnnon_t[death] at the floor: no passenger => InstantKill from its own buff (no operator credit); with one =>
-/// TARGET_FREE, the death sequence and the extra shot. Runs once.
+/// At the HP floor an empty cannon dies without operator credit.
+/// A loaded cannon becomes untargetable and fires its final passenger once.
 fn death_branch(b: &mut Battle, i: usize) {
     if state(b, i).dying || !b.actors()[i].is_alive() {
         return;
@@ -112,7 +112,7 @@ fn death_branch(b: &mut Battle, i: usize) {
     let cannon = state(b, i);
     let carrying = cannon.aboard.is_some() || cannon.flights.iter().any(|f| f.passenger.is_some());
     if !carrying {
-        // cnnon_t[death] fail branch: InstantKill on the buff owner.
+        // An empty cannon dies without an attacking operator receiving credit.
         b.kill_wave_actor(i, None);
         return;
     }
@@ -224,7 +224,7 @@ fn land(b: &mut Battle, i: usize, shot: u64, atk: f64, (x, y): (f64, f64)) {
         .filter(|&j| {
             let a = &b.actors()[j];
             let (ty, tx) = (a.position().1.round() as i32, a.position().0.round() as i32);
-            // HitBehaviour: opponents, any motion, normal units (not devices), camouflage ignored, target-free excluded.
+            // Hit opposing ground or airborne units, including camouflaged units. Devices and untargetable units are excluded.
             !a.is_enemy()
                 && a.is_alive()
                 && !a.is_hidden()

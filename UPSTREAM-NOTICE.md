@@ -1,3 +1,7 @@
+> **说明（关于本文件适用范围）**：以下内容完整保留自最初期提供启发与参考的上游项目 [sganggs/Stronghold-Protocol](https://github.com/sganggs/Stronghold-Protocol) 的原始声明。本仓库为独立的纯 Rust 模拟器核心（`GPL-3.0-or-later`），不包含上游的 JS 前端、npm 依赖、Spine/PixiJS 渲染器、官方特效或游戏美术资源；外部赛季数据版权仍归原权利人所有，不在 GPL 授权范围内。
+
+---
+
 # 版权与使用声明（NOTICE）
 
 **卫戍协议：盟约 · Stronghold Protocol** 是《明日方舟》限时玩法「卫戍协议：盟约」的**非官方同人复刻**，与上海鹰角网络科技有限公司（Hypergryph）、Yostar 及其关联方**没有任何关联**，也未获得其授权或认可。

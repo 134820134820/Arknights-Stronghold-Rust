@@ -46,7 +46,7 @@ pub(super) fn configure(
             skill.range = grid(&def["skill"]["rangeGrid"]);
             skill.max_targets = Some(n(bb, "attack@max_target", 4.).max(1.) as usize);
             attack_bonus(skill, bb);
-            // skill_attribute_modifiers.tsv skchr_svrash_3 svrash_s_3: DEF FINAL_SCALER (-0.7: x0.3).
+            // S3 reduces defense to 30% of its previous value.
             push_mod(
                 &mut skill.mods,
                 "defMul",
@@ -81,8 +81,8 @@ pub(super) fn configure(
 }
 
 fn install_silverash(b: &mut Battle, i: usize) {
-    // Talent 2 '攻击范围内敌人的隐匿效果失效': the char prefab is not exported; taken as a reveal aura like the X
-    // modules (推测), refreshed every tick.
+    // The simulation refreshes the talent's reveal
+    // every tick while an enemy is within attack range.
     super::tier1::reveal_aura(b, i);
     let cfg = b.actors()[i].unit_config::<SilverAsh>().unwrap();
     if cfg.arts <= 0. {

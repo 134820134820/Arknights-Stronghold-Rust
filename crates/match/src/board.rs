@@ -98,17 +98,7 @@ pub fn build_deploy_map(
     field: &str,
 ) -> DeployMap {
     let mut map = Vec::new();
-    let mut set = |tile, position| {
-        let idx = map.iter().position(|&(old, _)| old == tile);
-        match (idx, position) {
-            (Some(i), Some(p)) => map[i].1 = p,
-            (Some(i), None) => {
-                map.remove(i);
-            }
-            (None, Some(p)) => map.push((tile, p)),
-            (None, None) => {}
-        }
-    };
+    let mut prep_slots = Vec::new();
     let [r0, r1, c0, c1] = FIELD;
     for r in r0..=r1 {
         for c in c0..=c1 {
@@ -116,6 +106,10 @@ pub fn build_deploy_map(
             let cls = match stage {
                 Some(stage) => {
                     let tile = stage_tile(stage, (sr, sc));
+                    if simcore_model::grid::prep_slot(tile["tileKey"].as_str()) {
+                        prep_slots.push((r, c));
+                        continue;
+                    }
                     match (tile["height"].as_str(), tile["buildable"].as_str()) {
                         (Some("LOW"), Some("ALL" | "MELEE")) => Some(Position::Melee),
                         (Some("HIGH"), Some("ALL" | "RANGED")) | (Some("LOW"), Some("RANGED")) => {
@@ -127,11 +121,25 @@ pub fn build_deploy_map(
                 None if c != 9 => Some(Position::Melee),
                 None => None,
             };
-            if cls.is_some() {
-                set((r, c), cls);
+            if let Some(position) = cls {
+                map.push(((r, c), position));
             }
         }
     }
+    let mut set = |tile, position| {
+        if prep_slots.contains(&tile) {
+            return;
+        }
+        let idx = map.iter().position(|&(old, _)| old == tile);
+        match (idx, position) {
+            (Some(i), Some(p)) => map[i].1 = p,
+            (Some(i), None) => {
+                map.remove(i);
+            }
+            (None, Some(p)) => map.push((tile, p)),
+            (None, None) => {}
+        }
+    };
     if let Some(stage) = stage {
         for d in array(&stage["devices"]) {
             let (Some(r), Some(c)) = (int(&d["pos"][0]), int(&d["pos"][1])) else {
@@ -258,4 +266,25 @@ pub fn free_slot<T>(slots: &[Option<T>]) -> Option<usize> {
 }
 pub fn count_free<T>(slots: &[Option<T>]) -> usize {
     slots.iter().filter(|slot| slot.is_none()).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn boss_candidates_exclude_prep_slots_even_with_overrides() {
+        let stage = json!({
+            "rows": ["", "", "##hab"],
+            "tiles": {
+                "h": {"height":"HIGH","buildable":"RANGED","tileKey":"tile_wall"},
+                "a": {"height":"HIGH","buildable":"ALL","tileKey":"tile_achand"},
+                "b": {"height":"HIGH","buildable":"ALL","tileKey":"tile_acbag"}
+            },
+            "devices": [{"pos":[2,3],"role":"platform","active":true}]
+        });
+        let map = build_deploy_map(Some(&stage), &Value::Null, &json!({"9,4":"melee"}), "bossL");
+        assert_eq!(legal_tiles(&map, Position::All), [(9, 2)]);
+    }
 }

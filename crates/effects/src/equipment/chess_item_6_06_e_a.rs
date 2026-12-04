@@ -46,7 +46,7 @@ fn attract(battle: &mut Battle, effect: GuardSystem) {
         .iter()
         .enumerate()
         .filter(|(_, actor)| {
-            // acarm148 CreateBuffInCircleRange: side ENEMY, motion ALL, ignoreTargetFree false.
+            // Both ground and airborne enemies are eligible, subject to normal targetability.
             crate::foe_aoe_candidate(actor) && actor.body_near(x, y, effect.radius)
         })
         .map(|(i, _)| i)

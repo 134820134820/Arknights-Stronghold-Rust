@@ -16,7 +16,7 @@ struct Kazimierz {
     rider: Option<(f64, LayerScale)>,
     hand: Vec<usize>,
     legacy: Option<Legacy>,
-    /// Last ON_SKILL_CAST_SUCCEED time of each member (roster index), for the [ex_damage] window.
+    /// Track each member's latest successful cast for its extra-damage window.
     cast_at: std::collections::HashMap<usize, f64>,
 }
 
@@ -107,8 +107,8 @@ fn add_damage(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64) {
         return;
     };
     let enemy = &b.actors()[target];
-    // act3autochess_bond_eff_kazimierz_power[ex_damage] ON_AFTER_OUTPUT_DAMAGE: element damage and damage over
-    // time pass too (crate::non_addition_damage).
+    // Elemental damage and damage over time
+    // can also trigger this extra damage.
     if !enemy.is_enemy() || !enemy.alive || !crate::non_addition_damage(hit) {
         return;
     }
@@ -134,9 +134,9 @@ fn add_damage(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64) {
     }
 }
 
-/// act3autochess_bond_eff_kazimierz_power: ON_BUFF_START and ON_SKILL_CAST_SUCCEED each CreateBuff [ex_damage]
-/// (overrideType EXTEND, durationKey ex_damage_duration). The rider is on while that buff lives, i.e. within
-/// the window after the later of the deployment and the last skill cast. EXTEND restarts the full duration.
+/// Deployment opens the extra-damage window for ex_damage_duration.
+/// Each successful skill cast restarts the full window,
+/// even if the previous window is still open.
 fn rider_window_open(now: f64, deployed_at: f64, cast_at: Option<f64>, window: f64) -> bool {
     let opened = cast_at.map_or(deployed_at, |cast| cast.max(deployed_at));
     window > 0. && now <= opened + window + 1e-9
@@ -159,8 +159,8 @@ fn legacy_pulse(b: &mut Battle, seat: usize) -> bool {
         }
         let (x, y) = carrier.position();
         let amount = pulse * carrier.attack();
-        // act2autochess_bond_eff_kazimierz[ex][damage] AOEDamage has enableAdvancedOptions false: no target-free test
-        // at all, so untargetable, sleeping and stealthed enemies are hit too (foes_in_radius excluded them).
+        // The Kazimierz pulse also hits sleeping, stealthed
+        // and otherwise untargetable enemies within its radius.
         let targets: Vec<_> = (0..b.actors().len())
             .filter(|&j| crate::located_enemy(&b.actors()[j]) && b.actors()[j].body_near(x, y, radius))
             .collect();

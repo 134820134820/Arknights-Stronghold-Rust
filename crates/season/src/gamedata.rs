@@ -731,8 +731,15 @@ impl GameData {
             .as_ref()
             .map_or_else(|| &self.mode()["enemyScale"], |m| &m.enemies);
         let e = &scales[r.to_string()];
-        let mut scale = json!({"hpMul":num(&e["hp"],1.).max(0.01),"atkMul":num(&e["atk"],1.).max(0.),"speedMul":num(&e["speed"],1.).max(0.01)});
-        if num(&e["aspd"], 0.) != 0. {
+        // V3_1_1 removed both round speed bonuses, including in packs carrying older round tables.
+        let round_speed_enabled = self.config["version"]["id"] != crate::Season::VERSION;
+        let speed = if round_speed_enabled {
+            num(&e["speed"], 1.).max(0.01)
+        } else {
+            1.
+        };
+        let mut scale = json!({"hpMul":num(&e["hp"],1.).max(0.01),"atkMul":num(&e["atk"],1.).max(0.),"speedMul":speed});
+        if round_speed_enabled && num(&e["aspd"], 0.) != 0. {
             scale["aspdAdd"] = e["aspd"].clone();
         }
         let supply = num(&e["supplyHp"], 1.);
@@ -1279,6 +1286,29 @@ mod mode_tests {
         let weak = Arc::downgrade(&mixed);
         drop(mixed);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn regulation_update_removes_round_speed_bonuses_in_solo_coop_and_mixed_modes() {
+        let row = json!({"3": {"hp": 4, "atk": 3, "speed": 1.3, "aspd": 10, "aspdAdd": 15, "supplyHp": 2}});
+        for (version, speed, aspd) in [
+            ("act3autochess@V3_1", 1.3, Some(10)),
+            (crate::Season::VERSION, 1., None),
+        ] {
+            let modes = Modes::new(Arc::new(
+                json!({"config":{"version":{"id":version},"modes":{
+                    (HARD): {"enemyScale":row}, (ABYSS): {"enemyScale":row}, "mode_single_20":{"enemyScale":row}
+                }}}),
+            ));
+            for (mode, mix) in [("mode_single_20", None), (ABYSS, None), (HARD, Some(1.5))] {
+                let scale = modes.get(mode, mix).unwrap().enemy_scale(3);
+                assert_eq!(scale["speedMul"], speed);
+                assert_eq!(scale["aspdAdd"].as_i64(), aspd);
+                assert_eq!(scale["hpMul"], 4.);
+                assert_eq!(scale["atkMul"], 3.);
+                assert_eq!(scale["supplyHpMul"], 2.);
+            }
+        }
     }
 
     #[test]

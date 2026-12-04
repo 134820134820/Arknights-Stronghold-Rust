@@ -24,14 +24,29 @@ pub(super) fn aura(
     interval: f64,
     mods: &dyn Fn(&Battle, usize) -> Option<Value>,
 ) {
+    let keys = battle.actors()[i].range_keys().to_vec();
+    aura_matching(battle, i, key, interval, |battle, j| {
+        let x = &battle.actors()[j];
+        if x.is_enemy() && !x.hidden && !x.device && battle.body_in_keys(j, &keys) {
+            mods(battle, j)
+        } else {
+            None
+        }
+    });
+}
+
+pub(super) fn aura_matching(
+    battle: &mut Battle,
+    i: usize,
+    key: &'static str,
+    interval: f64,
+    mods: impl Fn(&Battle, usize) -> Option<Value>,
+) {
     let dur = (interval * 2.0).max(0.1) + 0.05;
     let mut next = vec![];
-    let holder = &battle.actors()[i];
-    if holder.alive {
-        let keys = holder.range_keys().to_vec();
+    if battle.actors()[i].alive {
         for j in 0..battle.actors().len() {
-            let x = &battle.actors()[j];
-            if !x.is_enemy() || !x.alive || x.hidden || x.device || !battle.body_in_keys(j, &keys) {
+            if !battle.actors()[j].alive {
                 continue;
             }
             let Some(m) = mods(battle, j) else { continue };

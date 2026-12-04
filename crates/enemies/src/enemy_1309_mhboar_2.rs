@@ -93,7 +93,7 @@ fn strike(battle: &mut Battle, i: usize, j: usize, scale: f64) {
     );
     event.can_dodge = false;
     event.is_skill = true;
-    // enemy_mhboar_crash / enemy_mhboar_t_atk DamageViaAttr: _ignoreForSp false, so the hit gives the target SP.
+    // A crash hit grants the target SP from being hit.
     event.tags = vec!["enemyAbility", "rush"];
     battle.deal_damage(j, event);
 }
@@ -110,8 +110,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         let targets: Vec<_> = helpers::area_allies(battle, i, x, y, 0.5)
             .filter(|&j| battle.low_ground(j))
             .collect();
-        // enemy_mhboar_crash ON_BUFF_START (a unit entering the aura): IfEnemyIsMovingBySelf (SOURCE) before
-        // DamageViaAttr, so a boar that stands (blocked, stunned, waiting) or is being moved hits nobody.
+        // Entering the boar's aura deals damage only while the boar is moving under
+        // its own power. Blocking, waiting, stun and forced movement prevent the hit.
         let by_self = battle.actors()[i].is_moving()
             && !battle.actors()[i].displacement_active(battle.time());
         let state = battle.actor_mut(i).content_mut().get_or_default::<Rush>();

@@ -395,8 +395,8 @@ pub(super) fn install(h: &mut Hooks) {
                 .0 = true;
         }
     });
-    // The overload attack mode selects its targets before every spell (_selectTargetTiming 1): the random picks belong to
-    // the target choice, which the engine runs at the cast and again at the strike; the scale stays with the attack.
+    // The overload attack rolls for targets at cast start and
+    // again at the strike. Its damage scale stays with the attack.
     h.on_before_attack
         .on(-100, false, |b, unit, _, is_skill, profile| {
             if let Some(Kit {

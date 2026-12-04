@@ -141,6 +141,9 @@ impl Pack {
         }
         Ok(Self(p))
     }
+    pub fn version(&self) -> &str {
+        self.0["version"].as_str().expect("validated pack version")
+    }
     pub fn effects(&self) -> &Value {
         &self.0["effect"]
     }
@@ -224,7 +227,7 @@ impl Pack {
             .ok_or_else(|| "missing packed definition".into())
     }
 
-    fn chess_data(&self, input: &Value) -> Result<(Value, Value), String> {
+    pub fn chess_data(&self, input: &Value) -> Result<(Value, Value), String> {
         let loadout = self.row(input)?;
         let cultivate = if loadout["noCultivate"] == true {
             None
@@ -289,7 +292,7 @@ impl Pack {
             return Err("season pack version mismatch".into());
         }
         let stage = &p["stages"][spec.stage_id()];
-        if list(&stage["cells"]).len() != 399 {
+        if list(&stage["cells"]).len() != 399 || list(&stage["keys"]).len() != 399 {
             return Err("invalid packed stage".into());
         }
         let unique = |key: &str, keep_null: bool| {
@@ -329,11 +332,26 @@ impl Pack {
             }));
         }
         let routes: Vec<_> = spec.routes().iter().map(route).collect();
+        let prep_slots: Vec<_> = list(&stage["keys"])
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| simcore_model::grid::prep_slot(k.as_str()))
+            .map(|(i, _)| i)
+            .collect();
+        let mut cells = stage["cells"].clone();
+        for &i in &prep_slots {
+            let bits = cells[i]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or("invalid prep slot cell")?;
+            cells[i] = json!(bits & !(4 | 16 | 64));
+        }
         Ok(object([
             ("routes", Value::Array(routes)),
             ("bottomUp", p["bottomUp"].clone()),
             ("mapChars", stage["mapChars"].clone()),
-            ("cells", stage["cells"].clone()),
+            ("cells", cells),
+            ("prepSlots", json!(prep_slots)),
             ("tileTerrain", stage["tileTerrain"].clone()),
             ("stageSpecial", stage["stageSpecial"].clone()),
             ("terrain", Value::Array(unique("tileTerrain", false))),
@@ -510,5 +528,72 @@ impl Pack {
             ("bossBranches", branches.clone()),
             ("explicitRoutes", Value::Array(explicit)),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simcore_model::grid::Grid;
+
+    #[test]
+    fn non_combat_bench_and_bag_tiles_cannot_be_deployed_or_summoned_on() {
+        let mut raw_cells = vec![json!(128); 399];
+        let mut keys = vec![json!("tile_forbidden"); 399];
+        raw_cells[5] = json!(208);
+        keys[5] = json!("tile_achand");
+        raw_cells[21 + 5] = json!(208);
+        keys[21 + 5] = json!("tile_acbag");
+        raw_cells[3 * 21 + 5] = json!(208);
+        keys[3 * 21 + 5] = json!("tile_wall");
+
+        let pack = Pack(json!({
+            "version": "act3autochess@V3_1_1",
+            "stages": {
+                "test_m06": {
+                    "cells": raw_cells,
+                    "keys": keys,
+                    "special": vec![Value::Null; 399],
+                    "tileTerrain": vec![Value::Null; 399],
+                    "stageSpecial": {},
+                    "mapChars": [],
+                    "devices": [],
+                    "bossPortalPickup": false
+                }
+            },
+            "bottomUp": {},
+            "effects": {},
+            "unit": {},
+            "token": {},
+            "wave": {},
+            "bossBranches": {},
+            "children": {}
+        }));
+        let spec_val = json!({
+            "version": "act3autochess@V3_1_1",
+            "kind": "boss",
+            "seed": 1,
+            "stageId": "test_m06",
+            "rect": {"r0": 0, "r1": 5, "c0": 0, "c1": 20},
+            "boss": {"poolHp": 1000, "poolMax": 1000},
+            "players": [{"playerId": "p0", "units": []}],
+            "spawns": [],
+            "routes": []
+        });
+        let spec = spec_check::decode(&spec_val).expect("decode spec");
+        let stage = pack.stage_rows(&spec).expect("resolve stage");
+        assert_eq!(stage["cells"][5], 128);
+        assert_eq!(stage["cells"][26], 128);
+        assert_eq!(stage["cells"][68], 208);
+        let grid = Grid::for_stage(spec.rect(), &stage).expect("build grid");
+        for p in [(0, 5), (1, 5)] {
+            assert!(!grid.combat_tile(p));
+            assert!(!grid.buildable(p));
+            assert!(!grid.can_stand_ranged(p));
+            assert!(!grid.can_stand(p));
+            assert!(grid.fly_passable(p));
+        }
+        assert!(grid.buildable((3, 5)));
+        assert!(grid.can_stand_ranged((3, 5)));
     }
 }

@@ -230,8 +230,8 @@ fn install_agoat(b: &mut Battle, i: usize) {
                     profile.element_heal_ratio *= profile.heal_scale;
                 }
             });
-        // S1 / S3 attack modes select their targets before every spell (_selectTargetTiming 1): the repeats go with the
-        // target choice, which the engine runs at the cast and again at the strike.
+        // S1 and S3 select targets for each strike. The simulation
+        // repeats target selection at cast start and again at impact.
         h.on_select_attack_targets
             .on_owned(i, 0, false, |b, i, targets| {
                 if b.hook_owner() != Some(i) {

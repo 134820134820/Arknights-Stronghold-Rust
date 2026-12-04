@@ -327,7 +327,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
         ramp.cycles += 1;
         let cycle = ramp.cycles;
-        // huang_s_3 RemainingRatioToAttributeModifier ends its ramp 1.05 s early.
+        // The S3 stat increase reaches its final value 1.05 s before the skill ends.
         let rate = (f64::from(cycle) / (k.duration - 1.05).max(1e-6)).min(1.);
         if let Some(buff) = a.buffs().iter().find(|buff| buff.key == RAMP) {
             let mut updated = Buff::new(

@@ -467,6 +467,9 @@ impl Battle {
         if !self.relocate_ally(i, p) {
             return false;
         }
+        if !self.actors[i].is_summon() && !self.actors[i].is_device() {
+            self.clear_deployment_overlap(p);
+        }
         let time = self.time();
         let a = &mut self.actors[i];
         a.fields.buffs.retain(|b| b.flags["burstLock"] != true);
@@ -497,7 +500,7 @@ impl Battle {
 
     pub fn relocate_ally(&mut self, i: usize, p: Tile) -> bool {
         let a = &self.actors[i];
-        if a.op.is_none() || !a.alive || a.mobile_summon() || !self.grid.inside(p) {
+        if a.op.is_none() || !a.alive || a.mobile_summon() || !self.grid.combat_tile(p) {
             return false;
         }
         if self.reserved(p, Some(i)) {
@@ -602,7 +605,7 @@ impl Battle {
         let held = &self.content.get::<MapSlots>()?.0;
         (r0..=r1)
             .flat_map(|r| (c0..=c1).map(move |c| (r, c)))
-            .filter(|p| !taken.contains(p) && !held.contains(p) && !self.reserved(*p, None))
+            .filter(|p| self.grid.combat_tile(*p) && !taken.contains(p) && !held.contains(p) && !self.reserved(*p, None))
             .min_by(|&a, &b| {
                 let rank = |p| {
                     if self.grid.buildable(p) {
@@ -1145,7 +1148,7 @@ impl Battle {
         }
         let kind = match placement {
             SummonPlacement::Tile => {
-                if self.ally_occupying_tile(tile).is_some() {
+                if !self.grid.combat_tile(tile) || self.ally_occupying_tile(tile).is_some() {
                     return None;
                 }
                 TokenKind::Summoned
@@ -1189,6 +1192,15 @@ impl Battle {
         self.tile_reserved(tile, deploying, deploying.is_none())
     }
 
+    pub(super) fn clear_deployment_overlap(&mut self, tile: Tile) {
+        for i in 0..self.actors.len() {
+            let a = &self.actors[i];
+            if a.alive && a.is_summon() && a.rest_tile() == tile && a.flag(Flag::DeployOverlap) {
+                self.retreat(i, DeathReason::Killed, true, true);
+            }
+        }
+    }
+
     pub fn occupied_or_down(&self, tile: Tile) -> bool {
         self.tile_reserved(tile, None, false)
     }
@@ -1197,12 +1209,16 @@ impl Battle {
         if !(0..targeting::ROWS).contains(&tile.0) || !(0..targeting::COLS).contains(&tile.1) {
             return true;
         }
+        let can_overlap = except
+            .and_then(|i| self.actors.get(i))
+            .is_some_and(|a| a.op.is_some() && !a.is_summon() && !a.is_device());
         self.actors.iter().enumerate().any(|(i, a)| {
             if Some(i) == except || a.is_enemy() || a.mobile_summon() {
                 return false;
             }
             if a.alive {
-                return a.rest_tile() == tile;
+                return a.rest_tile() == tile
+                    && !(can_overlap && a.is_summon() && a.flag(Flag::DeployOverlap));
             }
             if a.removed || a.op.is_none() || a.token.is_some_and(|t| t.removed) {
                 return false;
@@ -1234,7 +1250,6 @@ impl Battle {
         on_path
     }
 
-    /// kits/shared/tier3.js tacticalPoint: accept a placed token's tile only if it is walkable.
     pub fn tactical_point_with_preference(
         &self,
         owner: usize,

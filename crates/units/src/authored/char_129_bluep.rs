@@ -60,8 +60,8 @@ fn poison_tick(battle: &mut Battle, bearer: usize, buff: &Buff) {
     if !t.alive {
         return;
     }
-    // bluep_t_1 with the shared poison template: NoSourceDamage MAGICAL, _attackType BUFF, _setOriginalSource false —
-    // no source (bond riders keyed on a source do not answer it) and no credit
+    // Poison deals periodic Arts damage without an attributed attacker. It grants
+    // no kill credit and cannot trigger bond effects that require an attacker.
     let mut dmg = DamageEvent::new(None, DamageType::Arts, buff.ticker.unwrap().data);
     dmg.attack_type = AttackType::Buff;
     dmg.calculation = Calculation::Precomputed;

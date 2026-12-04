@@ -163,8 +163,8 @@ impl Rule for Blower {
             state.air_mul = Some(movement);
             state.air_equal = equal;
             if movement != 1. {
-                // blower_s_enemy[equal]: MOVE_SPEED MULTIPLIER (the template value, summed with the other percentages);
-                // [opposite]: MOVE_SPEED FINAL_SCALER (a negative value scales by 1 + value).
+                // Moving with the airflow adds to other movement-speed percentages. Against
+                // the airflow, a negative value multiplies final speed by one plus that value.
                 let mods = if equal {
                     json!({"movePct": movement - 1.})
                 } else {

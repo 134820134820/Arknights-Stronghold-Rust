@@ -16,7 +16,16 @@ impl Match {
             limit,
             |m, id, o| {
                 let seat = m.players.iter().position(|p| p.player_id == id).unwrap();
-                m.battle_input(seat, o.side, o.col_offset, o.carry, o.reached)
+                let mut input = m.battle_input(seat, o.side, o.col_offset, o.carry, o.reached);
+                if m.gd.config()["version"]["id"] == simcore_season::Season::VERSION
+                    && let Some(marks) = input
+                        .get_mut("commandMarks")
+                        .and_then(|marks| marks.as_array_mut())
+                    && let Some((_, normal)) = m.state.last_results.iter().find(|(p, _)| p == id)
+                {
+                    crate::band_commands::retain_surviving_chests(marks, normal);
+                }
+                input
             },
             |m, id, o| {
                 let seat = m.players.iter().position(|p| p.player_id == id).unwrap();

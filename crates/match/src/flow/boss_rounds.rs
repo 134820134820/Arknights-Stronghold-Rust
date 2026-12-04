@@ -31,6 +31,14 @@ pub(crate) fn boss_seat(index: usize) -> (&'static str, i32) {
     if index == 0 { ("L", 0) } else { ("R", 8) }
 }
 
+pub(crate) fn perfect_boss(
+    victory: bool,
+    result: &crate::fields::BattleResult,
+    seat: &Value,
+) -> bool {
+    victory && *result.synthetic() != true && seat["perfect"] == true && count_leaks(seat) == 0
+}
+
 impl Match {
     pub fn plan_boss_waves(&mut self) {
         let round = self.state.round;
@@ -255,10 +263,7 @@ impl Match {
                 stat_add(ps, "dmgDealt", number(&pp["damageDealt"]));
                 stat_add(ps, "kills", number(&pp["killed"]));
                 ps.credited_kills += credited_kills_of(pp);
-                let perfect = victory
-                    && *res.result.synthetic() != true
-                    && pp["perfect"] == true
-                    && count_leaks(pp) == 0;
+                let perfect = perfect_boss(victory, &res.result, pp);
                 settle_bounties(ps, battle_coins(pp), perfect);
                 self.emit_effect(
                     seat,
@@ -352,10 +357,7 @@ impl Flow {
         let m = &self.game;
         let hidden = m.state.phase == Phase::HiddenCore;
         let victory = resolution.hp <= 0.;
-        let eligible = !hidden
-            && victory
-            && m.state.hidden_boss_id.is_some()
-            && hidden_eligible(&m.gd, m.state.hidden_layer_sum, resolution.team_lp);
+        let eligible = self.can_open_hidden(resolution);
         self.queue(
             SETTLE,
             FlowEvent::AfterBoss {
@@ -364,6 +366,14 @@ impl Flow {
                 eligible,
             },
         );
+    }
+
+    pub(crate) fn can_open_hidden(&self, resolution: &BossResolution) -> bool {
+        let m = &self.game;
+        m.state.phase == Phase::FinalAssault
+            && resolution.hp <= 0.
+            && m.state.hidden_boss_id.is_some()
+            && hidden_eligible(&m.gd, m.state.hidden_layer_sum, resolution.team_lp)
     }
 
     pub(crate) fn after_boss(&mut self, hidden: bool, victory: bool, eligible: bool) {

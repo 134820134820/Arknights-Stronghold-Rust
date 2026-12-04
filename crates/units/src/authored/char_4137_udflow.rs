@@ -110,7 +110,7 @@ fn install_udflow(b: &mut Battle, unit: usize) {
             });
     }
     if cfg.reveal {
-        // udflow_equip_1_x_p1 buff udflow_e_1: AuraAbility, lifeTimeType 2 -> refreshed every tick.
+        // Refresh the module aura every simulation tick.
         super::tier1::reveal_aura(b, unit);
     }
 }

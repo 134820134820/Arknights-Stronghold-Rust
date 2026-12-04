@@ -60,7 +60,7 @@ impl Battle {
             };
             u.put(make(tail));
         } else if value.abs() < old_value.abs() - 1e-12 {
-            // kept even when it ends first: the holder may be withdrawn before (review astra-6 [P2])
+            // kept even when it ends first: the holder may be withdrawn before
             let incoming = Box::new(Held {
                 value,
                 until: new_end,
@@ -81,14 +81,14 @@ impl Battle {
                 });
                 old.tail = held_push(old.tail.take(), incoming, now);
             } else if duration > old.left {
-                // the holder's own source refreshes it; another source never lends it its end (review astra-7 [1])
+                // the holder's own source refreshes it; another source never lends it its end
                 old.left = duration;
             }
         }
     }
-    /// Take back every grant `source` holds in the strongest-wins effect `key` on `j` (an aura whose condition no longer
-    /// holds, e.g. weak[aura] FinishDerivedBuff): its waiting entries go, and if it holds the effect now, the strongest
-    /// remaining grant takes over with its own time left, or the effect ends.
+    /// Withdraw this source's grants when its aura no longer applies.
+    /// If it held the active effect, the strongest remaining grant takes
+    /// over for its remaining duration. With no grants left, the effect ends.
     pub fn withdraw_strongest(&mut self, j: usize, key: &str, source: usize) {
         let now = self.time();
         let u = &mut self.actors[j];
@@ -136,9 +136,9 @@ impl Battle {
         }
     }
 
-    /// 抵抗 of a unit: the share of a resistible status's time it removes. Several never compound: the client's
-    /// status_resistance[inf] / [limit] share the override key status_resistance[bonus] (DEFAULT: only the strongest
-    /// is enabled), so the strongest value wins.
+    /// Resistance shortens eligible statuses.
+    /// When several sources grant resistance,
+    /// only the strongest reduction applies.
     pub fn resistance(&self, unit: usize) -> f64 {
         self.actors[unit]
             .buffs
@@ -152,8 +152,8 @@ impl Battle {
             .fold(0., f64::max)
     }
 
-    /// Buff._PreprocessDeltaTime: a resistible status on `unit` advances by Δt / this each frame, i.e. it lasts
-    /// duration × (1 − 抵抗); floor 0.001 (the client: max(0.001, oneMinusStatusResistance × (1 − 异常抗性))).
+    /// Scale the duration by the fractions remaining after status resistance and abnormal
+    /// resistance. Use a minimum factor of 0.001 when advancing the timer each frame.
     pub fn resist_scale(&self, unit: usize) -> f64 {
         (1. - self.resistance(unit)).max(0.001)
     }
@@ -424,6 +424,7 @@ impl Battle {
         dying: bool,
     ) {
         self.actors[unit].exit_reason = Some(reason);
+        self.card_cost_deployment_event(unit, false);
         self.on_death_context(unit, reason, killer, dying);
         self.on_death(unit);
         let actor = &self.actors[unit];
@@ -526,7 +527,7 @@ impl Battle {
         }
     }
 
-    // JS _remove ends the active skill before releasing blockers or clearing its buffs.
+    // Removal ends the active skill before releasing blockers or clearing buffs.
     fn end_departing_skill(&mut self, unit: usize) {
         if self.actors[unit].op.is_some() && self.actors[unit].active {
             self.actors[unit].removing = true;
@@ -645,7 +646,8 @@ impl Battle {
                 }
             }
             let bounty = &self.actors[j].input["bounty"];
-            self.coins += num(bounty, "coins", 0.);
+            let coins = num(bounty, "coins", 0.);
+            self.coins += coins;
         } else if self.actors[j].device {
             if self.actors[j].device_obstacle {
                 self.grid.set_crate(self.actors[j].tile(), false);

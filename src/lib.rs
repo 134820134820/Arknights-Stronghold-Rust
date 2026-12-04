@@ -131,3 +131,80 @@ pub mod engine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{engine::Battle, pack::Pack};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn opening_devices_skip_non_combat_prep_and_bag_tiles() {
+        let mut cells = vec![128u64; 399];
+        let mut keys = vec![json!("tile_floor"); 399];
+        keys[5] = json!("tile_achand");
+        keys[6] = json!("tile_achand");
+        keys[26] = json!("tile_acbag");
+        cells[68] = 208; // (3, 5): normal combat tile
+        let pack_val = json!({
+            "format": 2,
+            "version": "act3autochess@V3_1_1",
+            "defs": [],
+            "effect": {},
+            "stages": {
+                "test_m03": {
+                    "rows": 19,
+                    "cols": 21,
+                    "cells": cells,
+                    "keys": keys,
+                    "special": vec![Value::Null; 399],
+                    "tileTerrain": vec![Value::Null; 399],
+                    "stageSpecial": {},
+                    "mapChars": [],
+                    "devices": [
+                        {"key": "trap_1105_accrate", "role": "crate", "row": 0, "col": 5, "active": true},
+                        {"key": "trap_platform", "role": "platform", "row": 1, "col": 5, "active": true},
+                        {"key": "trap_mound", "role": "mound", "row": 0, "col": 6, "active": true},
+                        {"key": "trap_1105_accrate", "role": "crate", "row": 3, "col": 5, "active": true}
+                    ],
+                    "bossPortalPickup": false
+                }
+            },
+            "bottomUp": {},
+            "effects": {},
+            "unit": {},
+            "token": {},
+            "wave": {},
+            "bossBranches": {},
+            "children": {}
+        });
+        let pack = Pack::parse(&serde_json::to_vec(&pack_val).unwrap()).expect("parse pack");
+        let spec = json!({
+            "kind": "normal",
+            "version": "act3autochess@V3_1_1",
+            "seed": 1,
+            "stageId": "test_m03",
+            "rect": {"r0": 0, "r1": 4, "c0": 4, "c1": 7},
+            "players": [{"playerId": "p0", "units": []}],
+            "spawns": []
+        });
+        let mut battle = Battle::prepare(&spec, &pack)
+            .expect("prepare")
+            .build()
+            .expect("build");
+        battle.step().expect("step");
+        let dump = battle.dump();
+        let devices: Vec<(&str, i64, i64)> = dump["actors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| {
+                (
+                    a["defId"].as_str().unwrap_or(""),
+                    a["y"].as_f64().unwrap_or(-1.).round() as i64,
+                    a["x"].as_f64().unwrap_or(-1.).round() as i64,
+                )
+            })
+            .collect();
+        assert_eq!(devices, vec![("trap_1105_accrate", 3, 5)]);
+    }
+}

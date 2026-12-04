@@ -12,9 +12,9 @@ struct Supplement {
     cap: f64,
 }
 
-/// The template keeps the running count in the carrier's shared blackboard under
-/// `<autochess_inst_id>.equip_acarm131.bond_temp_stack` (ON_BUFF_START), so it belongs to the carrier, not to one copy:
-/// it is not reset when a lent copy ends and is lent again.
+/// The carrier keeps one running count across
+/// all copies. Ending a loan and lending the
+/// item again preserves that carrier's progress.
 #[derive(Debug, Default)]
 struct CarrierCount(BTreeMap<usize, f64>);
 
@@ -84,7 +84,7 @@ fn output(b: &mut Battle, _target: usize, hit: &mut DamageEvent, _amount: &mut f
     }
 }
 
-/// The template has no ON_BUFF_FINISH: when a lent copy ends, the temporary layers it gave stay.
+/// Temporary layers granted by a lent copy last beyond the loan.
 pub(super) fn dispose(carrier: usize, tag: &str, effects: &mut PlayerEffects) {
     let Some(items) = effects.seat_state.get_mut::<Vec<Supplement>>() else {
         return;
@@ -97,12 +97,12 @@ pub(super) fn dispose(carrier: usize, tag: &str, effects: &mut PlayerEffects) {
     }
 }
 
-/// ON_OUTPUT_DAMAGE: target = min(count + temp_stack_count_add, temp_stack_count_max); the difference goes to
-/// every bond of the carrier as temporary layers (AutoChessAddBondStackCount _useTargetBond, _isTemp).
-/// act3autochess_equip_acarm131_global_buff ON_OUTPUT_DAMAGE: the only filter is _filterModifierCancelled, so every
-/// damage the carrier outputs counts: on any target, a killing blow, a hit a shield cancels afterwards, another
-/// item's proc. The carrier's bonds are only copied when layers are actually added (once the cap is reached,
-/// most hits change nothing).
+/// Each outgoing damage event grants temp_stack_count_add
+/// temporary layers to every bond of the carrier,
+/// up to temp_stack_count_max in total from this effect.
+/// Killing blows, hits later absorbed by shields
+/// and damage triggered by other items all count.
+/// Once the cap is reached, further hits grant nothing.
 fn damaged(b: &mut Battle, source: usize, index: usize) {
     let seat = b.field_slot(source);
     let Some((effects, local)) = b.owner_effects_mut(source) else {

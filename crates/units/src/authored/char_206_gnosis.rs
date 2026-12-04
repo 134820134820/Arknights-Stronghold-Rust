@@ -209,8 +209,8 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
             }
         });
     if config.hypothermia {
-        // target choice: S3 RangedAttack selects before every spell (_selectTargetTiming 1), so it runs with the
-        // engine's selection.
+        // Select S3 targets
+        // anew for each strike.
         hooks
             .on_select_attack_targets
             .on_owned(owner, 5, false, |battle, unit, targets| {

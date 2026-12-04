@@ -9,7 +9,7 @@ pub(super) fn apply(unit: usize, _: &str, _: &str, p: &Value, effects: &mut Play
             unit,
             scale,
             condition: Condition::Chance(probability),
-            // act3autochess_equip_acarm150_global_buff: Dice -> AtkScaleUp (使该次攻击力提升至130%).
+            // A successful roll raises this attack to 130% before mitigation.
             stage: Stage::AttackScale,
         });
     }

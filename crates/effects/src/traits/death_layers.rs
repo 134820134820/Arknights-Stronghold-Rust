@@ -59,11 +59,11 @@ fn fire(b: &mut Battle, unit: usize, reason: DeathReason, late: bool) {
 #[derive(Debug, Default)]
 struct DollRebornAt(Option<f64>);
 
-/// act1autochess_gar_event_selfdead, ON_BUFF_FINISH branch: the buff ends while its owner is still alive,
-/// FilterCharacterSubPrefession dollkeeper, the owner's [doll] reborn_triggered is 0 -> set to 1 -> trigger the
-/// garrison. So a 傀儡师 carrier's selfdead garrisons also fire on its first switch into the 傀儡 in a deployment
-/// (garrison_124 「被击倒或与傀儡发生替换时」). [ASSUMED] [doll] (and its reborn_triggered) is renewed per
-/// deployment. Upstream 5867e968 (1), which matched the word 傀儡 and fired on every switch.
+/// A dollkeeper's defeat-triggered garrison also activates
+/// the first time the operator switches to its doll while
+/// alive. The simulation allows one such switch trigger
+/// per deployment, so further switches need a fresh
+/// deployment before they can trigger the garrison again.
 fn doll_swapped(b: &mut Battle, unit: usize, doll: bool) {
     if !doll {
         return;

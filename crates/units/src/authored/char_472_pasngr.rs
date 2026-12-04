@@ -64,10 +64,10 @@ pub(super) fn configure(
                 ..profile
             });
         }
-        // S3 雷暴: skchr_pasngr_3 RangedAttack (_useCachedAtkOnly) on the highest-HP enemy in the skill range fires
-        // projectile_chr_pasngr_s3, which stays on that spot (AttachToTarget, _followTarget 0, _delayTime 4) and every
-        // `interval` (ChainLightningHitBehaviour, _waitFirstPeriod) strikes one random enemy in the x-1 box around it
-        // (RandomSelector) and chains (ChainedSelector, radius 1.7) up to chain.max_target; each hit slows (sluggish).
+        // S3 centers a four-second storm on the highest-HP enemy in skill range.
+        // The storm stays on that spot. After one interval, and every interval thereafter,
+        // choose a random enemy in the surrounding box. Lightning chains within 1.7 tiles up to
+        // chain.max_target and slows each enemy hit. Damage uses the attacker's ATK at cast time.
         _ => {
             let mut raw = d.clone();
             raw["skillText"]["genericRuntime"] = Value::Bool(false);
@@ -153,7 +153,7 @@ fn foe(b: &Battle, t: usize) -> bool {
     targetable_foe(&b.actors()[t])
 }
 
-// RangedAttack target: the enemy in her skill range with the most HP (postFilter), earlier index on ties.
+// Choose the highest-HP enemy in skill range, breaking ties by earlier index.
 fn open_storm(b: &mut Battle, i: usize) {
     let Some(st) = b.actors()[i]
         .unit_config::<Config>()
@@ -194,7 +194,7 @@ fn strike(b: &mut Battle, i: usize, st: &Storm, cloud: Cloud) {
     if inside.is_empty() {
         return;
     }
-    // RandomSelector _selectNum 1: one draw from the battle stream at the strike.
+    // Draw one random target when the lightning strikes.
     let pick = ((b.rng_draw() * inside.len() as f64) as usize).min(inside.len() - 1);
     let mut visited = vec![inside[pick]];
     let mut amount = cloud.atk * st.scale;
@@ -247,7 +247,7 @@ fn storm_tick(b: &mut Battle, i: usize) {
         cloud.elapsed += DT;
         if cloud.elapsed + 1e-9 >= cloud.next && cloud.next <= cloud.until + 1e-9 {
             cloud.next += st.interval;
-            // _stopWhenSourceInvalid: the cloud goes when she does.
+            // The storm ends when its caster leaves.
             if up(b, i) {
                 strike(b, i, &st, cloud);
             }

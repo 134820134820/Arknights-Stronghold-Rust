@@ -25,9 +25,9 @@ impl BloodAmber {
             || actor.is_enemy()
             || actor.is_device()
             || !actor.is_alive()
-            // enemy_spnshd_atk_speed VertifyTarget (MODIFIER_SOURCE, ignoreTargetFree false, ignoreMotionMode false):
-            // a source that is not on the map or is target-free (TARGET_FREE, INVINCIBLE incl. sleep) or lifted off
-            // is not slowed. CAMOUFLAGE is not part of target-free, so a camouflaged source is slowed.
+            // Only a targetable attacker on the map can
+            // be slowed. Sleep and levitation prevent
+            // the slow, but camouflage allows it.
             || actor.is_hidden()
             || [Flag::Untargetable, Flag::Invulnerable, Flag::Sleep, Flag::Liftoff]
                 .iter()

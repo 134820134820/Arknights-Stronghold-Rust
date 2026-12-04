@@ -1,4 +1,4 @@
-// server/sim/content/bonds/{core,regulation}.js — installKjerag and installKjerag2.
+
 use super::*;
 use simcore_engine::engine::{AttackType, Battle, Buff, Flag, StatusEvent, SummonPlacement};
 use simcore_model::{combat::Status, grid::Tile};
@@ -6,10 +6,9 @@ use simcore_model::{combat::Status, grid::Tile};
 const BOND: &str = "kjeragShip";
 const GIANT: &str = "enemy_9024_acsgnt";
 
-// enemies.json enemy_9024_acsgnt, rangeRadius, BlockEnemy and SwitchMode blackboards.
+// Combat ranges for blocking and changing form.
 const GIANT_RADIUS: f64 = 2.4;
 const SNOW_RADIUS: f64 = 1.5;
-const SNOW_BLOCK: f64 = 3.;
 const SNOW_DELAY: f64 = 5.;
 /// Enemy data enemy_9024_acsgnt: moveSpeed 0.4, rangeRadius 2.4 (the trace range of the walking form).
 const GIANT_SPEED: f64 = 0.4;
@@ -22,7 +21,7 @@ struct Kjerag {
     base: f64,
     cold: f64,
     cold_per_layer: f64,
-    power: bool,
+    giant_parameters: Option<GiantParameters>,
     wind: Option<(f64, f64, f64)>,
     giant: Option<Giant>,
 }
@@ -30,11 +29,51 @@ struct Kjerag {
 #[derive(Debug)]
 struct Giant {
     unit: usize,
+    parameters: GiantParameters,
     snowy: bool,
     sp: f64,
     quiet_since: f64,
     lured: Vec<usize>,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct GiantParameters {
+    attack: f64,
+    hp: f64,
+    layer_step: f64,
+    seated_block: f64,
+    attract_cost: f64,
+}
+
+impl GiantParameters {
+    fn from_record(record: &Value) -> Self {
+        let talent = &record["talents"]["bb"];
+        let attract_cost = list(&record["skills"])
+            .iter()
+            .find(|skill| skill["prefabKey"] == "Attract")
+            .and_then(|skill| number(&skill["spCost"]));
+        // Packs issued before the V3 update did not carry the summon record.
+        Self {
+            attack: number(&record["stats"]["atk"]).unwrap_or(920.),
+            hp: number(&record["stats"]["maxHp"]).unwrap_or(21_000.),
+            layer_step: number(&talent["BondBuff.stackStep"])
+                .filter(|step| *step > 0.)
+                .unwrap_or(3.),
+            seated_block: number(&talent["BlockEnemy.block_cnt"]).unwrap_or(3.),
+            attract_cost: attract_cost.unwrap_or(18.),
+        }
+    }
+
+    fn scaled_stats(self, layers: f64) -> (f64, f64) {
+        // Start at +50% ATK. Each step adds 1% ATK and 2% HP.
+        let steps = (layers / self.layer_step).floor();
+        (
+            self.attack * (1.5 + 0.01 * steps),
+            self.hp * (1. + 0.02 * steps),
+        )
+    }
+}
+
 
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
     let legacy = ctx.effect_id == "bondeffect_kjerag";
@@ -70,7 +109,8 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
         base,
         cold: number(&bb["base_ex_damage_scale"]).unwrap_or(base),
         cold_per_layer: n(&bb["ex_damage_scale_per_stack"]),
-        power: powered && !legacy,
+        giant_parameters: (powered && !legacy)
+            .then(|| GiantParameters::from_record(&ctx.def["giant"])),
         wind: (powered && legacy && wind_interval > 0.).then(|| {
             (
                 wind_interval,
@@ -92,22 +132,15 @@ fn nearest_open(b: &Battle, (row, col): Tile) -> Option<Tile> {
         .min_by_key(|&(r, c)| ((r - row).abs() + (c - col).abs(), r, c))
 }
 
-fn scaled_stats(battle: &Battle, seat: usize) -> (f64, f64) {
-    // enemies.json BondBuff: step 3, base ATK +50%, ATK +1% and HP +2% per step.
-    let steps = (battle.field_effects(seat).layers.live(BOND) / 3.).floor();
-    (
-        920. * (1. + 0.5 + 0.01 * steps),
-        21000. * (1. + 0. + 0.02 * steps),
-    )
-}
-
 fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
     let Some(kjerag) = battle
         .field_effects(seat)
         .seat_state
         .get::<Kjerag>()
-        .filter(|k| k.power)
     else {
+        return;
+    };
+    let Some(parameters) = kjerag.giant_parameters else {
         return;
     };
     let Some(anchor) = kjerag
@@ -122,7 +155,8 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
     let Some(tile) = nearest_open(battle, battle.actors()[anchor].tile()) else {
         return;
     };
-    let (attack, hp) = scaled_stats(battle, seat);
+    let (attack, hp) = parameters.scaled_stats(battle.field_effects(seat).layers.live(BOND));
+
     let def = json!({
         "id":GIANT, "charId":GIANT, "name":"“不眠雪山”", "type":"token",
         "profession":"TOKEN", "attackKind":"ranged", "projectile":"bolt",
@@ -130,10 +164,10 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
         "stats":{"maxHp":hp,"atk":attack,"def":600,"res":30,"aspd":100,"bat":3,"blockCnt":0,
                  "cost":10,"respawnTime":70,"spRecovery":1,"tauntLevel":0,"massLevel":5,"hpRecoveryPerSec":0}
     });
-    // Prefab enemy_9024_acsgnt: _modes[0] is Giant (覆雪苏醒, the opening form) with a MoveController and
-    // EnemyTraceTargetByPriorityAbility, enemy data moveSpeed 0.4 and rangeRadius 2.4: it walks after its targets
-    // (图鉴「可以移动并对敌人造成远程法术溅射伤害」). SnowyMountain sits (see set_form). [ASSUMED] the engine's
-    // summon pursuit stands in for EnemyTraceTargetByPriorityAbility (its priority rules not read).
+    // The giant opens in its walking form, pursuing targets at
+    // speed 0.4 with a ranged Arts splash attack and a range
+    // of 2.4 tiles. The simulation uses ordinary summon pursuit
+    // to choose its path. The seated form stays in place.
     let Some(unit) = battle.spawn_defined_token(
         Some(anchor),
         &def,
@@ -156,9 +190,10 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
         .seat_state
         .get_mut::<Kjerag>()
     {
-        // enemies.json Attract: max 18, initial 10, +1/second.
+        // enemies.json SP controller: max 18, initial 10, +1/second.
         kjerag.giant = Some(Giant {
             unit,
+            parameters,
             snowy: false,
             sp: 10.,
             quiet_since: 0.,
@@ -169,7 +204,7 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
         if !b.actors()[unit].alive {
             return false;
         }
-        let (attack, hp) = scaled_stats(b, seat);
+        let (attack, hp) = parameters.scaled_stats(b.field_effects(seat).layers.live(BOND));
         b.actor_mut(unit).set_base_attack_and_hp(attack, hp);
         true
     });
@@ -197,7 +232,7 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
 fn set_form(battle: &mut Battle, giant: &mut Giant, snowy: bool) {
     giant.snowy = snowy;
     giant.quiet_since = battle.time();
-    // SnowyMountain (坐定) does not move; Giant walks again.
+    // The seated form stays still. Returning to giant form restores movement.
     if snowy {
         let mut seated = Buff::new(SEATED, json!({}));
         seated.flags = json!({"noMove": true});
@@ -206,7 +241,7 @@ fn set_form(battle: &mut Battle, giant: &mut Giant, snowy: bool) {
         battle.actor_mut(giant.unit).remove(SEATED);
     }
     let (radius, block) = if snowy {
-        (SNOW_RADIUS, SNOW_BLOCK)
+        (SNOW_RADIUS, giant.parameters.seated_block)
     } else {
         (GIANT_RADIUS, 0.)
     };
@@ -253,7 +288,7 @@ fn tick_giant(battle: &mut Battle, seat: usize, now: f64) {
     if can_act {
         // enemies.json Switch2Snowy and Attract use centre-radius queries.
         let radius = if giant.snowy { 1.5 } else { 0.8 };
-        if !giant.snowy || giant.sp >= 18. - 1e-9 {
+        if !giant.snowy || giant.sp >= giant.parameters.attract_cost - 1e-9 {
             let near: Vec<_> = battle
                 .actors()
                 .iter()
@@ -267,7 +302,7 @@ fn tick_giant(battle: &mut Battle, seat: usize, now: f64) {
                 .collect();
             if !near.is_empty() {
                 if giant.snowy {
-                    giant.sp = 0.;
+                    giant.sp = (giant.sp - giant.parameters.attract_cost).max(0.);
                     for i in near {
                         let mut event = StatusEvent::new(Status::Attract, 999.);
                         event.point = Some(tile);
@@ -348,8 +383,8 @@ pub(super) fn install_hooks(h: &mut Hooks) {
             return;
         }
         if kjerag.giant.as_ref().is_some_and(|g| g.unit == source) {
-            // enemies.json FrozenBreak scales the main attack. The splash has its own scale. The prefab attaches
-            // FrozenBreak (acsgnt[frozen-break]) under Modes/SnowyMountain only: the seated form.
+            // Only the seated form gains the main-hit bonus against
+            // frozen targets. Splash damage uses its own scale.
             if kjerag.giant.as_ref().is_some_and(|g| g.snowy)
                 && enemy.flag(Flag::Freeze) && hit.is_attack && hit.attack_type == AttackType::Normal {
                 hit.amount *= 3.5;

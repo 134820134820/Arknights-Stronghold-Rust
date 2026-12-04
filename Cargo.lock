@@ -37,6 +37,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -107,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "simcore"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "simcore-effects",
@@ -121,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-effects"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "simcore-engine",
@@ -130,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-enemies"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "simcore-engine",
@@ -139,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "simcore-model",
@@ -148,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-match"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -159,14 +165,15 @@ dependencies = [
 
 [[package]]
 name = "simcore-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "libm",
  "serde_json",
 ]
 
 [[package]]
 name = "simcore-season"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "foldhash",
  "serde",
@@ -176,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-stages"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "simcore-engine",
@@ -185,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-units"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "simcore-engine",

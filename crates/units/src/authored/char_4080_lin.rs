@@ -268,8 +268,8 @@ pub(super) fn install(hooks: &mut Hooks) {
         let Some(config) = b.actors()[source].unit_config::<Lin>().copied() else {
             return;
         };
-        // Only a 琉璃璧 that absorbed the earlier instance whole (some left) is due a refill; one drained to 0 by it is
-        // due to break (the client breaks it "于满足条件的伤害应用前瞬间"), so the inner instance meets no block.
+        // Refill only a barrier with strength left after fully absorbing the previous hit.
+        // A barrier drained to zero breaks before the next damage instance can reach it.
         let absorption = buff.absorption();
         if absorption > 1e-9 && absorption + 1e-9 < threshold(b, source, target, config) {
             refill(b, source, target, config, buff);

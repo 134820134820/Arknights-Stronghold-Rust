@@ -45,7 +45,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     hit_out: Some(|battle, i, _, ability, damage| {
         if damage.is_attack && battle.actors()[i].content().get::<Headshot>().unwrap().shot {
-            // HeadShot mode RangedAttack (_metadata blackboardPrefix headshot_, _atkScaleKey atk_scale): an attack scale, before DEF/RES.
+            // Headshots scale the attack before defense or resistance applies.
             damage.amount *= ability.config::<Params>().unwrap().scale;
         }
     }),

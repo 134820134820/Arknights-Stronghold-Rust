@@ -232,7 +232,7 @@ fn sync_strike(b: &mut Battle, j: usize, n: usize) {
         .unit_content()
         .is_some_and(|u| u.profile.attack == "ranged");
     let targets = acquire_candidates(b, j, None);
-    // 2c G4: InterruptCharacterAttack with resetCD on the summon: a wind-up under way ends, the interval starts over
+    // Interrupt the summon's current wind-up and restart its attack interval.
     b.interrupt_attack(j);
     let strike = move |b: &mut Battle, e: usize| {
         if !b.actors()[e].alive {

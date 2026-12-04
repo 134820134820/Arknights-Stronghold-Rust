@@ -66,7 +66,7 @@ pub(super) fn install(h: &mut Hooks) {
             && hit.attack_type != AttackType::Splash
             && !hit.tags.contains(&"chain")
         {
-            // frostl_e_002_tr DamageViaAttr MAGICAL, _attackType ADDITION.
+            // The module deals additional Arts damage.
             let mut extra = DamageEvent::new(Some(i), DamageType::Arts, a.s.atk * cfg.module_arts);
             extra.attack_type = AttackType::Addition;
             extra.tags.extend(["frostl:module", "addition"]);

@@ -11,8 +11,8 @@ const OVERLOAD: &str = "horn:overload";
 // kits/shared/tier5.js AURA_IV and AURA_DUR.
 const AURA_INTERVAL: f64 = 0.25;
 const AURA_DURATION: f64 = 0.5;
-// skchr_horn_1 RangedAttack_Light _activeBuffs horn_s_1[reveal]: lifeTimeType 1, durationKey duration, blackboard
-// duration 1 — each application lasts 1 s.
+// Each application of S1 reveals
+// the target for one second.
 const FLARE_REVEAL: f64 = 1.0;
 const AMMO_OVERLOAD: f64 = 0.5;
 const MODULE_INTERVAL: f64 = 0.2;

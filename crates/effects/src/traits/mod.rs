@@ -9,6 +9,7 @@ struct Context<'a> {
     id: &'a str,
     i: usize,
     layer_gains: bool,
+    regulation_hotfix: bool,
     late: bool,
 }
 
@@ -85,6 +86,7 @@ pub(super) fn install(
     definitions: &[&Value],
     data: &Value,
     layer_gains: bool,
+    regulation_hotfix: bool,
     effects: &mut PlayerEffects,
 ) -> Result<(), String> {
     let units = list(&player["units"])
@@ -92,7 +94,15 @@ pub(super) fn install(
         .zip(definitions)
         .enumerate()
         .map(|(i, (input, definition))| (i, input, *definition));
-    install_instances(player, data, layer_gains, false, units, effects)
+    install_instances(
+        player,
+        data,
+        layer_gains,
+        regulation_hotfix,
+        false,
+        units,
+        effects,
+    )
 }
 
 pub(super) fn install_late(
@@ -106,6 +116,7 @@ pub(super) fn install_late(
     let definition = &data["units"][s(&input["chessId"])];
     gain_buff::inherit_bench_cuts(battle, unit);
     let seat = battle.field_slot(unit);
+    let regulation_hotfix = battle.uses_regulation_hotfix();
     let (effects, local) = battle
         .owner_effects_mut(unit)
         .expect("bench actor has a seat");
@@ -115,6 +126,7 @@ pub(super) fn install_late(
         player,
         data,
         layer_gains,
+        regulation_hotfix,
         true,
         [(local, input, definition)],
         effects,
@@ -137,9 +149,9 @@ pub(super) fn install_late(
     add_bond::install_late(battle, unit);
     death_layers::install_late(battle, unit);
     reserve_summon::install_late(battle, unit);
-    // bondstackmax garrisons (152 / 153 / 226 -> 156 / 157 / 227 / 228) are triggered by
-    // act3autochess_gar_event_battlestart, ON_AUTO_CHESS_MODE_CHANGED only: a carrier that arrives after the
-    // battle started never sees that event, so its cap change is not applied. Upstream bb117230 (5).
+    // Layer-cap garrisons take effect only when
+    // battle starts. Deploying their carrier
+    // later leaves the current cap in place.
     attributes_by_synergy::install_late(battle, unit);
     Ok(())
 }
@@ -148,6 +160,7 @@ fn install_instances<'a>(
     player: &'a Value,
     data: &'a Value,
     layer_gains: bool,
+    regulation_hotfix: bool,
     late: bool,
     units: impl IntoIterator<Item = (usize, &'a Value, &'a Value)>,
     effects: &mut PlayerEffects,
@@ -185,6 +198,7 @@ fn install_instances<'a>(
                 id,
                 i,
                 layer_gains,
+                regulation_hotfix,
                 late,
             };
             if let Some((_, instances)) = by_key.iter_mut().find(|(current, _)| *current == key) {

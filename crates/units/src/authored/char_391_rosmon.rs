@@ -213,8 +213,8 @@ fn install_rosmon(b: &mut Battle, owner: usize) {
         });
     });
     if mode == 3 {
-        // target choice: S3 MultiRangedAttack selects before every spell (_selectTargetTiming 1), so it runs with the
-        // engine's selection.
+        // Select S3 targets
+        // anew for each strike.
         h.on_select_attack_targets
             .on_owned(owner, 0, false, |b, i, targets| {
                 if b.hook_owner() == Some(i) && b.actors()[i].active {

@@ -26,10 +26,10 @@ pub(super) fn apply(unit: usize, _: &str, key: &str, p: &Value, effects: &mut Pl
     }
 }
 
-/// act3autochess_equip_acarm145_buff[enemy] ON_OTHER_BUFF_START: CheckBuffAbnormalFlags on the new buff for
-/// STUNNED, FEARED, ATTRACTED, COLD, FROZEN, PALSY, GROUND_BOUND, then one branch per flag that sets
-/// target_ab_flag. Every branch copies its own flag except FROZEN, which copies COLD. Other statuses
-/// (sleep, silence, levitate, bind, 战栗 ...) are not passed on.
+/// When the carrier inflicts stun, fear, attraction, cold,
+/// freeze, palsy or ground binding, one nearby enemy can receive
+/// the same status. Freeze spreads as cold. Other statuses,
+/// including sleep, silence and levitation, do not spread.
 fn passed_as(status: Status) -> Option<Status> {
     Some(match status {
         Status::Stun => Status::Stun,
@@ -42,8 +42,8 @@ fn passed_as(status: Status) -> Option<Status> {
     })
 }
 
-/// CreateBuffInCircleRange _rangeRadius 1 (no blackboard range_radius on this ability), side ALLY of the
-/// enemy, _excludeTarget, one RANDOM target.
+/// Pick one random enemy within one tile of the
+/// affected enemy, excluding that enemy itself.
 const RADIUS: f64 = 1.;
 
 pub(super) fn install(hooks: &mut Hooks) {
@@ -82,7 +82,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             } in carriers
             {
                 let carrier = &b.actors()[unit];
-                // CheckEntityEquals MAINBUFF_SOURCE == BUFF_SOURCE: only a status this carrier applied.
+                // Only a status inflicted by this carrier can spread.
                 if source != Some(unit)
                     || !carrier.alive
                     || carrier.hidden
@@ -95,8 +95,8 @@ pub(super) fn install(hooks: &mut Hooks) {
                     continue;
                 }
                 let (x, y) = b.actors()[victim].position();
-                // The source of this CreateBuffInCircleRange is the enemy itself (targetSide ALLY): only ALLY_TARGET_FREE would
-                // exclude a receiver (no engine flag), so untargetable, sleeping or hidden-from-attack enemies still receive.
+                // The affected enemy spreads the status to its own side.
+                // Even sleeping, untargetable or hidden enemies can receive it.
                 let near: Vec<_> = b
                     .actors()
                     .iter()

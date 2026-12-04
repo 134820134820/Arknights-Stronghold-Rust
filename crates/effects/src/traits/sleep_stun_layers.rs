@@ -37,15 +37,15 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     });
     true
 }
-/// act2autochess_gar_event_allyenemy_sleepstun_inrange: one branch for CheckAbnormalCombo SLEEPING and one
-/// for CheckAbnormalFlag STUNNED, each firing on the 0 -> 1 edge.
+/// Entering sleep and entering stun trigger independently.
+/// Reapplying a status that is already active does not trigger it again.
 fn triggers(status: simcore_model::combat::Status) -> bool {
     use simcore_model::combat::Status;
     matches!(status, Status::Stun | Status::Sleep)
 }
 
-/// The [invalid] derived buff (lifeTime 0.05) on the unit that entered the state: while it lives, the same
-/// carrier's buff on that unit does not trigger again. Keyed by grant (one buff instance per carrier).
+/// After a trigger, that carrier cannot trigger again on the
+/// same unit for 0.05 s. Each carrier has a separate cooldown.
 #[derive(Debug, Default)]
 struct InvalidUntil(std::collections::HashMap<usize, f64>);
 

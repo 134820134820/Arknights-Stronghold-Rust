@@ -156,9 +156,9 @@ impl Match {
         input["colOffset"] = json!(col_offset);
         if reached {
             input["bonds"] = bond_snapshot(&self.bonds_view(seat));
-            // Assumed: the 联防 battle starts from the layers the player's own battle reached, temporary ones
-            // included (the client keeps one GarrisonBond per bond across BATTLE and HELP_BATTLE; no layer
-            // gains there, so they stay as they are).
+            // The simulation starts the support battle with the
+            // player's fixed and temporary layers from their own
+            // battle. Layer counts stay fixed throughout support.
             for (id, n) in self.players[seat].pending_temp_layers.iter().flatten() {
                 if input["bonds"][id]["active"] == true && *n > 0. {
                     input["bonds"][id]["tempLayers"] = json!(n);

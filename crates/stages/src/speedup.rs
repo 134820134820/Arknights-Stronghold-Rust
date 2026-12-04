@@ -1,16 +1,16 @@
-// 莱塔尼亚加速地块 tile_speedup. Template tile_speedup, ON_BUFF_LATE_ENABLE (the tile buff becoming active on a unit):
-// - IfTarget CHARACTER + IfTargetSide ALLY + CheckTargetProfession [WARRIOR, SNIPER, TANK, MEDIC, SUPPORT, CASTER,
-//   SPECIAL, TOKEN, PIONEER] -> CreateBuff tile_speed_up[atk-spd]: ATTACK_SPEED ADDITION, blackboard attack_speed;
-// - otherwise IfTarget ENEMY + IfTargetSide ENEMY -> CreateBuff tile_speed_up[move-spd]: MOVE_SPEED FINAL_SCALER,
-//   blackboard move_speed.
-// Both created buffs are templateKey "empty", not derived (_isDerivedBuff false), lifeTimeType INFINITY, maxStackCnt 1,
-// overrideType DEFAULT: they outlive the tile buff, so leaving the tile keeps them, and entering again replaces the
-// same key instead of stacking. Level tiles carry attack_speed 25 and move_speed 1.5 (level_act3autochess_m12).
+// On entering a Leithanian speed tile, an allied
+// operator or summon gains flat attack speed.
+// An enemy instead gains a movement-speed multiplier.
+// The season's tiles grant 25 attack speed or multiply
+// movement speed by 1.5. Allied devices receive
+// neither bonus. Leaving the tile preserves the bonus.
+// Entering another speed tile replaces the existing
+// bonus of the same kind, so repeated visits never stack.
 use super::*;
 
 const ATTACK_SPEED: &str = "tile_speed_up[atk-spd]";
 const MOVE_SPEED: &str = "tile_speed_up[move-spd]";
-/// CheckTargetProfession list of the success branch. TRAP is absent, so our devices get nothing.
+/// Operators and summons qualify for attack speed. Allied devices do not.
 const PROFESSIONS: &[&str] = &[
     "WARRIOR", "SNIPER", "TANK", "MEDIC", "SUPPORT", "CASTER", "SPECIAL", "TOKEN", "PIONEER",
 ];

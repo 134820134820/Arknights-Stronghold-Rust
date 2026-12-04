@@ -1,19 +1,19 @@
-// No JS kit (fid3 or upstream dev). 破城者 enemy_10123_uareap, from the real game:
-// - skill SkyProjectile: cooldown 10, initCooldown 5, atk_scale 0.7;
-// - prefab Skills/SkyProjectile: AbilitySequenceGroup of uareap_s[assign_addition_cnt] (more missiles under a
-//   commander's order: no commander in this mode, so none) and MultiRangedAttack: physical, 1 + _additionalTimes 1 = 2
-//   missiles _triggerDelta 0.2 s apart, AdvancedSelectorWithExCludeWhenSucceeded (HATRED_DES, ground, a target already
-//   shot in this cast is excluded) in a 1-radius CircleRange; silence stops it (_ignoreSilence 0);
-// - projectile_enemy_uareap_skill: AttachToTarget, hits on reaching, CircleCollider r 1.1, ground targets, any number.
-// - BlockMcreep needs 矿工游击队 (absent here); uareap_t[kill_listener] is not attached by its prefab.
-// [ASSUMED]: a missile lands on its target at once (attach) with the ATK at the shot; the second missile needs another
-// target in range at its time.
+// The siege unit starts with a 5 s cooldown
+// and has a 10 s cooldown between casts.
+// Silence prevents the volley. With no commander
+// present it fires two physical missiles 0.2 s apart,
+// each for 70% of launch ATK. At each shot,
+// choose a ground target within one tile by
+// attack priority, excluding the first target
+// from the second shot. The simulation resolves
+// impact immediately and hits every opposing
+// ground unit within 1.1 tiles of the target.
 use super::*;
 
-const SELECT_RADIUS: f64 = 1.; // MainMultiRangedAttack/Selector collider.
+const SELECT_RADIUS: f64 = 1.; // Radius for choosing a missile target.
 const BLAST: f64 = 1.1; // projectile collider.
-const DELTA: f64 = 0.2; // _triggerDelta.
-const SHOTS: usize = 2; // 1 + _additionalTimes.
+const DELTA: f64 = 0.2; // Delay between missiles.
+const SHOTS: usize = 2; // Missiles per cast without a commander.
 
 #[derive(Debug)]
 pub(super) struct Params {
@@ -115,11 +115,11 @@ fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
     }
 }
 
-/// Targets already shot in this cast (AdvancedSelectorWithExCludeWhenSucceeded).
+/// Exclude targets already chosen during this volley.
 #[derive(Debug, Default)]
 struct Shot(Vec<usize>);
 
-/// Clip F_Skill: length and OnAttack time.
+/// Duration of the volley and time of its first shot.
 const CAST: f64 = 2.233;
 const EVENT: f64 = 0.833;
 

@@ -14,8 +14,8 @@ pub(super) fn apply(i: usize, _: &str, _: &str, p: &Value, effects: &mut PlayerE
     });
 }
 
-/// act1autochess_acarm059_buff: abnormalImmunes [FROZEN, SILENCED, STUNNED, LEVITATE] and abnormalComboImmunes
-/// [SLEEPING]. Palsy is not on the list.
+/// Grants immunity to freeze, silence, stun,
+/// levitation and sleep. Palsy still applies.
 fn immune(status: Status) -> bool {
     matches!(
         status,

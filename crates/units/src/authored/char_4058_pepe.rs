@@ -236,7 +236,7 @@ fn install_pepe(battle: &mut Battle, i: usize) {
     }
     if selected == S2 {
         hooks
-            // target choice: every attack mode selects before every spell (_selectTargetTiming 1), so it runs with the engine's selection.
+            // Choose fresh targets for each strike in every attack mode.
             .on_select_attack_targets
             .on_owned(i, 0, false, |battle, i, targets| {
                 if battle.hook_owner() != Some(i) {

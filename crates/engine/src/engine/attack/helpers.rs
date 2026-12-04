@@ -9,8 +9,8 @@ pub enum AttackType {
     None,
 }
 pub const DAMAGE_WITHOUT_MODIFY: &str = "damageWithoutModify";
-/// Damage-event tag for a hit a full shield took entirely (the modifier is cancelled as BLOCKED, the zero still
-/// settles): what FilterDamageModifer `_filterModifierCancelled` drops for listeners after the target's shields.
+/// Mark damage fully absorbed by a shield. The hit settles at zero,
+/// but effects that require uncancelled damage ignore it.
 pub const CANCELLED: &str = "cancelled";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -189,7 +189,7 @@ fn roll_regulation_status(b: &mut Battle, target: usize, hit: &DamageEvent, _: f
         || !victim.is_enemy()
         || matches!(hit.kind, DamageType::Element | DamageType::Elemental)
         || hit.attack_type == AttackType::Addition
-        // siracusa_power: FilterDamageModifer _filterModifierCancelled (a full shield's BLOCKED).
+        // A hit entirely absorbed by a shield does not trigger the effect.
         || hit.tags.contains(&simcore_engine::engine::CANCELLED)
         || hit.tags.iter().any(|tag| {
             matches!(
@@ -228,10 +228,10 @@ fn roll_regulation_status(b: &mut Battle, target: usize, hit: &DamageEvent, _: f
     }
 }
 
-/// act3autochess_bond_eff_siracusa_power ON_BUFF_START: EnsureBlackboardDefaultValue create_cd = 0.2.
+/// The default cooldown between pulses is 0.2 s.
 const STATUS_CREATE_CD: f64 = 0.2;
 
-/// siracusa_power ON_AFTER_OUTPUT_DAMAGE: AssignPlayTimeToBB cur_time, FilterByBlackboardValue cur_time GE next_time.
+/// A damage event can trigger a pulse once the shared cooldown expires.
 fn status_roll_ready(now: f64, next: f64) -> bool {
     now + 1e-9 >= next
 }

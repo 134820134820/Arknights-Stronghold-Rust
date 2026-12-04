@@ -3,7 +3,7 @@ use simcore_engine::engine::{Battle, Buff};
 
 const BOND: &str = "docShip";
 const SHELTER: &str = "bond:doc:res";
-/// Prefab `_buffs[0].triggerInterval` of act3autochess_bond_doc_ability.
+/// Time between pulses from one member to one covered ally.
 pub(crate) const AURA_TRIGGER: f64 = 0.3;
 
 fn regen_key(member: usize) -> String {
@@ -51,8 +51,8 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
     Ok(())
 }
 
-/// Whether member i covers target j now: the member on the field, j an allied operator or summon of this seat on
-/// the field, inside the member's current range (the prefab's TargetValidator, advanced options off).
+/// A deployed member covers its own seat's operators and summons
+/// while they are on the field and within its current range.
 fn covers(b: &Battle, seat: usize, i: usize, j: usize) -> bool {
     let (member, ally) = (&b.actors()[i], &b.actors()[j]);
     member.alive
@@ -90,17 +90,17 @@ fn trigger(b: &mut Battle, seat: usize, i: usize, j: usize) -> f64 {
     (element * power).max(0.)
 }
 
-/// Runs every frame from the battle timers, before the frame's passive recovery. Each (member, target) pair is
-/// its own aura buff (disableOverride): it triggers the moment the target comes into the member's range
-/// (waitFirstTriggerInterval 0) and then every 0.3 s on its own clock (triggerInterval), and it is removed the
-/// moment the target leaves the range or the member leaves the field (_removeBuffWhenTargetLeave /
-/// _removeBuffWhenAbilityDetached); the shelter, a derived buff that ends with its parent, goes once no pair
-/// covers its target.
-///
-/// Order within the frame: coverage, then the removals of the pairs that ended (in the old pairs' order), then the
-/// shelters no pair holds any more, then the due triggers (in the new pairs' order), then each pair's EP. The pair
-/// lists are built member by member, target by target, with ascending member indices, so both lists are sorted
-/// by (member, target) and are matched by one merge walk. The buffers live in `Doc` and are reused every frame.
+/// Each member pulses immediately when an ally enters
+/// range, then every 0.3 s for as long as that pair
+/// stays in range. Leaving the field also ends coverage.
+/// Shelter lasts until the last covering pair is gone.
+/// Before passive recovery each frame, update coverage,
+/// remove expired pairs in their previous order, then remove
+/// any unsupported shelters. Resolve due pulses in the new
+/// pair order before applying each pair's elemental recovery.
+/// Pairs are ordered by member index and then target index,
+/// so the previous and current coverage lists can be
+/// compared in one pass. Reuse both buffers between frames.
 fn aura_tick(b: &mut Battle, seat: usize, start: usize) -> bool {
     let Some(doc) = b.field_effects_mut(seat).seat_state.get_mut::<Doc>() else {
         return false;
@@ -171,9 +171,9 @@ fn aura_tick(b: &mut Battle, seat: usize, start: usize) -> bool {
         let (i, j, _, _) = pairs[k];
         pairs[k].3 = trigger(b, seat, i, j);
     }
-    // EP_RECOVERY_PER_SEC is a per-second rate the client settles every frame by deltaTime (Entity.OnTick); the
-    // engine has no such attribute, so each covering pair pays its last written rate x DT this frame (review astra-7
-    // Rust 10). HP_RECOVERY_PER_SEC is the engine's hpRegen attribute, already settled per frame.
+    // Each covering pair restores elemental health at its last
+    // rate times the frame duration. The regular regeneration
+    // step already accounts for HP recovery over the same frame.
     for &(_, j, _, ep) in &pairs {
         if ep > 0. {
             b.heal_element(j, ep * simcore_engine::engine::DT, None);

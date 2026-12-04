@@ -45,6 +45,7 @@ pub enum Projectile {
     Arrow,
     Bolt,
     Bomb,
+    Chakram,
     Lob,
     Orb,
     Drone,
@@ -61,6 +62,7 @@ impl Projectile {
             "arrow" => Self::Arrow,
             "bolt" => Self::Bolt,
             "bomb" => Self::Bomb,
+            "chakram" => Self::Chakram,
             "lob" => Self::Lob,
             "orb" => Self::Orb,
             "drone" => Self::Drone,
@@ -75,6 +77,7 @@ impl Projectile {
             Self::Arrow => 14.,
             Self::Bolt => 11.,
             Self::Bomb | Self::Lob => 8.,
+            Self::Chakram => 12.,
             Self::Orb => 10.,
             Self::Drone => 16.,
             Self::Boomerang => Self::BOOMERANG_SPEED,
@@ -126,7 +129,7 @@ pub enum SkillTrigger {
     SkillRange,
     ActiveRange,
     WholeField,
-    /// The client's list (AutoChessBattleTrigger): any of SkillContent::trigger_conditions.
+    /// A skill can activate when any of its listed conditions is met.
     Official,
 }
 
@@ -203,6 +206,7 @@ pub enum StatusImmunity {
     Freeze,
     Fear,
     Sleep,
+    Nightmare,
     Palsy,
 }
 
@@ -214,6 +218,7 @@ impl StatusImmunity {
             "frozen" => Self::Freeze,
             "feared" => Self::Fear,
             "sleep" => Self::Sleep,
+            "nightmare" | "NIGHTMARE" => Self::Nightmare,
             "palsy" => Self::Palsy,
             "levitate" => Self::Levitate,
             name if ["teleport", "transmit", "exile"]

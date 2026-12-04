@@ -137,7 +137,7 @@ fn install_mountain(b: &mut Battle, owner: usize) {
                 b.push_enemy(i, j, c.push, PushDirection::Away, false);
             }
             if crit && c.weaken != 0. {
-                // chess_passive_attributes.tsv 山 天赋 1 f12yin_t_1[reduceAtk]: ATK FINAL_SCALER, x(1 + v).
+                // The talent multiplies the target's ATK by one plus its negative modifier.
                 let mut buff = Buff::new_status(
                     "f12yin:punch",
                     json!({"atkMul": crate::layers::final_scaler(c.weaken)}),

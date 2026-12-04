@@ -97,7 +97,7 @@ impl Watch {
             scope.every(b, self.unit, 0.5, true, move |b, scope| {
                 let a = b.actor_mut(self.unit);
                 if a.active && a.alive {
-                    // acarm137 ON_SKILL_START: AttributeModifierWithBB ATTACK_SPEED MULTIPLIER attack_speed (-0.25).
+                    // Starting a skill reduces attack speed by 25%.
                     let mut buff = Buff::new(&key, self.slow_mods());
                     buff.left = 0.6;
                     scope.buff(b, self.unit, buff);

@@ -257,8 +257,8 @@ pub(super) fn install(h: &mut Hooks) {
             leave_beast(b, i, c);
         }
     });
-    // target choice: every attack mode selects before every spell (_selectTargetTiming 1), so it runs with the
-    // engine's selection.
+    // Choose fresh targets for each
+    // strike in every attack mode.
     h.on_select_attack_targets.on(10, false, |b, i, targets| {
         let Some(t) = beast(b, i) else { return };
         let mut all = b.attack_candidates(i, super::strike_targeting(b, i).0);

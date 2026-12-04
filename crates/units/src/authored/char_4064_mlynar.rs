@@ -386,8 +386,8 @@ fn install_owned(b: &mut Battle, unit: usize) {
                     state.pending += 1;
                 }
             });
-        // mlynar_s_3 ON_AFTER_ATTACK (ModifyBlackboard, AttributeModifierWithBB): when the attack ends (Character.OnAfterAttack
-        // from the cast's finish callback, ops 2c 2a), not at its strike.
+        // Update the S3 bonus once the
+        // attack finishes, after the strike.
         hooks.on_attack_end.on_owned(unit, 0, false, |b, i| {
             if b.hook_owner() != Some(i) {
                 return;

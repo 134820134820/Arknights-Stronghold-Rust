@@ -1,5 +1,4 @@
-#[path = "support/random.rs"]
-mod random;
+use simcore_match::random;
 
 use simcore_match::session::load;
 use std::{env, path::Path};

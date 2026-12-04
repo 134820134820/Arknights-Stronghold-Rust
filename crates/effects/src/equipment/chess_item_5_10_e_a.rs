@@ -8,7 +8,7 @@ pub(super) fn apply(unit: usize, _: &str, _: &str, p: &Value, effects: &mut Play
             unit,
             scale,
             condition: Condition::Burst,
-            // act3autochess_equip_acarm158_global_buff: DamageScale.
+            // This item's bonus scales damage after mitigation.
             stage: Stage::DamageScale,
         });
     }

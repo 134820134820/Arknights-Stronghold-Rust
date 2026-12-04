@@ -44,7 +44,7 @@ pub(super) fn configure(
         }
         skill.rule = SkillTrigger::Never;
         skill.attack.no_attack = true;
-        // chess_skill_attributes.tsv skchr_nothin_1 nothin_s_1[active]: BLOCK_CNT FINAL_SCALER fixed 0 (x0).
+        // The skill reduces block count to zero while active.
         push_mod(&mut skill.mods, "blockMul", 0.);
         push_mod(&mut skill.mods, "taunt", n(bb, "taunt_level", 0.));
         push_mod(

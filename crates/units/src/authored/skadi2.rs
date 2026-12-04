@@ -156,8 +156,8 @@ fn pulse(b: &mut Battle, i: usize, c: Bard, n: usize) {
     let a = &b.actors()[i];
     let (atk, def, active) = (a.attack(), a.defense(), a.active);
     if active && c.mode == 2 {
-        // char_1012_skadi2 mode S3 has no HealAura (its generalAbilities are empty): the trait regen she gave
-        // leaves every ally as soon as S3 runs, instead of running out its hold time.
+        // Starting S3 immediately removes her
+        // trait regeneration from every ally.
         let key = format!("trait:bard:{}", i + 1);
         for j in 0..b.actors().len() {
             if b.actors()[j].buffs().iter().any(|f| f.key == key) {
@@ -188,8 +188,8 @@ fn pulse(b: &mut Battle, i: usize, c: Bard, n: usize) {
                         }
                     }
                 }
-                // skchr_skadi2_3 "特性变为自身每秒流失{hp_ratio}生命": a plain HP loss with no floor, so it can take
-                // her down (no undying node in the skill or character prefab).
+                // During S3 she loses hp_ratio of her HP
+                // per second. This loss can take her down.
                 let loss = b.actors()[i].max_hp() * c.tide_loss;
                 if loss > 0. {
                     b.lose_hp(i, loss, Some(i), &[]);

@@ -1,7 +1,7 @@
 use super::*;
 
-/// The carrier raises the temporary 【乌萨斯】 layers each kill grants: ex_bond_cnt below the power tier,
-/// ex_bond_cnt[power] at it. Several carriers keep the largest (the template overwrites only when greater).
+/// Each kill grants extra temporary Ursus layers according to the current tier.
+/// Where several carriers contribute, use the largest bonus for that tier.
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     let p = ctx.p;
     crate::synergies::ursus_kill_extra(effects, n(&p["ex_bond_cnt"]), n(&p["ex_bond_cnt[power]"]));

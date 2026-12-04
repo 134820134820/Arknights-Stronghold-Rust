@@ -73,6 +73,7 @@ fn bond_filter_passes(required: &[String], harmony: bool, bonds: &[String]) -> b
 }
 
 fn apply_stack_max(b: &mut Battle, seat: usize, rule: &StackMax) {
+    let regulation_hotfix = b.uses_regulation_hotfix();
     let start = b.player_effect_roster(seat).1.start;
     let source_id = start + rule.unit;
     let source = &b.actors()[source_id];
@@ -85,14 +86,15 @@ fn apply_stack_max(b: &mut Battle, seat: usize, rule: &StackMax) {
                 && bond_filter_passes(&rule.required, rule.harmony, &a.bonds)
                 && match rule.scope {
                     Scope::Global => true,
-                    Scope::Front => b.inside_range(source_id, *i, &[[0, 1]]),
+                    Scope::Front => (regulation_hotfix && *i == source_id)
+                        || b.inside_range(source_id, *i, &[[0, 1]]),
                     Scope::Around => b.inside_range(source_id, *i, AROUND_8),
                 }
         })
         .map(|(i, _)| i)
         .collect();
     for unit in recipients {
-        LayerGrant::change_caps(b.field_effects_mut(seat), unit - start, rule.change);
+        LayerGrant::change_caps(b.field_effects_mut(seat), unit - start, rule.change, regulation_hotfix);
     }
 }
 

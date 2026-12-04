@@ -26,8 +26,8 @@ pub(super) fn configure(
         );
         json!({"aspd": n(bb, "attack_speed", 0.0)})
     } else {
-        // chess_skill_attributes.tsv skchr_slbell_2 AuraAbility slbell_s_2: DEF and MAGIC_RESISTANCE are FINAL_SCALER
-        // (negative values: x(1 + v)).
+        // S2 multiplies both defense and resistance
+        // by one plus the negative modifier.
         let mut m = json!({"defMul": crate::layers::final_scaler(n(bb, "def", 0.0))});
         let mr = n(bb, "magic_resistance", 0.0);
         if mr != 0.0 {
@@ -85,9 +85,9 @@ fn fragile_aura(battle: &mut Battle, i: usize) {
     if value <= 0.0 {
         return;
     }
-    // weak[aura] ON_BUFF_TRIGGER: condition false -> FinishDerivedBuff, and the aura leaving takes its derived weak
-    // with it, so her grant goes at the check where the enemy recovers or leaves (or she is gone); the strongest
-    // remaining fragile from others then holds.
+    // Withdraw fragile when the target recovers or
+    // leaves the aura, or when the caster leaves.
+    // The strongest remaining fragile effect then applies.
     let held = std::mem::take(
         &mut battle
             .actor_mut(i)

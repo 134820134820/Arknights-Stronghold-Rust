@@ -70,8 +70,8 @@ fn hit(
         return;
     }
     let scale = params.scale;
-    // Prefab enemy_1388_wingnt Attack: RangedAttack _damageType 2 (MAGICAL), _atkScaleKey first_atk_scale, so the
-    // 1.5 is the attack scale (before RES), not a multiplier after it.
+    // The first strike deals Arts damage at
+    // 1.5 times ATK before resistance applies.
     event.kind = DamageType::Arts;
     event.amount *= scale;
     let area: Vec<_> =

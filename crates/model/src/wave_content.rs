@@ -55,18 +55,18 @@ pub struct AttackTiming {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ThreePart {
-    /// Tb: the begin clip's time (length ÷ its animator speed), 0 = none (or not played on this attack).
+    /// Duration of the opening motion, or zero when skipped.
     pub begin: f64,
-    /// _onlyPlayBeginAnimWhenFirstAttack: the begin plays only on the first attack after entering the attack state.
+    /// Play the opening motion only on the first attack of a continuous attack sequence.
     pub first_only: bool,
-    /// Te: the end clip's time.
+    /// Duration of the finishing motion.
     pub end: f64,
-    /// The behaviour's _minAnimScale (< 0: none).
+    /// Minimum attack animation speed, with a negative value indicating no minimum.
     pub min_scale: f64,
     pub fix_slow: bool,
 }
 
-/// The client's logic frame length (deltaPlayTime, a fixed-point frame read as a float).
+/// Time step used to resolve attack timing.
 const CLIENT_FRAME: f32 = 0.033_333_3015;
 
 impl AttackTiming {
@@ -121,7 +121,7 @@ impl AttackTiming {
             _ => *self,
         }
     }
-    /// The record as the unit faces: the Back skeleton's clip when it faces back and has its own (8-E4).
+    /// Use back-facing attack timing when available and the unit faces back.
     pub fn facing(&self, back: bool) -> Self {
         match self.back.filter(|_| back) {
             Some((t, event)) => Self {
@@ -188,14 +188,14 @@ pub fn advance_animation(mut time: f32, speed: f32, steps: u32) -> f32 {
 }
 
 impl EnemyDef {
-    /// The wind-up (swing start → strike) and the stand after the strike of one normal attack at interval `iv`, or None
-    /// with no clip known. The client tables (`attack_timing`) where they settle it; else the earlier rule on
-    /// `attack_anim` (the clip played faster when the attacks come quicker, never slower; half the clip with no
-    /// strike frame).
+    /// Return wind-up and recovery time for a normal attack at interval iv.
+    /// Prefer explicit attack timing. Otherwise speed up the animation for faster
+    /// attacks, preserving its normal speed for slower ones. Use its midpoint
+    /// if no strike time is given, or return None if there is no timing at all.
     pub fn attack_swing(&self, iv: f64) -> Option<(f64, f64)> {
         if let Some(t) = &self.attack_timing {
             let (strike, cast) = t.swing(iv);
-            // EasyToStartAbility.get_postDelay: the rest of the cast; MultiMeleeAttack floors it at _minPostDelay (9-B8)
+            // Apply any minimum recovery time after the last strike.
             return Some((strike, (cast - strike).max(t.min_post_delay)));
         }
         let a = self.attack_anim.filter(|a| a.dur > 0.)?;
@@ -366,8 +366,8 @@ pub fn enemy_for_spawn(
     if aspd == 0.0 {
         aspd = base_aspd;
     }
-    // Attributes.Reset clamps the raw value into ATTACK_SPEED's range (AttributesData metadata: ≥ 20) before any
-    // addition builds on it, the round's aspdAdd included: a raw 0 (the pack keeps it) is 20, + aspdAdd.
+    // Clamp base attack speed to at least 20 before adding bonuses. A base
+    // value of zero therefore starts at 20 plus the round's attack-speed bonus.
     aspd = aspd.max(20.0);
     if !round_excluded {
         aspd += finite_or(&mods["aspdAdd"], 0.0);
@@ -413,7 +413,9 @@ pub fn enemy_for_spawn(
             .filter_map(StatusImmunity::from_data)
             .collect(),
         taunt_level: base("tauntLevel", 0.0),
-        block_cnt: if ability.is_some() {
+        block_cnt: if canonical_key == "enemy_1111_ucommd_2" {
+            2.0 // Heavy commander consumes 2 block capacity.
+        } else if ability.is_some() {
             finite_or(&ability_record["blockWeight"], clamp("blockCnt", 1.0, 1.0))
         } else {
             clamp("blockCnt", 1.0, 1.0)

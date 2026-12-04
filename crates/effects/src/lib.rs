@@ -26,25 +26,25 @@ macro_rules! register_handlers {
     (@handler $module:ident, $metadata:expr) => { ($metadata, $module::apply) };
 }
 
-/// An enemy candidate of a range node whose _targetOptions have enableAdvancedOptions true and
-/// ignoreTargetFree false and whose source is an operator (TargetOptions.VerifyTarget applies the target-free
-/// test to non-own-side targets only when the source has a side): the engine's Actor::is_selectable_foe, where
-/// the target-free test is written down once. Used by the Iberia splash, the kinetic bombard splash and the
-/// guard system attract.
+/// An operator seeking enemy targets must
+/// be able to select the enemy on the map.
+/// Iberia's splash, the kinetic
+/// bombardment and the guard system's
+/// attraction share this targeting rule.
 fn foe_aoe_candidate(actor: &simcore_engine::engine::Actor) -> bool {
     actor.is_selectable_foe()
 }
 
-/// An enemy picked by a range node that does not test target-free for it: the source is an enemy picking its own
-/// side (targetSide ALLY: the test is ALLY_TARGET_FREE, which no engine flag carries), or enableAdvancedOptions is
-/// false. The range query itself still only sees units on the map. Used by the Siracusa pulse, the riot gear's
-/// receivers and the legacy Kazimierz pulse.
+/// A pulse that affects enemies regardless of targetability
+/// still requires them to be on the map. The Siracusa pulse,
+/// riot gear and legacy Kazimierz pulse use this rule, including
+/// when a struck enemy spreads an effect to its own side.
 fn located_enemy(actor: &simcore_engine::engine::Actor) -> bool {
     actor.is_enemy() && actor.alive && !actor.is_hidden()
 }
 
-/// A skill activation that counts as cast for the bond and item templates (ON_SKILL_START / ON_SKILL_CAST_SUCCEED):
-/// the same condition under which the engine emits on_skill_start (not passive, events not suppressed).
+/// Bonds and items count an active skill cast when it emits a skill-start
+/// event. Passive skills and suppressed events do not qualify.
 fn cast_succeeds(skill: &simcore_model::unit_content::SkillContent) -> bool {
     skill.kind != simcore_model::unit_content::SkillKind::Passive && !skill.no_events
 }
@@ -186,6 +186,7 @@ pub fn prepare_player(
         &resolved.iter().collect::<Vec<_>>(),
         mode,
         layer_gains,
+        false,
     )
 }
 
@@ -197,6 +198,7 @@ pub fn prepare_player_rows(
     resolved: &[&Value],
     mode: &Value,
     layer_gains: bool,
+    regulation_hotfix: bool,
 ) -> Result<PlayerEffects, String> {
     let units = list(&player["units"]);
     let mut effects = PlayerEffects {
@@ -247,7 +249,14 @@ pub fn prepare_player_rows(
     let definitions: Vec<_> = definitions.iter().map(Cow::as_ref).collect();
     traits::opening_temp_layers(player, &definitions, data, layer_gains, &mut effects);
     synergies::install(player, data, &positions, &elite, &definitions, &mut effects)?;
-    traits::install(player, &definitions, data, layer_gains, &mut effects)?;
+    traits::install(
+        player,
+        &definitions,
+        data,
+        layer_gains,
+        regulation_hotfix,
+        &mut effects,
+    )?;
     equipment::install(units, data, &positions, &mut effects)?;
     presets::install(
         player,
@@ -422,8 +431,8 @@ mod tests {
         assert_eq!(share.ratio, 0.4);
     }
 
-    // temp-layer class: 烈夏 garrison_13 「<战斗开始时>使已激活的【乌萨斯】临时层数+4」 adds temporary layers, and the
-    // client's layer read (GetBondStackCount → stackCnt = fixed + temp) counts them, so 4 fixed + 4 temp = 8.
+    // Opening temporary layers count immediately. For example, four fixed Ursus
+    // layers plus four temporary layers from 烈夏 give eight effective layers.
     #[test]
     fn temp_layer_class_opening_temp_layers_count_in_the_bond_read() {
         let player = json!({

@@ -19,8 +19,8 @@ pub(super) fn configure(
         duration: n(t, "duration", 0.0),
     });
     unit.install_owned_hooks = Some(|battle, owner| {
-        // target choice: the S1 / S2 attack modes selects before every spell (_selectTargetTiming 1), so it runs with the
-        // engine's selection.
+        // S1 and S2 choose fresh
+        // targets for each strike.
         battle.hooks_mut().on_select_attack_targets.on_owned(
             owner,
             0,

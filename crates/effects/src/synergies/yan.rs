@@ -267,9 +267,9 @@ pub(super) fn install_timer(battle: &mut Battle, seat: usize) {
 fn apply_element_rider(battle: &mut Battle, target: usize, damage: &DamageEvent, _: f64) {
     let Some(source) = damage.source else { return };
     let target_actor = &battle.actors()[target];
-    // act3autochess_bond_eff_yan_power ON_AFTER_OUTPUT_DAMAGE: element damage and damage over time pass too
-    // (crate::non_addition_damage). The rider itself (ApplyElementDamage) never sets the rider off again; it can
-    // come back here when a target's element hook turns it into element damage, hence the TAG check.
+    // Elemental damage and damage over time can trigger Yan's bonus.
+    // Exclude damage originating from this bonus even when another effect
+    // converts it to elemental damage, to prevent repeated triggers.
     if !target_actor.is_enemy()
         || !target_actor.alive
         || !crate::non_addition_damage(damage)

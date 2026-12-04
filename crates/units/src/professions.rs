@@ -687,7 +687,7 @@ fn install_profession_hooks(b: &mut Battle, unit: usize) {
                         && b.actors()[j].is_enemy()
                         && let Some(ally) = b.lowest_hp_ally_in_range(i)
                     {
-                        // Native AssignDamageValueToBlackboard uses damage, not HP removed.
+                        // Use damage dealt, including any excess over remaining HP.
                         b.heal(i, ally, amount * ratio, false);
                     }
                 });

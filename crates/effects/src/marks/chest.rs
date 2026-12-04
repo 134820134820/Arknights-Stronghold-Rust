@@ -82,7 +82,10 @@ fn touch_chests(b: &mut Battle, _: f64) {
         };
         let key = (chest.tile.0 * 21 + chest.tile.1) as u16;
         if b.actors().iter().enumerate().any(|(enemy, actor)| {
-            !actor.hidden && b.in_enemy_list(enemy) && b.body_in_keys(enemy, &[key])
+            !actor.hidden
+                && (!b.uses_regulation_hotfix() || !actor.is_flying())
+                && b.in_enemy_list(enemy)
+                && b.body_in_keys(enemy, &[key])
         }) {
             touched.push((i, device));
         }
@@ -107,17 +110,20 @@ fn settle_chests(b: &mut Battle, result: &mut Value) {
             row["id"] = id.clone();
         }
         if let Some(pp) = pp.as_object_mut() {
+            if standing && chest.mark.coin > 0. {
+                let paid = b.add_field_coins(&chest.mark.player, chest.mark.coin);
+                if b.uses_regulation_hotfix() {
+                    row["paid"] = json!(paid);
+                }
+                let coins = pp.get("coins").and_then(number).unwrap_or(0.) + paid;
+                pp.insert("coins".into(), json!(coins));
+            }
             if let Some(list) = pp
                 .entry("commandChests")
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
             {
                 list.push(row);
-            }
-            if standing && chest.mark.coin > 0. {
-                let paid = b.add_field_coins(&chest.mark.player, chest.mark.coin);
-                let coins = pp.get("coins").and_then(number).unwrap_or(0.) + paid;
-                pp.insert("coins".into(), json!(coins));
             }
         }
     }

@@ -137,7 +137,7 @@ fn volley(b: &mut Battle, i: usize, c: Heatwave, mode: usize) {
     };
     let width = (2 * c.width[mode]).min(hi - lo);
     let first = (mine - c.width[mode]).clamp(lo, hi - width);
-    // oxi_s_3_wave _maxBackDistance limits the search behind the caster to 11 tiles.
+    // Search up to 11 tiles behind the caster.
     let (from, edge) = if sign > 0 {
         (back.max(at - 11), edge)
     } else {
@@ -239,7 +239,7 @@ fn fly_cinders(b: &mut Battle, i: usize, c: Heatwave) {
             explode(b, i, c, shot, j);
             return false;
         }
-        shot.left > 1e-9 && shot.age < 25. - 1e-9 // projectile_chr_oxi_s_3_heatwave _lifeTime.
+        shot.left > 1e-9 && shot.age < 25. - 1e-9 // Lifetime of the S3 heat wave.
     });
     b.actor_mut(i).content_mut().get_or_default::<Cinders>().0 = shots;
 }

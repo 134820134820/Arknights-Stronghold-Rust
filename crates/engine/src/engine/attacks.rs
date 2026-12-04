@@ -282,8 +282,7 @@ impl Battle {
                     self.actors[i].swinging = !tg.is_empty();
                     self.actors[i].swing = tg;
                 }
-                // model 2: _interuptIfTargetDead ends the wait once every locked target is dead (8-E3), clearing the
-                // cooldown (9-B2 TARGET_DEAD in the pre-cast phase)
+                // Model 2: end the pre-cast wait early if every locked target has already died.
                 if cycle.is_some_and(|t| t.interrupt)
                     && self.actors[i].swinging
                     && self.actors[i].swing.iter().all(|&j| !self.actors[j].alive)
@@ -962,7 +961,7 @@ impl Battle {
         if !self.actors[i].held.is_empty() {
             self.enforce_capacity(i);
         }
-        // the cast's rest is over (struck, attack state ended): its end — ON_AFTER_ATTACK
+        // The attack ends once its recovery after the strike finishes.
         if self.actors[i].cast_open.is_some()
             && !self.actors[i].windup_on
             && self.time() >= self.actors[i].attack_state_until - 1e-9
@@ -982,8 +981,8 @@ impl Battle {
             self.actors[i].attack_streak = None;
             return;
         }
-        // may not attack (AttackState.OnTick: !canUseAtkOrCbt — disarm — or !hasAttack — the attack switched off): out
-        // of the attack state, the cast interrupted before its strike, the cooldown keeps its progress (review Astra-6 P1)
+        // Disarming a unit or disabling its attack interrupts an
+        // unfinished strike. The cooldown retains its progress.
         if self.actors[i].flag(Flag::Disarm) || self.no_attack(i) {
             self.cancel_windup(i);
             self.end_attack_cast(i);
@@ -1072,7 +1071,7 @@ impl Battle {
         // a cast still open (its rest longer than the interval) ends before the next starts
         self.end_attack_cast(i);
         let prepared = self.prepare_ally_attack(i, &mut targets, melee);
-        // the targets are taken after OnBeforeAttack (_StartAttack): the target-choosing kits' hook
+        // Target-changing effects run before the attack locks its targets.
         if !targets.is_empty() && self.actors[i].alive {
             self.select_attack_targets(i, &mut targets);
         }
@@ -1082,9 +1081,9 @@ impl Battle {
         self.start_windup(i, t, targets, melee, prepared);
         true
     }
-    /// The operator's normal attack record for its current state (definition `attackWindup`, model 2): its active
-    /// skill's when the skill changes the attack (None there: that attack strikes at once), else the default mode's;
-    /// the Back skeleton's clip when it faces UP [ASSUMED: UP is the face the client turns to the back, 8-E4].
+    /// Use the current skill's timing when it replaces the normal attack. A replacement
+    /// without timing strikes immediately. Otherwise use the default attack timing.
+    /// The simulation uses back-facing timing when the operator faces up.
     fn windup_record(&self, i: usize) -> Option<simcore_model::wave_content::AttackTiming> {
         let a = &self.actors[i];
         let c = a.op.as_ref()?;
@@ -1164,7 +1163,7 @@ impl Battle {
         {
             self.three_rescale(i, p);
         }
-        // _interuptIfTargetDead: the wait ends once every locked target is dead (8-E3) — TARGET_DEAD in the pre-cast phase
+        // Cancel the pre-cast wait if interrupt-on-target-death is enabled and no locked target survives.
         let lost = w.interrupt && !self.actors[i].swing.iter().any(|&j| self.actors[j].alive);
         if !lost && self.tick < self.actors[i].strike_tick {
             return false;
@@ -1209,11 +1208,11 @@ impl Battle {
         self.end_attack_cast(i);
         self.actors[i].start_attack_interval();
     }
-    /// 2c group G1 — the normal attack fired at targets a kit picks in place of the attack search (塞雷娅-like fallbacks:
-    /// 凯尔希·思衡托 S2 and 玛恩纳 S2 on an ally, 流明 on an abnormal ally): it is the unit's attack ability, so with a model-2
-    /// record it is a cast — the cooldown set full now, the strike after the wind-up (windup_tick) [ASSUMED: the
-    /// unit's current attack record; the prefab's alternative selector plays the same clip]; without one it strikes at
-    /// once and restarts the interval, as before. False when nothing was attacked (no target, or the old strike failed).
+    /// When the kit chooses an alternative target, use the unit's
+    /// normal attack timing. With a timed attack, start the cooldown
+    /// on cast and resolve the strike after wind-up. Otherwise strike
+    /// immediately and restart the interval. This applies to allied
+    /// targets as well as enemies. Return false if no attack took place.
     pub fn begin_attack(&mut self, i: usize, targets: &[usize]) -> bool {
         if targets.is_empty()
             || !self
@@ -1309,8 +1308,8 @@ impl Battle {
             w.three = Some(p);
         }
     }
-    /// The open model-2 cast ends (Ability.FinishIfNot, any reason): the attack-end hook, unless the unit left or died
-    /// meanwhile [ASSUMED: a cast cut by the unit's removal is not reported].
+    /// An interrupted attack also triggers attack-end effects. The simulation
+    /// omits that event if the unit died or left the field during the cast.
     fn end_attack_cast(&mut self, i: usize) {
         if let Some(seq) = self.actors[i].cast_open.take() {
             // the cast is over: so is the attack state, the rest after the strike included (an interruption then)
@@ -1434,6 +1433,9 @@ impl Battle {
         let volley = self.actors[i].attacks;
         self.unit_dispatch_released_funnel(i, targets.first().copied());
         for (index, &j) in targets.iter().enumerate() {
+            if profile.defer_hit {
+                continue;
+            }
             let mut impact = impacts[index.min(1)];
             impact.source_attack = Some(volley);
             impact.splash = profile.splash_radius;

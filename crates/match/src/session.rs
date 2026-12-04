@@ -24,10 +24,11 @@ fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+const OPTIONAL_TABLES: [&str; 3] = ["attackTiming", "skillBegin", "skillLayers"];
+
 pub fn load(root: &Path) -> Result<Season, String> {
     let mut raw = Map::new();
     for key in [
-        "attackTiming",
         "backups",
         "bands",
         "bonds",
@@ -40,8 +41,6 @@ pub fn load(root: &Path) -> Result<Season, String> {
         "factions",
         "garrisons",
         "items",
-        "skillBegin",
-        "skillLayers",
         "stages",
         "tokens",
         "tuning",
@@ -52,16 +51,34 @@ pub fn load(root: &Path) -> Result<Season, String> {
             read_json(&root.join("season").join(format!("{key}.json")))?,
         );
     }
+    let mut missing_optional = Vec::new();
+    for key in OPTIONAL_TABLES {
+        let p = root.join("season").join(format!("{key}.json"));
+        if p.exists() {
+            raw.insert(key.into(), read_json(&p)?);
+        } else {
+            missing_optional.push(key);
+        }
+    }
+    if !missing_optional.is_empty() {
+        eprintln!(
+            "[simcore] notice: missing optional table(s): {} — replaced with default values/heuristics; behavior may differ slightly from the live client.",
+            missing_optional.join(", ")
+        );
+    }
     if raw["config"]["version"]["id"] != Season::VERSION
         || MODES
             .iter()
             .any(|&m| !raw["config"]["modes"][m].is_object())
     {
-        return Err("expected act3autochess@V3_1 with four multiplayer modes".into());
+        return Err("expected act3autochess@V3_1_1 with four multiplayer modes".into());
     }
     let path = root.join("battle.json");
     let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let pack = Pack::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    if pack.version() != Season::VERSION {
+        return Err("battle pack version differs from season".into());
+    }
     Ok(Season::new(Arc::new(Value::Object(raw)), Arc::new(pack)))
 }
 

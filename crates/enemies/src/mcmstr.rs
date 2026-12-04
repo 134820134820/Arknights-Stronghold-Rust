@@ -31,9 +31,9 @@ struct Reborn;
 #[derive(Debug, Default)]
 struct PilotClock(f64);
 fn pilot(e: &mut Actor, p: &Params) {
-    // Prefab enemy_1512_mcmstr mcmstr_state_2_run: attributeModifiers MOVE_SPEED, MAGIC_RESISTANCE, DEF, all
-    // formulaItem 0 (ADDITION) from the blackboard (bird_run.move_speed 0.7, magic_resistance 30, def 200): added to
-    // the base, not a speed factor nor a replacement value.
+    // Running grants flat bonuses of 0.7 movement
+    // speed, 30 resistance and 200 defense.
+    // Each bonus adds to the corresponding base stat.
     let mut f = Buff::new(
         "ab:pilot",
         json!({"moveFlat":p.speed,"defFlat":p.def.unwrap_or(0.),"resFlat":p.res.unwrap_or(0.)}),
@@ -128,7 +128,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let dmg = a.config::<Params>().unwrap().burn;
         if dmg > 0. {
             let mut hit = DamageEvent::new(None, DamageType::True, dmg);
-            // mcmstr_state_2_run: template periodic_damage_without_modify_no_fx (_damageWithoutModify, a label only).
+            // The running form takes periodic damage.
             hit.tags = vec![
                 "enemyAbility",
                 "pilotBurn",

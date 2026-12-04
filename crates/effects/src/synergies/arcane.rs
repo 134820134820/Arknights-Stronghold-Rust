@@ -62,13 +62,13 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
     Ok(())
 }
 
-/// act3autochess_bond_eff_arcane_power[enemy], one global buff per arcane player on every enemy. ON_BUFF_START
-/// keeps it only when the largest arcane count in the field reaches power_bond_char_cnt
-/// (_useMaxBondCharCntInCurArea). ON_TAKE_DAMAGE: any non-cancelled damage of mask ANY_ATTACK_EXCEPT_ELEMENT
-/// (physical, arts, true), from any source or none (no source filter); floor = max(magic_res_max_min,
-/// magic_res_max_base + magic_res_max_per_stack x layers), layers the field's largest (_useMaxBondStackCntInCurArea);
-/// while the buff's magic_resistance is above the floor it becomes max(floor, value + magic_res_add), written as
-/// MAGIC_RESISTANCE ADDITION. Upstream 8e0fbaa3 (1). [ASSUMED] HP loss is not a damage modifier.
+/// Each qualifying Arcane player can reduce an enemy's
+/// resistance once the highest Arcane member count on the
+/// field reaches power_bond_char_cnt. Any uncancelled physical,
+/// Arts or true damage qualifies, even without an attacker.
+/// Use the highest Arcane layer count on the field to compute the
+/// resistance floor. Each hit applies magic_res_add up to that floor.
+/// The simulation treats direct HP loss as a separate event.
 fn shred(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64) {
     let enemy = &b.actors()[target];
     if !enemy.is_enemy()
@@ -121,7 +121,7 @@ fn additional_arts(b: &mut Battle, target: usize, event: &DamageEvent, _: f64) {
     let Some(config) = effects.hit_modifiers(local).additional_arts else {
         return;
     };
-    // act3autochess_bond_eff_arcane ON_AFTER_OUTPUT_DAMAGE: element damage and damage over time pass too.
+    // Elemental damage and damage over time can also trigger the Arcane effect.
     if !b.actors()[target].is_enemy()
         || !b.actors()[target].is_alive()
         || !crate::non_addition_damage(event)

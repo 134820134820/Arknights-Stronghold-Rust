@@ -1,4 +1,5 @@
 use super::*;
+use layer_grant::ids;
 use simcore_engine::engine::{Battle, Buff};
 
 #[derive(Debug)]
@@ -44,12 +45,11 @@ impl Reader {
 }
 
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
-    let bonds: Vec<_> = s(&ctx.p["bond_id"])
-        .split(',')
-        .map(str::trim)
-        .filter(|id| positive_tier(&ctx.player["bonds"][*id]) > 0)
-        .map(str::to_owned)
-        .collect();
+    let mut bonds = ids(&ctx.p["bond_id"]);
+    // In regulation V3_1_1, stored synergy layers apply even before the bond activates.
+    if !ctx.regulation_hotfix {
+        bonds.retain(|id| positive_tier(&ctx.player["bonds"][id]) > 0);
+    }
     let mut reader = Reader {
         unit: ctx.i,
         key: format!("gar:{}", ctx.id),

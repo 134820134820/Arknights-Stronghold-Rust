@@ -1,15 +1,15 @@
-// No JS kit (fid3 or upstream dev). 遮天面包机 / ·果酱款 enemy_10147_nsbomb(_2), from the real game:
-// - talent Passive.interval 2.5, Passive.range_radius 1, Passive.atk_scale 2;
-// - prefab Talents/Passive: PassiveBuffAbility enemy_nsbomb[passive] (not silenceable or stunnable; triggers each
-//   `interval`, waiting the first interval) with ExtraAbilities Bomb: RangedAttack, SelfSelector, physical
-//   (_damageType 1), projectile_enemy_nsbomb to INPUT_VEC3_WITH_TILE_HEIGHT (the point under it);
-// - template enemy_nsbomb[passive] ON_BUFF_TRIGGER: IfConditions(CheckBlocked) fail → TriggerAbility Bomb;
-// - projectile_enemy_nsbomb: reaches in 0.5 s (_onlyReachedInTime), hits on reaching, CircleCollider r 1,
-//   ground targets of the other side, any number (_hitNumType INFINITY).
-// [ASSUMED]: the ATK is read at the cast; the bomb lands even if the bread dies meanwhile (_stopWhenSourceInvalid 0).
+// The bread drops a bomb at its own
+// position every 2.5 s while unblocked.
+// The first drop waits one full interval.
+// Silence and stun do not suppress the passive.
+// The bomb lands after 0.5 s and hits every
+// opposing ground unit within one tile
+// for physical damage equal to twice ATK.
+// The simulation uses ATK at launch and lets a
+// falling bomb land even if its source dies in flight.
 use super::*;
 
-const FLIGHT: f64 = 0.5; // projectile_enemy_nsbomb _onlyReachedInTime.
+const FLIGHT: f64 = 0.5; // Delay between dropping the bomb and impact.
 
 #[derive(Debug)]
 pub(super) struct Params {

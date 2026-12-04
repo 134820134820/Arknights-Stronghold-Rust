@@ -383,7 +383,7 @@ pub(super) fn install(h: &mut Hooks) {
             if let Some(unit) = source.filter(|&i| cfg(b, i).is_some())
                 && amount > 0.
                 && kind != DamageType::Element
-                // thumpy[t_1]: IfTarget(MODIFIER_TARGET, unit type ENEMY)
+                // Apply the talent only when the affected target is an enemy.
                 && b.actors()[target].is_field_enemy()
             {
                 b.actor_mut(unit)

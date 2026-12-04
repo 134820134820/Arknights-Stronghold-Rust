@@ -55,7 +55,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let dir = (direction(t.x - e.x), direction(t.y - e.y));
         let e = b.actor_mut(i);
         e.content_mut()
-            // EnemySkill: no cooldown count while the ability casts (SPECIFIED 2.5 s), the full cooldown from its end.
+            // The 2.5 s cast pauses the cooldown. Restart the full cooldown when the cast ends.
             .insert(SkillCooldown((num(s, "cooldown", 0.) + CAST).max(DT)));
         for (key, flags, left) in [
             ("ab:revealed", json!({"reveal":true}), CAST + RESTORE),

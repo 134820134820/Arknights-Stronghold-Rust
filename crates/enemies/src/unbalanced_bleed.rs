@@ -53,7 +53,7 @@ pub(super) const HOOKS: Hooks = Hooks {
                 d.tags.push("unbalanced");
             }
             d.attack_type = AttackType::Buff;
-            // krhrg_blood / cbjedi_blood use periodic_damage_without_modify (NoSourceDamage _damageWithoutModify, a label only).
+            // Bleeding applies periodic damage to the bearer.
             d.tags.push(simcore_engine::engine::DAMAGE_WITHOUT_MODIFY);
             d.no_sp = true;
             b.deal_damage(i, d);
