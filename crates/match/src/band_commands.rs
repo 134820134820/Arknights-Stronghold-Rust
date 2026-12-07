@@ -3,7 +3,7 @@ use crate::{
     effects_meta::effect_is_live,
     entries,
     gamedata::GameData,
-    match_state::Match,
+    match_state::{Match, Phase},
     number,
     player::{
         economy::{BAD_TARGET, NO_FUNDS, bump},
@@ -66,6 +66,23 @@ fn activate(ps: &mut PlayerState, skill: &Value, round: i32) {
     }
 }
 
+fn command_unlocked(skill: &Value, ps: &PlayerState, round: i32) -> bool {
+    let unlock = array(&skill["unlockParam"]);
+    let a = unlock.first().unwrap_or(&Value::Null);
+    match skill["unlockType"].as_str() {
+        Some("band_skill_load_by_round") => f64::from(round) >= number(a),
+        Some("band_skill_load_by_shop_lv") => f64::from(ps.shop.level) >= number(a),
+        Some("band_skill_load_by_coin_cost") => number(&ps.stats["gold"]) >= number(a),
+        Some("band_skill_load_by_bond_act_count") => {
+            a.as_str()
+                .and_then(|id| ps.bonds.get(id))
+                .map_or(0., |b| f64::from(b.count))
+                >= unlock.get(1).map_or(f64::NAN, number)
+        }
+        _ => false,
+    }
+}
+
 impl Match {
     pub fn sync_command(&mut self, seat: usize) {
         let ps = &mut self.players[seat];
@@ -94,21 +111,7 @@ impl Match {
             else {
                 break;
             };
-            let unlock = array(&skill["unlockParam"]);
-            let a = unlock.first().unwrap_or(&Value::Null);
-            let unlocked = match skill["unlockType"].as_str() {
-                Some("band_skill_load_by_round") => f64::from(round) >= number(a),
-                Some("band_skill_load_by_shop_lv") => f64::from(ps.shop.level) >= number(a),
-                Some("band_skill_load_by_coin_cost") => number(&ps.stats["gold"]) >= number(a),
-                Some("band_skill_load_by_bond_act_count") => {
-                    a.as_str()
-                        .and_then(|id| ps.bonds.get(id))
-                        .map_or(0., |b| f64::from(b.count))
-                        >= unlock.get(1).map_or(f64::NAN, number)
-                }
-                _ => false,
-            };
-            if !unlocked {
+            if !command_unlocked(skill, ps, round) {
                 break;
             }
             let old = ps.command["records"][skill["effectId"].as_str().unwrap()].clone();
@@ -372,6 +375,92 @@ impl Match {
         Ok(())
     }
 
+    fn draft_skill<'a>(&self, seat: usize, rows: &'a [Value]) -> Option<&'a Value> {
+        let ps = &self.players[seat];
+        let round = self.state.round;
+        let current_id = &ps.command["currentEffectId"];
+        let mut skill = rows.first()?;
+        if rows.iter().any(|row| &row["effectId"] == current_id) {
+            return None;
+        }
+        for step in 0..rows.len() {
+            let Some(next_id) = skill["next"].as_str() else {
+                break;
+            };
+            let Some(next) = rows.iter().find(|row| row["effectId"] == next_id) else {
+                break;
+            };
+            // In the replacement draft, Quintus's empty opening gate is skipped.
+            let skips_round_gate = step == 0
+                && skill["type"] == "NONE"
+                && skill["unlockType"] == "band_skill_load_by_round"
+                && array(&skill["buffs"]).is_empty()
+                && next["type"] == "ACTIVE"
+                && array(&next["buffs"])
+                    .iter()
+                    .any(|b| b["key"] == "skill_transform_char_up_tier");
+            if !skips_round_gate && !command_unlocked(skill, ps, round) {
+                break;
+            }
+            skill = next;
+        }
+
+        let buffs = array(&skill["buffs"]);
+        match skill["type"].as_str() {
+            Some("ACTIVE") => {}
+            Some("PASSIVE") if !buffs.is_empty() => {}
+            _ => return None,
+        }
+        if buffs
+            .iter()
+            .any(|b| b["key"] == "gain_band_skill_from_pool_in_prep")
+        {
+            return None;
+        }
+
+        let replaces_bond = buffs
+            .iter()
+            .any(|b| b["key"] == "auto_chess_effect_replace");
+        let mut effects = buffs
+            .iter()
+            .filter(|b| b["key"] != "auto_chess_effect_replace")
+            .peekable();
+        if replaces_bond {
+            return (effects.peek().is_some()
+                && effects.all(|b| {
+                    b["key"] == "skill_gain_bond_char"
+                        && params_of(b)
+                            .get("bond")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| self.bond_playable(id))
+                }))
+            .then_some(skill);
+        }
+
+        let prep_started = matches!(
+            self.state.phase,
+            Phase::Prep
+                | Phase::Combat
+                | Phase::Unite
+                | Phase::Settle
+                | Phase::FinalAssault
+                | Phase::HiddenCore
+                | Phase::Result
+        );
+        if !buffs.is_empty()
+            && buffs.iter().all(|b| {
+                b["key"] == "preparation_start_gain_chess_from_round"
+                    && params_of(b)
+                        .get("round")
+                        .and_then(crate::int)
+                        .is_some_and(|grant| grant < round || (grant == round && prep_started))
+            })
+        {
+            return None;
+        }
+        Some(skill)
+    }
+
     pub fn open_skill_change_draft(&mut self, seat: usize, choice_id: &str) -> bool {
         let n = match choice_id {
             "skill_change_1" => 3,
@@ -379,20 +468,19 @@ impl Match {
             _ => return false,
         };
         self.sync_command(seat);
-        let ps = &mut self.players[seat];
-        if ps.command.is_null() {
+        if self.players[seat].command.is_null() {
             return false;
         }
-        let mut cards: Vec<_> = skill_rows(&self.gd)
-            .filter(|s| s["type"] == "ACTIVE" && s["effectId"] != ps.command["currentEffectId"])
-            .map(|s| s["effectId"].clone())
+        let mut cards: Vec<_> = entries(&self.gd.raw()["bands"])
+            .filter_map(|(_, band)| self.draft_skill(seat, array(&band["skills"])))
+            .map(|skill| skill["effectId"].clone())
             .collect();
         shuffle(&mut self.rng.meta, &mut cards);
         cards.truncate(n);
         if cards.is_empty() {
             return false;
         }
-        ps.command_drafts.push(json!({"id":format!("command.{}",self.state.next_uid()),"choiceId":choice_id,"cards":cards}));
+        self.players[seat].command_drafts.push(json!({"id":format!("command.{}",self.state.next_uid()),"choiceId":choice_id,"cards":cards}));
         true
     }
 
@@ -408,9 +496,20 @@ impl Match {
             .get(idx)
             .and_then(Value::as_str)
             .ok_or(BAD_TARGET)?;
-        let skill = skill_rows(&self.gd)
-            .find(|s| s["effectId"] == effect)
+        let (rows, skill) = entries(&self.gd.raw()["bands"])
+            .map(|(_, band)| array(&band["skills"]))
+            .find_map(|rows| {
+                rows.iter()
+                    .find(|row| row["effectId"] == effect)
+                    .map(|skill| (rows, skill))
+            })
             .ok_or(BAD_TARGET)?;
+        let records = ps.command["records"].as_object_mut().unwrap();
+        for row in rows {
+            if let Some(id) = row["effectId"].as_str() {
+                records.remove(id);
+            }
+        }
         activate(ps, skill, self.state.round);
         ps.command["swapped"] = json!(true);
         ps.command_drafts.remove(0);

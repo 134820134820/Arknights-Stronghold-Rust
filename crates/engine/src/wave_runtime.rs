@@ -983,7 +983,7 @@ impl Battle {
             for _ in 0..count {
                 let py = y + (b.rng_draw() * 2. - 1.) * offset;
                 let px = x + (b.rng_draw() * 2. - 1.) * offset;
-                b.spawn_child_at(parent, px, py, WaveChildSpawn::default());
+                b.spawn_deathrattle_child_at(parent, px, py);
             }
         });
     }
@@ -1319,6 +1319,19 @@ impl Battle {
             }
         }
         Some(spawned)
+    }
+
+    /// Regulation deathrattle children may cost LP without entering the scheduled wave total.
+    pub fn spawn_deathrattle_child_at(&mut self, parent: usize, x: f64, y: f64) {
+        self.spawn_child_at(
+            parent,
+            x,
+            y,
+            WaveChildSpawn {
+                counted: self.count_regulation_deathrattles,
+                ..Default::default()
+            },
+        );
     }
 
     pub fn spawn_child_at(

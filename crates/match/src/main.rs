@@ -170,6 +170,7 @@ fn run() -> Result<(), String> {
         }
     }
     let season = load(Path::new(&path))?;
+    simcore_match::player::basics::load_box_profile_from_env(Some(Path::new(&path)))?;
     if command == "bench-match" {
         println!("{}", random::run(&season, seats, seed, runs, tier)?);
         return Ok(());

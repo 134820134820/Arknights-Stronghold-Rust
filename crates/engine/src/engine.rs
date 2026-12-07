@@ -1256,6 +1256,7 @@ pub struct Battle {
     field: TeamField,
     unite: bool,
     regulation_hotfix: bool,
+    count_regulation_deathrattles: bool,
     fault: Option<String>,
     registry: Registry,
     hooks: hooks::Hooks,
@@ -1807,6 +1808,8 @@ impl Battle {
             field,
             unite: spec.kind == BattleKind::Unite,
             regulation_hotfix,
+            count_regulation_deathrattles: regulation_hotfix
+                || spec.version() == "act3autochess@V3_1",
             total,
             killed: 0,
             leaked: 0,

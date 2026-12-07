@@ -140,8 +140,8 @@ impl Match {
         self.apply_equip(seat, item_uid, target_uid, replace)
     }
 
-    /// The rule checks of `equip` that do not depend on running the item's effect.
-    pub(crate) fn equip_check(
+    /// Core rule checks of `equip` that do not depend on slot capacity or running the item's effect.
+    fn equip_check_base(
         &self,
         seat: usize,
         item_uid: u64,
@@ -198,6 +198,112 @@ impl Match {
             return Err(MoveError("BAD_TARGET", Some("effect not available")));
         }
         Ok(())
+    }
+
+    /// Whether a consumable item may still be equipped onto a target with no free equipment slot
+    /// (only target-bound upgrade items or all-full triple completions may replace).
+    fn full_slot_consumable_allowed(&self, seat: usize, item: &Piece, target: &Piece) -> bool {
+        let keys = crate::builtin_meta::item_handler_keys(&self.gd, &item.id);
+        let has = |list: &[&str]| keys.iter().any(|k| list.contains(k));
+        if has(&["use_equip_upgrade_char", "equip_round_start_upgrade_char"]) {
+            return true;
+        }
+        if has(&["use_equip_reward_same_tier", "use_equip_reward_char_chess"]) {
+            if self.gd.is_golden(&target.id) {
+                return false;
+            }
+            let ps = &self.players[seat];
+            let base = self.gd.base_id_of(&target.id);
+            let mut same_count = 0usize;
+            let mut any_other_free = false;
+            for p in ps.all_chess() {
+                if !self.gd.is_golden(&p.id) && self.gd.base_id_of(&p.id) == base {
+                    same_count += 1;
+                    if p.uid != target.uid
+                        && self.has_free_equip_slot(p, item)
+                        && self.equip_check_base(seat, item.uid, p.uid, None).is_ok()
+                    {
+                        any_other_free = true;
+                    }
+                }
+            }
+            return same_count >= 2 && !any_other_free;
+        }
+        false
+    }
+
+    /// The rule checks of `equip` that do not depend on running the item's effect,
+    /// including the full-slot guard for consumable equipment.
+    pub(crate) fn equip_check(
+        &self,
+        seat: usize,
+        item_uid: u64,
+        target_uid: u64,
+        replace: Option<u64>,
+    ) -> MoveResult {
+        self.equip_check_base(seat, item_uid, target_uid, replace)?;
+        let ps = &self.players[seat];
+        let (Some(item), Some(target)) = (map_piece(ps, item_uid), map_piece(ps, target_uid))
+        else {
+            return Err(BAD_TARGET);
+        };
+        let consume = self
+            .gd
+            .item(&item.id)
+            .and_then(|r| r["kind"].as_str())
+            .is_some_and(|k| k.starts_with("consume_on_equip"));
+        if consume
+            && !self.has_free_equip_slot(target, item)
+            && !self.full_slot_consumable_allowed(seat, item, target)
+        {
+            return Err(MoveError("BAD_TARGET", Some("equip slots full")));
+        }
+        Ok(())
+    }
+
+    /// Whether `target` has a free equipment slot for `incoming` (respecting `morphPairing == "plus"`).
+    pub(crate) fn has_free_equip_slot(&self, target: &Piece, incoming: &Piece) -> bool {
+        let plus = self.state.rules["morphPairing"] == "plus";
+        if plus && self.is_morph(incoming) {
+            return !target.items.iter().flatten().any(|i| self.is_morph(i));
+        }
+        let cap = self.gd.equip_slots(&target.id).max(1) as usize;
+        target
+            .items
+            .iter()
+            .flatten()
+            .filter(|p| !plus || !self.is_morph(p))
+            .count()
+            < cap
+    }
+
+    /// Whether `equip` would accept this pair, including built-in refusals and the full-slot guard
+    /// for consumable equipment (only target-bound upgrade items or all-full triple completions may replace).
+    pub fn can_equip(&self, seat: usize, item_uid: u64, target_uid: u64) -> bool {
+        if self.equip_check(seat, item_uid, target_uid, None).is_err() {
+            return false;
+        }
+        let ps = &self.players[seat];
+        let (Some(item), Some(target)) = (map_piece(ps, item_uid), map_piece(ps, target_uid))
+        else {
+            return false;
+        };
+        let keys = crate::builtin_meta::item_handler_keys(&self.gd, &item.id);
+        let has = |list: &[&str]| keys.iter().any(|k| list.contains(k));
+        if has(&["use_equip_upgrade_char", "equip_round_start_upgrade_char"])
+            && self.gd.is_golden(&target.id)
+        {
+            return false;
+        }
+        if has(&[
+            "use_equip_recruit_new_char_and_give_char_to_player_most_bond",
+            "equip_tier_recr_gift",
+            "use_equip_give_char_to_player_most_bond",
+        ]) && ps.chess(&self.gd, &target.id).is_some_and(chess_is_diy)
+        {
+            return false;
+        }
+        true
     }
 
     fn apply_equip(

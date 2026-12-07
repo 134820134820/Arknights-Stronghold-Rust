@@ -200,24 +200,29 @@ impl Match {
         for res in results {
             self.state.sim_errors += res.result.errors();
             for (id, pp) in res.ordered_seats() {
-                let pp = if pp.is_null() {
+                let mut pp = if pp.is_null() {
                     empty_per_player()
                 } else {
                     pp.clone()
                 };
+                for field in ["layerGains", "tempLayerGains"] {
+                    if let Some(obj) = pp[field].as_object() {
+                        let filtered: serde_json::Map<_, _> = obj
+                            .iter()
+                            .filter(|(bond, _)| {
+                                !self.gd.no_stack(bond) && !self.bond_disabled_in_draw(bond)
+                            })
+                            .map(|(bond, n)| (bond.clone(), n.clone()))
+                            .collect();
+                        pp[field] = Value::Object(filtered);
+                    }
+                }
                 self.state.last_results.push((id.to_owned(), pp.clone()));
                 if let Some(seat) = self.players.iter().position(|p| p.player_id == id) {
                     self.reconcile_command_chests(seat, &pp);
                     if let Some(gains) = pp["layerGains"].as_object().filter(|g| !g.is_empty()) {
-                        // noStack bonds keep no layers, so their in-battle gains count nowhere.
-                        let gains: serde_json::Map<_, _> = gains
-                            .iter()
-                            .filter(|(id, _)| !self.gd.no_stack(id))
-                            .map(|(id, n)| (id.clone(), n.clone()))
-                            .collect();
-                        self.players[seat].pending_layer_gains = (!gains.is_empty())
-                            .then(|| serde_json::from_value(json!(gains)).ok())
-                            .flatten();
+                        self.players[seat].pending_layer_gains =
+                            serde_json::from_value(json!(gains)).ok();
                     }
                     if let Some(temp) = pp["tempLayerGains"].as_object().filter(|g| !g.is_empty()) {
                         self.players[seat].pending_temp_layers =

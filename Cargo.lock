@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "simcore"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
  "simcore-effects",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-effects"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
  "simcore-engine",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-enemies"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
  "simcore-engine",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
  "simcore-model",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-match"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-model"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libm",
  "serde_json",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-season"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "foldhash",
  "serde",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-stages"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
  "simcore-engine",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-units"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
  "simcore-engine",

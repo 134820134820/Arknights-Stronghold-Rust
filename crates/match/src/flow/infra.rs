@@ -119,11 +119,13 @@ impl Match {
     pub fn bond_live(&self, id: &str) -> bool {
         !self.gd.mode_inactive_bonds.contains(id) && self.bond_in_pool(id)
     }
+    pub fn bond_disabled_in_draw(&self, id: &str) -> bool {
+        self.gd.regulation_bond_draw()
+            && self.gd.bond(id).is_some_and(|b| truthy(&b["isCore"]))
+            && self.state.disabled_bonds.iter().any(|b| b == id)
+    }
     pub fn bond_playable(&self, id: &str) -> bool {
-        self.bond_live(id)
-            && !(self.gd.regulation_bond_draw()
-                && self.gd.bond(id).is_some_and(|b| truthy(&b["isCore"]))
-                && self.state.disabled_bonds.iter().any(|b| b == id))
+        self.bond_live(id) && !self.bond_disabled_in_draw(id)
     }
     pub fn team_medic_granted(&self) -> bool {
         self.players

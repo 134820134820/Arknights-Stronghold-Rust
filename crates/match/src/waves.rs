@@ -564,6 +564,25 @@ pub fn build_normal_wave(gd: &GameData, rng: &mut Rng, factions: &Value, round: 
     )
 }
 
+/// The wave template of leader `boss_id` in `round`. A round that lists no leader templates has none (its wave
+/// is empty). A round that lists some templates but none for this leader is refused rather than falling back
+/// to an unrelated leader's template.
+pub fn boss_template<'a>(
+    gd: &'a GameData,
+    round: i32,
+    boss_id: &str,
+) -> Result<Option<&'a str>, String> {
+    let map = &gd.round_cfg(round).unwrap_or(&Value::Null)["bossTemplates"];
+    let listed = |v: &'a Value| v.as_str().filter(|s| !s.is_empty());
+    match listed(&map[boss_id]) {
+        Some(template) => Ok(Some(template)),
+        None if entries(map).any(|(_, v)| listed(v).is_some()) => Err(format!(
+            "round {round} has no wave template for leader {boss_id:?}"
+        )),
+        None => Ok(None),
+    }
+}
+
 pub fn build_boss_wave(
     gd: &GameData,
     rng: &mut Rng,
@@ -571,13 +590,15 @@ pub fn build_boss_wave(
     round: i32,
     boss_id: &str,
     solo: bool,
-) -> Wave {
-    let map = &gd.round_cfg(round).unwrap_or(&Value::Null)["bossTemplates"];
-    let template = map[boss_id]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| entries(map).find_map(|(_, v)| v.as_str()))
-        .filter(|s| !s.is_empty());
+) -> Result<Wave, String> {
+    let template = boss_template(gd, round, boss_id)?;
+    if let Some(id) = template
+        && gd.wave(id).is_none()
+    {
+        return Err(format!(
+            "round {round} boss wave template {id:?} not found in waves"
+        ));
+    }
     let single = template
         .filter(|s| solo && !s.ends_with("_s"))
         .map(|s| format!("{s}_s"));
@@ -596,7 +617,15 @@ pub fn build_boss_wave(
         .and_then(|s| gd.wave(s))
         .map(|w| &w["overrides"])
         .filter(|v| v.is_object() || v.is_array());
-    make_wave(gd, rng, factions, round, template, f64::INFINITY, own)
+    Ok(make_wave(
+        gd,
+        rng,
+        factions,
+        round,
+        template,
+        f64::INFINITY,
+        own,
+    ))
 }
 
 fn make_wave(
@@ -1021,4 +1050,39 @@ fn parsed_wave_edits_are_local_to_the_checkpoint() {
     assert_eq!(checkpoint.parsed(0).unwrap().time_limit, 45.);
     assert_eq!(original.parsed(0).unwrap().time_limit, 30.);
     assert_eq!(json!(original), raw);
+}
+
+#[cfg(test)]
+#[test]
+fn a_leader_without_a_template_in_the_round_is_refused() {
+    let gd = GameData::new(
+        std::sync::Arc::new(json!({
+            "waves": {
+                "h08_01_s": {"routes": [], "spawns": []},
+                "h08_06": {"routes": [], "spawns": []}
+            },
+            "config": {"modes": {"m": {"rounds": {
+                "3": {},
+                "14": {"bossTemplates": {"boss_1": "h07_01", "boss_13": "h07_10"}},
+                "15": {"bossTemplates": {"boss_8": "h08_01", "boss_16": "h08_06"}}
+            }}}}
+        })),
+        "m",
+    );
+    assert_eq!(boss_template(&gd, 14, "boss_13"), Ok(Some("h07_10")));
+    // The plain leader's id carried into the hidden round: the reference fought boss_8's template there.
+    assert!(boss_template(&gd, 15, "boss_13").is_err());
+    assert!(boss_template(&gd, 15, "").is_err());
+    // A round that lists no leader templates has no wave to refuse.
+    assert_eq!(boss_template(&gd, 3, "boss_13"), Ok(None));
+    let mut rng = Rng::new(1);
+    assert!(build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_13", true).is_err());
+    // Dangling mapped template ID is refused in both solo (even if `_s` exists) and co-op.
+    assert!(build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_8", true).is_err());
+    assert!(build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_8", false).is_err());
+    // A round with no bossTemplates still returns an empty wave.
+    let none_wave = build_boss_wave(&gd, &mut rng, &json!({}), 3, "boss_13", true).unwrap();
+    assert!(none_wave.template_id.is_none());
+    let wave = build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_16", true).unwrap();
+    assert_eq!(wave.template_id.as_deref(), Some("h08_06"));
 }

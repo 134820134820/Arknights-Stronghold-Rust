@@ -125,6 +125,8 @@ pub struct PlayerState {
     )]
     pub deploy_field: Option<String>,
     #[serde(skip)]
+    pub box_seed: u64,
+    #[serde(skip)]
     pub diy_records: std::sync::Arc<BTreeMap<String, Value>>,
 
     #[serde(flatten)]
@@ -236,6 +238,7 @@ impl PlayerState {
             last_result: Value::Null,
             legality_stale: false,
             deploy_field: None,
+            box_seed: 0,
             diy_records: Default::default(),
             deferred: Map::new(),
         };

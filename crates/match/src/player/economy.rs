@@ -76,6 +76,9 @@ impl Match {
         require_active: bool,
         reason: &str,
     ) -> f64 {
+        if self.bond_disabled_in_draw(bond) {
+            return 0.;
+        }
         let ps = &mut self.players[player];
         // A noStack bond never holds layers: every grant to it is lost (bondInfoDict noStack).
         if self.gd.bond(bond).is_none()

@@ -37,7 +37,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     death: Some(|b, i, _, _| {
         let (x, y) = b.actors()[i].position();
-        b.spawn_child_at(i, x, y, WaveChildSpawn::default());
+        b.spawn_deathrattle_child_at(i, x, y);
     }),
     ..Hooks::EMPTY
 };

@@ -172,6 +172,21 @@ fn params<'a>(buffs: &'a Value, key: &str) -> Option<&'a Value> {
         .map(|buff| &buff["p"])
 }
 
+/// Direct wearer buffs installed before dispatching any battle or positional event.
+pub fn placement_item_buffs(
+    input: &Value,
+    data: &Value,
+    position: &str,
+) -> Result<Vec<EffectBuff>, String> {
+    let mut effects = PlayerEffects {
+        buffs: vec![Vec::new()],
+        ..Default::default()
+    };
+    equipment::install(std::slice::from_ref(input), data, &[position], &mut effects)?;
+    // Conditional listeners remain uninstalled in a placement preview.
+    Ok(effects.buffs.pop().unwrap())
+}
+
 /// Resolve domain buffs and hooks in installation order. Unit indices follow the supplied board.
 pub fn prepare_player(
     player: &Value,

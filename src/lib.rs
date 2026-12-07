@@ -2,7 +2,7 @@
 pub use simcore_engine::{spec_check, unit_content};
 pub use simcore_model::{grid, math, rng, wave_content};
 pub mod effect_content {
-    pub use simcore_effects::prepare_player;
+    pub use simcore_effects::{placement_item_buffs, prepare_player};
     pub use simcore_model::effect_content::*;
 }
 pub mod field;

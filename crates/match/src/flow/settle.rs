@@ -145,7 +145,10 @@ impl Match {
             settle_bounties(ps, round_coins(&r, up), perfect);
 
             for (bond, n) in entries(&r["layerGains"]) {
-                if self.gd.bond(bond).is_none() || self.gd.no_stack(bond) {
+                if self.gd.bond(bond).is_none()
+                    || self.gd.no_stack(bond)
+                    || self.bond_disabled_in_draw(bond)
+                {
                     continue;
                 }
                 let before = self.players[seat].layers.get(bond).copied().unwrap_or(0.);
@@ -162,7 +165,9 @@ impl Match {
             }
             let temp: serde_json::Map<_, _> = entries(&r["tempLayerGains"])
                 .filter_map(|(bond, n)| {
-                    self.gd.bond(bond).filter(|_| !self.gd.no_stack(bond))?;
+                    self.gd
+                        .bond(bond)
+                        .filter(|_| !self.gd.no_stack(bond) && !self.bond_disabled_in_draw(bond))?;
                     let add = n.as_f64()?.floor().min(1e4);
                     (add > 0.).then(|| (bond.to_owned(), json!(add)))
                 })

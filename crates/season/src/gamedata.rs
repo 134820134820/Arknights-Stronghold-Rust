@@ -13,10 +13,229 @@ const CHESS_PRICE: [f64; 6] = [2., 3., 3., 3., 4., 4.];
 const POOL_COPIES: [i32; 6] = [12, 14, 18, 16, 8, 5];
 const UPGRADE_PRICES: [f64; 5] = [5., 8., 11., 12., 13.];
 const SHOP_CHESS_SLOTS: [i32; 6] = [3, 4, 4, 5, 5, 5];
+// Fight clocks (combatTimeLimit, levelMaxPlayTime, bossOvertimeAfter) are listed in real countdown
+// seconds, while internal battle simulation time advances faster than the countdown:
+//
+// - Ordinary and joint fights advance at 2.0x battle time per countdown second (e.g. an 85 s clock
+//   corresponds to 170 battle seconds before remaining enemies are counted as leaked).
+// - Leader rounds advance at 1.5x battle time per countdown second (a 120 s clock corresponds to
+//   180 battle seconds before overtime drains 1 LP per real second).
 pub const COMBAT_TIME_SCALE: f64 = 2.;
+pub const LEADER_TIME_SCALE: f64 = 1.5;
+/// Legacy uniform scale: applies 2.0x to every fight clock, including leader rounds.
+pub const REFERENCE_COMBAT_TIME_SCALE: f64 = 2.;
+pub const COMBAT_TIME_SCALE_ENV: &str = "SIMCORE_COMBAT_TIME_SCALE";
+
+// Round-specific countdown corrections applied on top of season tables without modifying table JSON:
+// (round, table_seconds, corrected_seconds).
+const DEVICE_ROUND_CLOCKS: [(i32, f64, f64); 1] = [(7, 85., 70.)];
+// Co-op joint fight countdown limits by starting round: (from_round, countdown_seconds).
+const DEVICE_UNITE_CLOCKS: [(i32, f64); 3] = [(1, 40.), (3, 60.), (6, 80.)];
+
+/// How a season's fights interpret their countdown clocks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FightClocks {
+    /// Default calibrated clocks: 2.0x ordinary/joint, 1.5x leader, with round 7 and joint limits.
+    Device,
+    /// Uniform factor applied to every listed clock, using the round limit for joint fights.
+    /// Requested via `combatTimeScale` in config or `SIMCORE_COMBAT_TIME_SCALE` in the environment.
+    Uniform(f64),
+}
+
+impl FightClocks {
+    pub const REFERENCE: Self = Self::Uniform(REFERENCE_COMBAT_TIME_SCALE);
+    /// Fight seconds per second of the clock in ordinary and joint fights.
+    pub fn combat(self) -> f64 {
+        match self {
+            Self::Device => COMBAT_TIME_SCALE,
+            Self::Uniform(scale) => scale,
+        }
+    }
+    /// Fight seconds per second of the clock in leader rounds.
+    pub fn leader(self) -> f64 {
+        match self {
+            Self::Device => LEADER_TIME_SCALE,
+            Self::Uniform(scale) => scale,
+        }
+    }
+    /// The reading of a season: its config's `combatTimeScale`, else the process's.
+    pub fn of(config: &Value) -> Self {
+        positive(&config["combatTimeScale"])
+            .map_or_else(|| process_fight_clocks(Self::Device), Self::Uniform)
+    }
+    // The live-client figure for round `r`, whose table lists `listed`. Only the 2.8.01 season table
+    // is corrected.
+    fn round_clock(self, live_season: bool, r: i32, listed: f64) -> f64 {
+        if self != Self::Device || !live_season {
+            return listed;
+        }
+        DEVICE_ROUND_CLOCKS
+            .iter()
+            .find(|(round, table, _)| *round == r && *table == listed)
+            .map_or(listed, |(_, _, device)| *device)
+    }
+    // The joint fight's clock in round `r`, whose own wave is limited to `wave_limit` battle seconds.
+    // Under Uniform clocks, the joint fight inherits `wave_limit`.
+    fn unite_time_limit(self, r: i32, wave_limit: f64) -> f64 {
+        if self != Self::Device {
+            return wave_limit;
+        }
+        let clock = DEVICE_UNITE_CLOCKS
+            .iter()
+            .rev()
+            .find(|(from, _)| r >= *from)
+            .map_or(DEVICE_UNITE_CLOCKS[0].1, |(_, seconds)| *seconds);
+        clock * self.combat()
+    }
+}
+
+fn parse_combat_time_scale(raw: &str) -> Result<f64, String> {
+    match raw.trim().parse::<f64>() {
+        Ok(scale) if scale.is_finite() && scale > 0. => Ok(scale),
+        _ => Err(format!(
+            "{COMBAT_TIME_SCALE_ENV}={raw:?} is not a positive number (2 is the reference's reading of the \
+             fight clocks; unset it for the device's)"
+        )),
+    }
+}
+
+/// Parse `SIMCORE_COMBAT_TIME_SCALE`. Returns `Err` on a non-positive/unparseable value; note that
+/// `FightClocks::of` logs a warning and falls back to `FightClocks::Device` if an invalid value is set.
+pub fn combat_time_scale_env() -> Result<Option<f64>, String> {
+    match std::env::var(COMBAT_TIME_SCALE_ENV) {
+        Ok(raw) => parse_combat_time_scale(&raw).map(Some),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(raw)) => {
+            parse_combat_time_scale(&raw.to_string_lossy()).map(Some)
+        }
+    }
+}
+
+// Process-wide clock reading for seasons whose config omits `combatTimeScale`.
+fn process_fight_clocks(default: FightClocks) -> FightClocks {
+    static CLOCKS: std::sync::OnceLock<FightClocks> = std::sync::OnceLock::new();
+    *CLOCKS.get_or_init(|| match combat_time_scale_env() {
+        Ok(Some(scale)) => FightClocks::Uniform(scale),
+        Ok(None) => default,
+        Err(error) => {
+            eprintln!("simcore: {error}; ignored");
+            default
+        }
+    })
+}
+
+const FUNNY: &str = "mode_multi_funny";
 const NORMAL: &str = "mode_multi_normal";
 const HARD: &str = "mode_multi_hard";
 const ABYSS: &str = "mode_multi_abyss";
+const SOLO_SCALE_ANCHORS: [(f64, &str); 4] =
+    [(8., FUNNY), (13., NORMAL), (19., HARD), (20., ABYSS)];
+
+fn solo_scale_override() -> Option<Option<f64>> {
+    match std::env::var("SIMCORE_SOLO_SCALE").ok().as_deref() {
+        Some("shipped") | Some("off") | Some("0") => return Some(None),
+        _ => {}
+    }
+    if let Ok(s) = std::env::var("SIMCORE_SOLO_SCALE_SHIFT")
+        && let Ok(v) = s.parse::<f64>()
+        && v.is_finite()
+    {
+        return Some(Some(v));
+    }
+    None
+}
+
+fn round_decimals(x: f64, scale: f64) -> f64 {
+    (x * scale).round() / scale
+}
+
+/// Fit solo levels 9..20 enemyScale geometrically between co-op difficulty anchors
+/// (solo N -> intensity N-1; co-op anchors at 8/13/19/20) when shipped tables carry duplicated
+/// solo 15..20 rows, without mutating `config.json`.
+fn fit_solo_enemy_scale(raw: &Value, mode_id: &str) -> Option<Value> {
+    fit_solo_enemy_scale_with(raw, mode_id, solo_scale_override())
+}
+
+fn fit_solo_enemy_scale_with(
+    raw: &Value,
+    mode_id: &str,
+    override_opt: Option<Option<f64>>,
+) -> Option<Value> {
+    if raw["config"]["version"]["id"] != crate::Season::VERSION {
+        return None;
+    }
+    let level: i32 = mode_id.strip_prefix("mode_single_")?.parse().ok()?;
+    if !(9..=20).contains(&level) {
+        return None;
+    }
+    let modes = &raw["config"]["modes"];
+    let mode_es = modes[mode_id]["enemyScale"].as_object()?;
+    let shift = match override_opt {
+        Some(None) => return None,
+        Some(Some(s)) => s,
+        None => {
+            // Only synthesize when shipped data still carries duplicated 15..20 rows;
+            // pre-fitted or future updated tables pass through unchanged.
+            let ref_es = &modes["mode_single_15"]["enemyScale"];
+            if !(16..=20).all(|n| &modes[format!("mode_single_{n}")]["enemyScale"] == ref_es) {
+                return None;
+            }
+            0.
+        }
+    };
+    let at = (f64::from(level) - 1.) + shift;
+    if at < SOLO_SCALE_ANCHORS[0].0 {
+        return None;
+    }
+    let at = at.min(SOLO_SCALE_ANCHORS[SOLO_SCALE_ANCHORS.len() - 1].0);
+    for &(_, anchor_id) in &SOLO_SCALE_ANCHORS {
+        if !modes[anchor_id]["enemyScale"].is_object() {
+            return None;
+        }
+    }
+    let ((low, lower_id), (high, upper_id)) = SOLO_SCALE_ANCHORS
+        .windows(2)
+        .find_map(|w| (w[0].0 <= at && at <= w[1].0).then_some((w[0], w[1])))?;
+    let lower = modes[lower_id]["enemyScale"].as_object()?;
+    let upper = modes[upper_id]["enemyScale"].as_object()?;
+    let last_key = lower
+        .keys()
+        .filter_map(|k| k.parse::<i32>().ok().map(|n| (n, k)))
+        .max_by_key(|(n, _)| *n)?
+        .1;
+    let last = &lower[last_key];
+    let share = (at - low) / (high - low);
+
+    let mut out = Map::new();
+    for round in mode_es.keys() {
+        let Some(hi) = upper.get(round) else {
+            continue;
+        };
+        let lo = lower.get(round).unwrap_or(last);
+        let mut row = if share >= 0.5 { hi.clone() } else { lo.clone() };
+        if let Some(obj) = row.as_object_mut() {
+            for key in ["hp", "atk", "speed", "supplyHp"] {
+                let a = num(&lo[key], 1.).max(1e-9);
+                let b = num(&hi[key], 1.).max(1e-9);
+                let val = round_decimals(a.powf(1. - share) * b.powf(share), 1e6);
+                if key == "supplyHp" && (val - 1.).abs() < 1e-9 {
+                    obj.remove(key);
+                } else {
+                    obj.insert(key.into(), json!(val));
+                }
+            }
+            if lo.get("aspdAdd").is_some() || hi.get("aspdAdd").is_some() {
+                let val = round_decimals(
+                    num(&lo["aspdAdd"], 0.) * (1. - share) + num(&hi["aspdAdd"], 0.) * share,
+                    1e3,
+                );
+                obj.insert("aspdAdd".into(), json!(val));
+            }
+        }
+        out.insert(round.clone(), row);
+    }
+    Some(Value::Object(out))
+}
 
 fn own<'a>(map: &'a Value, id: &str) -> Option<&'a Value> {
     if id.is_empty() {
@@ -45,6 +264,7 @@ fn tier_default<T: Copy>(items: &[T], tier: i32, fallback: T) -> T {
         .unwrap_or(fallback)
 }
 
+// Recursive merge: objects merge by key, scalars and arrays replace.
 fn merge_data(base: &mut Value, changes: &Value) {
     match (base.as_object_mut(), changes.as_object()) {
         (Some(base), Some(changes)) => {
@@ -56,6 +276,7 @@ fn merge_data(base: &mut Value, changes: &Value) {
     }
 }
 
+// Shop item eligibility check.
 fn is_shop_item(item: &Value) -> bool {
     item["itemType"] == "EQUIP"
         && int(&item["tier"]).is_some()
@@ -94,6 +315,7 @@ pub fn boss_pool_share_of(mode: &Value, config: &Value, solo: bool, alive: Optio
         }
 }
 
+// Maximum shop offer slots per round.
 pub const MAX_OFFER_SLOTS: i32 = 6;
 
 pub struct SeasonTables {
@@ -154,6 +376,7 @@ pub struct ModeTables {
     config: Value,
     empty_object: Value,
     mode_id: String,
+    fitted_enemies: Option<Value>,
     pub bond_rules: BondRules,
     pub mode_inactive_bonds: BTreeSet<String>,
     pub inactive_enemies: BTreeSet<String>,
@@ -201,6 +424,21 @@ impl Modes {
             tables: Arc::new(SeasonTables::new(raw)),
         }
     }
+    /// The one reading of the fight clocks every mode of this season plays, for callers that label what they
+    /// produce with it. A mode can override config keys; modes that would read the clocks differently are
+    /// refused.
+    pub fn fight_clocks(&self) -> Result<FightClocks, String> {
+        let config = &self.tables.raw["config"];
+        let clocks = FightClocks::of(config);
+        match entries(&config["modes"])
+            .find(|(_, mode)| !mode["combatTimeScale"].is_null() && FightClocks::of(mode) != clocks)
+        {
+            Some((id, _)) => Err(format!(
+                "mode {id} overrides combatTimeScale; one season plays one reading of the fight clocks"
+            )),
+            None => Ok(clocks),
+        }
+    }
     fn fixed(&self, id: &str) -> Result<GameData, String> {
         let base = self
             .views
@@ -214,6 +452,7 @@ impl Modes {
         })
     }
 
+    // Interpolate mixed difficulty mode tables for continuous mix values in [0, 2].
     pub fn get(&self, id: &str, mix: Option<f64>) -> Result<Arc<GameData>, String> {
         if mix.is_some_and(|v| id != HARD || !(0. ..=2.).contains(&v)) {
             return Err("invalid mix or tier".into());
@@ -310,12 +549,14 @@ impl GameData {
         let mode_inactive_bonds = strings("inactiveBondIds");
         let bond_rules = BondRules::new(&raw["bonds"], &tables.bond_ids, &mode_inactive_bonds);
         let inactive_enemies = strings("inactiveEnemyKeys");
+        let fitted_enemies = fit_solo_enemy_scale(raw, mode_id);
         Self {
             base: Arc::new(ModeTables {
                 tables,
                 config,
                 empty_object: json!({}),
                 mode_id: mode_id.into(),
+                fitted_enemies,
                 bond_rules,
                 mode_inactive_bonds,
                 inactive_enemies,
@@ -432,6 +673,7 @@ impl GameData {
     }
 
     pub fn stand_in(&self, id: &str) -> Option<Value> {
+        // Resolve stand-in body at this chess's training status.
         let chess = self.chess(id)?;
         let backup = &chess["backup"];
         let char_id = backup["charId"].as_str().filter(|id| !id.is_empty())?;
@@ -548,6 +790,7 @@ impl GameData {
         positive_int(&self.economy()["equipPerChess"], 2)
     }
     pub fn equip_slots(&self, id: &str) -> i32 {
+        // Equipment slot capacity for a chess piece.
         positive_int(
             &self.chess(id).unwrap_or(&Value::Null)["equipSlotNum"],
             self.equip_per_chess(),
@@ -587,12 +830,29 @@ impl GameData {
         out
     }
     pub fn default_band_id(&self) -> &str {
-        self.economy()["defaultBandId"]
+        let configured = self.economy()["defaultBandId"]
             .as_str()
-            .unwrap_or("band_bldsk")
+            .unwrap_or("band_bldsk");
+        // Earlier V3_1_1 exports carried the removed V2 default.
+        if configured == "band_bldsk"
+            && self.config["version"]["id"] == crate::Season::VERSION
+            && self.band(configured).is_none()
+            && self.band_allowed("band_amiya")
+        {
+            return "band_amiya";
+        }
+        configured
     }
     pub fn default_start_lp(&self) -> i32 {
-        positive_int(&self.economy()["defaultStartLp"], 28)
+        let economy = self.economy();
+        let configured = positive_int(&economy["defaultStartLp"], 28);
+        let id = self.default_band_id();
+        if id != economy["defaultBandId"].as_str().unwrap_or("band_bldsk") {
+            return self
+                .band(id)
+                .map_or(configured, |b| positive_int(&b["totalHp"], configured));
+        }
+        configured
     }
     pub fn reward_offer(&self) -> Value {
         let cfg = &self.economy()["rewardOffer"];
@@ -709,27 +969,50 @@ impl GameData {
             |rc| positive(&rc["prepTime"]),
         )
     }
+    /// Round `r`'s clock as the device shows it, in the clock's seconds.
     pub fn combat_time_limit_real(&self, r: i32) -> f64 {
-        self.round_cfg(r)
+        let listed = self
+            .round_cfg(r)
             .and_then(|rc| positive(&rc["combatTimeLimit"]))
             .or_else(|| positive(&self.mode()["combatTimeLimit"][r.to_string()]))
-            .unwrap_or(60.)
+            .unwrap_or(60.);
+        let live_season = self.config["version"]["id"] == crate::Season::VERSION;
+        self.fight_clocks().round_clock(live_season, r, listed)
     }
+    /// Round `r`'s limit in the fight's own seconds.
     pub fn combat_time_limit(&self, r: i32) -> f64 {
         self.combat_time_limit_real(r) * self.combat_time_scale()
     }
+    pub fn fight_clocks(&self) -> FightClocks {
+        FightClocks::of(&self.config)
+    }
     pub fn combat_time_scale(&self) -> f64 {
-        positive(&self.config["combatTimeScale"]).unwrap_or(COMBAT_TIME_SCALE)
+        self.fight_clocks().combat()
+    }
+    pub fn leader_time_scale(&self) -> f64 {
+        self.fight_clocks().leader()
+    }
+    /// The joint fight's limit in round `r`, in the fight's own seconds, given the limit of the round's wave.
+    pub fn unite_time_limit(&self, r: i32, wave_limit: f64) -> f64 {
+        self.fight_clocks().unite_time_limit(r, wave_limit)
     }
     pub fn boss_level_time(&self, r: i32) -> Option<f64> {
         self.round_cfg(r)
             .and_then(|rc| positive(&rc["levelMaxPlayTime"]))
     }
+    /// The second of round `r`'s leader fight from which the life drains: the round's own clock, else the
+    /// season's `bossOvertimeAfter`. In the clock's seconds, before `leader_time_scale`.
+    pub fn boss_overtime_start(&self, r: i32) -> f64 {
+        self.boss_level_time(r)
+            .unwrap_or_else(|| self.boss_overtime_after_real())
+    }
     pub fn base_enemy_scale(&self, r: i32) -> Value {
         let scales = self
             .mixed
             .as_ref()
-            .map_or_else(|| &self.mode()["enemyScale"], |m| &m.enemies);
+            .map(|m| &m.enemies)
+            .or(self.base.fitted_enemies.as_ref())
+            .unwrap_or_else(|| &self.mode()["enemyScale"]);
         let e = &scales[r.to_string()];
         // V3_1_1 removed both round speed bonuses, including in packs carrying older round tables.
         let round_speed_enabled = self.config["version"]["id"] != crate::Season::VERSION;
@@ -771,13 +1054,13 @@ impl GameData {
         num(&self.config["bossOvertimeDrainPerSec"], 1.).max(0.)
     }
     pub fn boss_overtime_after(&self) -> f64 {
-        self.boss_overtime_after_real() * self.combat_time_scale()
+        self.boss_overtime_after_real() * self.leader_time_scale()
     }
     pub fn boss_overtime_drain(&self) -> f64 {
-        self.boss_overtime_drain_real() / self.combat_time_scale()
+        self.boss_overtime_drain_real() / self.leader_time_scale()
     }
     pub fn boss_overtime_due(&self, gt: f64, after_real: Option<f64>) -> f64 {
-        let over = gt / self.combat_time_scale()
+        let over = gt / self.leader_time_scale()
             - after_real.unwrap_or_else(|| self.boss_overtime_after_real());
         if over >= 1. {
             over.floor() * self.boss_overtime_drain_real()
@@ -804,6 +1087,7 @@ impl GameData {
         self.config["version"]["rules"]["bondDraw"] == "regulation"
     }
     pub fn diy_bring_limits(&self) -> Option<BTreeMap<i32, i32>> {
+        // DIY bring rules require the CUSTOM_CHECK entry step.
         self.custom_check_step()?;
         let out: BTreeMap<_, _> = entries(&self.config["diyBringLimits"])
             .filter_map(|(key, value)| {
@@ -958,6 +1242,7 @@ impl GameData {
     }
 }
 
+// Key mapping a chess status to its stand-in record.
 pub fn status_key(status: &Value) -> String {
     ["phase", "level", "skillLevel", "equipLevel"]
         .into_iter()
@@ -967,6 +1252,7 @@ pub fn status_key(status: &Value) -> String {
         .join("/")
 }
 
+// Compose the gameplay fields for the stand-in unit.
 pub fn compose_unit_record(chess: &Value, backup: &Value, unit: &Value, form: &Value) -> Value {
     let mut out: Map<_, _> = [
         "chessId",
@@ -1151,6 +1437,7 @@ pub fn compose_unit_record(chess: &Value, backup: &Value, unit: &Value, form: &V
 }
 
 fn strip_potential(v: &Value) -> Value {
+    // Strip potential-dependent bonuses according to account potential.
     match v {
         Value::Object(o) => Value::Object(
             o.iter()
@@ -1164,6 +1451,7 @@ fn strip_potential(v: &Value) -> Value {
 }
 
 fn compose_talents(base: &Value, changes: &Value) -> Vec<Value> {
+    // Compose active talent records for a loadout entry.
     let without_chain = |v: &Value| -> Map<String, Value> {
         entries(v)
             .filter(|(k, _)| !matches!(k.as_str(), "potMin" | "potBelow"))
@@ -1230,6 +1518,7 @@ fn compose_talents(base: &Value, changes: &Value) -> Vec<Value> {
     talents
 }
 
+// Natural ASCII ordering for token IDs.
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
     while let (Some(&ac), Some(&bc)) = (a.first(), b.first()) {
@@ -1261,6 +1550,136 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod mode_tests {
     use super::*;
+
+    // Season tables read under `clocks`, whatever SIMCORE_COMBAT_TIME_SCALE the test process runs under: a
+    // uniform reading is asked for by the config key, the device's is checked only where the process plays it.
+    fn clock_tables(version: &str, clocks: FightClocks) -> Option<Modes> {
+        let rounds = json!({
+            "2": {"combatTimeLimit": 45}, "6": {"combatTimeLimit": 70}, "7": {"combatTimeLimit": 85},
+            "8": {"combatTimeLimit": 85, "levelMaxPlayTime": 85}, "13": {"combatTimeLimit": 115},
+            "14": {"levelMaxPlayTime": 120, "isBoss": true}
+        });
+        let mut config = json!({"version": {"id": version}, "bossOvertimeAfter": 150,
+            "bossOvertimeDrainPerSec": 1,
+            "modes": {"mode_single_20": {"rounds": rounds}, (HARD): {"rounds": rounds}}});
+        if let FightClocks::Uniform(scale) = clocks {
+            config["combatTimeScale"] = json!(scale);
+        }
+        let modes = Modes::new(Arc::new(json!({"config": config})));
+        (modes.fight_clocks() == Ok(clocks)).then_some(modes)
+    }
+
+    #[test]
+    fn the_device_plays_ordinary_fights_at_double_speed_and_leader_rounds_at_one_and_a_half() {
+        // Ordinary fights advance at 2.0x battle time per countdown second; leader rounds advance at 1.5x
+        // (120 s countdown -> 180 battle seconds before draining 1 LP per real second).
+        assert_eq!((COMBAT_TIME_SCALE, LEADER_TIME_SCALE), (2., 1.5));
+        assert_eq!(FightClocks::Device.combat(), 2.);
+        assert_eq!(FightClocks::Device.leader(), 1.5);
+        assert_eq!(FightClocks::REFERENCE.combat(), 2.);
+        assert_eq!(FightClocks::REFERENCE.leader(), 2.);
+        let live = crate::Season::VERSION;
+        for mode in ["mode_single_20", HARD] {
+            if let Some(device) = clock_tables(live, FightClocks::Device) {
+                let gd = device.get(mode, None).unwrap();
+                assert_eq!(gd.combat_time_limit(8), 170.);
+                let after = gd.boss_level_time(14);
+                assert_eq!(after, Some(120.));
+                assert_eq!(gd.boss_overtime_start(14), 120.);
+                assert_eq!(gd.boss_overtime_start(13), 150.);
+                assert_eq!(gd.boss_overtime_due(181.4, after), 0.);
+                assert_eq!(gd.boss_overtime_due(181.5, after), 1.);
+                assert_eq!(gd.boss_overtime_due(213.5, after), 22.);
+                assert!((gd.boss_overtime_drain() - (1. / 1.5)).abs() < 1e-12);
+            }
+            // The reference's reading stays available by the config key.
+            let reference = clock_tables(live, FightClocks::REFERENCE).unwrap();
+            let gd = reference.get(mode, None).unwrap();
+            let after = gd.boss_level_time(14);
+            assert_eq!(gd.combat_time_limit(8), 170.);
+            assert_eq!(gd.boss_overtime_due(241.9, after), 0.);
+            assert_eq!(gd.boss_overtime_due(244., after), 2.);
+            assert_eq!(gd.boss_overtime_drain(), 0.5);
+            assert_eq!(gd.boss_overtime_after(), 300.);
+        }
+    }
+
+    #[test]
+    fn device_clocks_replace_the_tables_only_in_the_device_reading() {
+        // Round 7 uses a 70 s countdown instead of 85 s on 2.8.01 tables; co-op joint fights use
+        // 40 / 60 / 80 s countdowns starting at rounds 1 / 3 / 6 under FightClocks::Device.
+        let device = FightClocks::Device;
+        assert_eq!(
+            [(6, 70.), (7, 85.), (8, 85.)].map(|(r, listed)| device.round_clock(true, r, listed)),
+            [70., 70., 85.]
+        );
+        // A table that already lists another figure for round 7 is not the one that was corrected.
+        assert_eq!(device.round_clock(true, 7, 90.), 90.);
+        // Earlier season tables are left as listed; the joint fight's clock (which no table lists) still
+        // uses FightClocks::Device.
+        assert_eq!(device.round_clock(false, 7, 85.), 85.);
+        assert_eq!(
+            [1, 2, 3, 5, 6, 13].map(|r| device.unite_time_limit(r, 999.)),
+            [80., 80., 120., 120., 160., 160.]
+        );
+        // A uniform reading plays the tables as listed, the joint fight on its round's limit.
+        for clocks in [FightClocks::REFERENCE, FightClocks::Uniform(1.)] {
+            assert_eq!(clocks.round_clock(true, 7, 85.), 85.);
+            assert_eq!(clocks.unite_time_limit(2, 90.), 90.);
+        }
+        // The same through a season's tables.
+        let live = crate::Season::VERSION;
+        if let Some(modes) = clock_tables(live, device) {
+            let gd = modes.get(HARD, None).unwrap();
+            assert_eq!(
+                [6, 7, 8].map(|r| gd.combat_time_limit_real(r)),
+                [70., 70., 85.]
+            );
+            assert_eq!(
+                [6, 7, 8].map(|r| gd.combat_time_limit(r)),
+                [140., 140., 170.]
+            );
+            assert_eq!(gd.unite_time_limit(2, gd.combat_time_limit(2)), 80.);
+            let earlier = clock_tables("act3autochess@V3_1", device).unwrap();
+            assert_eq!(earlier.get(HARD, None).unwrap().combat_time_limit(7), 170.);
+        }
+        let gd = clock_tables(live, FightClocks::REFERENCE)
+            .unwrap()
+            .get(HARD, None)
+            .unwrap();
+        assert_eq!(gd.combat_time_limit(7), 170.);
+        assert_eq!(gd.unite_time_limit(2, gd.combat_time_limit(2)), 90.);
+    }
+
+    #[test]
+    fn a_uniform_reading_comes_from_the_config_then_the_environment() {
+        assert_eq!(parse_combat_time_scale("2"), Ok(2.));
+        assert_eq!(parse_combat_time_scale(" 1.0 "), Ok(1.));
+        for bad in ["", "2x", "0", "-1", "nan", "inf"] {
+            let error = parse_combat_time_scale(bad).unwrap_err();
+            assert!(
+                error.contains(COMBAT_TIME_SCALE_ENV) && error.contains(&format!("{bad:?}")),
+                "{error}"
+            );
+        }
+        // A config key wins over whatever the process runs at, and a season plays one reading.
+        assert_eq!(
+            FightClocks::of(&json!({"combatTimeScale": 3})),
+            FightClocks::Uniform(3.)
+        );
+        let mixed = Modes::new(Arc::new(json!({"config": {"combatTimeScale": 1,
+            "modes": {(HARD): {"combatTimeScale": 2}, (NORMAL): {"combatTimeScale": 1}}}})));
+        assert!(mixed.fight_clocks().unwrap_err().contains(HARD));
+        assert_eq!(
+            mixed.get(HARD, None).unwrap().fight_clocks(),
+            FightClocks::Uniform(2.)
+        );
+        // A mode's key against a season that names none is refused too, unless the process plays that factor.
+        let lone = Modes::new(Arc::new(
+            json!({"config": {"modes": {(HARD): {"combatTimeScale": 7}}}}),
+        ));
+        assert!(lone.fight_clocks().unwrap_err().contains(HARD));
+    }
 
     #[test]
     fn repeated_modes_share_indexes_and_mixes_only_override_scales() {
@@ -1353,5 +1772,56 @@ mod mode_tests {
         assert!(Arc::ptr_eq(&end.base, &fixed.base));
         assert!(end.mixed.is_none());
         assert!(modes.get(HARD, Some(2.001)).is_err());
+    }
+
+    #[test]
+    fn solo_scale_fits_levels_9_to_20_and_skips_pre_fitted_tables() {
+        let stale = json!({"1": {"hp": 1., "atk": 1., "speed": 1.}});
+        let raw = json!({"config": {
+            "version": {"id": crate::Season::VERSION},
+            "modes": {
+                (FUNNY):  {"enemyScale": {"1": {"hp": 1., "atk": 1., "speed": 1.}}},
+                (NORMAL): {"enemyScale": {"1": {"hp": 4., "atk": 2., "speed": 1.}}},
+                (HARD):   {"enemyScale": {"1": {"hp": 16., "atk": 4., "speed": 1.}}},
+                (ABYSS):  {"enemyScale": {"1": {"hp": 25., "atk": 5., "speed": 1.}}},
+                "mode_single_8":  {"enemyScale": stale},
+                "mode_single_9":  {"enemyScale": stale},
+                "mode_single_14": {"enemyScale": stale},
+                "mode_single_15": {"enemyScale": stale},
+                "mode_single_16": {"enemyScale": stale},
+                "mode_single_17": {"enemyScale": stale},
+                "mode_single_18": {"enemyScale": stale},
+                "mode_single_19": {"enemyScale": stale},
+                "mode_single_20": {"enemyScale": stale}
+            }
+        }});
+        // Solo 1..=8 are never synthesized, even with positive shift.
+        assert!(fit_solo_enemy_scale_with(&raw, "mode_single_8", None).is_none());
+        assert!(fit_solo_enemy_scale_with(&raw, "mode_single_8", Some(Some(1.))).is_none());
+        // Explicit shipped override disables synthesis.
+        assert!(fit_solo_enemy_scale_with(&raw, "mode_single_17", Some(None)).is_none());
+        // Anchor endpoints: solo 9 -> FUNNY, solo 14 -> NORMAL, solo 20 -> HARD (intensity 19)
+        assert_eq!(
+            fit_solo_enemy_scale_with(&raw, "mode_single_9", None).unwrap()["1"]["hp"],
+            1.
+        );
+        assert_eq!(
+            fit_solo_enemy_scale_with(&raw, "mode_single_14", None).unwrap()["1"]["hp"],
+            4.
+        );
+        assert_eq!(
+            fit_solo_enemy_scale_with(&raw, "mode_single_20", None).unwrap()["1"]["hp"],
+            16.
+        );
+        // Midpoint between NORMAL (13) and HARD (19): solo 17 -> intensity 16 (share 0.5) => sqrt(4*16)=8
+        assert_eq!(
+            fit_solo_enemy_scale_with(&raw, "mode_single_17", None).unwrap()["1"]["hp"],
+            8.
+        );
+
+        // If any row in 15..=20 has been updated, shipped tables pass through unchanged.
+        let mut prefitted = raw.clone();
+        prefitted["config"]["modes"]["mode_single_17"]["enemyScale"]["1"]["hp"] = json!(99.);
+        assert!(fit_solo_enemy_scale_with(&prefitted, "mode_single_17", None).is_none());
     }
 }

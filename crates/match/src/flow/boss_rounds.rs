@@ -67,17 +67,29 @@ impl Match {
             &self.state.boss_id
         };
         let boss_id = boss_id.as_deref().unwrap_or_default();
+        // A round without a wave for its leader plans none; boss_opts reports it when the fight is asked for.
         let waves: Vec<_> = groups
             .iter()
-            .map(|g| {
-                json!({"players":g,"wave":
-            build_boss_wave(&self.gd,&mut self.rng.waves,&factions,round,boss_id,
-                self.state.is_solo || g.len() == 1)})
+            .map_while(|g| {
+                let wave = build_boss_wave(
+                    &self.gd,
+                    &mut self.rng.waves,
+                    &factions,
+                    round,
+                    boss_id,
+                    self.state.is_solo || g.len() == 1,
+                )
+                .ok()?;
+                Some(json!({"players":g,"wave":wave}))
             })
             .collect();
         self.state.boss_pairs = json!(groups);
         self.state.boss_pairs_round = Some(round);
-        self.state.boss_waves = json!(waves).into();
+        self.state.boss_waves = if waves.len() == groups.len() {
+            json!(waves).into()
+        } else {
+            Value::Null.into()
+        };
     }
 
     fn open_team_lp(&mut self) {
@@ -100,6 +112,12 @@ impl Match {
             .as_f64()
             .ok_or("missing boss pool")?;
         let groups = self.state.boss_waves.clone();
+        if array(&groups).is_empty() {
+            crate::waves::boss_template(&self.gd, round, &boss)?;
+            return Err(format!(
+                "round {round} has no planned wave for leader {boss:?}"
+            ));
+        }
         let mut specs = Vec::new();
         for (i, group) in array(&groups).iter().enumerate() {
             let wave = groups.parsed(i).map_err(|e| format!("boss wave: {e}"))?;
@@ -184,10 +202,7 @@ impl Match {
         )
         .max_hp;
         self.state.boss_pool = json!({"hp":hp,"maxHp":hp,"byPlayer":[],"ops":[]});
-        let start = self
-            .gd
-            .boss_level_time(self.state.round)
-            .unwrap_or_else(|| self.gd.boss_overtime_after_real());
+        let start = self.gd.boss_overtime_start(self.state.round);
         self.state
             .deferred
             .insert("bossOvertimeStartReal".into(), json!(start));

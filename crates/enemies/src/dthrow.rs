@@ -49,10 +49,10 @@ pub(super) const HOOKS: Hooks = Hooks {
         let delay = a.config::<Params>().unwrap().delay;
         if delay > 0. {
             b.after_effect(delay, true, move |b| {
-                b.spawn_child_at(i, x, y, WaveChildSpawn::default());
+                b.spawn_deathrattle_child_at(i, x, y);
             });
         } else {
-            b.spawn_child_at(i, x, y, WaveChildSpawn::default());
+            b.spawn_deathrattle_child_at(i, x, y);
         }
     }),
     ..Hooks::EMPTY

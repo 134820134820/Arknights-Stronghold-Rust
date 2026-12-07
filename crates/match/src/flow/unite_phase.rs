@@ -9,7 +9,8 @@ use simcore_model::rng::derive;
 
 impl Match {
     pub fn unite_opts(&mut self, plan: &UnitePlan) -> simcore::field::FieldInput {
-        let limit = self.state.wave["timeLimit"].as_f64().unwrap_or(60.); // MatchUnite fallback
+        let wave_limit = self.state.wave["timeLimit"].as_f64().unwrap_or(60.); // MatchUnite fallback
+        let limit = self.gd.unite_time_limit(self.state.round, wave_limit);
         let (wave, players) = unite_battle_opts(
             self,
             plan,

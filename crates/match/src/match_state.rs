@@ -183,6 +183,8 @@ impl Match {
             .map(String::as_str)
             .collect();
         for ps in &mut players {
+            ps.box_seed = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ (ps.seat as u64).wrapping_add(1);
             ps.init_diy_stock(&gd, &off);
         }
         let pool = SharedPool::new(gd.clone(), &bans.banned);

@@ -11,7 +11,7 @@ impl Flow {
             &mut rng,
             m.state.round,
             m.state.stage_id.as_deref(),
-            |bond| m.bond_live(bond),
+            |bond| m.bond_playable(bond),
             |id| m.can_gain_item(id),
         );
         self.game.rng.draft = rng;

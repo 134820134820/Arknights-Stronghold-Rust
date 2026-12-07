@@ -6,11 +6,7 @@ use crate::{
     int,
     match_state::Match,
     number,
-    player::{
-        common::TEMP_SIZE,
-        items::{art_targets, chess_is_diy},
-        pieces::Area,
-    },
+    player::{common::TEMP_SIZE, items::art_targets, pieces::Area},
     player_state::PieceKind,
     truthy,
 };
@@ -221,26 +217,8 @@ fn prep_actions(m: &Match, seat: usize) -> Vec<Value> {
         };
         let keys = item_handler_keys(&m.gd, &p.id);
         if rec["itemType"] == "EQUIP" {
-            let consume = rec["kind"]
-                .as_str()
-                .is_some_and(|k| k.starts_with("consume_on_equip"));
             for target in pieces.iter().filter(|q| q.kind == PieceKind::Chess) {
-                if m.equip_check(seat, uid, target.uid, None).is_err() {
-                    continue;
-                }
-                if consume
-                    && keys.iter().any(|k| match *k {
-                        "use_equip_upgrade_char" | "equip_round_start_upgrade_char" => {
-                            m.gd.is_golden(&target.id)
-                        }
-                        "use_equip_recruit_new_char_and_give_char_to_player_most_bond"
-                        | "equip_tier_recr_gift"
-                        | "use_equip_give_char_to_player_most_bond" => {
-                            ps.chess(&m.gd, &target.id).is_some_and(chess_is_diy)
-                        }
-                        _ => false,
-                    })
-                {
+                if !m.can_equip(seat, uid, target.uid) {
                     continue;
                 }
                 out.push(json!(["equip", uid, target.uid]));
@@ -380,5 +358,90 @@ mod tests {
         .unwrap();
         assert!(actions(&flow, flow.decision.unwrap()).contains(&json!(["end"])));
         assert_eq!(flow.game.players[0].bounties.len(), 1);
+    }
+
+    #[test]
+    fn full_slot_consumable_is_refused_in_check_exec_and_actions() {
+        use crate::player::placement::MoveError;
+        use crate::player_state::Piece;
+        let gd = GameData::new(
+            Arc::new(json!({
+                "chess": {"op_a": {"tier": 1, "equipSlots": 2}},
+                "items": {
+                    "eq_1": {"itemType": "EQUIP", "kind": "equip"},
+                    "eq_2": {"itemType": "EQUIP", "kind": "equip"},
+                    "doll": {
+                        "itemType": "EQUIP",
+                        "kind": "consume_on_equip",
+                        "buffs": [{"key": "use_equip_next_gold"}]
+                    }
+                }
+            })),
+            "",
+        );
+        let seat = serde_json::from_value(json!({"playerId":"p","seat":0})).unwrap();
+        let mut flow =
+            Flow::new(Match::new(Arc::new(gd), MatchOptions::default(), vec![seat]).unwrap())
+                .unwrap();
+        flow.game.state.phase = Phase::Prep;
+        let mk = |uid: u64, kind: &str, id: &str| -> Piece {
+            serde_json::from_value(json!({
+                "uid": uid,
+                "kind": kind,
+                "id": id,
+                "poolCopies": 1,
+                "boughtRound": 1,
+                "meta": {}
+            }))
+            .unwrap()
+        };
+        let eq1 = mk(10, "item", "eq_1");
+        let eq2 = mk(11, "item", "eq_2");
+        let mut op = mk(1, "chess", "op_a");
+        op.items = Some(vec![eq1]);
+        let doll = mk(20, "item", "doll");
+        flow.game.players[0].board.push(("0,0".into(), op));
+        flow.game.players[0].hand[0] = Some(doll);
+        flow.request(0, DecisionKind::Prep);
+
+        // With a free slot, the consumable doll is accepted and enumerated.
+        assert!(flow.game.can_equip(0, 20, 1));
+        assert!(actions(&flow, flow.decision.unwrap()).contains(&json!(["equip", 20, 1])));
+
+        // Once both slots are occupied, check, execution, and legal action enumeration all refuse it.
+        flow.game.players[0].board[0]
+            .1
+            .items
+            .as_mut()
+            .unwrap()
+            .push(eq2);
+        assert!(!flow.game.can_equip(0, 20, 1));
+        assert_eq!(
+            flow.game.equip(0, 20, 1, None),
+            Err(MoveError("BAD_TARGET", Some("equip slots full")))
+        );
+        assert_eq!(
+            flow.game.equip(0, 20, 1, Some(10)),
+            Err(MoveError("BAD_TARGET", Some("equip slots full")))
+        );
+        let held: Vec<_> = flow.game.players[0].board[0]
+            .1
+            .items
+            .iter()
+            .flatten()
+            .map(|p| p.uid)
+            .collect();
+        assert_eq!(held, vec![10, 11]);
+        assert!(
+            flow.game.players[0].hand[0]
+                .as_ref()
+                .is_some_and(|p| p.uid == 20)
+        );
+        let legal = actions(&flow, flow.decision.unwrap());
+        assert!(
+            !legal
+                .iter()
+                .any(|a| a.get(0) == Some(&json!("equip")) && a.get(1) == Some(&json!(20)))
+        );
     }
 }

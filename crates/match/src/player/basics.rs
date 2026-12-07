@@ -9,7 +9,280 @@ use crate::{
     truthy,
 };
 use serde_json::{Map, Value, json};
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::{Arc, OnceLock, RwLock},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoxRule {
+    pub potential: i32,
+    pub cultivate: i32,
+    pub cultivate_range: Option<(i32, i32)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BoxProfile {
+    pub by_rarity: BTreeMap<i32, BoxRule>,
+    pub overrides: BTreeMap<String, BoxRule>,
+}
+
+fn parse_box_rule(v: &Value, label: &str) -> Result<BoxRule, String> {
+    let potential = int(&v["potential"])
+        .filter(|n| (1..=6).contains(n))
+        .ok_or_else(|| format!("box_profile {label}: invalid potential"))?;
+    let cultivate = int(&v["cultivate"])
+        .filter(|n| (0..=3).contains(n))
+        .ok_or_else(|| format!("box_profile {label}: invalid cultivate"))?;
+    let cultivate_range = match v.get("cultivate_range") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) if arr.len() == 2 => {
+            let lo = int(&arr[0])
+                .filter(|n| (0..=3).contains(n))
+                .ok_or_else(|| format!("box_profile {label}: invalid cultivate_range[0]"))?;
+            let hi = int(&arr[1])
+                .filter(|n| (0..=3).contains(n) && *n >= lo)
+                .ok_or_else(|| format!("box_profile {label}: invalid cultivate_range[1]"))?;
+            Some((lo, hi))
+        }
+        _ => {
+            return Err(format!(
+                "box_profile {label}: cultivate_range must be [lo, hi]"
+            ));
+        }
+    };
+    Ok(BoxRule {
+        potential,
+        cultivate,
+        cultivate_range,
+    })
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn hash_char_seed(seed: u64, char_id: &str) -> u64 {
+    let mut h = seed ^ 0x517c_c1b7_2722_0a95;
+    for &b in char_id.as_bytes() {
+        h = splitmix64(h ^ u64::from(b));
+    }
+    splitmix64(h)
+}
+
+impl BoxProfile {
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let root = v
+            .as_object()
+            .ok_or_else(|| "box_profile: root must be a JSON object".to_string())?;
+        let mut by_rarity = BTreeMap::new();
+        if let Some(raw) = root.get("by_rarity").filter(|x| !x.is_null()) {
+            let map = raw
+                .as_object()
+                .ok_or_else(|| "box_profile by_rarity: must be a JSON object".to_string())?;
+            for (k, entry) in map {
+                let r: i32 = k
+                    .parse()
+                    .map_err(|_| format!("box_profile by_rarity: invalid rarity {k:?}"))?;
+                by_rarity.insert(r, parse_box_rule(entry, &format!("by_rarity.{k}"))?);
+            }
+        }
+        let mut overrides = BTreeMap::new();
+        if let Some(raw) = root.get("overrides").filter(|x| !x.is_null()) {
+            let map = raw
+                .as_object()
+                .ok_or_else(|| "box_profile overrides: must be a JSON object".to_string())?;
+            for (k, entry) in map {
+                overrides.insert(k.clone(), parse_box_rule(entry, &format!("overrides.{k}"))?);
+            }
+        }
+        Ok(Self {
+            by_rarity,
+            overrides,
+        })
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let v: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::from_json(&v)
+    }
+
+    pub fn resolve(
+        &self,
+        char_id: &str,
+        rarity: Option<i32>,
+        jitter_seed: Option<u64>,
+    ) -> Option<(i32, i32)> {
+        let rule = self
+            .overrides
+            .get(char_id)
+            .or_else(|| rarity.and_then(|r| self.by_rarity.get(&r)))?;
+        let cult = match (jitter_seed, rule.cultivate_range) {
+            (Some(seed), Some((lo, hi))) if hi > lo => {
+                let span = (hi - lo + 1) as u64;
+                lo + (hash_char_seed(seed, char_id) % span) as i32
+            }
+            _ => rule.cultivate,
+        };
+        Some((rule.potential, cult))
+    }
+}
+
+fn box_profile_slot() -> &'static RwLock<Option<Arc<BoxProfile>>> {
+    static SLOT: OnceLock<RwLock<Option<Arc<BoxProfile>>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+pub fn set_default_box_profile(profile: Option<Arc<BoxProfile>>) {
+    if let Ok(mut guard) = box_profile_slot().write() {
+        *guard = profile;
+    }
+}
+
+pub fn box_profile_active() -> bool {
+    box_profile_slot()
+        .read()
+        .ok()
+        .is_some_and(|guard| guard.is_some())
+}
+
+pub fn custom_cultivation_active(ps: &PlayerState) -> bool {
+    box_profile_active()
+        || !ps.ops.is_empty()
+        || std::env::var_os("SIMCORE_DEFAULT_POTENTIAL").is_some()
+        || std::env::var_os("SIMCORE_DEFAULT_CULTIVATE").is_some()
+}
+
+pub fn load_box_profile_from_env(fallback_dir: Option<&Path>) -> Result<(), String> {
+    load_box_profile_from_env_paths(&[fallback_dir])
+}
+
+pub fn load_box_profile_from_env_paths(dirs: &[Option<&Path>]) -> Result<(), String> {
+    let spec = match std::env::var("SIMCORE_BOX_PROFILE") {
+        Ok(s) => s.trim().to_owned(),
+        Err(_) => {
+            set_default_box_profile(None);
+            return Ok(());
+        }
+    };
+    if spec.is_empty() || matches!(spec.as_str(), "off" | "0" | "none") {
+        set_default_box_profile(None);
+        return Ok(());
+    }
+    let path = if matches!(spec.as_str(), "auto" | "1") {
+        let mut found = None;
+        for dir in dirs.iter().flatten() {
+            let candidate = dir.join("box_profile.json");
+            if candidate.is_file() {
+                found = Some(candidate);
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            let tried: Vec<_> = dirs
+                .iter()
+                .flatten()
+                .map(|d| d.join("box_profile.json").display().to_string())
+                .collect();
+            format!(
+                "SIMCORE_BOX_PROFILE=auto could not find box_profile.json (tried: {})",
+                if tried.is_empty() {
+                    "<none>".into()
+                } else {
+                    tried.join(", ")
+                }
+            )
+        })?
+    } else {
+        Path::new(&spec).to_path_buf()
+    };
+    let profile = Arc::new(BoxProfile::load(&path)?);
+    set_default_box_profile(Some(profile));
+    Ok(())
+}
+
+const CULTIVATE_EFFECTS: [&str; 4] = [
+    "aceffect_char_1",
+    "aceffect_char_2",
+    "aceffect_char_3",
+    "aceffect_char_4",
+];
+
+/// Return `(max_hp_mul, atk_mul, def_mul)` from `aceffect_char_1..4` for `cultivate` in `0..=3`.
+pub fn cultivation_multipliers(gd: &GameData, cultivate: i32) -> (f64, f64, f64) {
+    let buff = usize::try_from(cultivate)
+        .ok()
+        .and_then(|c| CULTIVATE_EFFECTS.get(c))
+        .and_then(|id| gd.effect(id))
+        .and_then(|e| {
+            array(&e["buffs"])
+                .iter()
+                .find(|b| b["key"] == "char_attribute_mul")
+        });
+    let mul = |stat: &str| {
+        buff.and_then(|b| b["bb"][stat].as_f64())
+            .filter(|n| n.is_finite() && *n > 0.)
+            .unwrap_or(1.)
+    };
+    (mul("max_hp"), mul("atk"), mul("def"))
+}
+
+const POT_DOWN_RANKS: [&str; 5] = ["0", "1", "2", "3", "4"];
+
+/// Apply `potDown` (from full potential 6 down to `potential`) and cultivation multiplier to a stat.
+pub fn effective_chess_stat(
+    combat: &Value,
+    field: &str,
+    pot_key: &str,
+    potential: i32,
+    cult_mul: f64,
+) -> Option<f64> {
+    let mut val = combat["stats"][field].as_f64()?;
+    if (1..6).contains(&potential)
+        && let Some(pot_down) = combat.get("potDown").and_then(Value::as_object)
+    {
+        for rank in (potential as usize - 1..5).rev() {
+            if let Some(v) = pot_down
+                .get(POT_DOWN_RANKS[rank])
+                .and_then(|p| p.get(pot_key))
+                .and_then(Value::as_f64)
+            {
+                val = v;
+            }
+        }
+    }
+    Some(val * cult_mul)
+}
+
+fn box_jitter_enabled() -> bool {
+    matches!(
+        std::env::var("SIMCORE_BOX_JITTER").ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("on")
+    )
+}
+
+fn env_default_potential() -> i32 {
+    std::env::var("SIMCORE_DEFAULT_POTENTIAL")
+        .ok()
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|n| (1..=6).contains(n))
+        .unwrap_or(6)
+}
+
+fn env_default_cultivate() -> i32 {
+    std::env::var("SIMCORE_DEFAULT_CULTIVATE")
+        .ok()
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|n| (0..=3).contains(n))
+        .unwrap_or(3)
+}
 
 struct LoadoutOptions<'a> {
     skills: Vec<i32>,
@@ -332,6 +605,27 @@ impl PlayerState {
         Cow::Borrowed(rec)
     }
 
+    pub fn cultivation_for_char_id(&self, char_id: &str, rarity: Option<i32>) -> (i32, i32) {
+        let ops = self.ops.get(char_id).unwrap_or(&Value::Null);
+        let explicit_pot = int(&ops["potential"]).filter(|n| (1..=6).contains(n));
+        let explicit_cult = int(&ops["cultivate"]).filter(|n| (0..=3).contains(n));
+        if let (Some(p), Some(c)) = (explicit_pot, explicit_cult) {
+            return (p, c);
+        }
+        let profile_pair = box_profile_slot().read().ok().and_then(|guard| {
+            guard.as_ref().and_then(|profile| {
+                let jitter = (box_jitter_enabled() && self.box_seed != 0).then_some(self.box_seed);
+                profile.resolve(char_id, rarity, jitter)
+            })
+        });
+        let (def_pot, def_cult) =
+            profile_pair.unwrap_or_else(|| (env_default_potential(), env_default_cultivate()));
+        (
+            explicit_pot.unwrap_or(def_pot),
+            explicit_cult.unwrap_or(def_cult),
+        )
+    }
+
     pub fn cultivation_for(&self, gd: &GameData, rec: &Value) -> Option<(i32, i32)> {
         if self.fields_stand_in(gd, rec) {
             return None;
@@ -341,15 +635,7 @@ impl PlayerState {
             return None;
         }
         let id = rec["charId"].as_str().filter(|id| !id.is_empty())?;
-        let ops = self.ops.get(id).unwrap_or(&Value::Null);
-        Some((
-            int(&ops["potential"])
-                .filter(|n| (1..=6).contains(n))
-                .unwrap_or(6),
-            int(&ops["cultivate"])
-                .filter(|n| (0..=3).contains(n))
-                .unwrap_or(3),
-        ))
+        Some(self.cultivation_for_char_id(id, int(&rec["rarity"])))
     }
 
     pub fn loadout_for(&self, gd: &GameData, rec: &Value) -> Value {
@@ -398,5 +684,152 @@ impl PlayerState {
             })
             .flatten();
         json!({"skillIndex":skill,"moduleId":module,"potential":potential,"cultivate":cultivate})
+    }
+}
+
+#[cfg(test)]
+mod box_profile_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn box_profile_resolves_tiers_welfare_and_deterministic_jitter() {
+        let fixture = json!({
+            "by_rarity": {
+                "4": { "potential": 6, "cultivate": 0 },
+                "5": { "potential": 5, "cultivate": 0 },
+                "6": { "potential": 1, "cultivate": 0, "cultivate_range": [0, 1] }
+            },
+            "overrides": {
+                "char_test_5_full":  { "potential": 6, "cultivate": 0 },
+                "char_test_5_mid":   { "potential": 6, "cultivate": 1, "cultivate_range": [0, 1] },
+                "char_test_6_high":  { "potential": 1, "cultivate": 3 },
+                "char_test_6_max":   { "potential": 6, "cultivate": 3 },
+                "char_test_6_mid":   { "potential": 1, "cultivate": 1, "cultivate_range": [0, 2] },
+                "char_test_6_mid_p": { "potential": 6, "cultivate": 1, "cultivate_range": [0, 2] },
+                "char_test_6_low_p": { "potential": 6, "cultivate": 0, "cultivate_range": [0, 1] },
+                "char_test_6_fixed": { "potential": 6, "cultivate": 0 }
+            }
+        });
+        let prof = BoxProfile::from_json(&fixture).expect("parse box_profile fixture");
+
+        // 4★: pot=6, cult=0, never jittered
+        assert_eq!(
+            prof.resolve("char_test_4_default", Some(4), None),
+            Some((6, 0))
+        );
+        assert_eq!(
+            prof.resolve("char_test_4_default", Some(4), Some(12345)),
+            Some((6, 0))
+        );
+
+        // 5★ regular and overrides
+        assert_eq!(
+            prof.resolve("char_test_5_default", Some(5), None),
+            Some((5, 0))
+        );
+        assert_eq!(
+            prof.resolve("char_test_5_full", Some(5), None),
+            Some((6, 0))
+        );
+        assert_eq!(prof.resolve("char_test_5_mid", Some(5), None), Some((6, 1)));
+
+        // 6★ locked cult=3 and max-pot override
+        assert_eq!(
+            prof.resolve("char_test_6_high", Some(6), None),
+            Some((1, 3))
+        );
+        assert_eq!(
+            prof.resolve("char_test_6_high", Some(6), Some(999)),
+            Some((1, 3))
+        );
+        assert_eq!(prof.resolve("char_test_6_max", Some(6), None), Some((6, 3)));
+
+        // 6★ mid-tier (base cult=1, jitter [0, 2])
+        assert_eq!(prof.resolve("char_test_6_mid", Some(6), None), Some((1, 1)));
+        assert_eq!(
+            prof.resolve("char_test_6_mid_p", Some(6), None),
+            Some((6, 1))
+        );
+        let mut seen_b = BTreeSet::new();
+        for seed in 1..=200 {
+            let (p, c) = prof
+                .resolve("char_test_6_mid", Some(6), Some(seed))
+                .unwrap();
+            assert_eq!(p, 1);
+            assert!((0..=2).contains(&c));
+            assert_eq!(
+                prof.resolve("char_test_6_mid", Some(6), Some(seed)),
+                Some((p, c))
+            );
+            seen_b.insert(c);
+        }
+        assert_eq!(seen_b, BTreeSet::from([0, 1, 2]));
+
+        // 6★ default rarity fallback (base cult=0, jitter [0, 1]) & fixed override
+        assert_eq!(
+            prof.resolve("char_test_6_default", Some(6), None),
+            Some((1, 0))
+        );
+        assert_eq!(
+            prof.resolve("char_test_6_low_p", Some(6), None),
+            Some((6, 0))
+        );
+        assert_eq!(
+            prof.resolve("char_test_6_fixed", Some(6), Some(999)),
+            Some((6, 0))
+        );
+        let mut seen_c = BTreeSet::new();
+        for seed in 1..=200 {
+            let (p, c) = prof
+                .resolve("char_test_6_default", Some(6), Some(seed))
+                .unwrap();
+            assert_eq!(p, 1);
+            assert!((0..=1).contains(&c));
+            seen_c.insert(c);
+        }
+        assert_eq!(seen_c, BTreeSet::from([0, 1]));
+
+        // Verify potDown + cultivate effective_chess_stat calculation
+        let sample = json!({
+            "stats": { "maxHp": 2000.0, "atk": 500.0, "def": 400.0 },
+            "potDown": { "2": { "stats.atk": 460.0 }, "4": { "stats.atk": 480.0 } }
+        });
+        assert_eq!(
+            effective_chess_stat(&sample, "atk", "stats.atk", 6, 1.0),
+            Some(500.0)
+        );
+        assert_eq!(
+            effective_chess_stat(&sample, "atk", "stats.atk", 5, 1.0),
+            Some(480.0)
+        );
+        assert_eq!(
+            effective_chess_stat(&sample, "atk", "stats.atk", 1, 1.1),
+            Some(460.0 * 1.1)
+        );
+        assert_eq!(
+            effective_chess_stat(&sample, "maxHp", "stats.maxHp", 1, 1.05),
+            Some(2000.0 * 1.05)
+        );
+    }
+
+    #[test]
+    fn box_profile_rejects_malformed_structure() {
+        assert!(
+            BoxProfile::from_json(&json!([]))
+                .unwrap_err()
+                .contains("root")
+        );
+        assert!(
+            BoxProfile::from_json(&json!({"by_rarity": []}))
+                .unwrap_err()
+                .contains("by_rarity")
+        );
+        assert!(
+            BoxProfile::from_json(&json!({"overrides": 123}))
+                .unwrap_err()
+                .contains("overrides")
+        );
+        assert!(BoxProfile::from_json(&json!({})).is_ok());
     }
 }

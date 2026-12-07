@@ -605,7 +605,12 @@ impl Battle {
         let held = &self.content.get::<MapSlots>()?.0;
         (r0..=r1)
             .flat_map(|r| (c0..=c1).map(move |c| (r, c)))
-            .filter(|p| self.grid.combat_tile(*p) && !taken.contains(p) && !held.contains(p) && !self.reserved(*p, None))
+            .filter(|p| {
+                self.grid.combat_tile(*p)
+                    && !taken.contains(p)
+                    && !held.contains(p)
+                    && !self.reserved(*p, None)
+            })
             .min_by(|&a, &b| {
                 let rank = |p| {
                     if self.grid.buildable(p) {

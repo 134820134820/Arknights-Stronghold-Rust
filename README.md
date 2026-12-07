@@ -1,15 +1,15 @@
 <div align="center">
 
-<img src="docs/banner.svg" alt="Arknights Stronghold Rust" width="100%" />
+<img src="https://gist.githubusercontent.com/134820134820/67fc3f32731714bf92d040f6b1d9cc9c/raw/banner.svg" alt="Arknights Stronghold Rust" width="100%" />
 
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B_(Edition_2024)-b7410e?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Season](https://img.shields.io/badge/Season-act3autochess%40V3__1__1_(2.8.01)-0f766e?style=flat-square)](#环境与数据准备)
-[![Release](https://img.shields.io/badge/Release-v0.2.0-4f46e5?style=flat-square)](../../releases/tag/v0.2.0)
+[![Release](https://img.shields.io/badge/Release-v0.2.1-4f46e5?style=flat-square)](../../releases/tag/v0.2.1)
 
 <p>
   <a href="#背景">背景</a> ·
-  <a href="#v020-更新2801">2.8.01 更新</a> ·
+  <a href="#v021-更新">v0.2.1 更新</a> ·
   <a href="#性能实测">性能</a> ·
   <a href="#环境与数据准备">数据与运行</a> ·
   <a href="#整局对接协议json-lines">接口</a> ·
@@ -28,6 +28,15 @@
 自己在做《明日方舟》卫戍协议 AI 相关的项目，原本基于 JS 的网页模拟器很适合玩，但拿来跑批量对局推演、站位搜索或强化学习训练时速度很快会成为瓶颈。因此把底层的战斗引擎和完整 1–4 席对局状态机用 Rust 重写并做了性能优化，再把这套纯粹的模拟器核心开源出来，方便有同样需求的同行直接使用。对局支持单场战斗（30 帧/秒确定性推演）、1–4 席完整对局（含单人规程与四人同盟）、合法动作生成与校验以及内存快照分叉，到需要决策时停下等待外部输入，外面可以自由接规则策略、搜索或 RL 框架。
 
 项目最初期从 [sganggs/Stronghold-Protocol](https://github.com/sganggs/Stronghold-Protocol) 获得了很大启发与起步参考——上游能把如此庞杂的卫戍协议玩法完整复刻出来本身非常厉害。不过在后续面向 AI 训练与实机对齐的过程中，我们结合实机对局表现对机制与边界做了大量独立核对和修正，整体口径更偏向实机，因此在部分细节和结算上会与原版 JS 模拟器存在刻意差异，属于正常现象。
+
+## v0.2.1 更新
+
+在 `v0.2.0`（`act3autochess@V3_1_1` / `2.8.01`）基础上，补齐一批实机时钟、难度倍率与规则对齐修复（直接沿用 [`v0.2.0`](../../releases/tag/v0.2.0) 公开数据包，无需重下数据）：
+
+- **实机倍速时钟与倒计时校准**：普通波与联合战按 `2.0×` 局内推进，首领战按 **`1.5×`** 推进（120s 倒计时对应 180s 局内时间后每秒扣血，可通过 `SIMCORE_COMBAT_TIME_SCALE=2` 切回统一 2× 口径对照）；同步校准 R7 倒计时（`70s`）与联机联合战倒计时（`40s / 60s / 80s`）。
+- **单人 9–20 难敌人倍率拟合**：在不改动赛季表的前提下，当数据包中单人 15–20 难仍沿用重复旧表时，按联机锚点（`8 / 13 / 19 / 20`）对单人 9–20 难做逐回合几何插值（1–8 难与领袖血池保持原表；因 9 难起点锚定联机标准行，8→9 难在部分回合存在已知倍率非单调，支持 `SIMCORE_SOLO_SCALE=shipped` 切回原表或 `SIMCORE_SOLO_SCALE_SHIFT` 偏移）。
+- **可配置干员潜能与养成（`BoxProfile`）**：CLI 启动时自动读取 `SIMCORE_BOX_PROFILE=<path|auto>` 按稀有度/单干员配置潜能（1–6）与养成档位（0–3）（作为 Rust 库调用时可按需显式调用 `load_box_profile_from_env`），配合 `SIMCORE_BOX_JITTER=1` 开启按局种子确定性微扰动；未命中席位 `ops` 与 `BoxProfile` 时，也支持通过 `SIMCORE_DEFAULT_POTENTIAL` / `SIMCORE_DEFAULT_CULTIVATE` 设置全局默认值（优先级：席位 `ops` > `BoxProfile` > 环境变量默认值）。示例配置：`{"by_rarity":{"6":{"potential":1,"cultivate":0,"cultivate_range":[0,1]}},"overrides":{}}`。
+- **2.8.01 规则与接口更新**：修复亡语召唤怪漏算、规程指令草稿抽选、禁用核心盟约拦截、默认兜底策略修正为阿米娅（`band_amiya`），以及拒绝无对应波次模板（或模板缺失）的非法领袖；满槽干员的消耗品装备保护已统一接入 `equip`、合法动作枚举与新增的 `Match::can_equip` 辅助校验。Rust 库接口变更：`waves::build_boss_wave` 返回值改为 `Result<Wave, String>`，`PlayerState` 新增 `box_seed` 字段。
 
 ## v0.2.0 更新（2.8.01）
 
@@ -52,7 +61,7 @@
 
 1. **工具链**：需要 **Rust 1.88+**（支持 Rust 2024 edition 与 `let chains`，实测 `rustc/cargo 1.99.0` 通过）。
 2. **赛季数据目录（`--data <DIR>`）**：
-   源码只包含规则与结算逻辑，不含游戏数据文件。`cargo test --release --locked --workspace` 的 118 项单元测试可直接运行、不依赖外部数据；运行 `simcore` 整局或战斗命令时，可直接下载 [`v0.2.0`](../../releases/tag/v0.2.0) Release 附带的 `act3autochess-v3_1_1-data.tar.gz`（`1.61 MiB`，SHA-256: `e7113243e76597224c7587e3523337cec132f19618bc5601987c5dadc69298a4`）并在仓库根目录解压（`tar -xzf act3autochess-v3_1_1-data.tar.gz`，解压后即得到 `./data/`），或自行提供匹配 `act3autochess@V3_1_1`（2.8.01）的数据目录（含 `format: 2` 的 `battle.json` 与 16 份核心 `season/*.json`；若未提供可选的 `attackTiming` / `skillBegin` / `skillLayers`，启动时会给出提示并自动替换为默认数值/规则估算，部分帧级细节可能与真机略有偏差）。
+   源码只包含规则与结算逻辑，不含游戏数据文件。`cargo test --release --locked --workspace` 的 126 项单元测试可直接运行、不依赖外部数据；运行 `simcore` 整局或战斗命令时，可直接下载 [`v0.2.0`](../../releases/tag/v0.2.0) Release 附带的 `act3autochess-v3_1_1-data.tar.gz`（`1.61 MiB`，SHA-256: `e7113243e76597224c7587e3523337cec132f19618bc5601987c5dadc69298a4`）并在仓库根目录解压（`tar -xzf act3autochess-v3_1_1-data.tar.gz`，解压后即得到 `./data/`），或自行提供匹配 `act3autochess@V3_1_1`（2.8.01）的数据目录（含 `format: 2` 的 `battle.json` 与 16 份核心 `season/*.json`；若未提供可选的 `attackTiming` / `skillBegin` / `skillLayers`，启动时会给出提示并自动替换为默认数值/规则估算，部分帧级细节可能与真机略有偏差）。
 
 <details>
 <summary>查看数据目录结构（1 份战斗包 + 16 份核心赛季 JSON）</summary>
