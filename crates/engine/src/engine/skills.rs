@@ -487,7 +487,11 @@ impl Battle {
             }
             _ => {}
         }
-        if k.manual && k.kind != SkillKind::Passive {
+        // Official polls have their own ten-poll lock; the operation cooldown governs other rules.
+        if k.manual
+            && k.kind != SkillKind::Passive
+            && (self.lead_in == 0. || u.skill_trigger(k).0 != SkillTrigger::Official)
+        {
             u.op_ready = time + AUTO_OP_COOLDOWN;
         }
         if !k.mods.is_empty() {

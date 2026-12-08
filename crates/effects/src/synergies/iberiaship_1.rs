@@ -276,6 +276,7 @@ fn dot_tick(battle: &mut Battle, target: usize, owner: usize) -> bool {
     }
     if scale > 0. {
         let mut dot = DamageEvent::new(Some(owner), DamageType::Arts, scale * stacks.attack);
+        dot.attack_type = AttackType::Buff;
         dot.tags.extend([TAG, "dot", "periodic"]);
         battle.deal_damage(target, dot);
     }

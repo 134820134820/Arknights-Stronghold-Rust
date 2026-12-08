@@ -200,7 +200,7 @@ fn spawn_yanyou(b: &mut Battle, seat: usize, cfg: &Summon, atk: f64, hp: f64) {
     }
 }
 pub(super) fn install_hooks(hooks: &mut Hooks) {
-    hooks.on_battle_start.on(0, true, |battle| {
+    hooks.on_battle_start.on(0, true, |b| b.at_auto_chess_mode_change(|battle| {
         let rosters: Vec<_> = battle
             .player_effect_rosters()
             .enumerate()
@@ -215,7 +215,7 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
         for (seat, start) in rosters {
             collect_yan_stats(battle, seat, start);
         }
-    });
+    }));
     hooks
         .on_bond_layer_gain
         .on(-100, false, |battle, player, bond, _, _, _, _| {

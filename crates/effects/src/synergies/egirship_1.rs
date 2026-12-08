@@ -217,7 +217,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
         knock_out(b, unit, reason);
     });
     h.on_effect_setup.on(0, true, |b| {
-        b.hooks_mut().on_battle_start.on(0, true, start);
+        b.hooks_mut().on_battle_start.on(0, true, |b| b.at_auto_chess_mode_change(start));
         b.hooks_mut().on_death_context.on(0, false, |b, unit, reason, _, _| {
             hand_switch(b, unit, reason);
         });

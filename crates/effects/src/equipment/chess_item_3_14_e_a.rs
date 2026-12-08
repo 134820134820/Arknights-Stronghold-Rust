@@ -48,7 +48,10 @@ fn damaged(
         }
         let mut event =
             DamageEvent::new(Some(unit), DamageType::Arts, b.actors()[unit].s.atk * scale);
-        event.tags.extend(["item", "item:bone"]);
+        // Bone blade deals Addition-type damage, so riders that exclude additional damage
+        // (Arcane, Kazimierz, Iberia, Yan) do not trigger from it.
+        event.attack_type = AttackType::Addition;
+        event.tags.extend(["item", "item:bone", "addition"]);
         b.deal_damage(target, event);
     }
 }

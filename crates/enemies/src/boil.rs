@@ -32,6 +32,9 @@ pub(super) const HOOKS: Hooks = Hooks {
             return;
         }
         *elapsed -= iv;
+        if e.is_born() {
+            return;
+        }
         let (x, y) = e.position();
         let ts: Vec<_> = (0..b.actors().len())
             .filter(|&j| {

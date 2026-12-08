@@ -51,10 +51,10 @@ impl Battle {
         let t = &self.actors[j];
         let before = t.hp.get();
         let kind = event.kind;
-        let hp_damage = if origin.is_some()
+        let counted = origin.is_some()
             && damage > 0.0
-            && (t.flag(Flag::HitCount) || t.flag(Flag::HitCountArts))
-        {
+            && (t.flag(Flag::HitCount) || t.flag(Flag::HitCountArts));
+        let hp_damage = if counted {
             if t.flag(Flag::HitCount) || matches!(kind, DamageType::Arts | DamageType::True) {
                 1.0
             } else {
@@ -63,6 +63,17 @@ impl Battle {
         } else {
             damage
         };
+        // A hit-count guard that cancels counted hits (or rejects non-matching damage types,
+        // such as arts/true-only counters) leaves the attacker with zero applied damage so
+        // downstream on-damage callbacks do not fire.
+        let rejected = counted && hp_damage == 0.;
+        let cancelled = (counted && (t.flag(Flag::HitCancel) || rejected)).then(|| {
+            let mut event = event.clone();
+            if !event.tags.contains(&CANCELLED) {
+                event.tags.push(CANCELLED);
+            }
+            event
+        });
         let dealt = if let Some(dealt) = self.apply_boss_hp_decrease(j, hp_damage, event.credit) {
             dealt
         } else {
@@ -99,6 +110,10 @@ impl Battle {
             }
         }
 
+        let (event, damage) = match &cancelled {
+            Some(event) => (event, 0.),
+            None => (event, damage),
+        };
         // Modifier and damageApplied describe HP damage, not HP loss.
         if origin.is_some() && damage > 0. {
             self.on_modifier_applied(

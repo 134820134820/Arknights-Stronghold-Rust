@@ -197,6 +197,22 @@ fn extend_line(tiles: &mut BTreeSet<Tile>, (mut r, mut c): Tile, (end_r, end_c):
 #[derive(Debug)]
 struct SummonDefinitions(Value);
 
+/// Non-combat item/device tokens that cannot be selected by enemy attacks or skills.
+const TRAP_OR_ITEM_TOKENS: &[&str] = &[
+    "token_10008_cqbw_box",
+    "token_10009_weedy_cannon",
+    "token_10017_skadi2_dedant",
+    "token_10018_robrta_mach",
+    "token_10024_ebnhlz_rcube",
+    "token_10026_bgsnow_subbow",
+    "token_10027_ironmn_pile1",
+    "token_10027_ironmn_pile2",
+    "token_10029_slent2_protrb",
+    "token_10039_ulpia_block",
+    "token_10041_cathy_catsld",
+    "token_10054_phatm2_encdool",
+];
+
 impl Actor {
     /// The selected operator form, skill and module determine the summon variant.
     pub fn summon_definition(&self, id: &str) -> Option<&Value> {
@@ -210,7 +226,7 @@ impl Actor {
                 self.persistent_token_flags(key, flags.clone());
             }
         }
-        if def["untargetable"] == true {
+        if def["untargetable"] == true || TRAP_OR_ITEM_TOKENS.contains(&self.key.as_str()) {
             self.persistent_token_flags("trait:untargetable", json!({"untargetable":true}));
         }
         let abnormal = list(&def["abnormal"]);
@@ -1339,6 +1355,21 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enemy_selectors_exclude_item_tokens_without_granting_damage_immunity() {
+        for (id, selectable) in [
+            ("token_10024_ebnhlz_rcube", false),
+            ("token_10009_weedy_cannon", false),
+            ("token_10019_nearl2_sword", true),
+        ] {
+            let mut token = Actor::new(id.into(), (0, 0), Stats::default());
+            token.fields.alive = true;
+            token.apply_token_flags(&Value::Null);
+            assert_eq!(token.is_ally_aura_target(), selectable, "{id}");
+            assert!(!token.flag(Flag::Invulnerable), "{id}");
+        }
+    }
 
     #[test]
     fn tactical_path_includes_cells_between_smoothed_points() {

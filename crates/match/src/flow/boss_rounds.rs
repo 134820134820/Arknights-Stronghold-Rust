@@ -163,7 +163,7 @@ impl Match {
             }
             let field_id = format!("b{}", i + 1);
             let seed = derive(self.state.seed, &format!("{field_id}:{round}"));
-            let mut flags = self.gd.dp();
+            let mut flags = self.gd.fight_flags(round);
             flags["layerGainsEnabled"] = json!(true);
             flags["enemyScale"] = self.gd.enemy_scale(round);
             let header = self.battle_header(json!({

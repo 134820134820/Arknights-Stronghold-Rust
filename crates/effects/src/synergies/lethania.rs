@@ -93,6 +93,14 @@ fn passive(b: &mut Battle, i: usize, key: &str, mods: Value, flags: Value) {
     b.actor_mut(i).put(buff);
 }
 
+// The summoner and summoned templates read the highest active bond layers in the area.
+fn summon_layers(b: &Battle) -> f64 {
+    b.player_effect_rosters()
+        .filter(|(effects, _)| effects.layers.is_active(BOND))
+        .map(|(effects, _)| effects.layers.live(BOND))
+        .fold(0., f64::max)
+}
+
 fn refresh(b: &mut Battle, seat: usize) {
     let (effects, roster) = b.player_effect_roster(seat);
     let layer_count = effects.layers.live(BOND);
@@ -100,6 +108,7 @@ fn refresh(b: &mut Battle, seat: usize) {
         return;
     };
     let mods = Value::Object(lethania.mods(layer_count));
+    let summon_mods = Value::Object(lethania.mods(summon_layers(b)));
     let members = lethania.members.clone();
     for i in members {
         passive(b, roster.start + i, KEY, mods.clone(), Value::Null);
@@ -108,7 +117,7 @@ fn refresh(b: &mut Battle, seat: usize) {
         if b.actors()[i].field_seat() == Some(seat)
             && matches!(summon_id(b, i), Some(NOTE | CHORUS))
         {
-            passive(b, i, KEY, mods.clone(), Value::Null);
+            passive(b, i, KEY, summon_mods.clone(), Value::Null);
         }
     }
 }
@@ -143,7 +152,10 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
     let Some(lethania) = effects.seat_state.get::<Lethania>() else {
         return;
     };
-    let power = lethania.power;
+    // Only the death trigger is owner-scoped; the summon roll uses the area's highest count.
+    let power = b.player_effect_rosters().any(|(effects, _)| {
+        effects.seat_state.get::<Lethania>().is_some_and(|bond| bond.power)
+    });
     let bb = &lethania.bb;
     let cap = if power {
         number(&bb["summon_cnt_max_2"]).unwrap_or(20.)
@@ -160,7 +172,7 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
     if living as f64 >= cap {
         return;
     }
-    let layers = effects.layers.live(BOND);
+    let layers = summon_layers(b);
     let chance = (number(&bb["summon_prob_base"]).unwrap_or(1.)
         + n(&bb["summon_prob_per_stack"]) * layers)
         .min(number(&bb["summon_prob_max"]).unwrap_or(1.));
@@ -206,12 +218,15 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
     };
     let (radius, speed) = if chorus { (2.4, 0.5) } else { (0.5, 0.7) };
     let _ = b.start_pursuit(i, radius, speed, chorus, !chorus);
+    // Both summons walk to the tile of the enemy nearest its route's end
+    // (the leader in a leader fight), rather than stopping at attack range.
+    let _ = b.trace_front_enemy(i);
     passive(
         b,
         i,
         "bond:lethania:noheal",
         json!({}),
-        json!({"noHeal":true}),
+        json!({"noHeal":true,"healFree":true}),
     );
     if chorus {
         aura(b, seat, None);
@@ -306,7 +321,9 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                     {
                         lethania.pending = false;
                     }
-                    refresh(b, seat);
+                    for seat in 0..b.player_effect_rosters().count() {
+                        refresh(b, seat);
+                    }
                 });
             }
         });

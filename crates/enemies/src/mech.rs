@@ -5,6 +5,11 @@ use std::collections::HashSet;
 
 const ARMOR: &str = "enemy_9027_acfnca";
 const GEAR: &str = "enemy_9028_acfncb";
+/// Squad summon skill timing: 3.466667 s cast duration with the summon event at 2.0 s.
+/// The attack interval exceeds the cast length, so the cast plays unscaled.
+const SQUAD_CAST: f64 = 3.466667;
+const SQUAD_EVENT: f64 = 2.;
+// Fallback edges when a plate has no assigned destination.
 const PLATE_LEFT_EDGE: f64 = 0.2;
 const PLATE_RIGHT_EDGE: f64 = simcore_engine::engine::stage::COLS as f64 - 1.2;
 const CHAIN_RANGE: f64 = 2.5;
@@ -109,6 +114,13 @@ struct Leader {
     launch: f64,
     replace: f64,
     squad: f64,
+    cast: Option<SquadCast>,
+}
+/// A squad cast in progress: time since it began, the tiles locked when it began, whether the parts are out.
+#[derive(Debug)]
+struct SquadCast {
+    clip: super::helpers::AttackClip,
+    targets: [Option<Tile>; 2],
 }
 #[derive(Debug)]
 struct Plate {
@@ -128,7 +140,7 @@ struct GearUsed(bool);
 
 fn castable(b: &Battle, i: usize) -> bool {
     let a = &b.actors()[i];
-    a.alive && !a.is_hidden() && !a.flag(Flag::Stun) && !a.flag(Flag::Unbalanced)
+    a.alive && !a.is_hidden() && !a.flag(Flag::Stun) && !a.flag(Flag::Unbalanced) && !a.is_born()
 }
 
 fn part(
@@ -139,9 +151,12 @@ fn part(
     position: Option<(f64, f64)>,
 ) -> Option<usize> {
     let input = b.actors()[parent].spawn_input();
+    // Summoned parts inherit the round's full health and attack multipliers
+    // (only the leader itself uses the boss HP pool).
+    let mods = b.boss_summon_mods_for(parent, 1.);
     b.spawn_boss_enemy(
         json!({
-            "enemyKey": key, "tag": "part", "countInTotal": false, "mods": input["mods"],
+            "enemyKey": key, "tag": "part", "countInTotal": false, "mods": mods,
             "ownerPlayerId": b.actor_player_id(parent), "sourcePlayerId": input["sourcePlayerId"],
             "route": route,
         }),
@@ -149,15 +164,23 @@ fn part(
     )
 }
 
-fn gear(b: &mut Battle, i: usize, key: &str, tile: Tile) -> bool {
-    if !b.battlefield().ground_passable(tile) {
+fn gear(b: &mut Battle, i: usize, key: &str, tile: Tile, target: Tile) -> bool {
+    let grid = b.battlefield();
+    if !grid.ground_passable(tile) {
         return false;
     }
+    // Prepend a MOVE checkpoint on the targeted operator's tile when reachable on ground.
+    let via =
+        (grid.ground_passable(target) && grid.ground_reachable(tile, target)).then_some(target);
     let left = f64::from(tile.1) < b.actors()[i].x.round();
     let branch = b.boss_branch_route(if left { "left_acfncb" } else { "right_acfncb" });
     let route = match branch {
         Some(branch) => {
-            json!({"start":tile,"end":branch["end"],"checkpoints":[["MOVE",branch["start"]]]})
+            let mut checkpoints = vec![json!(["MOVE", branch["start"]])];
+            if let Some(via) = via {
+                checkpoints.insert(0, json!(["MOVE", via]));
+            }
+            json!({"start":tile,"end":branch["end"],"checkpoints":checkpoints})
         }
         None => {
             let grid = b.battlefield();
@@ -171,7 +194,10 @@ fn gear(b: &mut Battle, i: usize, key: &str, tile: Tile) -> bool {
                 goal.min_by_key(|p| (-p.1, p.0))
             }
             .unwrap_or(tile);
-            json!({"start":tile,"end":end})
+            match via {
+                Some(via) => json!({"start":tile,"end":end,"checkpoints":[["MOVE",via]]}),
+                None => json!({"start":tile,"end":end}),
+            }
         }
     };
     part(b, i, key, route, None).is_some()
@@ -180,7 +206,7 @@ fn gear(b: &mut Battle, i: usize, key: &str, tile: Tile) -> bool {
 fn gear_near(b: &mut Battle, i: usize, target: usize, key: &str) {
     let (r, c) = b.actors()[target].tile();
     for (dr, dc) in AROUND {
-        if gear(b, i, key, (r + dr, c + dc)) {
+        if gear(b, i, key, (r + dr, c + dc), (r, c)) {
             break;
         }
     }
@@ -265,9 +291,22 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
     else {
         return;
     };
-    let can_cast = castable(b, i);
+    let can_cast = castable(b, i) && b.actors()[i].can_cast_enemy_skill(b.time(), false);
     let has_plates = plates(b, i).next().is_some();
     let low = *half > 0. && b.actors()[i].hp_ratio() < *half;
+    // Squad summon casts in place of a basic attack on the frame the basic attack would begin.
+    let (cooldown, wind) = {
+        let a = &b.actors()[i];
+        let wind = if a.attack_cycle() {
+            0.
+        } else {
+            a.enemy_definition()
+                .and_then(|d| d.attack_swing(a.interval()))
+                .map_or(0., |(wind, _)| wind)
+        };
+        (a.attack_cooldown(), wind)
+    };
+    let attack_due = cooldown <= 1e-9 || (cooldown > wind + 1e-9 && cooldown - DT <= wind + 1e-9);
     let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() else {
         return;
     };
@@ -277,13 +316,28 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
     let mut launch = false;
     let mut replace = false;
     let mut squad = false;
+    // Casting pauses squad cooldown recovery and restarts the basic attack interval when finished.
+    let mut fire = None;
+    let mut cast_end = false;
+    if let Some(cast) = s.cast.as_mut() {
+        let (on_attack, ended) = cast.clip.advance(DT, can_cast, SQUAD_EVENT, SQUAD_CAST);
+        if on_attack {
+            fire = Some(cast.targets);
+        }
+        if ended {
+            s.cast = None;
+            s.squad = *squad_period;
+            cast_end = true;
+        }
+    } else if can_cast {
+        s.squad -= DT;
+        squad = s.squad <= 1e-9 && attack_due;
+    }
     if can_cast {
         s.launch -= DT;
         s.replace -= DT;
-        s.squad -= DT;
         launch = s.launch <= 1e-9 && (has_plates || summon);
         replace = s.replace <= 1e-9;
-        squad = s.squad <= 1e-9;
         if launch {
             s.launch = *armor_repeat;
         }
@@ -306,17 +360,28 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
         kill_plates(b, i);
         armor_pair(b, i);
     }
+    if cast_end {
+        // The next basic attack begins one full interval after the cast ends and lands its wind-up later.
+        let a = b.actor_mut(i);
+        a.set_attack_timing(a.interval() + wind, None);
+    }
     if squad {
         let targets = [highest_block(b, i, -1), highest_block(b, i, 1)];
-        if *squad_sp || targets.iter().any(Option::is_some) {
-            if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() {
+        if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() {
+            if targets.iter().any(Option::is_some) {
+                s.cast = Some(SquadCast {
+                    clip: Default::default(),
+                    targets,
+                });
+            } else if *squad_sp {
                 s.squad = *squad_period;
             }
-            for (r, c) in targets.into_iter().flatten() {
-                for &(dr, dc) in &AROUND[1..=(*squad_count).min(4)] {
-                    gear(b, i, key, (r + dr, c + dc));
-                }
-            }
+        }
+    }
+    // Parts spawn at the cast's summon event around the tiles locked at cast start.
+    for (r, c) in fire.into_iter().flatten().flatten() {
+        for &(dr, dc) in &AROUND[1..=(*squad_count).min(4)] {
+            gear(b, i, key, (r + dr, c + dc), (r, c));
         }
     }
 }
@@ -367,6 +432,10 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
         return;
     };
     let can_cast = castable(b, i);
+    let born = b.actors()[i]
+        .buffs()
+        .iter()
+        .any(|buff| buff.key == simcore_engine::engine::BORN_STATE);
     let (x, y) = b.actors()[i].position();
     let Some(s) = b.actor_mut(i).content_mut().get_mut::<Plate>() else {
         return;
@@ -374,7 +443,7 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
     let parent = s.parent;
     let mut next = x;
     let mut slammed = false;
-    if s.launched && !s.stopped {
+    if s.launched && !s.stopped && !born {
         let amount = s.pending.abs().min(drift * DT) * s.pending.signum();
         s.pending -= amount;
         next += s.dir * speed * DT + amount;
@@ -457,6 +526,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             launch: *armor_launch,
             replace: *armor_sp,
             squad: *squad_clock,
+            cast: None,
         }),
         Some(Params::Armor { launch_sp, .. }) => {
             let a = b.actor_mut(i);
@@ -477,11 +547,19 @@ pub(super) const HOOKS: Hooks = Hooks {
                 pending: 0.,
             });
         }
+        // Parts inherit their 1 s born delay from EnemyDef::born_delay.
         Some(Params::Gear(_)) => b.actor_mut(i).content_mut().insert(GearUsed::default()),
         None => {}
     }),
-    attack_profile: Some(|_, ability| EnemyAttackProfile {
+    attack_profile: Some(|a, ability| EnemyAttackProfile {
+        projectile_speed: matches!(ability.config::<Params>(), Some(Params::Leader { .. }))
+            .then_some(4.),
         radius: matches!(ability.config::<Params>(), Some(Params::Leader { .. })).then_some(30.),
+        // No basic attack begins while the squad cast runs.
+        suppress: a
+            .content()
+            .get::<Leader>()
+            .is_some_and(|s| s.cast.is_some()),
         ..Default::default()
     }),
     tick: Some(|b, i, ability| match ability.config::<Params>() {

@@ -48,6 +48,47 @@ pub(super) fn prepare_boss_spawns(
     });
 }
 
+fn summon_mods_from(scale: &Value, hp_ratio: f64) -> Value {
+    if scale.is_null() {
+        return if hp_ratio == 1. {
+            Value::Null
+        } else {
+            json!({"hpMul": hp_ratio})
+        };
+    }
+    let hp = num(scale, "hpMul", 1.);
+    let mut mods = json!({"hpMul": if hp > 0. { hp * hp_ratio } else { hp_ratio }});
+    for key in ["atkMul", "speedMul", "aspdAdd", "supplyHpMul"] {
+        if let Some(value) = scale.get(key) {
+            mods[key] = value.clone();
+        }
+    }
+    mods
+}
+
+fn summon_mods(content: &ContentState, fallback: Option<&Value>, hp_ratio: f64) -> Value {
+    let scale = content
+        .get::<BossSpawns>()
+        .map_or(&Value::Null, |s| &s.scale);
+    let base = if scale.is_null() {
+        fallback.filter(|v| v.is_object()).unwrap_or(&Value::Null)
+    } else {
+        scale
+    };
+    summon_mods_from(base, hp_ratio)
+}
+
+pub(super) fn child_mods<'a>(
+    parent: &'a Value,
+    content: &ContentState,
+) -> std::borrow::Cow<'a, Value> {
+    if parent["tag"] == "boss" {
+        std::borrow::Cow::Owned(summon_mods(content, Some(&parent["mods"]), 1.))
+    } else {
+        std::borrow::Cow::Borrowed(&parent["mods"])
+    }
+}
+
 pub(super) type Children = Rc<[Option<Child>]>;
 
 #[derive(Debug)]
@@ -196,6 +237,7 @@ pub type WaveAttackHit = fn(&mut Battle, usize, &EnemyAbility, &[(usize, u32)]);
 
 #[derive(Clone, Copy, Default)]
 pub struct EnemyAttackProfile {
+    pub projectile_speed: Option<f64>,
     pub melee: bool,
     pub max_targets: Option<usize>,
     pub block_free: bool,
@@ -361,10 +403,16 @@ impl Actor {
     pub fn can_act(&self) -> bool {
         self.alive && !self.hidden && !self.flag(Flag::Stun)
     }
+    pub fn is_born(&self) -> bool {
+        self.buffs()
+            .iter()
+            .any(|buff| buff.key == crate::engine::BORN_STATE)
+    }
     pub fn can_cast_enemy_skill(&self, now: f64, silenciable: bool) -> bool {
         self.alive
             && !self.hidden
             && !self.flag(Flag::Stun)
+            && !self.is_born()
             && !(silenciable && self.flag(Flag::Silence))
             && now >= self.unbalance_until - 1e-9
     }
@@ -950,6 +998,16 @@ impl Battle {
         }
     }
 
+    /// Mode-change effects follow the device prespawn window; legacy fields keep their original callback order.
+    pub fn at_auto_chess_mode_change(&mut self, action: impl FnOnce(&mut Battle) + 'static) {
+        let delay = self.lead_in() - self.time();
+        if delay > 1e-9 {
+            self.after_effect(delay, true, action);
+        } else {
+            action(self);
+        }
+    }
+
     /// One callback with the native timer's priority and battle-completion semantics.
     pub fn after_effect(
         &mut self,
@@ -1055,25 +1113,12 @@ impl Battle {
     }
 
     pub fn boss_summon_mods(&self, hp_ratio: f64) -> Value {
-        let scale = self
-            .content
-            .get::<BossSpawns>()
-            .map_or(&Value::Null, |s| &s.scale);
-        if scale.is_null() {
-            return if hp_ratio == 1. {
-                Value::Null
-            } else {
-                json!({"hpMul": hp_ratio})
-            };
-        }
-        let hp = num(scale, "hpMul", 1.);
-        let mut mods = json!({"hpMul": if hp > 0. { hp * hp_ratio } else { hp_ratio }});
-        for key in ["atkMul", "speedMul", "aspdAdd", "supplyHpMul"] {
-            if let Some(value) = scale.get(key) {
-                mods[key] = value.clone();
-            }
-        }
-        mods
+        summon_mods(&self.content, None, hp_ratio)
+    }
+
+    pub fn boss_summon_mods_for(&self, parent: usize, hp_ratio: f64) -> Value {
+        let fallback = self.actors.get(parent).map(|a| &a.input["mods"]);
+        summon_mods(&self.content, fallback, hp_ratio)
     }
 
     fn enemy_capacity_reached(&self) -> bool {
@@ -1207,7 +1252,7 @@ impl Battle {
                 &def,
                 &source.definitions,
                 &source.overrides,
-                &input["mods"],
+                &child_mods(&input, &self.content),
                 self.registry.waves,
                 &mut Vec::new(),
             )?;
@@ -1246,7 +1291,7 @@ impl Battle {
             .into_iter()
             .filter(|request| request["enemyKey"] == key)
         {
-            let delay = (num(&request, "time", 0.) - self.time()).max(0.);
+            let delay = (self.lead_in() + num(&request, "time", 0.) - self.time()).max(0.);
             request["tag"] = json!("boss");
             request["mods"] = mods.clone();
             self.after_effect(delay, false, move |battle| {
@@ -1362,7 +1407,9 @@ impl Battle {
         let children = Rc::clone(&a.children);
         let child = children.get(options.slot)?.as_ref()?;
         let def = &child.def;
-        let mut mods = a.input["mods"].clone();
+        // A leader's spawn mods leave out the health multiplier (its health uses the boss pool),
+        // while its spawned children are ordinary enemies and inherit the round's full multipliers.
+        let mut mods = child_mods(&a.input, &self.content).into_owned();
         if let Some(obj) = mods.as_object_mut() {
             obj.remove("bountyId");
             obj.remove("bountyCoins");
@@ -1475,10 +1522,8 @@ pub(super) fn install(h: &mut hooks::Hooks) {
             (b.registry.waves.blocked)(b, i, blocker, &a);
         }
     });
-    // 阻隔工事 (trap_1105_accrate): character_table maxHp 100, def 0, res 0; skill text "如果阻隔工事阻挡了敌人，敌人会
-    // 破坏此工事". The blocked enemy breaks it by attacking it (its blocker), so HP decides how many hits it takes.
-    // [ASSUMED] An enemy that cannot attack at all still breaks it after one attack interval (the reference's rule),
-    // so a harmless walker does not stall on it.
+    // Barricade device (trap_1105_accrate, 100 HP / 0 DEF / 0 RES): blocked enemies destroy it by attacking;
+    // enemies without an attack still break it after one attack interval so harmless walkers do not stall.
     h.on_blocked.on(0, false, |b, device, enemy| {
         let harmless = b.actors[enemy]
             .enemy

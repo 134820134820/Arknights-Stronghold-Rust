@@ -565,6 +565,75 @@ fn index(v: &Value, size: usize) -> Option<usize> {
     usize::try_from(int(v)?).ok().filter(|&i| i < size)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shield_uses_ability_adjacency_instead_of_owners_attack_range() {
+        let gd = GameData::new(
+            std::sync::Arc::new(json!({
+                "chess":{"owner":{"rangeGrid":[[0,0],[0,1],[0,2]]}},
+                "tokens":{"token_10032_jesca2_jckshd":{"ownerRange":false}}
+            })),
+            "mode_multi_normal",
+        );
+        let seat = serde_json::from_value(json!({"playerId":"p","seat":0,"isBot":true})).unwrap();
+        let ps = PlayerState::new(&gd, seat, &Value::Null, None).unwrap();
+        let owner: Piece = serde_json::from_value(json!({
+            "uid":1,"kind":"chess","id":"owner","poolCopies":1,"boughtRound":1,"meta":{}
+        }))
+        .unwrap();
+        let token: Piece = serde_json::from_value(json!({
+            "uid":2,"kind":"token","id":"token_10032_jesca2_jckshd",
+            "poolCopies":0,"boughtRound":1,"meta":{},"ownerUid":1
+        }))
+        .unwrap();
+        for dir in ["RIGHT", "UP", "LEFT", "DOWN"] {
+            let at = OwnerAt {
+                tile: (10, 5),
+                piece: &owner,
+                dir,
+            };
+            let mut cells = ps.summon_range(&gd, &token, Some(&at)).unwrap();
+            cells.sort_unstable();
+            assert_eq!(cells, [(9, 5), (10, 4), (10, 6), (11, 5)]);
+        }
+    }
+
+    #[test]
+    fn reconstruct_uses_normal_range_in_prep_for_every_skill_and_facing() {
+        // S3 range changes only during combat; prep placement always uses base range.
+        let range: Vec<Tile> = (-1..=1)
+            .flat_map(|r| (-1..=2).map(move |c| (r, c)))
+            .collect();
+        let combat: Vec<Tile> = (-1..=1)
+            .flat_map(|r| (-1..=1).map(move |c| (r, c)))
+            .collect();
+        let rec = json!({"rangeGrid":range,"skills":[
+            {"index":0}, {"index":1}, {"index":2,"rangeGrid":combat}
+        ]});
+        for skill in 0..3 {
+            let grid = attack_range_grid(&rec, &json!({"skillIndex":skill}));
+            assert_eq!(grid, range);
+            for (dir, inside, outside) in [
+                ("RIGHT", (10, 6), (10, 7)),
+                ("UP", (11, 3), (12, 3)),
+                ("LEFT", (8, 2), (8, 1)),
+                ("DOWN", (7, 5), (6, 5)),
+            ] {
+                let tiles = board::owner_range_keys(&grid, (9, 4), dir);
+                assert!(tiles.contains(&inside), "{skill} {dir}");
+                assert!(!tiles.contains(&outside), "{skill} {dir}");
+            }
+        }
+        // Melee tile (10, 6) accepts melee placement while ranged tile (10, 5) does not.
+        let map = vec![((10, 6), Position::Melee), ((10, 5), Position::Ranged)];
+        assert!(board::can_place(&map, Position::Melee, (10, 6)));
+        assert!(!board::can_place(&map, Position::Melee, (10, 5)));
+    }
+}
+
 struct Placement<'a> {
     gd: &'a GameData,
     state: &'a mut MatchState,

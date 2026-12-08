@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Battle, Buff, DamageEvent};
+use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent};
 use simcore_model::combat::DamageType;
 
 #[derive(Debug)]
@@ -204,6 +204,7 @@ fn strike_blocked(b: &mut Battle, seat: usize, start: usize) -> bool {
         b.for_each_blocked(source, |b, target| {
             if b.actors()[target].alive {
                 let mut hit = DamageEvent::new(Some(source), DamageType::Arts, amount);
+                hit.attack_type = AttackType::Buff;
                 hit.tags = vec!["bond:ursus", "periodic"];
                 b.deal_damage(target, hit);
             }

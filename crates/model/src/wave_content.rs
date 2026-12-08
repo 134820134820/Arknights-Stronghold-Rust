@@ -66,8 +66,8 @@ pub struct ThreePart {
     pub fix_slow: bool,
 }
 
-/// Time step used to resolve attack timing.
-const CLIENT_FRAME: f32 = 0.033_333_3015;
+/// Fixed-point battle frame duration converted to f32.
+pub const CLIENT_FRAME: f32 = 0.033_333_3015;
 
 impl AttackTiming {
     pub fn swing(&self, iv: f64) -> (f64, f64) {
@@ -273,6 +273,9 @@ pub struct EnemyDef {
     pub attack_moves: bool,
     pub ability: Option<EnemyAbility>,
     pub child_keys: Vec<Option<String>>,
+    /// Seconds the enemy waits in its entrance delay after appearing (from the pack's
+    /// `bornDelay` field or optional `season/bornDelay.json` overlay; defaults to 0).
+    pub born_delay: f64,
 }
 
 pub fn round_effects_exclude(key: &str) -> bool {
@@ -443,6 +446,11 @@ pub fn enemy_for_spawn(
         }),
         attack_timing: attack_timing_record(&record["attackTiming"]),
         attack_moves: record["attackMoves"].as_bool().unwrap_or(false),
+        born_delay: record["bornDelay"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.)
+            .max(0.),
         ability,
         child_keys: if let Some(options) = ability_record["childOptions"].as_array() {
             options

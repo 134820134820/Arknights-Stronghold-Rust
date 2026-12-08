@@ -569,7 +569,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_effect_setup.on(0, true, |battle| {
         battle.hooks_mut().on_tick.on(0, false, garrison_tick);
-        battle.hooks_mut().on_battle_start.on(0, false, |b| fire_layer_auras(b, None));
+        battle.hooks_mut().on_battle_start.on(0, false, |b| b.at_auto_chess_mode_change(|b| fire_layer_auras(b, None)));
         battle.hooks_mut().on_deploy.on(0, false, |b, unit, initial| {
             if !initial {
                 fire_layer_auras(b, Some(unit));

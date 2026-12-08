@@ -13,7 +13,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     tick: Some(|b, i, _| {
         let e = &b.actors()[i];
-        if e.content().get::<Dive>().is_some() || e.displacement_active(b.time()) {
+        if e.content().get::<Dive>().is_some() || e.is_born() || e.displacement_active(b.time()) {
             return;
         }
         let reach = e.enemy_definition().unwrap().range_radius;

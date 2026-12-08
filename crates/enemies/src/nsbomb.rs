@@ -56,7 +56,7 @@ fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
         return;
     }
     *clock -= p.interval;
-    if actor.blocker().is_some() || actor.is_hidden() {
+    if actor.blocker().is_some() || actor.is_hidden() || actor.is_born() {
         return;
     }
     let at = actor.position();

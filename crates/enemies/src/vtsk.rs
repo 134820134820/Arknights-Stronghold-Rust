@@ -33,6 +33,7 @@ fn highest(b: &Battle, targets: impl Iterator<Item = usize>) -> Option<usize> {
 }
 pub(super) const HOOKS: Hooks = Hooks {
     spawn: Some(|b, i, a| {
+        // Entrance strike ("Appear") intentionally fires 0.5 s into the enemy's born entrance animation.
         let n = a.config::<Params>().unwrap().times;
         b.after_effect(0.5, false, move |b| {
             if !b.actors()[i].is_alive() || n == 0 {

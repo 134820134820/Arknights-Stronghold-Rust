@@ -124,6 +124,8 @@ ids!(Flag, FLAG_KEYS,
     DeployOverlap => "deployOverlap",
     // Non-forced HP loss leaves an undying unit with at least 1 HP.
     Undeadable => "undeadable",
+    // The hit counter cancels each hit it counts (attack/health.rs apply_hp_decrease).
+    HitCancel => "hitCancel",
 );
 
 #[derive(Clone, Debug)]

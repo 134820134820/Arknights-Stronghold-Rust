@@ -177,7 +177,9 @@ fn fit_solo_enemy_scale_with(
             // Only synthesize when shipped data still carries duplicated 15..20 rows;
             // pre-fitted or future updated tables pass through unchanged.
             let ref_es = &modes["mode_single_15"]["enemyScale"];
-            if !(16..=20).all(|n| &modes[format!("mode_single_{n}")]["enemyScale"] == ref_es) {
+            if !ref_es.is_object()
+                || !(16..=20).all(|n| &modes[format!("mode_single_{n}")]["enemyScale"] == ref_es)
+            {
                 return None;
             }
             0.
@@ -1068,6 +1070,17 @@ impl GameData {
             0.
         }
     }
+    /// The round's own field (ordinary, leader or hidden). Joint defence keeps its independent start.
+    pub fn fight_flags(&self, round: i32) -> Value {
+        let mut flags = self.dp();
+        if self.fight_clocks() == FightClocks::Device {
+            // Prespawn opening window (2.0 + 0.1 * round), then 0.5 s cost-unlock wait before wave start.
+            let lead_in = 2.0 + 0.1 * f64::from(round.max(0)) + 0.5;
+            flags["leadIn"] = json!(lead_in);
+            flags["startOpCooldown"] = json!(lead_in + 0.2);
+        }
+        flags
+    }
     pub fn dp(&self) -> Value {
         let d = &self.config["dp"];
         json!({"dpInit":num(&d["init"],10.),"dpPerSec":num(&d["perSec"],1.),"dpMax":num(&d["max"],99.)})
@@ -1582,6 +1595,10 @@ mod mode_tests {
         for mode in ["mode_single_20", HARD] {
             if let Some(device) = clock_tables(live, FightClocks::Device) {
                 let gd = device.get(mode, None).unwrap();
+                assert_eq!(gd.fight_flags(8)["leadIn"], 3.3);
+                assert!(
+                    (gd.fight_flags(14)["startOpCooldown"].as_f64().unwrap() - 4.1).abs() < 1e-9
+                );
                 assert_eq!(gd.combat_time_limit(8), 170.);
                 let after = gd.boss_level_time(14);
                 assert_eq!(after, Some(120.));
@@ -1595,6 +1612,7 @@ mod mode_tests {
             // The reference's reading stays available by the config key.
             let reference = clock_tables(live, FightClocks::REFERENCE).unwrap();
             let gd = reference.get(mode, None).unwrap();
+            assert_eq!(gd.fight_flags(14), gd.dp());
             let after = gd.boss_level_time(14);
             assert_eq!(gd.combat_time_limit(8), 170.);
             assert_eq!(gd.boss_overtime_due(241.9, after), 0.);

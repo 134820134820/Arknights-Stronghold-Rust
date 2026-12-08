@@ -114,6 +114,8 @@ pub struct FieldValues<'a> {
     pub dp_rate: f64,
     pub dp_max: f64,
     pub start_cool: f64,
+    /// Fight seconds our pieces stand on the field before the wave's schedule starts (`flags.leadIn`).
+    pub lead_in: f64,
     pub time_limit: f64,
     pub pool: Option<(f64, f64)>,
 }
@@ -239,7 +241,7 @@ fn decode_fields<'a>(
         } else {
             empty(scale, "flags.enemyScale")?;
         }
-        for k in ["dpInit", "dpPerSec", "dpMax", "startOpCooldown"] {
+        for k in ["dpInit", "dpPerSec", "dpMax", "startOpCooldown", "leadIn"] {
             number(&flags[k], &format!("flags.{k}"), |x| x >= 0.)?;
         }
     }
@@ -539,6 +541,7 @@ fn decode_fields<'a>(
         dp_rate: num(flags, "dpPerSec", 1.),
         dp_max: num(flags, "dpMax", 99.),
         start_cool: num(flags, "startOpCooldown", 3.),
+        lead_in: num(flags, "leadIn", 0.),
         time_limit: num(spec, "timeLimit", if boss { f64::INFINITY } else { 60. }),
         pool: spec["boss"].as_object().filter(|_| boss).map(|_| {
             let max = num(&spec["boss"], "poolMax", 1.).max(1.);
@@ -601,6 +604,13 @@ mod tests {
         assert!(!normal.rect.contains(8, 0) && !normal.rect.contains(12, 11));
         assert_eq!(normal.time_limit, 60.);
         assert!(normal.layer_gains && normal.pool.is_none());
+        // A spec without leadIn starts its schedule immediately at fight start.
+        assert_eq!((normal.lead_in, normal.start_cool), (0., 3.));
+        spec["flags"] = json!({"leadIn":3.9,"startOpCooldown":4.1});
+        let opened = decode(&spec).unwrap();
+        assert_eq!((opened.lead_in, opened.start_cool), (3.9, 4.1));
+        spec["flags"] = json!({"leadIn":-1});
+        assert_eq!(decode(&spec).unwrap_err(), "spec value flags.leadIn");
         spec["kind"] = json!("hidden");
         spec["flags"] = json!({"dpInit":0,"startOpCooldown":0});
         spec["boss"] = json!({"poolMax":8,"poolHp":11});

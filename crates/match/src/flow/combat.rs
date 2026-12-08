@@ -188,7 +188,7 @@ impl Match {
         seed: u32,
     ) -> Value {
         let wave = &setup.wave;
-        let mut flags = self.gd.dp();
+        let mut flags = self.gd.fight_flags(self.state.round);
         flags["layerGainsEnabled"] = json!(true);
         self.battle_header(json!({
             "seed":seed,"fieldId":field_id,"rect":{"r0":9,"r1":12,"c0":0,"c1":10},

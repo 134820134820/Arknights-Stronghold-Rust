@@ -69,7 +69,7 @@ fn echoes_of(b: &Battle, form: Form) -> Vec<usize> {
 }
 
 fn summon(b: &mut Battle, i: usize, p: &Params) {
-    let mods = b.boss_summon_mods(1.);
+    let mods = b.boss_summon_mods_for(i, 1.);
     let echoes = b
         .spawn_boss_branch("summon_enemy", 0, &mods)
         .unwrap_or_else(|| {
@@ -118,10 +118,18 @@ fn normal_attack(b: &mut Battle, i: usize, target: usize, form: Form, echo_targe
     }
 }
 
+// Primary arts and elemental damage, then one independent gauge hit around each primary target.
+// Three volleys fire at these cast times across the 4.167 s cast; remaining volleys are lost if interrupted.
+// Projectile flight after release is not modelled.
+const SKILL_EVENTS: [f64; 3] = [1.533333, 2.366667, 2.966667];
 fn pipe_skill(b: &mut Battle, i: usize, echo: usize, splash: f64, ratio: f64) {
-    for strike in 0..3 {
-        b.after_effect(f64::from(strike) * STRIKE_GAP, false, move |b| {
-            if !b.actors()[i].is_alive() || !b.actors()[echo].is_alive() {
+    let started = b.time();
+    for at in SKILL_EVENTS {
+        b.after_effect(at, false, move |b| {
+            if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), started) {
+                return;
+            }
+            if !b.actors()[echo].is_alive() {
                 return;
             }
             let (x, y) = b.actors()[echo].position();
@@ -169,7 +177,8 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
     let now = b.time();
     let a = b.actor_mut(i);
     let low = a.effective_hp_ratio() < p.threshold;
-    let can_cast = a.can_cast_enemy_skill(now, false);
+    let can_cast = super::helpers::observe_attack_state(a, now);
+    let silenced = a.flag(Flag::Silence);
     let Some(state) = a.content_mut().get_mut::<Pipe>() else {
         return;
     };
@@ -222,7 +231,11 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
             };
             state.attack = 0.;
             state.turn = turn;
-            if !echoes.is_empty() && state.left <= 1e-9 && state.sp >= p.cost - 1e-6 {
+            if !(p.form == Form::Dark && silenced)
+                && !echoes.is_empty()
+                && state.left <= 1e-9
+                && state.sp >= p.cost - 1e-6
+            {
                 state.held_until = now + p.clip;
                 state.sp = (state.sp - p.cost).max(0.);
                 state.left = (p.cooldown + p.clip).max(DT);

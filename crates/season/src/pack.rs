@@ -147,6 +147,31 @@ impl Pack {
     pub fn effects(&self) -> &Value {
         &self.0["effect"]
     }
+    /// Overlay optional per-enemy entrance delays (`season/bornDelay.json`: `{enemy_key: seconds}`)
+    /// onto wave records that do not already carry an explicit `bornDelay`.
+    pub fn apply_born_delays(&mut self, table: &Value) -> Result<(), String> {
+        let entries = table
+            .as_object()
+            .ok_or("optional bornDelay table must be a JSON object")?;
+        let mut parsed = Vec::with_capacity(entries.len());
+        for (key, delay) in entries {
+            let Some(seconds) = delay.as_f64().filter(|v| v.is_finite() && *v >= 0.) else {
+                return Err(format!("invalid bornDelay value for {key}"));
+            };
+            parsed.push((key.as_str(), seconds));
+        }
+        let Some(wave) = self.0.get_mut("wave").and_then(Value::as_object_mut) else {
+            return Ok(());
+        };
+        for (key, seconds) in parsed {
+            if let Some(record) = wave.get_mut(key).and_then(Value::as_object_mut)
+                && record.get("bornDelay").is_none_or(Value::is_null)
+            {
+                record.insert("bornDelay".into(), Value::from(seconds));
+            }
+        }
+        Ok(())
+    }
     fn diy_row(&self, unit: &Value, group: &str) -> Result<&Value, String> {
         let pick = &unit["diy"];
         let character = pick["charId"].as_str().ok_or("missing DIY character")?;
@@ -595,5 +620,43 @@ mod tests {
         }
         assert!(grid.buildable((3, 5)));
         assert!(grid.can_stand_ranged((3, 5)));
+    }
+
+    #[test]
+    fn born_delay_overlay_fills_missing_entries_and_preserves_explicit_values() {
+        let mut pack = Pack(json!({
+            "version": "act3autochess@V3_1_1",
+            "wave": {
+                "enemy_a": {"key": "enemy_a"},
+                "enemy_b": {"key": "enemy_b", "bornDelay": null},
+                "enemy_c": {"key": "enemy_c", "bornDelay": 1.25},
+                "enemy_d": {"key": "enemy_d"}
+            }
+        }));
+        pack.apply_born_delays(&json!({
+            "enemy_a": 2.5,
+            "enemy_b": 1.0,
+            "enemy_c": 9.0,
+            "enemy_unknown": 3.0
+        }))
+        .expect("apply valid bornDelay overlay");
+        assert_eq!(pack.0["wave"]["enemy_a"]["bornDelay"], json!(2.5));
+        assert_eq!(pack.0["wave"]["enemy_b"]["bornDelay"], json!(1.0));
+        assert_eq!(pack.0["wave"]["enemy_c"]["bornDelay"], json!(1.25));
+        assert!(pack.0["wave"].get("enemy_unknown").is_none());
+
+        assert!(
+            pack.apply_born_delays(&json!({"enemy_d": 4.0, "enemy_e": -1.0}))
+                .is_err()
+        );
+        assert!(pack.0["wave"]["enemy_d"].get("bornDelay").is_none());
+        assert!(pack.apply_born_delays(&json!([])).is_err());
+
+        let mut no_wave = Pack(json!({"version": "act3autochess@V3_1_1", "wave": []}));
+        assert!(
+            no_wave
+                .apply_born_delays(&json!({"enemy_a": -1.0}))
+                .is_err()
+        );
     }
 }

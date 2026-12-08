@@ -24,7 +24,7 @@ fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-const OPTIONAL_TABLES: [&str; 3] = ["attackTiming", "skillBegin", "skillLayers"];
+const OPTIONAL_TABLES: [&str; 4] = ["attackTiming", "skillBegin", "skillLayers", "bornDelay"];
 
 pub fn load(root: &Path) -> Result<Season, String> {
     let mut raw = Map::new();
@@ -75,9 +75,12 @@ pub fn load(root: &Path) -> Result<Season, String> {
     }
     let path = root.join("battle.json");
     let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let pack = Pack::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut pack = Pack::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     if pack.version() != Season::VERSION {
         return Err("battle pack version differs from season".into());
+    }
+    if let Some(table) = raw.get("bornDelay") {
+        pack.apply_born_delays(table)?;
     }
     Ok(Season::new(Arc::new(Value::Object(raw)), Arc::new(pack)))
 }

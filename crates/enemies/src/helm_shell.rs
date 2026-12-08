@@ -1,6 +1,9 @@
 use super::*;
 use simcore_engine::engine::AttackType;
 
+// Flight speed in tiles per second (independent of the enemy's own move speed).
+const FLIGHT_SPEED: f64 = 0.45;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Target {
     pub row: i32,
@@ -60,7 +63,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         let p = ability.config::<Params>().unwrap();
         super::helpers::set_token_hits(a, p.supply_exempt);
         let mut guard = Buff::new("boss:shellGuard", Value::Null);
-        guard.flags = json!({"noDisplace":true});
+        // The shell guard cancels every hit it counts.
+        guard.flags = json!({"noDisplace":true,"hitCancel":true});
         guard.persist = true;
         a.put(guard);
     }),
@@ -69,7 +73,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(&aim) = a.content().get::<Target>() else {
             return;
         };
-        let step = a.movement_speed() * 0.5 * DT;
+        let step = FLIGHT_SPEED * DT;
         if !a.step_toward((f64::from(aim.col), f64::from(aim.row)), step) {
             return;
         }

@@ -174,7 +174,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         state.elapsed -= INTERVAL;
         let previous = state.host;
-        let host = actor.blocker().filter(|&i| battle.actors()[i].is_alive());
+        let blocker = (!actor.is_born()).then(|| actor.blocker()).flatten();
+        let host = blocker.filter(|&i| battle.actors()[i].is_alive());
         if host != previous {
             detach(battle, source);
             if let Some(host) = host {

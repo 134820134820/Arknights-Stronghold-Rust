@@ -428,7 +428,8 @@ impl Battle {
             let flight = profile
                 .projectile
                 .speed()
-                .filter(|_| ranged_shot && hypot(a.x - t.x, a.y - t.y) > 0.75);
+                .filter(|_| ranged_shot && hypot(a.x - t.x, a.y - t.y) > 0.75)
+                .map(|speed| wave.projectile_speed.unwrap_or(speed));
             if let Some(speed) = flight {
                 let mut impact = UnitImpact::default();
                 impact.source_attack = volley;
@@ -481,13 +482,7 @@ impl Battle {
             let bl = self.actors[i]
                 .blocker
                 .filter(|_| !self.enemy_ignores_blocker(i));
-            let order = |u: &Actor| {
-                if u.aggro != 0 {
-                    u.aggro
-                } else {
-                    i64::from(u.seq)
-                }
-            };
+            let order = |u: &Actor| u.enemy_target_priority().1;
             (Some(j) != bl)
                 .cmp(&(Some(k) != bl))
                 .then(targeting::diff(b.s.taunt, a.s.taunt))
@@ -838,8 +833,11 @@ impl Battle {
         }
     }
     pub(super) fn official_poll_pass(&mut self) {
-        let tick = self.tick;
-        if tick == 0 || tick % AUTO_CAST_POLL_TICKS != 0 {
+        // Check starting units in deployment order, then later arrivals.
+        // Stop checking a player's units after the first successful cast.
+        let scheduler_tick = ((self.lead_in - 1e-9) / DT).ceil() as u32;
+        let elapsed = self.tick.saturating_sub(scheduler_tick);
+        if elapsed == 0 || elapsed % AUTO_CAST_POLL_TICKS != 0 {
             return;
         }
         let mut units = std::mem::take(&mut self.poll_units);
@@ -887,8 +885,14 @@ impl Battle {
             k.kind,
             SkillKind::Duration | SkillKind::Ammo | SkillKind::Toggle
         );
+        // Specs without leadIn keep the legacy poll cooldown behavior.
+        let ready_at = if self.lead_in > 0. {
+            now
+        } else {
+            f64::INFINITY
+        };
         if !a.alive
-            || !a.ready(k, f64::INFINITY, false)
+            || !a.ready(k, ready_at, false)
             || (!timed && !k.attack.enabled && now < a.next_cast - 1e-9)
         {
             return false;

@@ -419,29 +419,46 @@ fn collinear(a: Tile, b: Tile, c: Tile) -> bool {
     (b.0 - a.0) * (c.1 - a.1) == (b.1 - a.1) * (c.0 - a.0)
         && (b.0 - a.0) * (c.0 - b.0) + (b.1 - a.1) * (c.1 - b.1) > 0
 }
-fn ray((mut r, mut c): Tile, (er, ec): Tile, clear: impl Fn(Tile) -> bool) -> bool {
-    let (dr, dc) = ((er - r).abs(), (ec - c).abs());
-    let (sr, sc) = ((er - r).signum(), (ec - c).signum());
-    let mut err = dc - dr;
-    if !clear((r, c)) {
-        return false;
+/// Bresenham line-of-sight test for path smoothing on diagonal-capable routes: walks along the
+/// longer axis from lower to higher coordinate, requiring every traversed cell and both corner
+/// cells at each sideways step to be clear. When moving at most one cell sideways, the full
+/// bounding rectangle must be clear so paths cannot cut past blocked corners.
+fn ray(a: Tile, b: Tile, clear: impl Fn(Tile) -> bool) -> bool {
+    let steep = (b.1 - a.1).abs() < (b.0 - a.0).abs();
+    let (mut x0, mut y0, mut x1, mut y1) = if steep {
+        (a.0, a.1, b.0, b.1)
+    } else {
+        (a.1, a.0, b.1, b.0)
+    };
+    if x1 < x0 {
+        std::mem::swap(&mut x0, &mut x1);
+        std::mem::swap(&mut y0, &mut y1);
     }
-    while (r, c) != (er, ec) {
-        let e = 2 * err;
-        let (pr, pc) = (r, c);
-        if e > -dr {
-            err -= dr;
-            c += sc;
+    let cell = |x: i32, y: i32| if steep { (x, y) } else { (y, x) };
+    let (dx, dy) = (x1 - x0, (y1 - y0).abs());
+    let step = if y0 < y1 { 1 } else { -1 };
+    if dy < 2 {
+        for r in a.0.min(b.0)..=a.0.max(b.0) {
+            for c in a.1.min(b.1)..=a.1.max(b.1) {
+                if !clear((r, c)) {
+                    return false;
+                }
+            }
         }
-        if e < dc {
-            err += dc;
-            r += sr;
-        }
-        if r != pr && c != pc && (!clear((r, pc)) || !clear((pr, c))) {
+    }
+    let mut err = -dx;
+    let mut y = y0;
+    for x in x0..=x1 {
+        if !clear(cell(x, y)) {
             return false;
         }
-        if !clear((r, c)) {
-            return false;
+        err += 2 * dy;
+        if x < x1 && err >= 0 {
+            if !clear(cell(x, y + step)) || !clear(cell(x + 1, y)) {
+                return false;
+            }
+            y += step;
+            err -= 2 * dx;
         }
     }
     true
@@ -470,5 +487,38 @@ fn cross((mut r, mut c): Tile, (er, ec): Tile, mut visit: impl FnMut(Tile)) {
             ky += 1;
         }
         visit((r, c));
+    }
+}
+
+#[cfg(test)]
+mod ray_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn narrow_rectangle_and_corner_cells_are_checked_in_both_directions() {
+        for (a, b, obstruction) in [
+            ((0, 0), (1, 3), (1, 0)),
+            ((0, 0), (3, 1), (0, 1)),
+            ((0, 2), (3, 0), (1, 2)),
+            ((0, 0), (2, 2), (0, 1)),
+        ] {
+            for (from, to) in [(a, b), (b, a)] {
+                assert!(ray(from, to, |_| true));
+                assert!(!ray(from, to, |p| p != obstruction));
+            }
+        }
+    }
+
+    #[test]
+    fn off_center_rejoin_checks_the_segment_it_actually_travels() {
+        let mut grid =
+            Grid::new(&json!({"r0":0,"r1":2,"c0":0,"c1":3}), &json!(vec![1; N])).unwrap();
+        grid.set_platform((1, 0));
+        // The tile-to-tile smoothing rectangle includes (1,0), but this off-center segment misses it.
+        assert!(!ray((0, 0), (1, 3), |p| grid.ground_passable(p)));
+        assert!(grid.straight(0.4, 0., (1, 3)));
+        grid.set_crate((0, 1), true);
+        assert!(!grid.straight(0.4, 0., (1, 3)));
     }
 }

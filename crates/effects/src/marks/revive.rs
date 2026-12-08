@@ -22,7 +22,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
 
 pub(super) fn install_hooks(hooks: &mut Hooks) {
     hooks.on_effect_setup.on(0, true, |battle| {
-        battle.hooks_mut().on_battle_start.on(0, true, |b| {
+        battle.hooks_mut().on_battle_start.on(0, true, |b| b.at_auto_chess_mode_change(|b| {
             let exits: Vec<_> = b.player_effect_rosters()
                 .flat_map(|(effects, roster)| {
                     effects.hooks::<OpeningExit>().iter().map(move |exit| roster.start + exit.0)
@@ -31,6 +31,6 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
             for unit in exits {
                 b.knock_out(unit);
             }
-        });
+        }));
     });
 }

@@ -80,7 +80,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let p = ability.config::<Params>().unwrap();
         let actor = battle.actor_mut(i);
         let blocked = actor.blocker().is_some();
-        let can_act = !actor.is_hidden() && !actor.flag(Flag::Stun);
+        let can_act = !actor.is_hidden() && !actor.flag(Flag::Stun) && !actor.is_born();
         let state = actor.content_mut().get_or_default::<Pompeii>();
         if !blocked {
             state.held = 0.;

@@ -313,9 +313,11 @@ fn spawn_webs(b: &mut Battle, i: usize, web: &str, targets: usize, batch: usize)
         let host = &b.actors()[j];
         let (x, y) = host.position();
         let parent = b.actors()[i].spawn_input();
+        // Summoned webs inherit the round's full enemy scale (only the leader uses the boss HP pool).
+        let mods = b.boss_summon_mods_for(i, 1.);
         let input = json!({
             "enemyKey": web, "countInTotal": false, "ownerPlayerId": b.actor_player_id(i),
-            "sourcePlayerId": parent["sourcePlayerId"], "mods": parent["mods"],
+            "sourcePlayerId": parent["sourcePlayerId"], "mods": mods,
             "route": {"motion":"WALK", "start":[y,x], "end":[y,x], "checkpoints":[["WAIT", 99999]]}
         });
         if let Some(k) = b.spawn_boss_enemy(input, Some((x, y)))

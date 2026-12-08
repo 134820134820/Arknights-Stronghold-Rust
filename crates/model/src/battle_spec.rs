@@ -42,6 +42,7 @@ pub const FLAGS: &[&str] = &[
     "dpPerSec",
     "dpMax",
     "startOpCooldown",
+    "leadIn",
     "enemyScale",
 ];
 pub const PLAYER: &[&str] = &[

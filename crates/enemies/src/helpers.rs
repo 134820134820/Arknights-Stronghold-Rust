@@ -1,5 +1,77 @@
 use super::*;
 
+// Leaving the attack state interrupts the ability even if control ends before the attack event.
+// Silence is checked when choosing the skill, not during an active cast.
+#[derive(Debug)]
+struct AttackInterruptedAt(f64);
+
+pub(super) fn observe_attack_state(actor: &mut Actor, now: f64) -> bool {
+    let can_act = actor.can_cast_enemy_skill(now, false) && !actor.flag(Flag::Unbalanced);
+    if !can_act {
+        actor.content_mut().insert(AttackInterruptedAt(now));
+    }
+    can_act
+}
+
+pub(super) fn attack_event_pending(actor: &Actor, now: f64, started: f64) -> bool {
+    actor.can_cast_enemy_skill(now, false)
+        && !actor.flag(Flag::Unbalanced)
+        && actor
+            .content()
+            .get::<AttackInterruptedAt>()
+            .is_none_or(|last| last.0 < started)
+}
+
+#[derive(Debug, Default)]
+pub(super) struct AttackClip {
+    elapsed: f64,
+}
+
+impl AttackClip {
+    // Whether this tick crosses the attack event and whether the ability has finished (including interruption).
+    pub(super) fn advance(
+        &mut self,
+        dt: f64,
+        can_continue: bool,
+        event: f64,
+        end: f64,
+    ) -> (bool, bool) {
+        if !can_continue {
+            return (false, true);
+        }
+        let before = self.elapsed;
+        self.elapsed += dt;
+        let event = event - 1e-6;
+        (
+            before < event && self.elapsed >= event,
+            self.elapsed >= end - 1e-6,
+        )
+    }
+}
+
+#[cfg(test)]
+mod attack_clip_tests {
+    use super::*;
+
+    #[test]
+    fn interrupting_the_mech_or_eel_clip_loses_only_attacks_that_have_not_fired() {
+        for (attack, end) in [(2., 3.466667), (2.433333, 2.933333)] {
+            let mut cast = AttackClip::default();
+            assert_eq!(cast.advance(attack - DT, true, attack, end), (false, false));
+            assert_eq!(cast.advance(DT, false, attack, end), (false, true));
+
+            let mut cast = AttackClip::default();
+            assert_eq!(cast.advance(attack, true, attack, end), (true, false));
+            assert_eq!(cast.advance(DT, true, attack, end), (false, false));
+            assert_eq!(cast.advance(DT, false, attack, end), (false, true));
+
+            let mut cast = AttackClip::default();
+            assert_eq!(cast.advance(end, true, attack, end), (true, true));
+        }
+    }
+}
+
+// Alternate seats only within the highest blocker/taunt/regular tier.
 pub(super) fn fair_order(battle: &Battle, source: usize, turn: &mut usize) -> Vec<usize> {
     let mut targets: Vec<_> = (0..battle.actors().len())
         .filter(|&target| battle.enemy_can_target(source, target, true))
@@ -11,10 +83,8 @@ pub(super) fn fair_order(battle: &Battle, source: usize, turn: &mut usize) -> Ve
     }
     let blocker = battle.actors()[source].blocker();
     let priority = |target: usize| {
-        (
-            blocker == Some(target),
-            battle.actors()[target].enemy_target_priority().0,
-        )
+        let (taunt, (is_regular, _)) = battle.actors()[target].enemy_target_priority();
+        (blocker == Some(target), taunt, is_regular)
     };
     let top = priority(targets[0]);
     let end = targets

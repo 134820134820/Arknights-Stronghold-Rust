@@ -241,15 +241,26 @@ impl Actor {
         }
     }
 
-    pub fn enemy_target_priority(&self) -> (f64, i64) {
-        (
-            self.s.taunt,
-            if self.aggro != 0 {
-                self.aggro
-            } else {
-                i64::from(self.seq)
-            },
-        )
+    /// Allied summons that use the enemy-class movement/targeting tier (e.g. Leithanien/Yan summons).
+    pub fn enemy_class_ally(&self) -> bool {
+        self.enemy.is_none()
+            && self
+                .unit_content()
+                .is_some_and(|u| u.id.starts_with("enemy_"))
+    }
+
+    /// Enemy target priority: taunt first, then aggro order (larger first).
+    /// Operators and tokens always rank ahead of enemy-class allied summons at equal taunt,
+    /// while enemy-class allies rank by negated remaining pursuit distance.
+    pub fn enemy_target_priority(&self) -> (f64, (bool, i64)) {
+        let order = if self.enemy_class_ally() {
+            // Fixed-point conversion with 32 fractional bits.
+            let distance = self.pursuit_distance() as f32;
+            (false, -(distance * (1_u64 << 32) as f32) as i64)
+        } else {
+            (true, self.aggro_order())
+        };
+        (self.s.taunt, order)
     }
 
     pub fn is_isolated(&self) -> bool {

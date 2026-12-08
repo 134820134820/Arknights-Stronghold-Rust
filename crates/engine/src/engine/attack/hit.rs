@@ -214,10 +214,16 @@ impl Battle {
         if stopped {
             self.hit_taken(j, &event); // dodged / blocked (a full shield notifies through HP)
         }
-        if cancelled && !stopped && !event.tags.contains(&CANCELLED) {
+        let hit_counted = damage > 0.0
+            && (self.actors[j].flag(Flag::HitCount) || self.actors[j].flag(Flag::HitCountArts));
+        let hit_rejected = hit_counted
+            && !self.actors[j].flag(Flag::HitCount)
+            && !matches!(kind, DamageType::Arts | DamageType::True);
+        let hit_cancelled = hit_counted && (self.actors[j].flag(Flag::HitCancel) || hit_rejected);
+        if (cancelled || hit_cancelled) && !stopped && !event.tags.contains(&CANCELLED) {
             event.tags.push(CANCELLED);
         }
-        if !stopped && source.is_some() {
+        if !stopped && !hit_cancelled && source.is_some() {
             self.on_damage_landing(j, &event, damage);
         }
         let removed = if stopped {

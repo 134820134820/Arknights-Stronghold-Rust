@@ -5,11 +5,11 @@
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B_(Edition_2024)-b7410e?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Season](https://img.shields.io/badge/Season-act3autochess%40V3__1__1_(2.8.01)-0f766e?style=flat-square)](#环境与数据准备)
-[![Release](https://img.shields.io/badge/Release-v0.2.1-4f46e5?style=flat-square)](../../releases/tag/v0.2.1)
+[![Release](https://img.shields.io/badge/Release-v0.2.2-4f46e5?style=flat-square)](../../releases/tag/v0.2.2)
 
 <p>
   <a href="#背景">背景</a> ·
-  <a href="#v021-更新">v0.2.1 更新</a> ·
+  <a href="#v022-更新">v0.2.2 更新</a> ·
   <a href="#性能实测">性能</a> ·
   <a href="#环境与数据准备">数据与运行</a> ·
   <a href="#整局对接协议json-lines">接口</a> ·
@@ -28,6 +28,18 @@
 自己在做《明日方舟》卫戍协议 AI 相关的项目，原本基于 JS 的网页模拟器很适合玩，但拿来跑批量对局推演、站位搜索或强化学习训练时速度很快会成为瓶颈。因此把底层的战斗引擎和完整 1–4 席对局状态机用 Rust 重写并做了性能优化，再把这套纯粹的模拟器核心开源出来，方便有同样需求的同行直接使用。对局支持单场战斗（30 帧/秒确定性推演）、1–4 席完整对局（含单人规程与四人同盟）、合法动作生成与校验以及内存快照分叉，到需要决策时停下等待外部输入，外面可以自由接规则策略、搜索或 RL 框架。
 
 项目最初期从 [sganggs/Stronghold-Protocol](https://github.com/sganggs/Stronghold-Protocol) 获得了很大启发与起步参考——上游能把如此庞杂的卫戍协议玩法完整复刻出来本身非常厉害。不过在后续面向 AI 训练与实机对齐的过程中，我们结合实机对局表现对机制与边界做了大量独立核对和修正，整体口径更偏向实机，因此在部分细节和结算上会与原版 JS 模拟器存在刻意差异，属于正常现象。
+
+## v0.2.2 更新
+
+在 `v0.2.1` 基础上大幅提升战斗引擎与首领战实机保真度（继续直接沿用 [`v0.2.0`](../../releases/tag/v0.2.0) 公开数据包，无需重下数据）：
+
+- **开局预刷怪窗口与敌人出生延迟**：新增 `leadIn` 开局前置窗口（实机时钟下按 `2.0 + 0.1 × round + 0.5` 秒推算），窗口内错峰部署开局干员，费用回复于波次启动前 `0.5s` 解锁，开局模式切换效果与波次按窗口对齐启动；新增敌人出生延迟（`bornDelay`）机制与可选外置叠加表 `season/bornDelay.json`（与 `attackTiming` / `skillBegin` / `skillLayers` 同口径，缺失时默认 `0`），敌人在出生延迟期间不移动、不攻击（登场技除外）但可被阻挡、选中与受击。
+- **首领技能时序与召唤物保真**：
+  - **鳗鱼**：放电改为替代普攻施法（含施法事件与慢速倍率缩放，眩晕/沉默下继续推进空闲冷却），修正目标碰撞半径与强化攻击间隔重置。
+  - **量变之械**：小队召唤改为替代普攻施法、普攻弹道速度对齐 `4 格/秒`、召唤零件继承回合血量倍率并优先前往目标干员格、板甲在出生延迟期间保持等待。
+  - **鹿 / 狮 / 管风琴 / 昆图斯 / 舵手 / 茧**：技能命中对齐实际攻击事件落点（被打断时取消未结算事件）、鹿/狮自毁扣血移至施法结束结算、舵手炮弹按飞行速度结算并取消被计数的命中、所有首领召唤物与子代敌人完整继承回合倍率。
+- **寻路平滑、追击与仇恨修复**：寻路直线平滑补齐拐角与窄矩形清空校验；莱塔尼亚召唤物改为按最高仇恨追击目标格（到达后重置追踪）；敌方仇恨排序确保干员与装置优先于友方敌人类召唤物；禁止敌方选中不可攻击的道具/装置类召唤物。
+- **伤害类型与结算修正**：骨刃（`acarm133`）伤害标记为 `Addition` 类型、保留赛季协同的 `Buff` / `Splash` / `Addition` 伤害类型；被计数盾取消或拒绝的命中不再触发命中后回调；补齐 `boss_template` 悬空校验与单人旧表缺项保护。工作区单元测试增至 **136 项**。
 
 ## v0.2.1 更新
 
@@ -61,7 +73,7 @@
 
 1. **工具链**：需要 **Rust 1.88+**（支持 Rust 2024 edition 与 `let chains`，实测 `rustc/cargo 1.99.0` 通过）。
 2. **赛季数据目录（`--data <DIR>`）**：
-   源码只包含规则与结算逻辑，不含游戏数据文件。`cargo test --release --locked --workspace` 的 126 项单元测试可直接运行、不依赖外部数据；运行 `simcore` 整局或战斗命令时，可直接下载 [`v0.2.0`](../../releases/tag/v0.2.0) Release 附带的 `act3autochess-v3_1_1-data.tar.gz`（`1.61 MiB`，SHA-256: `e7113243e76597224c7587e3523337cec132f19618bc5601987c5dadc69298a4`）并在仓库根目录解压（`tar -xzf act3autochess-v3_1_1-data.tar.gz`，解压后即得到 `./data/`），或自行提供匹配 `act3autochess@V3_1_1`（2.8.01）的数据目录（含 `format: 2` 的 `battle.json` 与 16 份核心 `season/*.json`；若未提供可选的 `attackTiming` / `skillBegin` / `skillLayers`，启动时会给出提示并自动替换为默认数值/规则估算，部分帧级细节可能与真机略有偏差）。
+   源码只包含规则与结算逻辑，不含游戏数据文件。`cargo test --release --locked --workspace` 的 136 项单元测试可直接运行、不依赖外部数据；运行 `simcore` 整局或战斗命令时，可直接下载 [`v0.2.0`](../../releases/tag/v0.2.0) Release 附带的 `act3autochess-v3_1_1-data.tar.gz`（`1.61 MiB`，SHA-256: `e7113243e76597224c7587e3523337cec132f19618bc5601987c5dadc69298a4`）并在仓库根目录解压（`tar -xzf act3autochess-v3_1_1-data.tar.gz`，解压后即得到 `./data/`），或自行提供匹配 `act3autochess@V3_1_1`（2.8.01）的数据目录（含 `format: 2` 的 `battle.json` 与 16 份核心 `season/*.json`；若未提供可选的 `attackTiming` / `skillBegin` / `skillLayers` / `bornDelay`，启动时会给出提示并自动替换为默认数值/规则估算，部分帧级细节可能与真机略有偏差）。
 
 <details>
 <summary>查看数据目录结构（1 份战斗包 + 16 份核心赛季 JSON）</summary>

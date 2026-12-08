@@ -74,7 +74,7 @@ fn tick(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
     };
     let now = battle.time();
     let actor = battle.actor_mut(i);
-    if actor.flag(Flag::Silence) || actor.flag(Flag::Stun) || now < actor.unbalance_until() - 1e-9 {
+    if !actor.can_cast_enemy_skill(now, true) {
         return;
     }
     let time = &mut actor.content_mut().get_or_default::<Clock>().0;

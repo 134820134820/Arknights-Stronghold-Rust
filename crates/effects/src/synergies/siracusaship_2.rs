@@ -273,6 +273,7 @@ fn pulse(b: &mut Battle, p: Power, credit: usize) {
             let (dx, dy) = (candidate.x - x, candidate.y - y);
             if crate::located_enemy(candidate) && dx * dx + dy * dy <= 1.1 * 1.1 + 1e-9 {
                 let mut hit = DamageEvent::periodic(amount, Some(credit));
+                hit.attack_type = AttackType::Splash;
                 hit.tags.push("bond:siracusa");
                 b.deal_damage(k, hit);
             }
@@ -364,6 +365,7 @@ fn damaged(battle: &mut Battle, target: usize, event: &DamageEvent, _: f64) {
     if success {
         if amount > 0. {
             let mut damage = DamageEvent::new(Some(unit), DamageType::True, amount);
+            damage.attack_type = AttackType::Addition;
             damage.can_dodge = false;
             damage.tags.push(SPEED);
             battle.deal_damage(target, damage);

@@ -44,7 +44,7 @@ fn tick(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
         return;
     }
     state.elapsed -= 0.25;
-    if !activate(battle, enemy) {
+    if battle.actors()[enemy].is_born() || !activate(battle, enemy) {
         return;
     }
     let state = battle

@@ -30,7 +30,12 @@ pub(super) struct Params {
 
 pub(super) fn read(input: AbilityInput<'_>) -> Params {
     let r = input.record;
-    let pair = |v: &Value| (v[0].as_i64().unwrap_or(0) as i32, v[1].as_i64().unwrap_or(0) as i32);
+    let pair = |v: &Value| {
+        (
+            v[0].as_i64().unwrap_or(0) as i32,
+            v[1].as_i64().unwrap_or(0) as i32,
+        )
+    };
     Params {
         landing: pair(&r["landing"]),
         route_end: pair(&r["routeEnd"]),
@@ -71,30 +76,38 @@ pub(super) const HOOKS: Hooks = Hooks {
 };
 
 fn spawn(b: &mut Battle, i: usize, ability: &EnemyAbility) {
-    let Some(&p) = ability.config::<Params>() else { return };
+    let Some(&p) = ability.config::<Params>() else {
+        return;
+    };
     let actor = b.actor_mut(i);
-    actor.content_mut().insert(Cannon { sp: p.init_sp.max(0.), ..Cannon::default() });
+    actor.content_mut().insert(Cannon {
+        sp: p.init_sp.max(0.),
+        ..Cannon::default()
+    });
     let mut fixed = Buff::new("cnnon:fixed", Value::Null);
     // Non-forced HP changes leave the cannon with at least 1 HP.
-    fixed.flags = json!({"noMove": true, "unblockable": true, "noDisplace": true, "undeadable": true});
+    fixed.flags =
+        json!({"noMove": true, "unblockable": true, "noDisplace": true, "undeadable": true});
     fixed.persist = true;
     actor.put(fixed);
     let mut guard = Buff::new(CRIPPLE_GUARD, Value::Null);
     guard.persist = true;
     actor.put(guard);
     install_status_rejection(b, i, 100, |_, status| status == Status::Cold);
-    b.hooks_mut().on_hp_damage.on_owned(i, -1000, false, |b, target, _, hp| {
-        if b.hook_owner() != Some(target) || !(hp.amount > 0.) {
-            return;
-        }
-        let current = b.actors()[target].hp();
-        if current <= 1. + 1e-9 {
-            hp.amount = 0.;
-            death_branch(b, target);
-        } else {
-            hp.amount = hp.amount.min(current - 1.);
-        }
-    });
+    b.hooks_mut()
+        .on_hp_damage
+        .on_owned(i, -1000, false, |b, target, _, hp| {
+            if b.hook_owner() != Some(target) || !(hp.amount > 0.) {
+                return;
+            }
+            let current = b.actors()[target].hp();
+            if current <= 1. + 1e-9 {
+                hp.amount = 0.;
+                death_branch(b, target);
+            } else {
+                hp.amount = hp.amount.min(current - 1.);
+            }
+        });
     // Direct HP loss stops at 1 HP. Only a damage
     // event can start the cannon's death sequence.
 }
@@ -126,7 +139,9 @@ fn death_branch(b: &mut Battle, i: usize) {
 }
 
 fn tick(b: &mut Battle, i: usize, ability: &EnemyAbility) {
-    let Some(&p) = ability.config::<Params>() else { return };
+    let Some(&p) = ability.config::<Params>() else {
+        return;
+    };
     check_removed_shots(b, i);
     if !b.actors()[i].is_alive() {
         return;
@@ -138,7 +153,7 @@ fn tick(b: &mut Battle, i: usize, ability: &EnemyAbility) {
     }
     let cannon = &b.actors()[i];
     let dying = cannon.content().get::<Cannon>().is_some_and(|c| c.dying);
-    let stunned = cannon.flag(Flag::Stun);
+    let stunned = cannon.flag(Flag::Stun) || cannon.is_born();
     if !dying {
         board(b, i);
         let full = {
@@ -173,7 +188,9 @@ fn board(b: &mut Battle, i: usize) {
             || e.is_flying()
             || b.is_fixed_device_enemy(j)
             || e.mass() > MAX_MASS + 1e-9
-            || e.content().get::<Arrived>().is_some_and(|a| now < a.0 - 1e-9)
+            || e.content()
+                .get::<Arrived>()
+                .is_some_and(|a| now < a.0 - 1e-9)
         {
             continue;
         }
@@ -194,7 +211,12 @@ fn board(b: &mut Battle, i: usize) {
 }
 
 fn fire(b: &mut Battle, i: usize) {
-    let Some(&p) = b.actors()[i].enemy_ability().and_then(|a| a.config::<Params>()) else { return };
+    let Some(&p) = b.actors()[i]
+        .enemy_ability()
+        .and_then(|a| a.config::<Params>())
+    else {
+        return;
+    };
     let atk = b.actors()[i].attack();
     let passenger = state(b, i).aboard.take();
     let (lr, lc) = p.landing;
@@ -262,7 +284,9 @@ fn check_removed_shots(b: &mut Battle, i: usize) {
         .filter(|&shot| b.enemy_projectile_position(shot).is_none())
         .collect();
     for shot in gone {
-        let Some(flight) = take_flight(b, i, shot) else { continue };
+        let Some(flight) = take_flight(b, i, shot) else {
+            continue;
+        };
         if let Some(passenger) = flight.passenger
             && b.actors()[passenger].is_alive()
         {
@@ -275,7 +299,12 @@ fn check_removed_shots(b: &mut Battle, i: usize) {
 }
 
 fn release(b: &mut Battle, i: usize, passenger: usize, (x, y): (f64, f64)) {
-    let Some(&p) = b.actors()[i].enemy_ability().and_then(|a| a.config::<Params>()) else { return };
+    let Some(&p) = b.actors()[i]
+        .enemy_ability()
+        .and_then(|a| a.config::<Params>())
+    else {
+        return;
+    };
     if !b.actors()[passenger].is_alive() {
         return;
     }

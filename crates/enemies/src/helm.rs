@@ -2,6 +2,8 @@ use super::*;
 use simcore_engine::engine::hooks::Subscription;
 
 const SHELL_CLIP: f64 = 2.333;
+// Skill 1 waits for its attack event: the shell projectile leaves at the event time rather than cast start.
+const SHELL_EVENT: f64 = 1.2333;
 
 #[derive(Debug)]
 pub(super) struct Params {
@@ -102,6 +104,28 @@ fn drone_death(b: &mut Battle, victim: usize, reason: DeathReason, credit: Optio
     }
 }
 
+// The attack event of skill 1. The cast is lost if the leader cannot finish it, and the
+// skill emits nothing once its target is gone.
+fn launch(b: &mut Battle, i: usize, target: usize, started: f64) {
+    let now = b.time();
+    if !super::helpers::attack_event_pending(&b.actors()[i], now, started)
+        || !b.actors()[target].is_alive()
+    {
+        return;
+    }
+    let (y, x) = b.actors()[i].tile();
+    let (row, col) = b.actors()[target].tile();
+    let (px, py) = b.actors()[i].position();
+    let mods = b.boss_summon_mods_for(i, 1.);
+    let spawn = json!({"enemyKey":"enemy_9016_acstmr","tag":"part","countInTotal":false,"mods":mods,
+        "route":{"start":[y,x],"end":[row,col],"checkpoints":[{"type":"WAIT","time":99999}]}});
+    if let Some(shell) = b.spawn_boss_enemy(spawn, Some((px, py))) {
+        b.actor_mut(shell)
+            .content_mut()
+            .insert(super::helm_shell::Target { row, col, boss: i });
+    }
+}
+
 // (start the cut, end the cut) at one poll of acstmk_t_1.
 fn guard_turn(low: bool, hp: f64, ratio: f64) -> (bool, bool) {
     (!low && hp < ratio, low && hp >= ratio)
@@ -131,7 +155,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let now = b.time();
         let a = b.actor_mut(i);
         let hp = a.effective_hp_ratio();
-        let cast = a.can_cast_enemy_skill(now, false);
+        let cast = super::helpers::observe_attack_state(a, now);
         let Some(state) = a.content_mut().get_mut::<Helm>() else {
             b.record_missing_field(i, "content.helm");
             return;
@@ -172,7 +196,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             a.remove("boss:helmGuard");
         }
         if let Some((_, _, ratio, hp_ratio, branch, key)) = drones {
-            let mods = b.boss_summon_mods(if *hp_ratio > 0. { *hp_ratio } else { 1. });
+            let mods = b.boss_summon_mods_for(i, if *hp_ratio > 0. { *hp_ratio } else { 1. });
             let drones = b.spawn_boss_branch(branch, 0, &mods).unwrap_or_else(|| {
                 let (x, y) = b.actors()[i].position();
                 let pos = b.actors()[i].tile();
@@ -220,7 +244,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             b.record_missing_field(i, "content.helm");
             return None;
         };
-        if state.shell > 1e-9 || !a.can_cast_enemy_skill(b.time(), false) {
+        if state.shell > 1e-9 || !a.can_cast_enemy_skill(b.time(), true) {
             return None;
         }
         let mut targets = candidates(b, i);
@@ -233,17 +257,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             return None;
         };
         state.shell = (cooldown + SHELL_CLIP).max(DT);
-        let (y, x) = b.actors()[i].tile();
-        let (row, col) = b.actors()[target].tile();
-        let (px, py) = b.actors()[i].position();
-        let mods = b.boss_summon_mods(1.);
-        let spawn = json!({"enemyKey":"enemy_9016_acstmr","tag":"part","countInTotal":false,"mods":mods,
-            "route":{"start":[y,x],"end":[row,col],"checkpoints":[{"type":"WAIT","time":99999}]}});
-        if let Some(shell) = b.spawn_boss_enemy(spawn, Some((px, py))) {
-            b.actor_mut(shell)
-                .content_mut()
-                .insert(super::helm_shell::Target { row, col, boss: i });
-        }
+        let started = b.time();
+        b.after_effect(SHELL_EVENT, false, move |b| launch(b, i, target, started));
         Some(SHELL_CLIP)
     }),
     ..Hooks::EMPTY

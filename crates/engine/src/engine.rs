@@ -458,6 +458,14 @@ enum Leg {
     Appear(Tile),
 }
 const MAX_BATTLE_SECONDS: f64 = 3600.;
+/// Cost generation unlocks this many battle seconds before the wave schedule starts.
+const COST_UNLOCK_BEFORE_WAVE: f64 = 0.5;
+/// Whether the deployment cost rises at fight second `now` of a fight whose schedule starts at `lead_in`.
+fn cost_rises(now: f64, lead_in: f64) -> bool {
+    now >= lead_in - COST_UNLOCK_BEFORE_WAVE - 1e-9
+}
+/// The buff key that holds an enemy in its entrance delay state (`EnemyDef::born_delay`).
+pub const BORN_STATE: &str = "born";
 
 #[derive(Clone, Debug, Default)]
 struct Route {
@@ -1300,6 +1308,7 @@ pub struct Battle {
     dp_rate: f64,
     dp_max: f64,
     start_cool: f64,
+    lead_in: f64,
     bottom_up: bool,
     effects: PlayerEffects,
     buckets: Vec<Vec<usize>>,
@@ -1375,6 +1384,12 @@ impl Battle {
     }
     pub fn dp_rate(&self) -> f64 {
         self.dp_rate
+    }
+    /// Battle second at which the wave schedule starts (`flags.leadIn`, 0 when absent).
+    /// During the opening window, starting pieces deploy in staggered order (`2.0 + 0.1 * round` seconds),
+    /// then cost generation unlocks 0.5 seconds before the wave schedule and auto-cast polls begin.
+    pub fn lead_in(&self) -> f64 {
+        self.lead_in
     }
     pub fn rng_draw(&mut self) -> f64 {
         self.rng.draw()
@@ -1711,7 +1726,7 @@ impl Battle {
                 &d,
                 &data.wave["wave"],
                 spec.enemy_overrides,
-                &input["mods"],
+                &wave_runtime::child_mods(input, &content),
                 registry.waves,
                 &mut Vec::new(),
             )?;
@@ -1721,7 +1736,9 @@ impl Battle {
                 .clamp(1., wave_runtime::MAX_ALIVE_ENEMIES as f64) as usize;
             for j in 0..count {
                 queue.push(Spawn {
-                    at: num(input, "time", 0.).max(0.)
+                    // The wave's schedule starts `lead_in` seconds into the fight (see `Battle::lead_in`).
+                    at: spec.lead_in.max(0.)
+                        + num(input, "time", 0.).max(0.)
                         + j as f64 * num(input, "interval", 0.).max(0.),
                     input: input.clone(),
                     def: d.clone(),
@@ -1825,6 +1842,7 @@ impl Battle {
             dp_rate: spec.dp_rate,
             dp_max: spec.dp_max,
             start_cool: spec.start_cool,
+            lead_in: spec.lead_in.max(0.),
             bottom_up: data.stage["bottomUp"] == true,
             occupied: Vec::new(),
             buckets: vec![vec![]; (targeting::ROWS * targeting::COLS) as usize],
@@ -2009,12 +2027,72 @@ impl Battle {
         for actor in std::mem::take(&mut self.devices) {
             self.place_device(actor, true);
         }
-        for i in self
+        let order = self
             .field
-            .initial_deployment_order(&self.actors[..self.n_ops], self.bottom_up)
-        {
-            self.deploy(i, true);
+            .initial_deployment_order(&self.actors[..self.n_ops], self.bottom_up);
+        if self.lead_in > 0. {
+            // Stagger starting deployments across the prespawn window, falling back to immediate
+            // tick-0 landing whenever the remaining window cannot fit all drops before wave start.
+            let window = (self.lead_in - COST_UNLOCK_BEFORE_WAVE).max(0.) as f32;
+            let count = order.len();
+            let step = if count <= 1 || window < CLIENT_FRAME {
+                None
+            } else {
+                let max_interval = window / (count - 1) as f32;
+                let seconds = (window / (count + 1) as f32).min(0.15).min(max_interval);
+                let frames = (seconds / CLIENT_FRAME).round_ties_even().max(1.);
+                let step = f64::from(frames) * DT;
+                (step * (count - 1) as f64 <= self.lead_in - DT + 1e-9).then_some(step)
+            };
+            if let Some(interval) = step {
+                self.prespawn(order.into_iter(), interval);
+            } else {
+                for i in order {
+                    self.deploy(i, true);
+                }
+                self.finish_initial_aggro();
+                self.finish_opening_after_deploy();
+            }
+        } else {
+            for i in order {
+                self.deploy(i, true);
+            }
+            self.finish_initial_aggro();
         }
+    }
+    fn prespawn(&mut self, mut order: std::vec::IntoIter<usize>, interval: f64) {
+        // A failed drop or carried-down operator consumes no wait interval.
+        while let Some(i) = order.next() {
+            if self.deploy(i, true) {
+                if self.unite && self.actors[i].is_operator() && self.actors[i].carry.down {
+                    self.force_carried_exit(i);
+                    continue;
+                }
+                if !order.as_slice().is_empty() {
+                    self.after_effect(interval, true, move |b| b.prespawn(order, interval));
+                    return;
+                }
+            }
+        }
+        self.finish_initial_aggro();
+        self.finish_opening_after_deploy();
+    }
+    fn finish_opening_after_deploy(&mut self) {
+        if self.unite {
+            for i in 0..self.n_ops {
+                let a = &self.actors[i];
+                if a.is_operator() && a.alive && a.carry.down {
+                    self.force_carried_exit(i);
+                }
+            }
+        }
+        // These existing listeners initialize a fully deployed roster; deployment hooks run per drop.
+        self.on_battle_start();
+        if self.unite {
+            self.restore_carried_units();
+        }
+    }
+    fn finish_initial_aggro(&mut self) {
         let mut tokens: Vec<_> = (0..self.actors.len())
             .filter(|&i| self.actors[i].alive && self.actors[i].token.is_some())
             .collect();
@@ -2084,11 +2162,15 @@ impl Battle {
         u.next_cast = f64::NEG_INFINITY;
         u.poll_block = None;
         u.begin_left = 0.;
-        u.op_ready = if initial {
+        u.op_ready = if initial && self.lead_in > 0. {
+            self.start_cool // shared seat poll deadline, independent of this piece's landing
+        } else if initial {
             now + self.start_cool
         } else {
             f64::NEG_INFINITY
         };
+        let carried_down =
+            initial && self.unite && self.actors[i].is_operator() && self.actors[i].carry.down;
         self.card_cost_deployment_event(i, true);
         self.refresh_range(i);
         self.reset_unit_runtime(i);
@@ -2110,7 +2192,7 @@ impl Battle {
                     k.charges
                 };
             }
-            if k.activate_on_deploy || k.kind == SkillKind::Passive {
+            if !carried_down && (k.activate_on_deploy || k.kind == SkillKind::Passive) {
                 self.activate(i, k);
             }
             let u = &mut self.actors[i];
@@ -2130,21 +2212,23 @@ impl Battle {
         }
         self.stage_rules.reset(&mut self.actors[i]);
         self.stage_rules.refresh(&mut self.actors[i], now);
-        for t in &c.talents {
-            match t {
-                Talent::InitialDp(n) if initial => {
-                    self.add_dp(i, *n);
+        if !carried_down {
+            for t in &c.talents {
+                match t {
+                    Talent::InitialDp(n) if initial => {
+                        self.add_dp(i, *n);
+                    }
+                    Talent::DeployCostDiscount { cut, cap, every } if first_deploy || *every => {
+                        self.discount_undeployed_guards(i, *cut, *cap);
+                    }
+                    _ => {}
                 }
-                Talent::DeployCostDiscount { cut, cap, every } if first_deploy || *every => {
-                    self.discount_undeployed_guards(i, *cut, *cap);
-                }
-                _ => {}
             }
+            let deployment_sp = self.owner_deployment_sp(i);
+            self.gain_skill_points(i, deployment_sp, SpSource::Init, SpGainOptions::IGNORE_LOCK);
+            // Kits register their deploy callbacks before items and bands in installContent.
+            self.on_deploy(i, initial);
         }
-        let deployment_sp = self.owner_deployment_sp(i);
-        self.gain_skill_points(i, deployment_sp, SpSource::Init, SpGainOptions::IGNORE_LOCK);
-        // Kits register their deploy callbacks before items and bands in installContent.
-        self.on_deploy(i, initial);
         true
     }
     fn spawn(&mut self, s: Spawn, position: Option<(f64, f64)>) -> usize {
@@ -2194,6 +2278,14 @@ impl Battle {
             pool.sync_actor(&mut a);
         }
         self.stage_rules.refresh(&mut a, self.time()); // deploy priority 90 precedes enemy abilities
+        if d.born_delay > 0. {
+            // While in the entrance delay state, the enemy neither moves nor attacks,
+            // but can still be blocked, targeted, and damaged while its cooldowns tick.
+            let mut born = Buff::new(BORN_STATE, Value::Null);
+            born.flags = json!({"noMove":true,"disarm":true});
+            born.left = d.born_delay;
+            a.put(born);
+        }
         let enemy = self.actors.len();
         let spawn = a.position();
         self.push_actor(a);
@@ -2222,19 +2314,14 @@ impl Battle {
             });
         }
         self.on_effect_setup();
-        self.start();
-        self.spawn_stage_enemies();
-        if self.unite {
-            for i in 0..self.n_ops {
-                let a = &self.actors[i];
-                if a.is_operator() && a.alive && a.carry.down {
-                    self.force_carried_exit(i);
-                }
-            }
+        if self.lead_in > 0. {
+            // Stage predefined enemies spawn before the staggered roster prespawn.
+            self.spawn_stage_enemies();
         }
-        self.on_battle_start();
-        if self.unite {
-            self.restore_carried_units();
+        self.start();
+        if self.lead_in == 0. {
+            self.spawn_stage_enemies();
+            self.finish_opening_after_deploy();
         }
     }
 
@@ -2252,9 +2339,12 @@ impl Battle {
             let s = self.queue.pop_front().unwrap();
             self.spawn(s, None);
         }
-        for slot in 0..self.field.players.len() {
-            let next = self.dp_max.min(self.field_dp(slot) + self.dp_rate * DT);
-            *self.field_dp_mut(slot) = next;
+        // Cost generation stays locked during initial prespawn and unlocks COST_UNLOCK_BEFORE_WAVE before waves start.
+        if cost_rises(now, self.lead_in) {
+            for slot in 0..self.field.players.len() {
+                let next = self.dp_max.min(self.field_dp(slot) + self.dp_rate * DT);
+                *self.field_dp_mut(slot) = next;
+            }
         }
         let mut buff_snapshot = std::mem::take(&mut self.buff_snapshot);
         for i in 0..self.actors.len() {
@@ -2670,6 +2760,20 @@ impl Battle {
         self.on_battle_end(&mut result);
         self.shots.clear();
         self.result = Some(result);
+    }
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+
+    #[test]
+    fn the_cost_is_locked_until_half_a_second_before_the_schedule_starts() {
+        // With a 3.9 s lead-in (solo round 14), DP stays locked during prespawn and unlocks at 3.4 s.
+        assert!(!cost_rises(0., 3.9) && !cost_rises(3.3, 3.9));
+        assert!(cost_rises(3.4, 3.9) && cost_rises(3.9, 3.9));
+        // Without a lead-in, cost rises from the first tick.
+        assert!(cost_rises(0., 0.));
     }
 }
 

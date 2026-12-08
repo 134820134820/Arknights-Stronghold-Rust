@@ -41,7 +41,10 @@ fn spawn(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
         return;
     };
     if nest.status_resistance > 0. {
-        let mut buff = Buff::new("ab:statusRes", json!({"statusResistance":nest.status_resistance}));
+        let mut buff = Buff::new(
+            "ab:statusRes",
+            json!({"statusResistance":nest.status_resistance}),
+        );
         buff.persist = true;
         battle.actor_mut(enemy).put(buff);
     }
@@ -77,7 +80,7 @@ fn tick(battle: &mut Battle, enemy: usize, _: &EnemyAbility) {
         return;
     }
     *clock -= PULSE_INTERVAL;
-    if actor.is_hidden() {
+    if actor.is_hidden() || actor.is_born() {
         return;
     }
     let (x, y) = actor.position();

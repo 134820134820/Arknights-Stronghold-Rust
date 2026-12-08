@@ -575,7 +575,10 @@ pub fn boss_template<'a>(
     let map = &gd.round_cfg(round).unwrap_or(&Value::Null)["bossTemplates"];
     let listed = |v: &'a Value| v.as_str().filter(|s| !s.is_empty());
     match listed(&map[boss_id]) {
-        Some(template) => Ok(Some(template)),
+        Some(template) if gd.wave(template).is_some() => Ok(Some(template)),
+        Some(template) => Err(format!(
+            "round {round} boss wave template {template:?} not found in waves"
+        )),
         None if entries(map).any(|(_, v)| listed(v).is_some()) => Err(format!(
             "round {round} has no wave template for leader {boss_id:?}"
         )),
@@ -592,13 +595,6 @@ pub fn build_boss_wave(
     solo: bool,
 ) -> Result<Wave, String> {
     let template = boss_template(gd, round, boss_id)?;
-    if let Some(id) = template
-        && gd.wave(id).is_none()
-    {
-        return Err(format!(
-            "round {round} boss wave template {id:?} not found in waves"
-        ));
-    }
     let single = template
         .filter(|s| solo && !s.ends_with("_s"))
         .map(|s| format!("{s}_s"));
@@ -1058,6 +1054,7 @@ fn a_leader_without_a_template_in_the_round_is_refused() {
     let gd = GameData::new(
         std::sync::Arc::new(json!({
             "waves": {
+                "h07_10": {"routes": [], "spawns": []},
                 "h08_01_s": {"routes": [], "spawns": []},
                 "h08_06": {"routes": [], "spawns": []}
             },
@@ -1073,6 +1070,7 @@ fn a_leader_without_a_template_in_the_round_is_refused() {
     // The plain leader's id carried into the hidden round: the reference fought boss_8's template there.
     assert!(boss_template(&gd, 15, "boss_13").is_err());
     assert!(boss_template(&gd, 15, "").is_err());
+    assert!(boss_template(&gd, 15, "boss_8").is_err());
     // A round that lists no leader templates has no wave to refuse.
     assert_eq!(boss_template(&gd, 3, "boss_13"), Ok(None));
     let mut rng = Rng::new(1);

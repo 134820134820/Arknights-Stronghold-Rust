@@ -37,7 +37,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Skill {
     stage: usize,
     kind: Kind,
@@ -270,11 +270,24 @@ fn attack_turn(b: &mut Battle, i: usize, p: &Params, own_only: bool) -> Option<f
         ready.first()?
     };
     let skill = &p.skills[slot];
-    let clip = skill.kind.clip();
+    let clip = if matches!(skill.kind, Kind::Tide) {
+        b.actors()[i].interval().clamp(1.666667 * 0.1, 1.666667)
+    } else {
+        skill.kind.clip()
+    };
     let state = b.actor_mut(i).content_mut().get_mut::<Quintus>()?;
     state.left[slot] = (skill.cooldown + clip).max(DT);
     match skill.kind {
-        Kind::Tide => tidewater(b, i, skill),
+        Kind::Tide => {
+            let skill = skill.clone();
+            let started = b.time();
+            // Tidewater triggers at its attack event (1/5 into the clip) if the cast is not interrupted.
+            b.after_effect(clip / 5., false, move |b| {
+                if super::helpers::attack_event_pending(&b.actors()[i], b.time(), started) {
+                    tidewater(b, i, &skill);
+                }
+            });
+        }
         Kind::Rockfall => rockfall(b, i, skill),
         Kind::Tentacle => {
             let spots = state.devices[slot]
@@ -343,6 +356,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         };
         let now = b.time();
         let a = b.actor_mut(i);
+        super::helpers::observe_attack_state(a, now);
         let lost = 1. - a.effective_hp_ratio();
         let Some(q) = a.content_mut().get_mut::<Quintus>() else {
             return;

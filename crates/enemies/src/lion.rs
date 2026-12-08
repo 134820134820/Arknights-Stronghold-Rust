@@ -8,6 +8,7 @@ const PIECES: [&str; 3] = [
 const HELD: &str = "boss:equipHeld";
 const EQUIP_CLIP: f64 = 3.667;
 const REPEL_CLIP: f64 = 5.667;
+const REPEL_EVENT: f64 = 4.3;
 
 #[derive(Debug)]
 pub(super) struct Params {
@@ -41,6 +42,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 }
 #[derive(Debug)]
 struct Lion {
+    suicide: Option<(f64, f64)>,
     sp: f64,
     advanced: bool,
     animation: Option<f64>,
@@ -168,7 +170,9 @@ fn decree(b: &mut Battle, i: usize, sk: &Value, p: &Params) {
         if let Some(j) = holder {
             give(b, j, piece, p);
         } else {
-            let spawn = json!({"enemyKey":PIECES[piece],"tag":"part","countInTotal":false,
+            // Summoned pieces inherit the round's enemy scale multipliers.
+            let mods = b.boss_summon_mods_for(i, 1.);
+            let spawn = json!({"enemyKey":PIECES[piece],"tag":"part","countInTotal":false,"mods":mods,
                 "route":{"start":tile,"end":tile,"checkpoints":[{"type":"WAIT","time":99999}]}});
             b.spawn_boss_enemy(spawn, None);
         }
@@ -222,6 +226,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let a = b.actor_mut(i);
         super::helpers::bound_leader(a);
         a.content_mut().insert(Lion {
+            suicide: None,
             sp: 0.,
             advanced: false,
             animation: None,
@@ -276,11 +281,21 @@ pub(super) const HOOKS: Hooks = Hooks {
         let equipped = !equipment(b).is_empty();
         let a = b.actor_mut(i);
         let ratio = a.effective_hp_ratio();
-        let can_cast = a.can_cast_enemy_skill(now, false);
+        let can_cast = super::helpers::observe_attack_state(a, now);
         let Some(state) = a.content_mut().get_mut::<Lion>() else {
             b.record_missing_field(i, "content.lion");
             return;
         };
+        // Self-sacrifice settles at cast end for both normal and interrupted casts.
+        if state
+            .suicide
+            .is_some_and(|(end, _)| !can_cast || now + 1e-9 >= end)
+        {
+            let (_, amount) = state.suicide.take().unwrap();
+            b.lose_boss_life(amount);
+            b.kill_wave_actor(i, None);
+            return;
+        }
         let advance = !state.advanced && ratio <= p.advance[0];
         state.advanced |= advance;
         state.equip_left -= DT;
@@ -323,8 +338,9 @@ pub(super) const HOOKS: Hooks = Hooks {
             b.record_missing_field(i, "ability.lion.params");
             return None;
         };
+        let now = b.time();
         let a = &b.actors()[i];
-        if !a.can_cast_enemy_skill(b.time(), false) {
+        if !a.can_cast_enemy_skill(now, false) {
             return None;
         }
         let Some(state) = a.content().get::<Lion>() else {
@@ -332,7 +348,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             return None;
         };
         let equip_ready = state.equip_left <= 1e-9 && state.sp >= p.cost;
-        let repel = state.repel_left <= 1e-9 && !p.repel.is_null();
+        let repel = state.repel_left <= 1e-9 && !p.repel.is_null() && !a.flag(Flag::Silence);
         let equip = equip_ready && !targets(b, i).is_empty();
         let use_equip = match (equip, repel) {
             (true, true) => {
@@ -357,20 +373,28 @@ pub(super) const HOOKS: Hooks = Hooks {
             Some(EQUIP_CLIP)
         } else {
             state.repel_left = (num(&p.repel, "cooldown", 0.) + REPEL_CLIP).max(DT);
+            state.suicide = Some((now + REPEL_CLIP, num(&p.repel["bb"], "value", 0.).abs()));
             let scale = num(&p.repel["bb"], "atk_scale", 0.);
-            let targets: Vec<_> = (0..b.actors().len())
-                .filter(|&target| b.enemy_area_selectable(i, target))
-                .collect();
-            for target in targets {
-                skill_damage(
-                    b,
-                    i,
-                    target,
-                    DamageType::Arts,
-                    b.actors()[i].attack() * scale,
-                );
-            }
-            b.lose_boss_life(num(&p.repel["bb"], "value", 0.).abs());
+            // Repel waits for its attack event at REPEL_EVENT rather than hitting at cast start,
+            // and is lost if the cast is interrupted beforehand.
+            let started = b.time();
+            b.after_effect(REPEL_EVENT, false, move |b| {
+                if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), started) {
+                    return;
+                }
+                let targets: Vec<_> = (0..b.actors().len())
+                    .filter(|&target| b.enemy_area_selectable(i, target))
+                    .collect();
+                for target in targets {
+                    skill_damage(
+                        b,
+                        i,
+                        target,
+                        DamageType::Arts,
+                        b.actors()[i].attack() * scale,
+                    );
+                }
+            });
             Some(REPEL_CLIP)
         }
     }),

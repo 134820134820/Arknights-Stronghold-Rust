@@ -356,7 +356,7 @@ pub(super) fn install_timer(b: &mut Battle, seat: usize) {
 }
 
 pub(super) fn install_hooks(h: &mut Hooks) {
-    h.on_battle_start.on(0, true, |b| {
+    h.on_battle_start.on(0, true, |b| b.at_auto_chess_mode_change(|b| {
         let anchors: Vec<_> = b
             .player_effect_rosters()
             .map(|(_, roster)| roster.start)
@@ -369,7 +369,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                 tick_giant(b, seat, now);
             }
         });
-    });
+    }));
     h.on_damage_hit.on(0, false, |battle, target, hit| {
         let Some(source) = hit.source else { return };
         let Some((effects, local)) = battle.owner_effects(source) else {
