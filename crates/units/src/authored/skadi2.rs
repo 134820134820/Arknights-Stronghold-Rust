@@ -1,10 +1,10 @@
-// server/sim/content/kits/ops/chess_char_6_04-skadi2.js — skadi2.
 use super::*;
-use crate::professions::{allies_in_grid, bard_regen};
-use radian::{NoInspire, inspire};
+use crate::professions::{allies_in_grid, bard_aura};
+use radian::NoInspire;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DamageEvent, DeathReason, FixedDamageReduction, SpGainOptions, SpSource,
+    AuraClock, Battle, Buff, BuffTicker, DamageEvent, DeathReason, FixedDamageReduction, SpGainOptions,
+    SpSource,
 };
 use simcore_model::grid::Tile;
 use std::rc::Rc;
@@ -13,7 +13,18 @@ pub(super) const SKILLS: &[&str] = &["skchr_skadi2_1", "skchr_skadi2_2", "skchr_
 const SEABORN: &str = "token_10017_skadi2_dedant";
 const PULSE: f64 = 0.5;
 const HOLD: f64 = 0.75;
-// kits/shared/tier5.js ABYSSAL_VERSION.
+// S3. `BLEEDING` is her own HP loss: every 1 s from the cast, first at 0.95 s.
+// `TIDE` is the damage aura around her and each seaborn: every 1 s, first 0.9 s after an enemy enters
+// (0.85 s for a seaborn's). Each enemy has its own clock per aura, which ends when it leaves.
+const BLEEDING: &str = "skadi2:bleeding";
+const TIDE: &str = "skadi2:tide";
+const TIDE_FIRST: f64 = 0.9;
+const TIDE_FIRST_SEABORN: f64 = 0.85;
+const TIDE_INTERVAL: f64 = 1.;
+
+/// The tide's name for its (aura source, enemy) clocks (aura.rs).
+const TIDE_AURA: &str = "skadi2:tide";
+// Operators counted as 深海猎人.
 const ABYSSAL: &[&str] = &[
     "char_143_ghost",
     "char_263_skadi",
@@ -138,80 +149,94 @@ fn in_cover(b: &Battle, i: usize, j: usize) -> bool {
     b.in_current_range(i, j) || seaborns(b, i).into_iter().any(|t| b.in_current_range(t, j))
 }
 
-fn pulse(b: &mut Battle, i: usize, c: Bard, n: usize) {
-    let forbidden: Vec<_> = b.actors()[i]
-        .buffs()
-        .iter()
-        .rev()
-        .filter(|f| {
-            f.key == "inspire" || f.key.starts_with("inspire:") || f.key.ends_with(":inspire")
-        })
-        .map(|f| f.seq)
-        .collect();
-    for f in forbidden {
-        b.actor_mut(i).remove_by_seq(f);
-    }
-    let tokens = seaborns(b, i);
-    let allies = covered(b, i, &tokens);
+/// While S2 or S3 runs, the allies covered by her or her seaborns gain a share of her ATK (S2: also of her DEF)
+/// as a final addition.
+fn encourage(b: &mut Battle, i: usize, c: Bard) {
     let a = &b.actors()[i];
-    let (atk, def, active) = (a.attack(), a.defense(), a.active);
-    if active && c.mode == 2 {
-        // Starting S3 immediately removes her
-        // trait regeneration from every ally.
-        let key = format!("trait:bard:{}", i + 1);
-        for j in 0..b.actors().len() {
-            if b.actors()[j].buffs().iter().any(|f| f.key == key) {
-                b.actor_mut(j).remove(&key);
-            }
+    let on = up(b, i) && a.active && c.mode != 0;
+    let (atk, def) = (a.attack(), a.defense());
+    let mut grants = vec![(0, c.inspire_atk, atk)];
+    if c.mode == 1 {
+        grants.push((1, c.inspire_def, def));
+    }
+    let inside = on.then(|| {
+        let tokens = seaborns(b, i);
+        covered(b, i, &tokens).into_iter().filter(|&j| j != i).collect()
+    });
+    radian::encourage(b, i, "skadi2:encourage", inside, &grants);
+}
+
+/// Trait: heals the allies she and her seaborns cover, starting as soon as they come in.
+/// Auras of different sources count separately. There is none during S3.
+fn heal_aura(b: &mut Battle, i: usize, c: Bard) {
+    let a = &b.actors()[i];
+    let active = a.active;
+    let on = up(b, i) && !(active && c.mode == 2);
+    let ratio = if active { c.skill_regen } else { c.normal_regen };
+    let inside = on.then(|| {
+        let tokens = seaborns(b, i);
+        covered(b, i, &tokens)
+    });
+    bard_aura(b, i, 0., ratio, inside);
+}
+
+// S3: true damage at her ATK x atk_scale, on each enemy's own aura clock.
+fn tide(b: &mut Battle, i: usize, now: f64) {
+    if b.actors()[i].buffs().iter().all(|buff| buff.key != TIDE) {
+        b.pulse_aura(i, TIDE_AURA, now, None, |_| AuraClock { first: 0., interval: 0. });
+        return;
+    }
+    let mut inside = Vec::new();
+    for src in std::iter::once(i).chain(seaborns(b, i)) {
+        for j in b.range_targets_in_index_order(src, false) {
+            inside.push((src, j));
         }
     }
-    if active && c.mode != 0 {
-        for &j in &allies {
-            if j == i {
-                continue;
-            }
-            inspire(b, j, atk * c.inspire_atk, i, 0, HOLD);
-            if c.mode == 1 {
-                inspire(b, j, def * c.inspire_def, i, 1, HOLD);
-            }
-        }
-        if c.mode == 2 {
-            if n % 2 == 0 {
-                if atk * c.tide_atk > 0. {
-                    for src in std::iter::once(i).chain(tokens) {
-                        for j in b.range_targets_in_index_order(src, false) {
-                            let mut hit =
-                                DamageEvent::new(Some(i), DamageType::True, atk * c.tide_atk);
-                            hit.is_skill = true;
-                            hit.tags.extend(["skill", "tide"]);
-                            b.deal_damage(j, hit);
-                        }
-                    }
-                }
-                // During S3 she loses hp_ratio of her HP
-                // per second. This loss can take her down.
-                let loss = b.actors()[i].max_hp() * c.tide_loss;
-                if loss > 0. {
-                    b.lose_hp(i, loss, Some(i), &[]);
-                }
-            }
-            return;
+    let clock = |src| AuraClock {
+        first: if src == i { TIDE_FIRST } else { TIDE_FIRST_SEABORN },
+        interval: TIDE_INTERVAL,
+    };
+    let due: Vec<usize> = b.pulse_aura(i, TIDE_AURA, now, Some(&inside), clock).into_iter().map(|(_, j)| j).collect();
+    let c = *b.actors()[i].unit_config::<Bard>().unwrap();
+    let atk = b.actors()[i].attack();
+    if atk * c.tide_atk <= 0. {
+        return;
+    }
+    for j in due {
+        if b.actors()[j].alive {
+            let mut hit = DamageEvent::new(Some(i), DamageType::True, atk * c.tide_atk);
+            hit.is_skill = true;
+            hit.tags.extend(["skill", "tide"]);
+            b.deal_damage(j, hit);
         }
     }
-    let value = atk
-        * if active {
-            c.skill_regen
-        } else {
-            c.normal_regen
-        };
-    for j in allies {
-        bard_regen(b, i, j, value, HOLD);
+}
+
+// S3's cost: hp_ratio of her max HP. It can take her down.
+fn bleeding(b: &mut Battle, i: usize, _: &Buff) {
+    let c = *b.actors()[i].unit_config::<Bard>().unwrap();
+    let loss = b.actors()[i].max_hp() * c.tide_loss;
+    if loss > 0. {
+        b.apply_skipped_loss(i, loss, Some(i), &[]);
     }
+}
+
+fn cast_clock(key: &str, first: f64, tick: fn(&mut Battle, usize, &Buff)) -> Buff {
+    let mut buff = Buff::new(key, Value::Null);
+    buff.ticker = Some(BuffTicker {
+        interval: 1.,
+        acc: 1. - first,
+        data: 0.,
+        tick,
+    });
+    buff
 }
 
 fn predator(b: &mut Battle, i: usize, c: Bard) {
     let tokens = seaborns(b, i);
     let allies = covered(b, i, &tokens);
+    // Count operators in her range or any seaborn's range.
+    // Count each operator only once across overlapping areas.
     let own = allies
         .iter()
         .filter(|&&j| j != i && b.actors()[j].is_operator())
@@ -261,6 +286,7 @@ fn return_seaborn(b: &mut Battle, i: usize, tile: Tile, cost: f64, tries: usize)
     }
 }
 
+// An ally keeps its place in the order until it is really no longer covered.
 fn sync_reduction(b: &mut Battle, i: usize, target: Option<usize>) {
     if target.is_some_and(|j| b.actors()[j].is_enemy() || b.actors()[j].is_device()) {
         return;
@@ -294,16 +320,13 @@ fn sync_reduction(b: &mut Battle, i: usize, target: Option<usize>) {
 }
 
 fn install_bard(b: &mut Battle, i: usize) {
+    withdraw_tokens_on_exit(b, i);
     let c = *b.actors()[i].unit_config::<Bard>().unwrap();
     b.actor_mut(i).content_mut().insert(NoInspire);
     b.set_skill_trigger_areas(i, seaborns, true, None);
-    let mut n = 0;
-    b.every_owned_effect(i, PULSE, false, move |b| {
-        if up(b, i) {
-            n += 1;
-            pulse(b, i, c, n);
-        }
-        true
+    b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
+        encourage(b, i, c);
+        heal_aura(b, i, c);
     });
     b.every_owned_effect(i, PULSE, false, move |b| {
         if up(b, i) {
@@ -389,6 +412,27 @@ fn install_bard(b: &mut Battle, i: usize) {
             sync_reduction(b, b.hook_owner().unwrap(), Some(j));
         });
         sync_reduction(b, i, None);
+    }
+    if c.mode == 2 {
+        let h = b.hooks_mut();
+        h.on_skill_start.on_owned(i, 0, false, |b, i, _| {
+            if b.hook_owner() == Some(i) {
+                let a = b.actor_mut(i);
+                a.put(cast_clock(BLEEDING, 0.95, bleeding));
+                a.put(Buff::new(TIDE, Value::Null));
+            }
+        });
+        h.on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {
+            if b.hook_owner() == Some(i) {
+                let a = b.actor_mut(i);
+                a.remove(BLEEDING);
+                a.remove(TIDE);
+            }
+        });
+        b.hooks_mut().on_tick.on_owned(i, 0, false, |b, now| {
+            let i = b.hook_owner().unwrap();
+            tide(b, i, now);
+        });
     }
     if c.mode == 0 {
         b.hooks_mut()

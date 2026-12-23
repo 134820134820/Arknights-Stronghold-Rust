@@ -179,6 +179,7 @@ fn apply_cut(b: &mut Battle, i: usize, cut: RespawnCut) {
     }
 }
 
+// Applied on the death event, after the engine sets the redeploy timer.
 fn apply_pending_respawn_cut(b: &mut Battle, i: usize) {
     if !b.actors()[i].is_operator() {
         return;
@@ -201,6 +202,7 @@ fn apply_pending_respawn_cut(b: &mut Battle, i: usize) {
     }
 }
 
+// Transfer cuts collected on the bench before the next deployment's death hooks.
 pub(super) fn inherit_bench_cuts(b: &mut Battle, unit: usize) {
     let uid = b.actors()[unit].uid().clone();
     let seat = b.field_slot(unit);
@@ -261,8 +263,8 @@ fn fire_layer_aura(b: &mut Battle, seat: usize, start: usize, index: usize) {
     if aura.speed != 0. {
         mods.insert("aspd".into(), json!(aura.speed * steps));
     }
-    // Each carrier grants an independent bonus,
-    // so a neighbour in range of two carriers keeps both.
+    // Each carrier contributes an independent buff. Two carriers of
+    // the same garrison can therefore increase the same ally's stats.
     let key = format!("{}:{}:{}", aura.key, carrier, aura.triggers);
     let duration = if aura.duration > 0. { aura.duration } else { f64::INFINITY };
     let targets: Vec<_> = b
@@ -314,6 +316,8 @@ struct LayerBonus {
     unit: usize,
     id: String,
     amount: f64,
+    /// The unit that carries the trait or grants the copy. Every granter gives its own copy.
+    from: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -330,6 +334,7 @@ pub(super) fn register_layer_bonus(
         unit,
         id: id.into(),
         amount: n(&p["extra_cnt"]),
+        from: unit,
     };
     if front {
         effects.add_seat_hook(FrontLayerBonus(bonus));
@@ -435,6 +440,9 @@ fn apply_bond_slow(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
 }
 
 impl BondSlow {
+    /// Each damaging hit applies an independent
+    /// movement slow. Multiply the active speed
+    /// factors after the other movement bonuses.
     fn instance(&self, steps: f64) -> Buff {
         let mut buff = Buff::new(&self.key, json!({"moveMul": 1. + self.speed * steps}));
         buff.left = self.duration;
@@ -469,7 +477,6 @@ pub(super) fn register_slow(b: &mut Battle, rules: Vec<(usize, usize, BondSlow)>
 }
 
 fn garrison_tick(b: &mut Battle, _: f64) {
-    // Plain loops: this runs every tick in every battle, and almost always finds nothing in either list.
     let mut pulses = Vec::new();
     for (seat, (effects, roster)) in b.player_effect_rosters().enumerate() {
         for (index, effect) in effects.seat_hooks::<DollSp>().iter().enumerate() {
@@ -568,7 +575,16 @@ pub(super) fn install(h: &mut Hooks) {
         });
     });
     h.on_effect_setup.on(0, true, |battle| {
-        battle.hooks_mut().on_tick.on(0, false, garrison_tick);
+        // A reserve can add either effect mid-battle. Keep the original listener
+        // position for those fields, even if the starting team has neither.
+        if battle.can_install_late_garrisons()
+            || battle.player_effect_rosters().any(|(effects, _)| {
+                !effects.seat_hooks::<DollSp>().is_empty()
+                    || effects.seat_hooks::<ErosionRecovery>().iter().any(|e| e.active)
+            })
+        {
+            battle.hooks_mut().on_tick.on(0, false, garrison_tick);
+        }
         battle.hooks_mut().on_battle_start.on(0, false, |b| b.at_auto_chess_mode_change(|b| fire_layer_auras(b, None)));
         battle.hooks_mut().on_deploy.on(0, false, |b, unit, initial| {
             if !initial {
@@ -594,7 +610,11 @@ pub(super) fn install(h: &mut Hooks) {
                     .map(|(i, _)| i - start);
                 if let Some(unit) = recipient {
                     let effects = b.field_effects_mut(seat);
-                    if !effects.seat_hooks::<LayerBonus>().iter().any(|it| it.unit == unit && it.id == bonus.id) {
+                    if !effects
+                        .seat_hooks::<LayerBonus>()
+                        .iter()
+                        .any(|it| it.unit == unit && it.id == bonus.id && it.from == bonus.from)
+                    {
                         bonus.unit = unit;
                         effects.add_seat_hook(bonus);
                     }
@@ -602,6 +622,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
+    // Registered after the core bonds settle their opening gains.
     h.on_layer_gain
         .on(0, false, |b, _, source, reason, amount| {
             if matches!(reason, "garrison" | "item" | "temp")
@@ -623,6 +644,8 @@ mod tests {
     use super::*;
     use simcore_engine::engine::{Actor, Attr};
 
+    // 60 egir layers (3 steps of 20), ten hits within 3 s: the slows multiply, 0.97^10 ~ 0.737,
+    // instead of one replaced 0.97.
     #[test]
     fn each_hit_adds_its_own_slow() {
         let slow = BondSlow {

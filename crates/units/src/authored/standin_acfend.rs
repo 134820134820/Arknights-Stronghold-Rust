@@ -4,8 +4,8 @@ use simcore_engine::engine::{Battle, Buff, BuffTicker, DT, DamageEvent, Flag};
 use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_acfend_3"];
-const CHECK_INTERVAL: f64 = 0.1;
-const STRESS_INTERVAL: f64 = 1.;
+const CHECK_INTERVAL: f64 = 0.1; // talent and feedback checks, in seconds
+const STRESS_INTERVAL: f64 = 1.; // skill pulse, in seconds
 const FEEDBACK: &str = "acfend:feedback";
 
 #[derive(Clone, Copy, Debug)]

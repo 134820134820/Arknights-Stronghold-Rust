@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/chess_char_4_16-texas2.js — chess_char_4_16_a.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -134,7 +133,7 @@ fn attack(b: &Battle, i: usize) -> f64 {
 }
 
 fn deal(b: &mut Battle, i: usize, j: usize, amount: f64, tag: &'static str) {
-    let mut event = DamageEvent::legacy(Some(i), DamageType::Arts, amount, vec!["skill", tag]);
+    let mut event = DamageEvent::from_tags(Some(i), DamageType::Arts, amount, vec!["skill", tag]);
     event.is_skill = true;
     b.deal_damage(j, event);
 }
@@ -229,7 +228,7 @@ fn cast(b: &mut Battle, i: usize) {
                     b.status(i, j, Status::Stun, stun);
                 }
             }
-            // JS advances the timer one frame so the final wave precedes skill expiry.
+            // One frame early, so the final wave comes before the skill expires.
             let deployment = state(b, i);
             deployment.rain += 1;
             let generation = deployment.rain;
@@ -404,7 +403,7 @@ fn install_texas(b: &mut Battle, owner: usize) {
         return;
     }
     let i = owner;
-    // tier4.js AURA and lonely: only the four orthogonal neighbours, with devices excluded.
+    // She is alone when none of the four orthogonal neighbours holds an ally; devices do not count.
     b.every_owned_effect(owner, 0.2, false, move |b| {
         let actor = &b.actors()[i];
         if actor.alive && !actor.is_hidden() {

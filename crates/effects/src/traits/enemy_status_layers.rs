@@ -7,6 +7,8 @@ struct EnemyStatusGrant {
     grant: Grant,
 }
 
+/// The season uses status 16 for frozen targets
+/// and status 33 for frightened targets.
 fn watched_status(check_ab_flag: Option<f64>) -> Option<simcore_model::combat::Status> {
     use simcore_model::combat::Status;
     match check_ab_flag.unwrap_or(16.) as i64 {
@@ -25,7 +27,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     {
         Grant::Child(s(&p["garrison_trigger_buff_garrison_key"]).into())
     } else if LayerGrant::supports_params(p, false) {
-        // JS rolls on entry even when the battle disables layer gains.
+        // The chance is still rolled on entry when the battle disables layer gains.
         if ctx.layer_gains {
             Grant::Layers(LayerGrant::from_context(ctx, effects))
         } else {
@@ -96,6 +98,7 @@ mod tests {
     use super::*;
     use simcore_model::combat::Status;
 
+    // status flag 33 is fear, 16 is freeze
     #[test]
     fn check_ab_flag_selects_the_status() {
         assert_eq!(watched_status(Some(33.)), Some(Status::Fear));

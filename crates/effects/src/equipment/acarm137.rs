@@ -36,7 +36,8 @@ fn watches(b: &Battle) -> Vec<Watch> {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_roster_setup.on(0, true, |b| {
+    // These effects start before Sunt's at the battle mode change.
+    h.on_roster_setup.on(2, true, |b| {
         for watch in watches(b) {
             watch.install_cost(b, &shadow::ItemScope::default());
         }
@@ -65,25 +66,15 @@ impl Watch {
 
     fn install_cost(&self, b: &mut Battle, scope: &shadow::ItemScope) {
         let a = b.actor_mut(self.unit);
-        let Some(base) = a.base_sp_cost().filter(|v| *v > 0.) else {
+        let Some(cost) = a.current_sp_cost() else {
             return;
         };
-        if self.scale > 0. && self.scale != 1. {
-            a.set_sp_cost_multiplier(a.sp_cost_multiplier() * self.scale, None);
-            let (unit, scale) = (self.unit, self.scale);
-            scope.on_dispose(move |b| {
-                let a = b.actor_mut(unit);
-                a.set_sp_cost_multiplier(a.sp_cost_multiplier() / scale, None);
-            });
-        }
-        let raw = (base * a.sp_cost_multiplier()).floor();
-        if self.minimum > 0. && raw < self.minimum {
-            let mut buff = Buff::new(
-                &format!("{}:spmin", self.tag),
-                json!({"spCostFlat":self.minimum-raw}),
-            );
-            buff.persist = true;
-            scope.buff(b, self.unit, buff);
+        if cost > self.minimum && self.scale > 0. && self.scale < 1. {
+            // The blackboard integer read floors the float before writing SP.
+            let discounted = (cost as f32 * self.scale as f32).floor() as f64;
+            a.set_sp_cost(discounted.max(self.minimum));
+            let unit = self.unit;
+            scope.on_dispose(move |b| b.actor_mut(unit).set_sp_cost(cost));
         }
     }
 
@@ -113,6 +104,8 @@ impl Watch {
 mod tests {
     use super::*;
 
+    // The watch multiplies attack speed (aspdPct): with +60 from elsewhere the skill-time speed is
+    // (100 + 60) x 0.75 = 120, not 100 + 60 - 25 = 135.
     #[test]
     fn watch_slow_is_an_attack_speed_multiplier() {
         let watch = Watch::read(

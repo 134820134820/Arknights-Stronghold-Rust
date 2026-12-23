@@ -140,10 +140,13 @@ fn tile(b: &mut Battle, i: usize) -> Option<(i32, i32)> {
     }
 }
 fn victims(b: &Battle, position: (f64, f64), radius: f64) -> Vec<usize> {
-    b.centre_foes_in_radius(position, radius)
+    b.foes_overlapping_circle(position, radius)
 }
 fn mine(b: &mut Battle, i: usize) {
-    let Some(p) = tile(b, i) else { return };
+    let Some(p) = tile(b, i) else {
+        b.replacement_found_no_target(i);
+        return;
+    };
     let mut life = 120.;
     let j = b.spawn_kit_token(i, MINE, p, |u, d| {
         let bb = &d["skill"]["bb"];
@@ -238,12 +241,19 @@ fn burst(b: &mut Battle, d: D12) {
         }
     }
 }
-fn bombs(b: &mut Battle, i: usize, c: &W) {
+// S3 targets: the highest-HP candidates, taken at the start of the cast.
+fn bomb_targets(b: &Battle, i: usize, c: &W) -> Vec<usize> {
     let mut targets = b.attack_candidates(i, None);
     targets.sort_by(|&a, &z| b.actors()[z].hp().total_cmp(&b.actors()[a].hp()));
+    targets.truncate(c.limit);
+    targets
+}
+// S3 fires a shell at each starting target still alive.
+fn bombs(b: &mut Battle, i: usize, c: &W) {
+    let targets: Vec<usize> = b.spell_targets(i).into_iter().filter(|&j| b.actors()[j].alive).collect();
     let amount = b.actors()[i].s.atk * b.actors()[i].mul(Attr::AtkScaleMul) * c.force;
     let (stun, blocked) = (c.stun, c.blocked);
-    for target in targets.into_iter().take(c.limit) {
+    for target in targets {
         b.enemy_projectile(
             i,
             EnemyShotTarget::Homing(target),
@@ -337,11 +347,21 @@ pub(super) fn install(h: &mut Hooks) {
         if c.mode != 1 {
             let tick = b.tick;
             b.actor_mut(i).content_mut().insert(Planted(tick));
-            if c.mode == 2 {
-                mine(b, i)
-            } else {
-                bombs(b, i, &c)
+            if c.mode == 3 {
+                let targets = bomb_targets(b, i, &c);
+                b.set_spell_targets(i, targets);
             }
+        }
+    });
+    // S2 picks its tile and plants the mine when the cast fires; S3 fires its shells then.
+    h.on_skill_spell.on(0, false, |b, i, _| {
+        let Some(c) = b.actors()[i].unit_config::<W>().cloned() else {
+            return;
+        };
+        match c.mode {
+            2 => mine(b, i),
+            3 => bombs(b, i, &c),
+            _ => {}
         }
     });
     h.on_before_attack.on(100, false, |b, i, list, _, _| {
@@ -417,8 +437,8 @@ pub(super) fn install(h: &mut Hooks) {
     // Mines and pending bombs only exist once a W or one of her mines is in the battle (bombs come from her
     // attacks): until then the tick has nothing to look at.
     let present = |a: &Actor| a.unit_config::<W>().is_some() || a.unit_config::<Mine>().is_some();
-    on_matching_kit_tick(h, present, |b, _| {
-        for j in 0..b.actors().len() {
+    on_matching_kit_tick(h, present, |b, _, slots| {
+        for &j in slots {
             if let Some(m) = b.actors()[j].unit_config::<Mine>().copied() {
                 if b.actors()[j].alive {
                     arm(b, j, m)

@@ -54,7 +54,6 @@ fn deploy_chests(b: &mut Battle) {
         let Some(tile) = b.map_player_tile(&mark.player, mark.tile) else {
             continue;
         };
-        // act3autochess-v3_1 enemies.json enemy_9038_achest: name and maxHp.
         let actor = b.spawn_field_device(CHEST, "“模拟宝藏”", tile, 100.);
         if let Some(i) = actor {
             let mut buff = Buff::new("command:chest", Value::Null);
@@ -83,7 +82,7 @@ fn touch_chests(b: &mut Battle, _: f64) {
         let key = (chest.tile.0 * 21 + chest.tile.1) as u16;
         if b.actors().iter().enumerate().any(|(enemy, actor)| {
             !actor.hidden
-                && (!b.uses_regulation_hotfix() || !actor.is_flying())
+                && !actor.is_flying()
                 && b.in_enemy_list(enemy)
                 && b.body_in_keys(enemy, &[key])
         }) {
@@ -112,9 +111,7 @@ fn settle_chests(b: &mut Battle, result: &mut Value) {
         if let Some(pp) = pp.as_object_mut() {
             if standing && chest.mark.coin > 0. {
                 let paid = b.add_field_coins(&chest.mark.player, chest.mark.coin);
-                if b.uses_regulation_hotfix() {
-                    row["paid"] = json!(paid);
-                }
+                row["paid"] = json!(paid);
                 let coins = pp.get("coins").and_then(number).unwrap_or(0.) + paid;
                 pp.insert("coins".into(), json!(coins));
             }
@@ -131,6 +128,12 @@ fn settle_chests(b: &mut Battle, result: &mut Value) {
 
 pub(crate) fn install(hooks: &mut Hooks) {
     hooks.on_effect_setup.on(0, true, |battle| {
+        if !battle
+            .player_effect_rosters()
+            .any(|(e, _)| e.seat_state.get::<Marks>().is_some())
+        {
+            return;
+        }
         battle
             .hooks_mut()
             .on_battle_start

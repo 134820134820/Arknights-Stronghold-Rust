@@ -1,4 +1,5 @@
 use super::*;
+use simcore_engine::engine::StatusEvent;
 use simcore_model::combat::Status;
 
 #[derive(Debug, Clone, Copy)]
@@ -109,7 +110,8 @@ pub(super) fn install(hooks: &mut Hooks) {
                 if !near.is_empty() {
                     let target = near[(b.rng_draw() * near.len() as f64) as usize];
                     b.effects_mut().state.get_or_default::<Copying>().0 = true;
-                    b.status(unit, target, passed, duration);
+                    let event = StatusEvent::abnormal_creator(passed, duration);
+                    b.apply_status(Some(unit), target, event);
                     b.effects_mut().state.get_or_default::<Copying>().0 = false;
                 }
             }

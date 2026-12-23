@@ -1,7 +1,7 @@
 use super::*;
 use simcore_engine::engine::Battle;
 use simcore_engine::engine::{SpGainOptions, SpSource};
-/// addsp_inrange child on the carrier tile or the tile directly ahead.
+/// SP for the units on the carrier's tile or the tile directly ahead.
 #[derive(Debug)]
 struct SpPayload {
     unit: usize,

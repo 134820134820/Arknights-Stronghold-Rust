@@ -78,7 +78,6 @@ impl Battle {
         let Some(share) = self.field_effects(slot).state.get::<DamageShare>() else {
             return;
         };
-        // The starting membership set excludes operators deployed from the bench later.
         if share.members.get(target - offset) == Some(&true) || share.ratio <= 0.0 {
             return;
         }

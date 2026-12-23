@@ -153,6 +153,16 @@ fn install_duelist(b: &mut Battle, i: usize) {
         .on_owned(i, 0, false, |b, _| toggle(b, b.hook_owner().unwrap()));
     h.on_battle_start
         .on_owned(i, 0, false, |b| toggle(b, b.hook_owner().unwrap()));
+    // During the S3 transformation she is immune to stun, freeze and silence.
+    h.on_before_status.on_owned(i, 0, false, |b, _, j, event| {
+        let a = &b.actors()[j];
+        if b.hook_owner() == Some(j) && a.active && a.spell_pending()
+            && a.skill_definition().is_some_and(|k| k.id == S3)
+            && matches!(event.status, Status::Stun | Status::Freeze | Status::Silence)
+        {
+            event.cancel = true;
+        }
+    });
     h.on_skill_tick.on_owned(i, 0, false, |b, i, skill| {
         if b.hook_owner() == Some(i) && skill.id == S2 {
             for enemy in b.actors()[i].blocked_enemies().to_vec() {

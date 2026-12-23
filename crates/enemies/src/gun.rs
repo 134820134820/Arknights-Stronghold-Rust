@@ -1,7 +1,7 @@
 use super::*;
 use simcore_model::math::hypot;
 
-const CHARGE_RADIUS: f64 = 0.35;
+const CHARGE_RADIUS: f64 = 0.35; // Units this close to the charging boss are trampled.
 const LINK_WIDTH: f64 = 0.5;
 #[derive(Debug)]
 pub(super) struct Params {
@@ -80,7 +80,7 @@ struct Gun {
     left: f64,
     charge: Option<Charge>,
     confession_clock: f64,
-    link_clock: f64,
+    contacts: Vec<(usize, f64)>,
     call_left: f64,
 }
 
@@ -91,6 +91,7 @@ struct Charge {
     hit: Vec<usize>,
 }
 
+// Allies under the charge. This is an area selection, so airborne allies count too.
 fn trampled(battle: &Battle, enemy: usize) -> Vec<usize> {
     let (x, y) = battle.actors()[enemy].position();
     battle
@@ -98,7 +99,7 @@ fn trampled(battle: &Battle, enemy: usize) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(target, a)| {
-            (a.body_near(x, y, CHARGE_RADIUS) && a.is_ally_aura_target()).then_some(target)
+            (a.overlaps_circle(x, y, CHARGE_RADIUS) && a.is_ally_aura_target()).then_some(target)
         })
         .collect()
 }
@@ -126,6 +127,10 @@ fn unselected_hit(
     hit.tags.push("enemyAbility");
     hit.tags.extend_from_slice(tags);
     battle.deal_damage(target, hit);
+    // The gun inflicts erosion on all
+    // damage it deals, including charges
+    // and chains. A spring using the
+    // same dash has no such talent.
     let erosion = battle.actors()[enemy]
         .enemy_ability()
         .and_then(|ability| ability.config::<Params>())
@@ -136,13 +141,14 @@ fn unselected_hit(
     }
 }
 
+// Advances the charge; the normal attack's cooldown runs independently of it.
 fn tick_charge(battle: &mut Battle, enemy: usize, params: &Params) {
     let Some(spec) = &params.charge else { return };
     let now = battle.time();
     let actor = battle.actor_mut(enemy);
     let unbalanced = actor.displacement_active(now);
-    let can_cast = actor.can_cast_enemy_skill(now, false);
-    let speed = (actor.movement_speed() + spec.speed) * 0.5 * DT;
+    let can_cast = can_cast_skill(actor, now, "1");
+    let speed = (actor.movement_speed() + spec.speed) * 0.5 * DT; // Move speed 1 is 0.5 tiles per second.
     let Some(gun) = actor.content_mut().get_mut::<Gun>() else {
         return;
     };
@@ -236,12 +242,8 @@ fn seg_dist((px, py): (f64, f64), (ax, ay): (f64, f64), (bx, by): (f64, f64)) ->
     hypot(px - (ax + t * dx), py - (ay + t * dy))
 }
 
-#[derive(Debug)]
-struct LinkHit(f64);
-
 fn links(b: &mut Battle, gun: usize, interval: f64, amount: f64) {
     let from = b.actors()[gun].position();
-    let now = b.time();
     let mut targets = Vec::new();
     for spring in b
         .actors()
@@ -259,15 +261,25 @@ fn links(b: &mut Battle, gun: usize, interval: f64, amount: f64) {
             }
         }
     }
-    for target in targets {
-        let state = b.actor_mut(target).content_mut();
-        if state
-            .get::<LinkHit>()
-            .is_some_and(|last| now - last.0 < interval - 1e-6)
-        {
-            continue;
+    // The line's damage effect is attached on entry, removed on exit and
+    // shared by overlapping rays. Only time in contact counts.
+    let Some(state) = b.actor_mut(gun).content_mut().get_mut::<Gun>() else {
+        return;
+    };
+    state.contacts.retain(|(i, _)| targets.contains(i));
+    targets.retain(|&target| {
+        let Some((_, elapsed)) = state.contacts.iter_mut().find(|(i, _)| *i == target) else {
+            state.contacts.push((target, DT));
+            return false;
+        };
+        *elapsed += DT;
+        if *elapsed + 1e-9 < interval {
+            return false;
         }
-        state.insert(LinkHit(now));
+        *elapsed -= interval;
+        true
+    });
+    for target in targets {
         unselected_hit(b, gun, target, amount, &["faithLink"]);
     }
 }
@@ -275,7 +287,7 @@ fn links(b: &mut Battle, gun: usize, interval: f64, amount: f64) {
 fn tick_hidden(b: &mut Battle, unit: usize, hidden: &Hidden) {
     let now = b.time();
     let actor = b.actor_mut(unit);
-    let can_cast = actor.can_cast_enemy_skill(now, false);
+    let can_cast = can_cast_skill(actor, now, "2");
     let Some(gun) = actor.content_mut().get_mut::<Gun>() else {
         return;
     };
@@ -283,13 +295,6 @@ fn tick_hidden(b: &mut Battle, unit: usize, hidden: &Hidden) {
     let refresh = gun.confession_clock >= 0.25 - 1e-9;
     if refresh {
         gun.confession_clock -= 0.25;
-    }
-    gun.link_clock += DT;
-    let link = hidden
-        .link
-        .filter(|(interval, _)| gun.link_clock >= interval.max(DT) - 1e-9);
-    if let Some((interval, _)) = link {
-        gun.link_clock -= interval.max(DT);
     }
     gun.call_left -= DT;
     let call = hidden
@@ -299,8 +304,8 @@ fn tick_hidden(b: &mut Battle, unit: usize, hidden: &Hidden) {
     if refresh {
         confession(b, unit, hidden.confession);
     }
-    if let Some((interval, amount)) = link {
-        links(b, unit, interval, amount);
+    if let Some((interval, amount)) = hidden.link {
+        links(b, unit, interval.max(DT), amount);
     }
     if let Some(call) = call {
         let springs = b
@@ -341,6 +346,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             confession(battle, enemy, hidden.confession);
         }
     }),
+    // The boss cannot be blocked and starts at its attack speed floor.
     spawn: Some(|battle, enemy, ability| {
         let Some(params) = ability.config::<Params>() else {
             return;
@@ -360,7 +366,7 @@ pub(super) const HOOKS: Hooks = Hooks {
                 .map_or(f64::INFINITY, |skill| skill.initial),
             charge: None,
             confession_clock: 0.,
-            link_clock: 0.,
+            contacts: Vec::new(),
             call_left: params
                 .hidden
                 .as_ref()
@@ -369,7 +375,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         });
         battle.schedule_boss_mirror(enemy, "boss_battle_multi_player");
     }),
+    // Replaces the attack's target only when the gun's own radius holds a target.
     prepare_strike: Some(|battle, enemy, _, targets, _| aim(battle, enemy, targets)),
+    // The current strike already counts toward the new attack speed.
     after_attack: Some(|battle, enemy, ability, targets| {
         let Some(params) = ability.config::<Params>() else {
             return;
@@ -389,6 +397,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let stacks = gun.stacks;
         super::helpers::aspd_floor(actor, params.raw_zero_aspd, params.ramp * stacks);
     }),
+    // A landed attack builds the erosion gauge of its target.
     dealt: Some(|battle, enemy, target, ability, _, _| {
         let Some(params) = ability.config::<Params>() else {
             return;

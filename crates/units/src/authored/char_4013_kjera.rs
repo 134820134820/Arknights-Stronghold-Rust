@@ -72,36 +72,25 @@ fn tick(b: &mut Battle, i: usize) {
     else {
         return;
     };
-    let priority = b.actors()[i].unit_content().unwrap().profile.priority;
-    let targets = b.attack_candidates(i, priority);
-    // The released drones can retain a selectable enemy beyond the current attack range.
-    let mut held = Vec::new();
+    // A dispatched funnel follows a valid target beyond the owner's range.
     for (lock, scale) in &mut rel.drones {
-        if let Some(j) = lock.filter(|&j| b.can_target_with_profile(i, j)) {
-            held.push(j);
-        } else {
+        if lock.is_some_and(|j| !b.can_target_with_profile(i, j)) {
             *lock = None;
             *scale = None;
         }
     }
-    for (lock, _) in &mut rel.drones {
-        if lock.is_some() {
-            continue;
-        }
-        *lock = targets
-            .iter()
-            .copied()
-            .find(|j| !held.contains(j))
-            .or_else(|| targets.first().copied())
-            .or_else(|| held.first().copied());
-        if let Some(j) = *lock {
-            held.push(j);
+    rel.cd = (rel.cd - DT).max(0.);
+    if rel.cd <= 1e-9
+        && rel.drones.iter().any(|(lock, _)| lock.is_none())
+        && let Some(target) = idle_funnel_target(b, i, false)
+    {
+        for (lock, _) in &mut rel.drones {
+            lock.get_or_insert(target);
         }
     }
-    rel.cd = (rel.cd - DT).max(0.);
-    if !held.is_empty() && rel.cd <= 1e-9 {
+    if rel.cd <= 1e-9 && rel.drones.iter().any(|(lock, _)| lock.is_some()) {
         let c = b.actors()[i].unit_config::<Kjera>().unwrap().clone();
-        rel.cd = b.actors()[i].interval();
+        rel.cd = b.actors()[i].attack_period();
         for (index, (lock, scale)) in rel.drones.iter_mut().enumerate() {
             let Some(j) = lock.filter(|&j| b.actors()[j].alive) else {
                 continue;
@@ -126,7 +115,7 @@ fn tick(b: &mut Battle, i: usize) {
             cold(b, i, j, c.chance, c.cold);
         }
     }
-    // A drone hit can end the skill reentrantly. JS onEnd leaves the release cleared.
+    // A drone hit can end the skill in the middle of this function; the release then stays cleared.
     if b.actors()[i].active {
         b.actor_mut(i)
             .content_mut()
@@ -146,6 +135,7 @@ fn install_owned(b: &mut Battle, unit: usize) {
             .base_range_tiles_of(i)
             .filter(|&t| b.battlefield().low(t))
             .count();
+        // The larger ATK bonus requires strictly more than the threshold number of lowland tiles in range.
         let atk = if ground > c.ground_tiles {
             c.ground_atk
         } else {
@@ -186,6 +176,22 @@ fn install_owned(b: &mut Battle, unit: usize) {
             ramp,
         });
     });
+    // Idle drones take the owner's target only when the shot is released.
+    h.on_skill_attack_performed
+        .on_owned(unit, 0, false, |b, i, targets| {
+            if b.hook_owner() == Some(i)
+                && let Some(&target) = targets.first()
+                && let Some(rel) = b
+                    .actor_mut(i)
+                    .content_mut()
+                    .get_mut::<ActiveRelease>()
+                    .and_then(|state| state.0.as_mut())
+            {
+                for (lock, _) in &mut rel.drones {
+                    lock.get_or_insert(target);
+                }
+            }
+        });
     h.on_skill_tick.on_owned(unit, 0, false, |b, i, k| {
         if b.hook_owner() == Some(i) && k.id == S2 {
             tick(b, i);

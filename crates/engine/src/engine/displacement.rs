@@ -34,6 +34,9 @@ impl Actor {
         self.unbalance_until = f64::NEG_INFINITY;
     }
 
+    /// Apply the ordinary attribute layers to weight
+    /// without a lower bound. Losing one weight level
+    /// can take a weight-zero unit to minus one.
     pub fn mass(&self) -> f64 {
         let base = self.enemy.as_ref().map_or(0., |e| e.mass_level);
         ((base + self.add(Attr::MassFlat)) * (1. + self.add(Attr::MassPct)).max(0.)
@@ -48,6 +51,7 @@ impl Battle {
         let a = &mut self.actors[i];
         a.unbalance_until = a.unbalance_until.max(until);
         a.stand = f64::NEG_INFINITY;
+        a.held_turns = 0;
     }
 
     fn slide(&mut self, i: usize, dx: f64, dy: f64, distance: f64) -> f64 {
@@ -78,6 +82,7 @@ impl Battle {
         if moved > 0. {
             a.route.path.clear();
             a.stand = f64::NEG_INFINITY;
+            a.held_turns = 0;
             self.unblock(i);
         }
         moved
@@ -217,7 +222,7 @@ impl Battle {
         moved
     }
 
-    /// Hook pull to half a tile ahead of the operator, stopping at the reference contact radius.
+    /// Hook pull to half a tile ahead of the operator, stopping at the contact radius.
     pub fn pull_to_front(&mut self, source: usize, target: usize, force: f64) -> f64 {
         let (Some(a), Some(e)) = (self.actors.get(source), self.actors.get(target)) else {
             return 0.;

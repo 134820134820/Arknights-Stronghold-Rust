@@ -31,6 +31,12 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 struct Strikes(f64);
 
 pub(super) const HOOKS: Hooks = Hooks {
+    spawn: Some(|battle, i, _| {
+        // Statuses on it last half as long, permanently.
+        let mut buff = Buff::new("ab:statusRes", json!({"statusResistance": 0.5}));
+        buff.persist = true;
+        battle.actor_mut(i).put(buff);
+    }),
     after_attack: Some(|battle, i, ability, target| {
         let config = ability.config::<Params>().unwrap();
         let count = &mut battle.actors_mut()[i]

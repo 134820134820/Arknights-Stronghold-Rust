@@ -84,6 +84,7 @@ fn install_bagpipe(b: &mut Battle, owner: usize) {
             && hit.is_attack
             && b.actors()[i].content.get::<Loading>().is_some_and(|v| v.0)
         {
+            // A successful talent roll scales the attack before defence.
             hit.amount *= b.actors()[i].unit_config::<Bagpipe>().unwrap().talent_scale;
         }
     });
@@ -115,7 +116,7 @@ fn install_bagpipe(b: &mut Battle, owner: usize) {
             }
             let c = b.actors()[i].unit_config::<Bagpipe>().unwrap();
             let enemy = &b.actors()[target];
-            if enemy.is_enemy() && enemy.hp_ratio() < c.low_hp {
+            if enemy.is_enemy() && enemy.hp_ratio() <= c.low_hp {
                 hit.amount *= c.low_hp_scale;
             }
         });

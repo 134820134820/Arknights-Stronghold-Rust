@@ -1,7 +1,9 @@
-//! A versioned, externally generated season pack. Resolve battle-owned input without a JS runtime.
+//! A versioned season pack, and the battle input resolved from it.
 use crate::spec_check::{self, BattleInput};
 use serde_json::{Map, Value, json};
+use simcore_model::combat::TriggerCondition;
 use simcore_model::json::{list, number as finite_number};
+use simcore_model::wave_content::attack_timing_record;
 use std::collections::BTreeSet;
 
 fn field<'a>(v: &'a Value, keys: &[&str]) -> &'a Value {
@@ -87,13 +89,28 @@ fn route(v: &Value) -> Value {
         if kind != "WAIT" {
             hidden = kind == "DISAPPEAR";
         }
-        out.push(json!({"type":kind,"pos":pos,"time":time}));
+        let mut checkpoint = json!({"type":kind,"pos":pos,"time":time});
+        if kind == "MOVE" {
+            for key in ["reachOffset", "reachDistance", "alwaysCheckCurrentPoint"] {
+                if let Some(value) = cp.get(key) {
+                    checkpoint[key] = value.clone();
+                }
+            }
+        }
+        out.push(checkpoint);
     }
     object([
         ("motion", json!(if fly { "FLY" } else { "WALK" })),
         ("start", pair(field(v, &["start", "s", "startPosition"]))),
         ("end", pair(field(v, &["end", "e", "endPosition"]))),
         ("checkpoints", Value::Array(out)),
+        ("endOffset", v["endOffset"].clone()),
+        ("cursorOffset", v["cursorOffset"].clone()),
+        ("visitEveryCheckPoint", v["visitEveryCheckPoint"].clone()),
+        (
+            "alwaysCheckCurrentPoint",
+            v["alwaysCheckCurrentPoint"].clone(),
+        ),
     ])
 }
 /// An object from already built values, keys in the order given. `json!` would serialize each value into a second
@@ -128,7 +145,71 @@ impl PackedField {
     }
 }
 
+/// Timing records of `battle.json`: where they sit, whether the battle can use a value found there, and
+/// what goes wrong without them.
+type Timing = (&'static str, &'static str, fn(&Value) -> bool, &'static str);
+
+fn filled(v: &Value, usable: fn(&Value) -> bool) -> bool {
+    v.as_array().is_some_and(|items| items.iter().any(usable))
+}
+
+fn layered(entry: &Value) -> bool {
+    entry["attribute"].is_string()
+        && entry["layer"].is_string()
+        && (entry["key"].is_string() || entry["value"].is_number())
+}
+
+/// Battles fail or play out completely differently without these.
+const REQUIRED_TIMINGS: [Timing; 2] = [
+    (
+        "defs",
+        "/attackWindup/default",
+        |v| attack_timing_record(v).is_some(),
+        "attack wind-up",
+    ),
+    (
+        "defs",
+        "/skill/trigger/conditions",
+        |v| {
+            filled(v, |c| {
+                c.as_str().and_then(TriggerCondition::from_data).is_some()
+            })
+        },
+        "skill cast conditions",
+    ),
+];
+
+/// Battles still run without these, with the stated error.
+const OPTIONAL_TIMINGS: [Timing; 4] = [
+    (
+        "defs",
+        "/skill/beginAnim",
+        |v| v.as_f64().is_some_and(|seconds| seconds > 0.),
+        "skills start without their opening animation, so their first hit comes early",
+    ),
+    (
+        "defs",
+        "/skill/layers",
+        |v| filled(v, |e| e["component"].is_string() && layered(e)),
+        "skill bonuses all use the default stacking layer of their attribute",
+    ),
+    (
+        "defs",
+        "/passiveLayers",
+        |v| filled(v, |e| e["part"].is_string() && layered(e)),
+        "talent bonuses all use the default stacking layer of their attribute",
+    ),
+    (
+        "wave",
+        "/attackTiming",
+        |v| attack_timing_record(v).is_some(),
+        "enemy wind-ups are estimated from the length of their attack animation, so their hits land at other times",
+    ),
+];
+
 impl Pack {
+    /// Read `battle.json`. Records a battle cannot do without are an error; missing optional ones are
+    /// reported on standard error.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let p: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if p["format"] != 2
@@ -139,38 +220,85 @@ impl Pack {
         {
             return Err("invalid season pack".into());
         }
-        Ok(Self(p))
+        let pack = Self(p);
+        pack.check_timings()?;
+        for gap in pack.gaps() {
+            eprintln!("warning: battle.json: {gap}");
+        }
+        Ok(pack)
     }
+
+    fn check_timings(&self) -> Result<(), String> {
+        match REQUIRED_TIMINGS.iter().find(|t| self.lacks(t)) {
+            Some((_, path, _, what)) => Err(format!(
+                "no usable {what} records ({path}): this data package is damaged or older than the program"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Matching version strings alone do not catch a pack from a different table export.
+    pub(super) fn check_tables(&self, raw: &Value) -> Result<(), String> {
+        if self.version() != raw["config"]["version"]["id"] {
+            return Err(format!(
+                "pack version {} differs from tables {}",
+                self.version(),
+                raw["config"]["version"]["id"]
+            ));
+        }
+        if self.0["defs"].as_array().is_none_or(Vec::is_empty)
+            || self.0["effect"].as_object().is_none_or(Map::is_empty)
+        {
+            return Err("empty definitions or effects".into());
+        }
+        for (table, key) in [
+            ("chess", "units"),
+            ("enemies", "wave"),
+            ("stages", "stages"),
+            ("tokens", "tokenDefaults"),
+            ("waves", "bossBranches"),
+        ] {
+            let rows = self.0[key]
+                .as_object()
+                .ok_or_else(|| format!("missing pack.{key}"))?;
+            let catalog = raw[table]
+                .as_object()
+                .ok_or_else(|| format!("missing {table}.json"))?;
+            if let Some(id) = catalog
+                .keys()
+                .find(|id| rows.get(*id).is_none_or(Value::is_null))
+            {
+                return Err(format!("pack.{key} missing {id} from {table}.json"));
+            }
+            if let Some(id) = rows.keys().find(|id| !catalog.contains_key(*id)) {
+                return Err(format!("pack.{key} has unknown {id} for {table}.json"));
+            }
+        }
+        Ok(())
+    }
+
+    /// One line per optional kind of timing record this pack was built without.
+    fn gaps(&self) -> Vec<String> {
+        OPTIONAL_TIMINGS
+            .iter()
+            .filter(|t| self.lacks(t))
+            .map(|(_, path, _, effect)| format!("no usable {path} records: {effect}"))
+            .collect()
+    }
+
+    fn lacks(&self, (table, path, usable, _): &Timing) -> bool {
+        let has = |row: &Value| row.pointer(path).is_some_and(usable);
+        match &self.0[*table] {
+            Value::Array(rows) => !rows.iter().any(has),
+            rows => !rows.as_object().is_some_and(|rows| rows.values().any(has)),
+        }
+    }
+
     pub fn version(&self) -> &str {
         self.0["version"].as_str().expect("validated pack version")
     }
     pub fn effects(&self) -> &Value {
         &self.0["effect"]
-    }
-    /// Overlay optional per-enemy entrance delays (`season/bornDelay.json`: `{enemy_key: seconds}`)
-    /// onto wave records that do not already carry an explicit `bornDelay`.
-    pub fn apply_born_delays(&mut self, table: &Value) -> Result<(), String> {
-        let entries = table
-            .as_object()
-            .ok_or("optional bornDelay table must be a JSON object")?;
-        let mut parsed = Vec::with_capacity(entries.len());
-        for (key, delay) in entries {
-            let Some(seconds) = delay.as_f64().filter(|v| v.is_finite() && *v >= 0.) else {
-                return Err(format!("invalid bornDelay value for {key}"));
-            };
-            parsed.push((key.as_str(), seconds));
-        }
-        let Some(wave) = self.0.get_mut("wave").and_then(Value::as_object_mut) else {
-            return Ok(());
-        };
-        for (key, seconds) in parsed {
-            if let Some(record) = wave.get_mut(key).and_then(Value::as_object_mut)
-                && record.get("bornDelay").is_none_or(Value::is_null)
-            {
-                record.insert("bornDelay".into(), Value::from(seconds));
-            }
-        }
-        Ok(())
     }
     fn diy_row(&self, unit: &Value, group: &str) -> Result<&Value, String> {
         let pick = &unit["diy"];
@@ -210,6 +338,9 @@ impl Pack {
     }
     fn row(&self, u: &Value) -> Result<&Value, String> {
         let id = u["chessId"].as_str().ok_or("missing chess id")?;
+        if !u["potential"].is_null() && !matches!(u["potential"].as_u64(), Some(1..=6)) {
+            return Err(format!("invalid potential for {id}: expected 1..=6"));
+        }
         let table = &self.0["units"][id];
         if u["diy"].is_object() {
             let group = table["diyGroup"]
@@ -220,7 +351,7 @@ impl Pack {
         if u["standIn"] == true {
             match table.get("standIn") {
                 Some(row) if row.is_object() => return Ok(row),
-                Some(Value::Null) => {} // JS falls back to the normal body when this chess has no stand-in.
+                Some(Value::Null) => {} // no stand-in: the normal body is used
                 _ => return Err(format!("unavailable stand-in table {id}")),
             }
         }
@@ -264,10 +395,7 @@ impl Pack {
         let mut definition = self.definition(&loadout["index"])?;
         if input["diy"].is_object() {
             let id = input["chessId"].as_str().ok_or("missing DIY slot id")?;
-            let template = &self.0["units"][id];
             definition["id"] = json!(id);
-            definition["baseId"] = template["diyBase"].clone();
-            definition["diyFor"] = template["diyBase"].clone();
         }
         let mut summons = Map::new();
         if let Some(indices) = loadout["summons"].as_object() {
@@ -304,21 +432,25 @@ impl Pack {
     }
 
     pub fn resolve_input(&self, input: &BattleInput) -> Result<PackedField, String> {
+        if input.version() != self.version() {
+            return Err(format!(
+                "battle version {} differs from pack {}",
+                input.version(),
+                self.version()
+            ));
+        }
         Ok(PackedField {
             stage: self.stage_rows(input)?,
             roster: self.roster_rows(input)?,
-            wave: self.wave_rows(input),
+            wave: self.wave_rows(input)?,
         })
     }
 
-    pub fn stage_rows(&self, spec: &BattleInput) -> Result<Value, String> {
+    fn stage_rows(&self, spec: &BattleInput) -> Result<Value, String> {
         let p = &self.0;
-        if spec.version() != &p["version"] {
-            return Err("season pack version mismatch".into());
-        }
         let stage = &p["stages"][spec.stage_id()];
         if list(&stage["cells"]).len() != 399 || list(&stage["keys"]).len() != 399 {
-            return Err("invalid packed stage".into());
+            return Err(format!("invalid packed stage {}", spec.stage_id()));
         }
         let unique = |key: &str, keep_null: bool| {
             let mut values = Vec::new();
@@ -357,6 +489,7 @@ impl Pack {
             }));
         }
         let routes: Vec<_> = spec.routes().iter().map(route).collect();
+        // Keep slot identity after clearing permissions: air-slot selection also considers unbuildable cells.
         let prep_slots: Vec<_> = list(&stage["keys"])
             .iter()
             .enumerate()
@@ -371,7 +504,13 @@ impl Pack {
                 .ok_or("invalid prep slot cell")?;
             cells[i] = json!(bits & !(4 | 16 | 64));
         }
+        // Every stage of this season steers ground enemies; the pack only lists exceptions.
+        let steering = stage
+            .get("steeringEnabled")
+            .cloned()
+            .unwrap_or(Value::Bool(true));
         Ok(object([
+            ("steeringEnabled", steering),
             ("routes", Value::Array(routes)),
             ("bottomUp", p["bottomUp"].clone()),
             ("mapChars", stage["mapChars"].clone()),
@@ -388,12 +527,11 @@ impl Pack {
         ]))
     }
 
-    pub fn roster_rows(&self, spec: &BattleInput) -> Result<Value, String> {
+    fn roster_rows(&self, spec: &BattleInput) -> Result<Value, String> {
         let p = &self.0;
         let mut units = Vec::new();
         let mut tokens = Vec::new();
         let mut bench = Vec::new();
-        let mut hand = Vec::new();
         for player in spec.players() {
             let inputs: Vec<_> = list(&player["units"])
                 .iter()
@@ -439,62 +577,17 @@ impl Pack {
                     .map(|u| self.chess_data(u).map(|(row, _)| row))
                     .collect::<Result<Vec<_>, _>>()?,
             );
-            let switching: Vec<_> = player["bonds"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(bond, state)| {
-                    if state["active"] != true {
-                        return false;
-                    }
-                    let original = p["effect"]["synergies"][*bond]["effect_id"].as_str();
-                    let replacement =
-                        original.and_then(|id| player["bondEffectOverrides"][id].as_str());
-                    if replacement.or(original) == Some("bondeffect_kazimierz_2") {
-                        return finite_number(&state["tier"]).is_some_and(|tier| tier >= 2.)
-                            || finite_number(&state["count"]).is_some_and(|count| count >= 6.);
-                    }
-                    replacement.is_some_and(|id| {
-                        list(&p["effect"]["effects"][id]).iter().any(|buff| {
-                            finite_number(&buff["p"]["switch_cnt_max"]).is_some_and(|cap| cap > 0.)
-                        })
-                    })
-                })
-                .map(|(bond, _)| bond)
-                .collect();
-            let mut replacements = Map::new();
-            for piece in list(&player["contentInfo"]["handPieces"]) {
-                if let Some(slot) = piece["slot"].as_u64()
-                    && switching.iter().any(|id| {
-                        list(&piece["bonds"]).iter().any(|bond| bond == *id)
-                            && (*id != "kazimierzShip"
-                                || piece["position"]
-                                    .as_str()
-                                    .is_some_and(|position| position.eq_ignore_ascii_case("MELEE")))
-                    })
-                {
-                    let unit = json!({"chessId":piece["id"]});
-                    let row = self.chess_data(&unit).map_or(Value::Null, |(row, _)| row);
-                    replacements.insert(slot.to_string(), row);
-                }
-            }
-            hand.push(replacements);
         }
-        let hand = Value::Array(hand.into_iter().map(Value::Object).collect());
         Ok(object([
             (
                 "unit",
-                object([
-                    ("units", nested(units)),
-                    ("bench", nested(bench)),
-                    ("hand", hand),
-                ]),
+                object([("units", nested(units)), ("bench", nested(bench))]),
             ),
             ("token", nested(tokens)),
         ]))
     }
 
-    pub fn wave_rows(&self, spec: &BattleInput) -> Value {
+    fn wave_rows(&self, spec: &BattleInput) -> Result<Value, String> {
         let p = &self.0;
         let mut wave = Map::new();
         let mut pending: BTreeSet<_> = spec
@@ -517,6 +610,9 @@ impl Pack {
         while let Some(id) = pending.pop_first() {
             if wave.contains_key(id) {
                 continue;
+            }
+            if !p["wave"][id].is_object() {
+                return Err(format!("missing enemy {id}"));
             }
             wave.insert(id.into(), p["wave"][id].clone());
             let overrides = &spec.enemy_overrides()[id]["talents"]["bbStr"];
@@ -548,11 +644,11 @@ impl Pack {
             }
         }
         let explicit: Vec<_> = spec.spawns().iter().map(|s| route(&s["route"])).collect();
-        object([
+        Ok(object([
             ("wave", Value::Object(wave)),
             ("bossBranches", branches.clone()),
             ("explicitRoutes", Value::Array(explicit)),
-        ])
+        ]))
     }
 }
 
@@ -562,13 +658,84 @@ mod tests {
     use simcore_model::grid::Grid;
 
     #[test]
+    fn rejects_mismatched_tables_and_invalid_loadouts() {
+        let mut pack = Pack(json!({
+            "version": "test", "effect":{"a":{}},
+            "defs": [{
+                "attackWindup": {"default": {"T": 1, "wait": 0, "mas": 1}},
+                "skill": {"trigger": {"conditions": ["ALWAYS"]}}
+            }], "units":{"x":{}},
+            "wave":{}, "stages":{}, "tokenDefaults":{}, "bossBranches":{}
+        }));
+        let tables = json!({
+            "config":{"version":{"id":"test"}}, "chess":{"x":{}}, "enemies":{},
+            "stages":{}, "tokens":{}, "waves":{}
+        });
+        pack.check_tables(&tables).unwrap();
+        pack.check_timings().unwrap();
+        assert_eq!(pack.gaps().len(), OPTIONAL_TIMINGS.len());
+        // A value of the wrong shape counts as missing, like the value itself.
+        for (path, broken, what) in [
+            ("/attackWindup", Value::Null, "wind-up"),
+            ("/attackWindup/default", json!({}), "wind-up"),
+            ("/skill/trigger/conditions", json!(false), "cast conditions"),
+            ("/skill/trigger/conditions", json!([]), "cast conditions"),
+        ] {
+            let mut bad = pack.0.clone();
+            *bad["defs"][0].pointer_mut(path).unwrap() = broken;
+            assert!(
+                Pack(bad).check_timings().unwrap_err().contains(what),
+                "{path}"
+            );
+        }
+        let gaps = |begin: Value, layers: Value, passive: Value, enemy: Value| {
+            let mut data = pack.0.clone();
+            data["defs"][0]["skill"]["beginAnim"] = begin;
+            data["defs"][0]["skill"]["layers"] = layers;
+            data["defs"][0]["passiveLayers"] = passive;
+            data["wave"]["e"] = json!({"attackTiming": enemy});
+            Pack(data).gaps().len()
+        };
+        let layer =
+            json!([{"attribute":"ATK","layer":"ADDITION","key":"atk","component":"A","part":"1"}]);
+        assert_eq!(
+            gaps(
+                json!(0.5),
+                layer.clone(),
+                layer,
+                json!({"T":1,"wait":0,"mas":1})
+            ),
+            0
+        );
+        assert_eq!(
+            gaps(json!({}), json!([{}]), json!(true), json!({})),
+            OPTIONAL_TIMINGS.len()
+        );
+        pack.0["units"]["x"] = Value::Null;
+        assert!(
+            pack.check_tables(&tables)
+                .unwrap_err()
+                .contains("missing x")
+        );
+        pack.0["version"] = json!("wrong");
+        assert!(pack.check_tables(&tables).unwrap_err().contains("version"));
+        for n in [0, 7] {
+            let unit = json!({"chessId":"x","potential":n});
+            assert!(pack.chess_data(&unit).unwrap_err().contains("potential"));
+        }
+    }
+
+    #[test]
     fn non_combat_bench_and_bag_tiles_cannot_be_deployed_or_summoned_on() {
         let mut raw_cells = vec![json!(128); 399];
         let mut keys = vec![json!("tile_forbidden"); 399];
+        // Row 0 col 5: tile_achand (raw pack bitmask 208 = FLY|buildable|can_stand_ranged)
         raw_cells[5] = json!(208);
         keys[5] = json!("tile_achand");
+        // Row 1 col 5: tile_acbag (raw pack bitmask 208)
         raw_cells[21 + 5] = json!(208);
         keys[21 + 5] = json!("tile_acbag");
+        // Row 3 col 5: real ranged high ground tile_wall (208)
         raw_cells[3 * 21 + 5] = json!(208);
         keys[3 * 21 + 5] = json!("tile_wall");
 
@@ -611,52 +778,20 @@ mod tests {
         assert_eq!(stage["cells"][26], 128);
         assert_eq!(stage["cells"][68], 208);
         let grid = Grid::for_stage(spec.rect(), &stage).expect("build grid");
+
+        // Off-board bench/equipment slots refuse deployment & summons, while staying fly-passable.
         for p in [(0, 5), (1, 5)] {
             assert!(!grid.combat_tile(p));
-            assert!(!grid.buildable(p));
-            assert!(!grid.can_stand_ranged(p));
-            assert!(!grid.can_stand(p));
-            assert!(grid.fly_passable(p));
+            assert!(!grid.buildable(p), "tile {p:?} must not be buildable");
+            assert!(
+                !grid.can_stand_ranged(p),
+                "tile {p:?} must not allow ranged/all summons"
+            );
+            assert!(!grid.can_stand(p), "tile {p:?} must not allow melee");
+            assert!(grid.fly_passable(p), "tile {p:?} remains fly-passable");
         }
+        // Genuine high-ground tile_wall remains deployable for ranged/summons.
         assert!(grid.buildable((3, 5)));
         assert!(grid.can_stand_ranged((3, 5)));
-    }
-
-    #[test]
-    fn born_delay_overlay_fills_missing_entries_and_preserves_explicit_values() {
-        let mut pack = Pack(json!({
-            "version": "act3autochess@V3_1_1",
-            "wave": {
-                "enemy_a": {"key": "enemy_a"},
-                "enemy_b": {"key": "enemy_b", "bornDelay": null},
-                "enemy_c": {"key": "enemy_c", "bornDelay": 1.25},
-                "enemy_d": {"key": "enemy_d"}
-            }
-        }));
-        pack.apply_born_delays(&json!({
-            "enemy_a": 2.5,
-            "enemy_b": 1.0,
-            "enemy_c": 9.0,
-            "enemy_unknown": 3.0
-        }))
-        .expect("apply valid bornDelay overlay");
-        assert_eq!(pack.0["wave"]["enemy_a"]["bornDelay"], json!(2.5));
-        assert_eq!(pack.0["wave"]["enemy_b"]["bornDelay"], json!(1.0));
-        assert_eq!(pack.0["wave"]["enemy_c"]["bornDelay"], json!(1.25));
-        assert!(pack.0["wave"].get("enemy_unknown").is_none());
-
-        assert!(
-            pack.apply_born_delays(&json!({"enemy_d": 4.0, "enemy_e": -1.0}))
-                .is_err()
-        );
-        assert!(pack.0["wave"]["enemy_d"].get("bornDelay").is_none());
-        assert!(pack.apply_born_delays(&json!([])).is_err());
-
-        let mut no_wave = Pack(json!({"version": "act3autochess@V3_1_1", "wave": []}));
-        assert!(
-            no_wave
-                .apply_born_delays(&json!({"enemy_a": -1.0}))
-                .is_err()
-        );
     }
 }

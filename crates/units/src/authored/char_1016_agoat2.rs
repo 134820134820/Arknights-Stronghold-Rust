@@ -1,7 +1,6 @@
-// server/sim/content/kits/ops/chess_char_6_20-agoat2.js — agoat2
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, BuffTicker, DT, Flag, hooks::Hooks};
+use simcore_engine::engine::{AuraClock, Battle, Buff, BuffTicker, Flag, hooks::Hooks};
 use std::rc::Rc;
 
 const S1: &str = "skchr_agoat2_1";
@@ -26,23 +25,28 @@ struct Agoat {
 
 #[derive(Debug, Default)]
 struct Healing {
-    elapsed: f64,
     applying_secondary: bool,
 }
 
-#[derive(Debug)]
-struct AshCut {
-    seq: u64,
-    cut: f64,
+const ASH: &str = "agoat2:ash";
+const S1_AURA: &str = "agoat2_s_1[aura]";
+/// The talent-2 scale her ash grants were made with (S3 raises it).
+#[derive(Debug, Default)]
+struct AshScale {
+    scale: Option<f64>,
+    targets: Vec<(usize, bool)>,
 }
 
+/// One 纯烬艾雅法拉's S2 shield: the pool, when it ends and its next
+/// 0.1 s check.
 #[derive(Debug)]
 struct Veil {
     source: usize,
-    tiles: Vec<(i32, i32)>,
     pool: f64,
     until: f64,
+    next: f64,
 }
+const VEIL: &str = "agoat2_s_2";
 
 #[derive(Debug, Default)]
 struct Veils(Vec<Veil>);
@@ -57,20 +61,16 @@ pub(super) fn configure(
     let ash = &d["namedTalents"][1]["bb"];
     s.trigger_heal = Some(true);
     let shots = if s.id == S3 {
-        // chess_char_6_20-agoat2.js textCount, then tier6.js WHOLE_FIELD (19 by 21).
-        let description = d["skill"]["description"].as_str().unwrap_or_default();
-        let shots = description
-            .match_indices("连发")
-            .find_map(|(offset, _)| {
-                let prefix = &description[..offset];
-                let start = prefix.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-                prefix[start..].parse::<usize>().ok()
-            })
-            .unwrap_or(1)
-            .max(1);
+        // The engine repeats the heal from this record; without
+        // it every pulse would land at once, so refuse to build instead.
+        let shots = d["attackWindup"]["skills"][S3]["additionalTimes"]
+            .as_u64()
+            .ok_or(format!(
+                "{S3}: the attack timing record has no additionalTimes"
+            ))? as usize
+            + 1;
         s.kind = SkillKind::Duration;
         s.range = Some(whole_field_grid());
-        s.max_targets = Some(shots);
         s.attack.heal_scale = Some(n(bb, "attack@heal_scale", 1.));
         shots
     } else {
@@ -107,26 +107,14 @@ pub(super) fn configure(
     Ok(())
 }
 
-fn allies_in_grid(b: &mut Battle, i: usize) -> Vec<usize> {
-    let mut targets = Vec::new();
-    for j in 0..b.actors().len() {
-        let actor = &b.actors()[j];
-        if !actor.is_alive()
-            || actor.is_enemy()
-            || actor.is_hidden()
-            || actor.is_device()
-            || !b.range_tiles_of(i).any(|tile| tile == actor.tile())
-        {
-            continue;
-        }
-        if j != i {
-            if b.actors()[j].flag(Flag::Isolated) {
-                continue;
-            }
-        }
-        targets.push(j);
-    }
-    targets
+fn in_grid(b: &Battle, i: usize, j: usize) -> bool {
+    let actor = &b.actors()[j];
+    actor.is_alive() && !actor.is_hidden() && !actor.is_device()
+        && (j == i || !actor.flag(Flag::Isolated)) && b.in_current_range(i, j)
+}
+
+fn allies_in_grid(b: &Battle, i: usize) -> Vec<usize> {
+    b.ally_indices().filter(|&j| in_grid(b, i, j)).collect()
 }
 
 fn secondary_heal(b: &mut Battle, i: usize, j: usize, amount: f64) {
@@ -143,7 +131,7 @@ fn secondary_heal(b: &mut Battle, i: usize, j: usize, amount: f64) {
     }
 }
 
-// chess_char_6_20-agoat2.js agoat2: mist buff onTick in the heal listener.
+// One tick of the mist buff; the amount scales with its stacks.
 fn mist_tick(b: &mut Battle, j: usize, buff: &Buff) {
     let (Some(i), Some(ticker)) = (buff.source, buff.ticker) else {
         return;
@@ -156,18 +144,12 @@ fn mist_tick(b: &mut Battle, j: usize, buff: &Buff) {
     secondary_heal(b, i, j, amount);
 }
 
-fn start(b: &mut Battle, i: usize, skill: &SkillContent) {
+// S2 when its spell lands: the heal takes its targets at that moment, and the veil goes up.
+fn spell(b: &mut Battle, i: usize, skill: &SkillContent) {
     let Some(c) = b.actors()[i].unit_config::<Agoat>().copied() else {
         return;
     };
-    if skill.id == S1 {
-        b.actor_mut(i)
-            .content_mut()
-            .get_or_default::<Healing>()
-            .elapsed = 0.;
-        return;
-    }
-    if skill.id == S3 {
+    if skill.id != SKILLS[1] {
         return;
     }
     for j in allies_in_grid(b, i) {
@@ -175,11 +157,14 @@ fn start(b: &mut Battle, i: usize, skill: &SkillContent) {
         b.heal_element(j, atk * c.ratio, None);
         secondary_heal(b, i, j, atk);
     }
+    // A running shield is restarted (new pool, extended time,
+    // trigger clock from now), else the shield starts.
+    let now = b.time();
     let veil = Veil {
         source: i,
-        tiles: b.range_tiles_of(i).collect(),
         pool: b.actors()[i].attack() * c.veil_scale,
-        until: b.time() + c.veil_duration,
+        until: now + c.veil_duration,
+        next: now + VEIL_CHECK,
     };
     if b.content().get::<Veils>().is_none() {
         install_veil(b);
@@ -189,22 +174,61 @@ fn start(b: &mut Battle, i: usize, skill: &SkillContent) {
     veils.push(veil);
 }
 
+const VEIL_CHECK: f64 = 0.1;
+
+/// S2's veil: allies in her current range, one veil per source, have element damage absorbed by a
+/// shield pool she holds. Every 0.1 s the veil checks whether the skill duration is over and ends if
+/// so; it also ends when she leaves.
+fn veil_tick(b: &mut Battle, i: usize) {
+    let now = b.time();
+    let up = b.actors()[i].is_alive() && !b.actors()[i].is_hidden();
+    let veils = &mut b.content_mut().get_or_default::<Veils>().0;
+    // Keep get_or_default above: spell installation observes this content slot.
+    // Expiry still gets one final pass to withdraw this source's leases.
+    if !veils.iter().any(|v| v.source == i) {
+        return;
+    }
+    veils.retain_mut(|v| {
+        if v.source != i {
+            return true;
+        }
+        if !up {
+            return false;
+        }
+        if now + 1e-9 >= v.next {
+            v.next += VEIL_CHECK;
+            return now + 1e-9 < v.until;
+        }
+        true
+    });
+    let on = veils.iter().any(|v| v.source == i);
+    let allies: Vec<_> = b.ally_indices().collect();
+    let inside: Vec<_> = allies.iter().copied().filter(|&j| on && in_grid(b, i, j)).collect();
+    b.lease_aura(allies, VEIL, None, Some(i), |_, j| inside.contains(&j), || {
+        let mut buff = Buff::new(VEIL, Value::Null);
+        buff.source = Some(i);
+        buff
+    });
+}
+
 fn install_veil(b: &mut Battle) {
-    // chess_char_6_20-agoat2.js agoat2.skills.skchr_agoat2_2.onStart: elementHit priority -2000.
+    // Priority -2000: the veil absorbs what is left after the other element damage modifiers.
     b.hooks_mut().on_element_hit.on(-2000, false, |b, j, d| {
         if d.cancel || b.actors()[j].is_enemy() {
             return;
         }
-        let tile = b.actors()[j].tile();
-        let time = b.time();
+        let holders: Vec<usize> =
+            b.actors()[j].buffs().iter().filter(|f| f.key == VEIL).filter_map(|f| f.source).collect();
         let veils = &mut b.content_mut().get_or_default::<Veils>().0;
-        veils.retain(|v| v.pool > 1e-9 && time < v.until);
-        for veil in veils.iter_mut().filter(|v| v.tiles.contains(&tile)) {
+        for veil in veils.iter_mut().filter(|v| holders.contains(&v.source)) {
             let effective = d.amount * d.multiplier;
             if effective <= 0. {
                 break;
             }
             let take = effective.min(veil.pool);
+            if take <= 0. {
+                continue;
+            }
             veil.pool -= take;
             if take >= effective - 1e-9 {
                 d.cancel = true;
@@ -215,11 +239,52 @@ fn install_veil(b: &mut Battle) {
     });
 }
 
+/// Talent 2: allies in her range (the whole field in S3) gain max HP and element damage resistance,
+/// held each frame. Several sources do not stack: the strongest counts.
+fn ash(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    let on = a.is_alive() && !a.is_hidden();
+    let c = *a.unit_config::<Agoat>().unwrap();
+    let scale = if a.active { c.ash_scale } else { 1. };
+    let (hp, cut) = (c.ash_hp * scale, (c.ash_cut * scale).min(1.));
+    let last = b.actor_mut(i).content_mut().get_or_default::<AshScale>();
+    let changed = last.scale.replace(scale).is_some_and(|x| (x - scale).abs() > 1e-12);
+    // Snapshot before any withdrawals. Reuse the allocation even when summons join mid-wave.
+    let mut targets = std::mem::take(&mut last.targets);
+    targets.clear();
+    targets.extend(b.ally_indices().map(|j| (j, on && in_grid(b, i, j))));
+    if changed {
+        b.lease_strongest(targets.iter().map(|t| t.0), ASH, i, 0., |_, _| false, |_, _| Value::Null);
+    }
+    for &(j, inside) in &targets {
+        b.lease_strongest([j], ASH, i, hp.abs() + cut.abs(), |_, _| inside, |_, _| json!({"hpPct": hp}));
+    }
+    b.actor_mut(i).content_mut().get_or_default::<AshScale>().targets = targets;
+}
+
+/// While S1 runs, each ally in her range gets an element heal 1 s after coming in, then every 1 s.
+/// The clock is lost when the ally leaves. Auras of different sources count separately.
+fn s1_aura(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    let c = *a.unit_config::<Agoat>().unwrap();
+    let on = a.is_alive() && !a.is_hidden() && a.active && c.recovery != 0. && a
+        .unit_content()
+        .and_then(|u| u.skill.as_ref())
+        .is_some_and(|k| k.id == S1);
+    let inside: Option<Vec<(usize, usize)>> = on.then(|| b.ally_indices().filter(|&j| in_grid(b, i, j)).map(|j| (i, j)).collect());
+    let now = b.time();
+    let due = b.pulse_aura(i, S1_AURA, now, inside.as_deref(), |_| AuraClock { first: 1., interval: 1. });
+    for (_, j) in due {
+        let amount = b.actors()[i].attack() * c.recovery;
+        b.heal_element(j, amount, None);
+    }
+}
+
 fn install_agoat(b: &mut Battle, i: usize) {
     let c = *b.actors()[i].unit_config::<Agoat>().unwrap();
     let h = b.hooks_mut();
     if c.shots > 0 {
-        // chess_char_6_20-agoat2.js agoat2: S3 skill.onStart and first talent install (beforeAttack).
+        // During S3 the attack's heal scale applies to its element heal too.
         h.on_before_attack
             .on_owned(i, 0, false, |b, i, _, _, profile| {
                 if b.hook_owner() != Some(i) {
@@ -230,28 +295,9 @@ fn install_agoat(b: &mut Battle, i: usize) {
                     profile.element_heal_ratio *= profile.heal_scale;
                 }
             });
-        // S1 and S3 select targets for each strike. The simulation
-        // repeats target selection at cast start and again at impact.
-        h.on_select_attack_targets
-            .on_owned(i, 0, false, |b, i, targets| {
-                if b.hook_owner() != Some(i) {
-                    return;
-                }
-                let actor = &b.actors()[i];
-                if actor.active
-                    && let Some(config) = actor.unit_config::<Agoat>().filter(|c| c.shots > 0)
-                {
-                    let distinct = targets.len();
-                    if distinct > 0 {
-                        for j in distinct..config.shots {
-                            targets.push(targets[j % distinct]);
-                        }
-                    }
-                }
-            });
     }
     if c.mist > 0. {
-        // chess_char_6_20-agoat2.js agoat2: mist talent install, heal listener.
+        // The mist talent triggers on her own heals.
         h.on_heal.on_owned(i, 0, false, |b, i, j, _, opts| {
             let owner = b.hook_owner().unwrap();
             if i != Some(owner) {
@@ -293,50 +339,30 @@ fn install_agoat(b: &mut Battle, i: usize) {
             target.put(buff);
         });
     }
-    // chess_char_6_20-agoat2.js agoat2: ash talent install, aura every 0.5 s for 0.75 s.
-    b.every_owned_effect(i, 0.5, false, move |b| {
-        if b.actors()[i].is_alive() {
-            let scale = if b.actors()[i].active {
-                c.ash_scale
-            } else {
-                1.
-            };
-            for j in allies_in_grid(b, i) {
-                let mut buff = Buff::new("agoat2:ash", json!({"hpPct": c.ash_hp * scale}));
-                buff.source = Some(i);
-                buff.left = 0.75;
-                let target = b.actor_mut(j);
-                let seq = target.assign_buff_seq(&mut buff);
-                target.content_mut().insert(AshCut {
-                    seq,
-                    cut: (c.ash_cut * scale).min(1.),
-                });
-                target.put(buff);
-            }
-        }
-        true
+    b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
+        ash(b, i);
+        s1_aura(b, i);
+        veil_tick(b, i);
     });
-    // chess_char_6_20-agoat2.js agoat2: ash talent install, elementHit priority 20.
+    // Elemental damage its holder takes is scaled by 1 - ep_damage_resistance.
     b.hooks_mut()
         .on_element_hit
         .on_owned(i, 20, false, |b, j, d| {
-            let actor = &b.actors()[j];
-            if let Some(ash) = actor.content().get::<AshCut>()
-                && ash.cut > 0.
-                && actor
-                    .buffs()
-                    .iter()
-                    .any(|buff| buff.seq == ash.seq && buff.source == b.hook_owner())
-            {
-                d.multiplier *= (1. - ash.cut).max(0.);
+            let i = b.hook_owner().unwrap();
+            if !b.actors()[j].buffs().iter().any(|buff| buff.key == ASH && buff.source == Some(i)) {
+                return;
+            }
+            let a = &b.actors()[i];
+            let c = a.unit_config::<Agoat>().unwrap();
+            let cut = (c.ash_cut * if a.active { c.ash_scale } else { 1. }).min(1.);
+            if cut > 0. {
+                d.multiplier *= (1. - cut).max(0.);
             }
         });
     if c.linger != 0. {
         b.every_owned_effect(i, 0.25, false, move |b| {
             if b.actors()[i].is_alive()
-                && allies_in_grid(b, i)
-                    .into_iter()
-                    .any(|j| b.actors()[j].element_total() > 0.)
+                && b.ally_indices().any(|j| b.actors()[j].element_total() > 0. && in_grid(b, i, j))
             {
                 let mut buff = Buff::new("agoat2:linger", json!({"aspd": c.linger}));
                 buff.left = 0.4;
@@ -348,25 +374,5 @@ fn install_agoat(b: &mut Battle, i: usize) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    // chess_char_6_20-agoat2.js agoat2.skills: skchr_agoat2_1 and skchr_agoat2_2 onStart.
-    h.on_skill_open.on(0, false, start);
-    // chess_char_6_20-agoat2.js agoat2.skills.skchr_agoat2_1.onTick.
-    h.on_skill_tick.on_kit::<Agoat>(|b, i, skill| {
-        let Some(c) = b.actors()[i].unit_config::<Agoat>().copied() else {
-            return;
-        };
-        if skill.id != S1 {
-            return;
-        }
-        let state = b.actor_mut(i).content_mut().get_or_default::<Healing>();
-        state.elapsed += DT;
-        if state.elapsed + 1e-9 < 1. {
-            return;
-        }
-        state.elapsed -= 1.;
-        let amount = b.actors()[i].attack() * c.recovery;
-        for j in allies_in_grid(b, i) {
-            b.heal_element(j, amount, None);
-        }
-    });
+    h.on_skill_spell.on(0, false, spell);
 }

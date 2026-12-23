@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, HealOptions, RadiusOrder, TileCoverage, hooks::Hooks};
+use simcore_engine::engine::{Actor, Battle, Buff, DT, HealOptions, RadiusOrder, TileCoverage, hooks::Hooks};
 use std::rc::Rc;
 const S1: &str = "skchr_ulpia_1";
 const S2: &str = "skchr_ulpia_2";
@@ -33,6 +33,8 @@ struct Anchor {
 }
 #[derive(Debug)]
 struct BoardMarker;
+#[derive(Debug, Default)]
+struct Net(Option<u64>);
 fn mods(hp: f64, atk: f64) -> Value {
     let mut m = json!({});
     if hp != 0. {
@@ -144,14 +146,16 @@ fn abyssal(a: &Actor) -> bool {
         )
     )
 }
-fn pull(b: &mut Battle, i: usize, c: &Kit) {
+fn aim(b: &mut Battle, i: usize, c: &Kit) {
     let list = b.grid_targets(i, &c.range, true);
     let main = list
         .iter()
         .find(|&&j| !b.in_current_range(i, j) && b.actors()[j].blocker.is_none())
         .or_else(|| list.iter().find(|&&j| b.actors()[j].blocker.is_none()))
         .or(list.first());
-    let Some(&main) = main else { return };
+    b.set_spell_targets(i, main.copied().into_iter().collect());
+}
+fn pull(b: &mut Battle, i: usize, main: usize, c: &Kit) {
     let center = b.actors()[main].position();
     let mut near = b.ordered_foes_in_radius(center, 1.5, &[], RadiusOrder::Body);
     near.retain(|&j| !b.actors()[j].is_flying());
@@ -195,8 +199,35 @@ fn anchor(b: &mut Battle, i: usize, c: &Kit) {
             }
         }
     }
+    // The five-tile example releases on frame 17.
+    // Lock the endpoint now, then sample the affected enemies only at arrival.
+    let delay = (17. + 2. * f64::from(stop)) * DT;
+    let deployment = a.deployment();
+    let cast = a.skill_casts();
+    let mut travel = Buff::new("ulpia:travel", Value::Null);
+    travel.flags = json!({"disarm":true});
+    travel.left = delay + DT;
+    // The reported ten protected frames are modelled at the start of the wind-up.
+    let mut guard = Buff::new("ulpia:guard", Value::Null);
+    guard.flags = json!({"invulnerable":true,"noBlock":true});
+    guard.left = 10. * DT;
+    b.actor_mut(i).put(guard);
+    b.actor_mut(i).put(travel);
+    // Travel consumes part of the skill duration already running since activation.
+    let c = c.clone();
+    b.after_effect(delay, false, move |b| {
+        let a = &b.actors()[i];
+        if a.alive && a.active && a.deployment() == deployment && a.skill_casts() == cast {
+            b.actor_mut(i).remove("ulpia:travel");
+            land_anchor(b, i, &c, home, (dr, dc), stop);
+        }
+    });
+}
+
+fn land_anchor(b: &mut Battle, i: usize, c: &Kit, home: (i32, i32), (dr, dc): (i32, i32), stop: i32) {
+    let front = |d| (home.0 + dr * d, home.1 + dc * d);
     let p = front(stop);
-    let targets = b.foes_in_radius((p.1.into(), p.0.into()), c.radius);
+    let targets = b.foes_overlapping_circle((p.1.into(), p.0.into()), c.radius);
     for j in targets {
         b.damage_non_attack(i, j, DamageType::Phys, b.actors()[i].s.atk * c.scale);
         if b.actors()[j].alive {
@@ -229,6 +260,38 @@ fn anchor(b: &mut Battle, i: usize, c: &Kit) {
         });
     }
 }
+
+fn begin_return(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    if !a
+        .content()
+        .get::<Anchor>()
+        .is_some_and(|anchor| anchor.home.is_some())
+    {
+        return;
+    }
+    if !a.alive {
+        return_home(b, i);
+        return;
+    }
+    // The return withdraws the marker and restores her when its clip ends. The clip is ten frames
+    // long, at most at base duration, and is not part of the S3 uptime.
+    let clip = 10. * DT;
+    let delay = clip * simcore_model::clip::playback_scale(clip, None, Some(1.), a.interval(), 1.);
+    let (deployment, cast) = (a.deployment(), a.skill_casts());
+    let mut guard = Buff::new("ulpia:return", Value::Null);
+    guard.flags = json!({"invulnerable":true,"noBlock":true,"noSp":true,"silence":true});
+    guard.left = delay + DT;
+    b.actor_mut(i).put(guard);
+    b.after_effect(delay, false, move |b| {
+        let a = &b.actors()[i];
+        if a.alive && a.deployment() == deployment && a.skill_casts() == cast {
+            b.actor_mut(i).remove("ulpia:return");
+            return_home(b, i);
+        }
+    });
+}
+
 fn return_home(b: &mut Battle, i: usize) {
     let alive = b.actors()[i].alive;
     let Some(anchor) = b.actor_mut(i).content_mut().get_mut::<Anchor>() else {
@@ -258,6 +321,15 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_skill_end.on(10, false, |b, i, emits| {
         if !emits || b.actors()[i].unit_config::<Kit>().is_none() {
+            return;
+        }
+        // A landed anchor keeps its marker through the restore animation.
+        // The fallback below covers board markers without a live Anchor.
+        if b.actors()[i]
+            .content()
+            .get::<Anchor>()
+            .is_some_and(|a| a.home.is_some())
+        {
             return;
         }
         for marker in b.bound_skill_tokens(i) {
@@ -297,7 +369,7 @@ fn install_ulpia(b: &mut Battle, owner: usize) {
                     && damage.kind != DamageType::Element
                     && !damage.tags.contains(&"hpLoss")
                 {
-                    let v = c.heal[usize::from(a.hp_ratio() < c.threshold)]
+                    let v = c.heal[usize::from(a.hp_ratio() <= c.threshold)]
                         * if a.active { c.heal_skill } else { 1. };
                     b.heal_with_options(i, i, v, HealOptions::SELF);
                 }
@@ -350,15 +422,37 @@ fn install_ulpia(b: &mut Battle, owner: usize) {
         if b.hook_owner() == Some(i) && (k.id == S1 || k.id == S3) {
             let c = b.actors()[i].unit_config::<Kit>().unwrap().clone();
             if k.id == S1 {
-                pull(b, i, &c)
+                aim(b, i, &c)
             } else {
                 anchor(b, i, &c)
             }
         }
     });
+    h.on_skill_spell.on_owned(owner, 0, false, |b, i, k| {
+        if b.hook_owner() != Some(i) || k.id != S1 {
+            return;
+        }
+        let Some(&j) = b.spell_targets(i).first() else { return };
+        if b.actors()[j].alive {
+            let c = b.actors()[i].unit_config::<Kit>().unwrap().clone();
+            // The net flies at a constant 10 tiles per second.
+            let id = b.projectile_from(i, b.actors()[i].position(), j, 10., false, move |b, j, _, _| {
+                if let Some(main) = j {
+                    pull(b, i, main, &c);
+                }
+            });
+            b.actor_mut(i).content_mut().insert(Net(Some(id)));
+        }
+    });
     h.on_before_skill_cleanup.on_owned(owner, 0, false, |b, i| {
         if b.hook_owner() == Some(i) {
-            return_home(b, i);
+            // A net of S1 still in flight is dropped when the cast ends. Other shots fly on.
+            if let Some(id) = b.actor_mut(i).content_mut().get_mut::<Net>().and_then(|n| n.0.take()) {
+                b.edit_projectiles(|shot| shot.id != id);
+            }
+            b.actor_mut(i).remove("ulpia:travel");
+            b.actor_mut(i).remove("ulpia:guard");
+            begin_return(b, i);
         }
     });
     h.on_knockout.on_owned(owner, 0, false, |b, i| {
@@ -375,7 +469,13 @@ fn install_ulpia(b: &mut Battle, owner: usize) {
         if b.hook_owner() == Some(i)
             && let Some(anchor) = b.actor_mut(i).content_mut().get_mut::<Anchor>()
         {
-            anchor.home = None;
+            // She can be withdrawn during the return, after the skill has already been cleaned up.
+            // Her marker is tracked here, independently of board tokens.
+            if let Some((_, Some(marker))) = anchor.home.take()
+                && b.actors()[marker].alive
+            {
+                b.withdraw_token(marker);
+            }
         }
     });
 }

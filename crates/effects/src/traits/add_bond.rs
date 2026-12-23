@@ -1,6 +1,7 @@
 use super::*;
 use simcore_engine::engine::Battle;
 const ENEMY_KILLED_IN_RANGE: &str = "act1autochess_gar_event_enemykilled_inrange";
+/// 周围12格: range x-1 without the carrier's own tile.
 const AROUND_12: &[[i32; 2]] = &[
     [2, 0],
     [1, -1],
@@ -16,6 +17,8 @@ const AROUND_12: &[[i32; 2]] = &[
     [-2, 0],
 ];
 
+/// Traits whose text says 我方干员: kills by allied operators count, not only the carrier's.
+/// Listed by id because the pack carries no trait text.
 const ALLY_KILLS: &[&str] = &["garrison_66_a", "garrison_66_b"];
 
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +57,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
         }
         let child = &child["params"];
         effects.add_seat_hook(SharedKillGrant {
+            grantor: i,
             child: child_id.into(),
             params: child.clone(),
             every: n(&child["check_cnt"]).max(1.),
@@ -67,6 +71,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     }
     let key = s(&p["key"]);
     let watch = if key == ENEMY_KILLED_IN_RANGE {
+        // Choose the watched area. A global range is not supported.
         if n(&p["use_global_range"]) == 1.0 {
             return false;
         }
@@ -108,6 +113,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
 }
 #[derive(Debug, Clone)]
 struct SharedKillGrant {
+    grantor: usize,
     child: String,
     params: Value,
     every: f64,
@@ -132,7 +138,9 @@ fn install_shared_kills(b: &mut Battle) {
                 .collect();
             let effects = b.field_effects_mut(seat);
             for unit in members {
-                let cap_key = format!("gar:{}:{unit}", grant.child);
+                // give_garrison_to_all hands every member (the granter included) one copy per granter, each with
+                // its own per-battle cap; the key only keeps a repeated setup from installing a copy twice.
+                let cap_key = format!("gar:{}:{unit}:{}", grant.child, grant.grantor);
                 if effects
                     .seat_hooks::<LayerTrigger>()
                     .iter()
@@ -215,6 +223,8 @@ pub(super) fn install_late(b: &mut Battle, unit: usize) {
 
 pub(super) fn install(h: &mut Hooks) {
     h.on_effect_setup.on(0, false, install_shared_kills);
+    // Runs before the victim leaves the field; killer is the unit that dealt the blow. Registered at effect
+    // setup, after the unit kits, so that it runs after the kits' own kill listeners.
     h.on_effect_setup.on(0, true, |b| {
         b.hooks_mut()
             .on_kill_victim

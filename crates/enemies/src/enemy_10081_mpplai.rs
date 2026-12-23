@@ -50,9 +50,13 @@ fn change(actor: &mut Actor, form: Form) {
         return;
     }
     actor.content_mut().get_or_default::<Transform>().form = Some(form);
+    // The transformation animation lasts 2 s and is stretched by slowdown, but the change itself always comes
+    // 2 s after the start.
+    const CLIP: f64 = 2.;
+    const PRE_DELAY: f64 = 2.;
+    actor.hold_turns(cast_turns(Cast::Clip(CLIP).seconds(actor)));
     let mut buff = Buff::new("ab:change", Value::Null);
-    buff.flags = json!({"noMove": true});
-    buff.left = 2.;
+    buff.left = PRE_DELAY;
     buff.persist = true;
     actor.put(buff);
 }
@@ -71,6 +75,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         buff.persist = true;
         buff.flags = json!({"noDisplace": true});
         actor.put(buff);
+        // The original form is immune to these controls until the transformation completes.
         install_status_rejection(battle, i, 100, |actor, status| {
             !complete(actor) && matches!(status, Status::Stun | Status::Cold | Status::Freeze | Status::Levitate)
         });
@@ -127,7 +132,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let p = ability.config::<Params>().unwrap();
         let mut mods = p.mods[form as usize].clone();
         let bat = actor.enemy_definition().unwrap().bat;
-        // enemy_mpplai_* MOVE_SPEED is an ADDITION: moveFlat as is (no conversion to a factor).
+        // The form's move speed change is a flat addition.
         mods["batPct"] = json!(num(&mods, "batPct", 0.) / bat);
         let mut buff = Buff::new("ab:form", mods);
         buff.persist = true;
@@ -166,7 +171,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             return;
         }
         let anger = actor.buffs().iter().any(|buff| buff.key == "ab:anger");
-        let low = actor.effective_hp_ratio() < 0.5;
+        let low = actor.effective_hp_ratio() <= 0.5 + 1e-9;
         if low && !anger {
             let mut buff = Buff::new(
                 "ab:anger",

@@ -24,6 +24,9 @@ pub(super) fn apply(i: usize, tag: &str, _: &str, p: &Value, effects: &mut Playe
 
 pub(super) fn install(hooks: &mut Hooks) {
     hooks.on_effect_setup.on(0, true, |b| {
+        // Grant the ATK stack as the skill
+        // opens so even damage dealt immediately
+        // on activation uses the new ATK.
         b.hooks_mut()
             .on_skill_open
             .on(1000, false, |b, unit, skill| {

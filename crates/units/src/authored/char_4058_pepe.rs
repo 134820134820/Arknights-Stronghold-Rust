@@ -167,7 +167,7 @@ fn install_pepe(battle: &mut Battle, i: usize) {
             let boosted = boost > 1.
                 && targets.first().is_some_and(|&target| {
                     battle
-                        .ordered_foes_in_radius(
+                        .ordered_overlapping_foes(
                             battle.actors()[target].position(),
                             profile.splash_radius,
                             &[],
@@ -195,6 +195,8 @@ fn install_pepe(battle: &mut Battle, i: usize) {
                             .get::<State>()
                             .is_some_and(|state| state.boosted)
                     {
+                        // When enough enemies are in the attack, apply
+                        // the module's attack bonus before defence.
                         event.amount *= cfg.boost;
                     }
                 }

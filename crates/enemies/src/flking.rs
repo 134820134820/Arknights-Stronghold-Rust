@@ -66,20 +66,35 @@ pub(super) const HOOKS: Hooks = Hooks {
             }
         }
         b.add_dp(None, -0.5 * b.dp_rate() * DT);
-        let now = b.time();
-        let e = b.actor_mut(i);
         let skill = &a.config::<Params>().unwrap().skill;
-        if !skill.is_null()
-            && tick_cooldown(e, num(skill, "initCooldown", 0.))
-            && e.can_cast_enemy_skill(now, false)
+        if !skill.is_null() {
+            tick_skill(b.actor_mut(i), "refreshshield", num(skill, "initCooldown", 0.));
+        }
+    }),
+    // refreshshield needs no target.
+    attack_turn: Some(|b, i, a, _| {
+        let skill = &a.config::<Params>().unwrap().skill;
+        let e = &b.actors()[i];
+        if skill.is_null()
+            || !skill_turn::ready(e, "refreshshield", num(skill, "initCooldown", 0.))
+            || !can_cast_skill(e, b.time(), "refreshshield")
         {
-            e.content_mut()
-                .insert(SkillCooldown(num(skill, "cooldown", 0.).max(DT)));
+            return None;
+        }
+        // The cast lasts 0.933333 s and the shield comes up 0.3 s in.
+        let cast = Cast::Clip(28. / 30.);
+        let e = b.actor_mut(i);
+        let seconds = cast.seconds(e);
+        begin_skill(e, "refreshshield", num(skill, "cooldown", 0.), seconds);
+        let (at, ratio) = (cast.at(e, 0.3), num(&skill["bb"], "hp_ratio", 0.));
+        on_skill_event(b, i, "refreshshield", at, move |b| {
+            let e = b.actor_mut(i);
             let mut shield = Buff::new("ab:tombShield", Value::Null);
             shield.persist = true;
-            shield.set_absorption(e.effective_max_hp() * num(&skill["bb"], "hp_ratio", 0.));
+            shield.set_absorption(e.effective_max_hp() * ratio);
             e.put(shield);
-        }
+        });
+        Some(seconds)
     }),
     ..Hooks::EMPTY
 };

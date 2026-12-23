@@ -1,3 +1,4 @@
+// 耀骑士临光 and her summoned sword.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, hooks::Hooks};

@@ -10,7 +10,23 @@ use crate::{
     player_state::{PieceKind, PlayerState},
     shuffle, truthy,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+
+/// 娜仁图亚 gain_bond_cnt_shop_up_discount: the bond gains counted toward the discount, and the shop level
+/// that took it.
+const DISCOUNT_COUNT: &str = "command:discount";
+const DISCOUNT_DONE_LEVEL: &str = "command:discount:doneLevel";
+
+/// The gains counted toward the next 娜仁图亚 discount at shop `level`. Gains carry across shop upgrades
+/// until the discount triggers; the level that took it shows the full count, and a later level starts at 0.
+pub(crate) fn shop_discount_progress(counters: &Map<String, Value>, level: i32) -> f64 {
+    let done = counters.get(DISCOUNT_DONE_LEVEL).map_or(0., number);
+    if done > 0. && done < f64::from(level) {
+        0.
+    } else {
+        counters.get(DISCOUNT_COUNT).map_or(0., number)
+    }
+}
 
 pub(crate) struct CommandPlan {
     pub cooldown: Option<f64>,
@@ -51,7 +67,64 @@ fn matches(ps: &PlayerState, gd: &crate::gamedata::GameData, id: &Value, bond: &
         .is_some_and(|r| array(&r["bonds"]).contains(bond))
 }
 
+/// The visible mark identifies the target. Its deterministic effect comes
+/// from the same skill and round for both a cast and a public forecast.
+fn unit_mark(key: &str, params: &Value, uid: u64, round: i32) -> Option<Value> {
+    match key {
+        "skill_garr_event_extra_exec" => Some(json!({
+            "uid": uid, "event": params["event"].as_str().unwrap_or_default(),
+            "count": params["count"]
+        })),
+        "skill_layer_limit_grow_round" => Some(json!({"uid":uid, "layerCapBonus":round})),
+        _ => None,
+    }
+}
+
+const EXCHANGE_LP: &str = "skill_drop_hp_to_low_gain_coin";
+
 impl Match {
+    /// The equipped command trades life points with a living teammate who has fewer.
+    pub fn command_needs_ally_health(&self, seat: usize) -> bool {
+        command_skill(&self.gd, &self.players[seat]).is_some_and(|skill| {
+            array(&skill["buffs"])
+                .iter()
+                .any(|buff| buff["key"] == EXCHANGE_LP)
+        })
+    }
+
+    /// Give the command marks that were read off the board the effect they stand for.
+    pub fn restore_observed_unit_marks(&mut self, seat: usize) {
+        let ps = &mut self.players[seat];
+        if ps.command_marks.is_empty() {
+            return;
+        }
+        let skill = command_skill(&self.gd, ps);
+        for mark in &mut ps.command_marks {
+            let Some(fields) = mark.as_object_mut() else {
+                continue;
+            };
+            fields.remove("event");
+            fields.remove("layerCapBonus");
+            let (Some(skill), Some(uid)) = (skill, mark["uid"].as_u64()) else {
+                continue;
+            };
+            if !mark["tag"].is_null() {
+                continue;
+            }
+            for buff in array(&skill["buffs"]) {
+                let key = buff["key"].as_str().unwrap_or_default();
+                let params = Value::Object(params_of(buff));
+                if let Some(data) = unit_mark(key, &params, uid, self.state.round)
+                    && mark["count"] == data["count"]
+                {
+                    *mark = data;
+                    mark["round"] = json!(self.state.round);
+                    break;
+                }
+            }
+        }
+    }
+
     fn mark_command(&mut self, seat: usize, mut data: Value) {
         data["id"] = json!(self.state.next_uid());
         data["round"] = json!(self.state.round);
@@ -59,16 +132,21 @@ impl Match {
     }
 
     pub(crate) fn command_plan(
-        &mut self,
+        &self,
+        rng: &mut simcore_model::rng::Rng,
         seat: usize,
         skill: &Value,
         target: &Value,
     ) -> Option<CommandPlan> {
+        let roll =
+            |rng: &mut _, max, tier, bond: Option<&str>, filter: Option<&dyn Fn(&str) -> bool>| {
+                self.select_chess(rng, seat, max, tier, bond, filter, false, &[])
+            };
         let ps = &self.players[seat];
         let uid = target["uid"].as_u64();
-        let piece = uid.and_then(|u| map_piece(ps, u)).cloned();
+        let piece = uid.and_then(|u| map_piece(ps, u));
         let idx = target["slot"].as_u64().map(|i| i as usize);
-        let slot = idx.and_then(|i| ps.shop.slots.get(i)).cloned();
+        let slot = idx.and_then(|i| ps.shop.slots.get(i));
         let level = ps.shop.level;
         let mut cooldown = None;
         for buff in array(&skill["buffs"]) {
@@ -93,27 +171,26 @@ impl Match {
                 "skill_transform_char_same_tier" => CommandAction::Replace(
                     idx?,
                     "chess",
-                    self.roll_meta_chess(
-                        seat,
+                    roll(
+                        rng,
                         6,
-                        Some(self.gd.tier_of(slot.as_ref()?["id"].as_str()?)),
+                        Some(self.gd.tier_of(slot?["id"].as_str()?)),
                         None,
                         None,
                     )?,
                 ),
                 "skill_copy_char_with_equip" => {
-                    let p = piece.as_ref()?;
+                    let p = piece?;
                     CommandAction::Copy(
                         p.id.clone(),
                         p.items.iter().flatten().map(|i| i.id.clone()).collect(),
                     )
                 }
                 "skill_act_bond_grow_garr_cnt" => {
-                    let bonds: Vec<_> =
-                        piece_bonds(&self.gd, ps, piece.as_ref()?, &self.state.rules)
-                            .into_iter()
-                            .filter(|id| ps.bonds.get(id).is_some_and(|b| b.active))
-                            .collect();
+                    let bonds: Vec<_> = piece_bonds(&self.gd, ps, piece?)
+                        .into_iter()
+                        .filter(|id| ps.bonds.get(id).is_some_and(|b| b.active))
+                        .collect();
                     if bonds.is_empty() {
                         return None;
                     }
@@ -121,26 +198,23 @@ impl Match {
                 }
                 "skill_upgrade_char" => CommandAction::Promote(uid?),
                 "skill_gain_gold_cd_by_gold" => {
-                    let gold = n("mingold")
-                        + (self.rng.meta.draw() * (n("maxgold") - n("mingold") + 1.)).floor();
+                    let gold =
+                        n("mingold") + (rng.draw() * (n("maxgold") - n("mingold") + 1.)).floor();
                     cooldown = Some(gold);
                     CommandAction::Gold(gold)
                 }
                 "skill_trigger_garr_event" => CommandAction::Trigger(uid?, event()),
-                "skill_garr_event_extra_exec" => {
-                    CommandAction::Mark(json!({"uid":uid?,"event":event(),"count":p["count"]}))
-                }
                 "skill_transform_char_up_tier" => CommandAction::Transform(
                     uid?,
-                    self.roll_meta_chess(
-                        seat,
+                    roll(
+                        rng,
                         6,
-                        Some((self.gd.tier_of(&piece.as_ref()?.id) + 1).min(6)),
+                        Some((self.gd.tier_of(&piece?.id) + 1).min(6)),
                         None,
                         None,
                     )?,
                 ),
-                "skill_drop_hp_to_low_gain_coin" => {
+                EXCHANGE_LP => {
                     let (i, other) = self
                         .players
                         .iter()
@@ -155,7 +229,7 @@ impl Match {
                 }
                 "skill_take_shop_char" | "skill_gain_all_shop_char" => {
                     let mut slots = slots_of(ps);
-                    shuffle(&mut self.rng.meta, &mut slots);
+                    shuffle(rng, &mut slots);
                     if key == "skill_take_shop_char" {
                         slots.truncate(count);
                     }
@@ -172,16 +246,12 @@ impl Match {
                         .filter(|&id| ps.bonds.get(id).is_some_and(|b| b.active))
                         .cloned()
                         .collect();
-                    CommandAction::Sell(
-                        uid?,
-                        bonds,
-                        f64::from(self.gd.tier_of(&piece.as_ref()?.id)),
-                    )
+                    CommandAction::Sell(uid?, bonds, f64::from(self.gd.tier_of(&piece?.id)))
                 }
                 "skill_refresh_shop_high_tier"
                 | "skill_refresh_shop_bond_char"
                 | "skill_refresh_shop_board_char" => {
-                    let gd = self.gd.clone();
+                    let gd = &self.gd;
                     let ids: Vec<_> = ps
                         .board
                         .iter()
@@ -206,7 +276,7 @@ impl Match {
                         .or_else(|| int(&gd.shop_slots(level)["chess"]))
                         .unwrap_or(0);
                     let rolled: Vec<_> = (0..count)
-                        .filter_map(|_| self.roll_meta_chess(seat, max, tier, bond, filter))
+                        .filter_map(|_| roll(rng, max, tier, bond, filter))
                         .collect();
                     if key == "skill_refresh_shop_high_tier" && rolled.len() < count as usize {
                         return None;
@@ -232,30 +302,20 @@ impl Match {
                     CommandAction::Replace(
                         i,
                         "item",
-                        self.roll_item_id(None, None, level, 6, &exclude)?,
+                        self.select_item(rng, None, None, level, 6, &exclude)?,
                     )
                 }
-                "skill_mark_shop_equip_tag" => CommandAction::TagEquip(
-                    idx?,
-                    json!({"tag":p["tag"],"itemId":slot.as_ref()?["id"]}),
-                ),
-                "skill_layer_limit_grow_round" => {
-                    CommandAction::Mark(json!({"uid":uid?, "layerCapBonus":self.state.round}))
+                "skill_mark_shop_equip_tag" => {
+                    CommandAction::TagEquip(idx?, json!({"tag":p["tag"],"itemId":slot?["id"]}))
                 }
                 "skill_remove_gain_bond_char" => {
                     let shop = truthy(&p["in_shop"]);
                     let old = if shop {
-                        slot.as_ref()?["id"].as_str()?
+                        slot?["id"].as_str()?
                     } else {
-                        &piece.as_ref()?.id
+                        &piece?.id
                     };
-                    let new = self.roll_meta_chess(
-                        seat,
-                        self.gd.tier_of(old),
-                        None,
-                        p["bond"].as_str(),
-                        None,
-                    )?;
+                    let new = roll(rng, self.gd.tier_of(old), None, p["bond"].as_str(), None)?;
                     if shop {
                         CommandAction::Replace(idx?, "chess", new)
                     } else {
@@ -264,14 +324,15 @@ impl Match {
                 }
                 "skill_gain_bond_char" => {
                     let ids: Vec<_> = (0..count)
-                        .filter_map(|_| {
-                            self.roll_meta_chess(seat, level, None, p["bond"].as_str(), None)
-                        })
+                        .filter_map(|_| roll(rng, level, None, p["bond"].as_str(), None))
                         .collect();
                     if ids.is_empty() {
                         return None;
                     }
                     CommandAction::Gain(ids)
+                }
+                "skill_garr_event_extra_exec" | "skill_layer_limit_grow_round" => {
+                    CommandAction::Mark(unit_mark(key, &p, uid?, self.state.round)?)
                 }
                 _ => continue,
             };
@@ -288,7 +349,7 @@ impl Match {
                 self.set_shop_slot(seat, i, kind, Some(&id), None, None);
             }
             CommandAction::Copy(id, items) => {
-                let copy = self.acquire_chess(seat, &id, true, false, "command", false);
+                let copy = self.acquire_chess(seat, &id, true, "command");
                 for id in items {
                     let item = self.acquire_item(
                         seat,
@@ -338,12 +399,12 @@ impl Match {
                         .map(str::to_owned)
                     {
                         self.set_shop_slot(seat, i, "chess", None, None, None);
-                        self.acquire_chess(seat, &id, true, false, "command", false);
+                        self.acquire_chess(seat, &id, true, "command");
                     }
                 }
             }
             CommandAction::Sell(uid, bonds, tier) => {
-                let _ = self.sell(seat, uid);
+                let _ = self.sell_by_effect(seat, uid);
                 for bond in bonds {
                     self.add_layers(seat, &bond, tier, false, "command");
                 }
@@ -360,7 +421,7 @@ impl Match {
             }
             CommandAction::Gain(ids) => {
                 for id in ids {
-                    self.acquire_chess(seat, &id, true, false, "command", false);
+                    self.acquire_chess(seat, &id, true, "command");
                 }
             }
         }
@@ -449,16 +510,29 @@ impl Match {
                 }
             }
             "onGain" if ev["kind"] == "chess" => {
+                // Gains carry across shop levels: 1/3 at level I stays 1/3 after the upgrade to II. The discount
+                // applies to the current level's upgrade price, at most once per level; at the maximum shop level
+                // nothing is counted.
+                let max_level = self.gd.max_shop_level();
                 for p in buffs("gain_bond_cnt_shop_up_discount") {
                     let ps = &mut self.players[seat];
-                    if matches(ps, &self.gd, &ev["piece"]["id"], &p["bond"]) {
-                        let key = format!("command:discount:{level}");
-                        bump(&mut ps.counters, &key, 1.);
-                        if number(&ps.counters[&key]) == number(&p["count"]) {
-                            ps.shop.upgrade_price = json!(
-                                (number(&ps.shop.upgrade_price) - number(&p["value"])).max(0.)
-                            );
-                        }
+                    if level >= max_level
+                        || !matches(ps, &self.gd, &ev["piece"]["id"], &p["bond"])
+                        || ps.counters.get(DISCOUNT_DONE_LEVEL).map_or(0., number)
+                            == f64::from(level)
+                    {
+                        continue;
+                    }
+                    let total = number(&p["count"]);
+                    let next = shop_discount_progress(&ps.counters, level) + 1.;
+                    if next >= total {
+                        ps.counters.insert(DISCOUNT_COUNT.into(), json!(total));
+                        ps.counters.insert(DISCOUNT_DONE_LEVEL.into(), json!(level));
+                        ps.shop.upgrade_price =
+                            json!((number(&ps.shop.upgrade_price) - number(&p["value"])).max(0.));
+                    } else {
+                        ps.counters.insert(DISCOUNT_COUNT.into(), json!(next));
+                        ps.counters.remove(DISCOUNT_DONE_LEVEL);
                     }
                 }
             }
@@ -580,7 +654,7 @@ impl Match {
                             .map(str::to_owned)
                         {
                             self.set_shop_slot(seat, i, "chess", Some(id), None, None);
-                            self.acquire_chess(seat, &old, true, false, "command", false);
+                            self.acquire_chess(seat, &old, true, "command");
                         }
                     }
                     ev["gain"] = json!(0);

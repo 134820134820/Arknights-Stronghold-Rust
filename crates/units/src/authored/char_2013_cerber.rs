@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, SpGainOptions, SpSource};
 use std::rc::Rc;
 
 const S1: &str = "skchr_cerber_1";
@@ -8,6 +8,7 @@ const S2: &str = "skchr_cerber_2";
 const S3: &str = "skchr_cerber_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const LONE: &str = "talent:cerber:lone";
+// A tile with its four neighbours, and three rows of four tiles starting at her own column.
 const X5: &[[i32; 2]] = &[[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]];
 const R33: &[[i32; 2]] = &[
     [1, 0],
@@ -242,7 +243,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_damage_taken.on(0, false, |b, j, event, _| {
         let Some(i) = event.source else { return };
-        if !event.is_attack || event.attack_type == AttackType::Splash || !b.actors()[j].is_enemy()
+        if !event.is_attack || event.off_target || !b.actors()[j].is_enemy()
         {
             return;
         }

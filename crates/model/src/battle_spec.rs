@@ -1,6 +1,17 @@
-//! Canonical fields of the JSON BattleSpec. Field recognition and runtime support are independent.
+//! Canonical fields of the JSON battle spec. Field recognition and runtime support are independent.
 //! The engine still validates the value and rejects unsupported combinations.
 use serde_json::Value;
+
+/// A melee operator whose trait reads "可以放置于远程位" counts as able to stand on ranged tiles
+/// wherever it stands.
+pub fn place_on_ranged(def: &Value) -> bool {
+    let text = |t: &Value| {
+        t.as_str()
+            .or_else(|| t["desc"].as_str())
+            .is_some_and(|t| t.contains("可以放置于远程位"))
+    };
+    def["placeOnRanged"] == true || text(&def["trait"])
+}
 
 /// Bonds from the resolved unit definition, including runtime DIY definitions.
 pub fn resolved_unit_bonds(definition: &Value) -> Option<&Vec<Value>> {
@@ -10,15 +21,13 @@ pub fn resolved_unit_bonds(definition: &Value) -> Option<&Vec<Value>> {
 }
 
 pub const TOP: &[&str] = &[
-    // Not read by the reference battle: v, battleId, fieldId, round, bossId, cs, vs; waveId only by
-    // final-encounter content, which is rejected by kind. version is checked by the caller's data load.
+    // The battle ignores v, battleId, fieldId, round and bossId. waveId matters only
+    // to final-encounter content. version is checked when the data is loaded.
     "v",
     "battleId",
     "fieldId",
     "round",
     "bossId",
-    "cs",
-    "vs",
     "waveId",
     "version",
     "kind",
@@ -34,7 +43,6 @@ pub const TOP: &[&str] = &[
     "enemyOverrides",
     "content",
     "boss",
-    "morphPairing",
 ];
 pub const FLAGS: &[&str] = &[
     "layerGainsEnabled",
@@ -46,15 +54,14 @@ pub const FLAGS: &[&str] = &[
     "enemyScale",
 ];
 pub const PLAYER: &[&str] = &[
-    // seat and lpForBoss are stored and never read; bandProgress is not read by the battle.
+    // seat does not affect the battle.
     "seat",
-    "lpForBoss",
-    "bandProgress",
     "playerId",
     "side",
     "colOffset",
     "rowOffset",
     "coords",
+    "deploymentOrderSorted",
     "units",
     "commandEffectId",
     "commandMarks",
@@ -68,9 +75,6 @@ pub const PLAYER: &[&str] = &[
     "bench",
 ];
 pub const UNIT: &[&str] = &[
-    // skin and itemProgress are display only.
-    "skin",
-    "itemProgress",
     "uid",
     "kind",
     "chessId",
@@ -92,8 +96,9 @@ pub const UNIT: &[&str] = &[
     "commandLayerCapBonus",
 ];
 pub const SPAWN: &[&str] = &[
-    // actionIndex, preview and inTotal are not read.
+    // Index of the template SPAWN action, used for automatic route previews.
     "actionIndex",
+    // preview and inTotal are display only.
     "preview",
     "inTotal",
     "time",
@@ -135,8 +140,12 @@ pub const CONTENT_INFO: &[&str] = &[
     "handPieces",
     "roundStats",
     "matchBands",
+    "mapCommands",
+    "globalMapEffects",
     "teammates",
 ];
+/// An active command or an explicit global map grant, with its condition seat.
+pub const MAP_SOURCE: &[&str] = &["seat", "bandId", "effectId", "goldenChess"];
 pub const MARK: &[&str] = &[
     "id",
     "round",
@@ -160,7 +169,7 @@ pub const MARK: &[&str] = &[
 pub const BOSS: &[&str] = &["poolHp", "poolMax"];
 const CARRY_STATE: &[&str] = &["down", "hpPct", "sp"];
 
-/// One unit's cross-phase state from PlayerBattleInput.
+/// One unit's state carried from one battle phase to the next.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CarryState {
     pub down: bool,
@@ -213,6 +222,7 @@ pub fn device_switch_on(value: &Value) -> bool {
     }
 }
 
+/// What decides a device switch: the players in field order, the kind of field and the global settings.
 #[derive(Clone, Copy)]
 pub struct DeviceOwners<'a> {
     pub players: &'a [Value],

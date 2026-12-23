@@ -1,8 +1,8 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, AttackPath, AttackType, Battle, Buff, Calculation, DT, DamageEvent, Flag,
-    HealOptions, InjuryReaction, InjurySettled, SkillActivation, TileCoverage,
+    Actor, AttackPath, AttackType, Battle, Buff, Calculation, DT, DamageEvent, Flag, HealOptions,
+    InjuryReaction, InjurySettled, SkillActivation, TileCoverage,
 };
 use std::{
     cell::RefCell,
@@ -109,6 +109,7 @@ struct Cinder {
 #[derive(Debug, Default)]
 struct Cinders(Vec<Cinder>);
 
+// The full band is shifted into the map before its width is clipped.
 fn volley(b: &mut Battle, i: usize, c: Heatwave, mode: usize) {
     if b.actors().iter().enumerate().any(|(j, a)| {
         j != i && a.alive && a.active && a.content().get::<Rain>().is_some_and(|r| r.holds_slot)
@@ -181,7 +182,9 @@ fn volley(b: &mut Battle, i: usize, c: Heatwave, mode: usize) {
 
 fn explode(b: &mut Battle, i: usize, c: Heatwave, shot: &Cinder, target: usize) {
     let (x, y) = b.actors()[target].position();
-    let foes = b.foes_in_radius((x, y), c.radius).into_iter()
+    let foes = b
+        .foes_in_radius((x, y), c.radius)
+        .into_iter()
         .filter(|&j| j != target && !b.actors()[j].flag(Flag::Sleep))
         .collect::<Vec<_>>();
     for j in std::iter::once(target).chain(foes) {
@@ -191,8 +194,7 @@ fn explode(b: &mut Battle, i: usize, c: Heatwave, shot: &Cinder, target: usize) 
         let wave = shot.wave.borrow();
         let amount = wave.atk * c.scale * if wave.hit.contains(&j) { c.repeat } else { 1. };
         drop(wave);
-        let burst = b.actors()[j]
-            .in_burn_burst();
+        let burst = b.actors()[j].in_burn_burst();
         let mut hit = DamageEvent::new(
             Some(i),
             if burst {
@@ -252,8 +254,11 @@ pub(super) fn configure(
     let bb = &data["skill"]["bb"];
     let t0 = &data["namedTalents"][0]["bb"];
     let t1 = &data["namedTalents"][1]["bb"];
-    unit.profile.damage = DamageType::Arts;
+    unit.profile.damage = DamageType::Arts; // talent: normal attacks deal arts damage
     let fear = if skill.id == S1 {
+        // The S1 cast lasts 37 frames; the hit has its own, earlier timing.
+        skill.cast.as_mut().map_err(|e| e.clone())?.hold =
+            simcore_model::unit_content::CastHold::Time(Some(37. * DT));
         skill.kind = SkillKind::Instant;
         skill.attack.enabled = true;
         skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
@@ -286,7 +291,7 @@ pub(super) fn configure(
         skill.kind = SkillKind::Charges;
         skill.rule = SkillTrigger::Never;
         skill.attack.enabled = false;
-        skill.manual = false;
+        skill.manual = false; // opened by the guard, never by hand
         None
     } else {
         None
@@ -327,6 +332,7 @@ fn up(a: &Actor) -> bool {
     a.alive && !a.hidden
 }
 
+// Each expiry sheds one layer and restarts the same duration.
 fn set_stack(b: &mut Battle, i: usize, layers: usize, c: Tallulah) {
     if layers == 0 || c.stack_duration <= 0. {
         b.actor_mut(i).remove(STACK);
@@ -346,6 +352,7 @@ fn set_stack(b: &mut Battle, i: usize, layers: usize, c: Tallulah) {
     b.actor_mut(i).put(buff);
 }
 
+// Full protection for `shelter_duration`, then an even decrease every tick until the window ends.
 fn shelter(b: &mut Battle, i: usize, c: Tallulah) {
     let total = (c.window / DT).round() as usize;
     if total == 0 || c.shelter <= 0. {
@@ -375,7 +382,9 @@ fn retaliable(a: &Actor) -> bool {
     up(a) && a.is_enemy() && !a.flag(Flag::Untargetable) && !a.flag(Flag::Sleep)
 }
 
-fn retaliate(b: &mut Battle, i: usize, hit: &DamageEvent) {
+// Centres on the source of the guarded hit if it is still valid when the cast fires, else on an enemy
+// she blocks or a ground enemy in range.
+fn retaliate(b: &mut Battle, i: usize) {
     let actor = &b.actors()[i];
     let Some(c) = actor
         .unit_config::<Tallulah>()
@@ -384,8 +393,10 @@ fn retaliate(b: &mut Battle, i: usize, hit: &DamageEvent) {
     else {
         return;
     };
-    let centre = hit
-        .source
+    let centre = b
+        .spell_targets(i)
+        .first()
+        .copied()
         .filter(|&j| retaliable(&b.actors()[j]))
         .or_else(|| {
             let eligible = |&j: &usize| retaliable(&b.actors()[j]) && !b.actors()[j].is_flying();
@@ -412,7 +423,7 @@ fn retaliate(b: &mut Battle, i: usize, hit: &DamageEvent) {
         .actors()
         .iter()
         .enumerate()
-        .filter(|&(j, enemy)| j != centre && retaliable(enemy) && enemy.body_near(x, y, 0.9))
+        .filter(|&(j, enemy)| j != centre && retaliable(enemy) && enemy.overlaps_circle(x, y, 0.9)) // counter radius 0.9
         .map(|(j, _)| j)
         .collect();
     for j in std::iter::once(centre).chain(others) {
@@ -430,6 +441,11 @@ fn retaliate(b: &mut Battle, i: usize, hit: &DamageEvent) {
     }
 }
 
+// Physical, arts, true and elemental HP damage
+// can trigger the guard. Exclude periodic damage,
+// environmental damage and damage from allies.
+// Dodged hits still count. The simulation treats
+// hits with no identified source as eligible.
 fn guard_ready(b: &Battle, i: usize, hit: &DamageEvent) -> bool {
     let a = &b.actors()[i];
     matches!(
@@ -449,17 +465,21 @@ fn guard(b: &mut Battle, i: usize, hit: &DamageEvent, damage: &mut f64) -> Optio
     if !b.activate_ready_skill(i, SkillActivation::Explicit) {
         return None;
     }
+    // the guarded hit's source is the ability's input target; it strikes on its spell
+    b.set_spell_targets(i, hit.source.into_iter().collect());
     if matches!(hit.kind, DamageType::Phys | DamageType::Arts) {
         *damage *= c.remaining_damage;
     }
-    Some(retaliate)
+    None
 }
 
+// Footprints use the tile of the position, rounding ties to even.
 fn tile_of(a: &Actor) -> (i32, i32) {
     let (x, y) = a.position();
     (y.round_ties_even() as i32, x.round_ties_even() as i32)
 }
 
+// A new footprint needs a free slot and low ground.
 fn lease(b: &mut Battle, i: usize, target: usize, c: Tallulah) {
     let key = tile_of(&b.actors()[target]);
     if !b.battlefield().ground_terrain(key) || !b.battlefield().terrain_low(key) {
@@ -505,6 +525,7 @@ fn tick_field(b: &mut Battle, i: usize, c: Tallulah) {
         trail.tile = tile;
         let mut due = 0;
         while now >= trail.next - 1e-9 && due < 8 {
+            // At most 8 steps per tick.
             trail.next += c.field_interval;
             due += 1;
         }
@@ -516,7 +537,7 @@ fn tick_field(b: &mut Battle, i: usize, c: Tallulah) {
     for target in renewals {
         lease(b, i, target, c);
     }
-    // JS iterates battle.enemies live, including children spawned by a footprint kill.
+    // Loop by index: a kill by a footprint can spawn new enemies, and they are visited too.
     for j in 0.. {
         let Some(a) = b.actors().get(j) else { break };
         if !a.is_enemy() || !up(a) || a.is_flying() {
@@ -531,7 +552,7 @@ fn tick_field(b: &mut Battle, i: usize, c: Tallulah) {
             .any(|&(tile, _)| a.body_tile_reach(tile) == 0);
         let can_damage =
             !a.flag(Flag::Untargetable) && !a.flag(Flag::Invulnerable) && !a.stealthed();
-        let life = c.field_interval * 2.;
+        let life = c.field_interval * 2.; // a burn outlasts one interval
         let field = b.actor_mut(i).content_mut().get_or_default::<Footprints>();
         if let Some(clock) = field.burns.get_mut(&j) {
             if now < clock.0 - 1e-9 {
@@ -560,6 +581,7 @@ fn tick_field(b: &mut Battle, i: usize, c: Tallulah) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    // The persistent guard is in place before the first deployment.
     h.on_roster_setup.on(0, false, |b| {
         for i in 0..b.operator_count() {
             let Some(held) = b.actors()[i].buffs().iter().find(|buff| buff.key == GUARD) else {
@@ -568,7 +590,7 @@ pub(super) fn install(h: &mut Hooks) {
             let mut buff = Buff::new(GUARD, Value::Null);
             buff.seq = held.seq;
             buff.persist = true;
-            buff.injury.priority = 1000;
+            buff.injury.priority = 1000; // ahead of other injury effects
             buff.injury.reaction = Some(InjuryReaction {
                 ready: guard_ready,
                 apply: guard,
@@ -576,6 +598,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.actor_mut(i).put(buff);
         }
     });
+    // Each deployment resets the rage clock and all footprints.
     h.on_deploy.on(0, false, |b, i, _| {
         let Some(c) = b.actors()[i].unit_config::<Tallulah>().copied() else {
             return;
@@ -596,6 +619,7 @@ pub(super) fn install(h: &mut Hooks) {
         if b.actors()[i].unit_config::<Tallulah>().is_none() {
             return;
         }
+        // A burn burst on an enemy leaves footprints for every deployed owner.
         b.hooks_mut()
             .on_element_burst
             .on_owned(i, 0, false, |b, _, _, target, element| {
@@ -616,7 +640,7 @@ pub(super) fn install(h: &mut Hooks) {
                     target,
                     tile: tile_of(&b.actors()[target]),
                     next: now + c.field_interval,
-                    expires: now + 5.,
+                    expires: now + 5., // a trail lasts 5 s
                 };
                 let trails = &mut b
                     .actor_mut(i)
@@ -630,6 +654,7 @@ pub(super) fn install(h: &mut Hooks) {
                 }
                 lease(b, i, target, c);
             });
+        // Rage grows at fixed points in time; the flame field advances in the same handler.
         b.hooks_mut().on_tick.on_owned(i, 0, false, |b, now| {
             let Some(i) = b.hook_owner() else { return };
             let Some(c) = b.actors()[i].unit_config::<Tallulah>().copied() else {
@@ -640,6 +665,7 @@ pub(super) fn install(h: &mut Hooks) {
             {
                 let mut steps = 0;
                 while now >= rage.next - 1e-9 && steps < 8 {
+                    // At most 8 steps per tick.
                     rage.next += c.rage_interval;
                     if now >= rage.idle_until - 1e-9 && rage.stacks < c.rage_max {
                         rage.stacks += 1.;
@@ -693,6 +719,7 @@ pub(super) fn install(h: &mut Hooks) {
             rain.holds_slot = false; // Cinders remain in flight after this skill and deployment end.
         }
     });
+    // S2 sets up its protection and adds a stack before the hit that opened it settles.
     h.on_skill_open.on(0, false, |b, i, skill| {
         if skill.id != S2 {
             return;
@@ -711,6 +738,12 @@ pub(super) fn install(h: &mut Hooks) {
             .map_or(0, |buff| buff.stacks);
         set_stack(b, i, (current + 1).min(c.stacks), c);
     });
+    h.on_skill_spell.on(0, false, |b, i, skill| {
+        if skill.id == S2 && b.actors()[i].unit_config::<Tallulah>().is_some() {
+            retaliate(b, i);
+        }
+    });
+    // Her empowered attack takes up to her block count of targets, blocked enemies first.
     h.on_before_attack.on(0, false, |b, i, targets, skill, _| {
         let actor = &b.actors()[i];
         let Some(c) = actor.unit_config::<Tallulah>() else {
@@ -723,6 +756,7 @@ pub(super) fn install(h: &mut Hooks) {
                     .copied()
                     .find(|&j| b.actors()[j].is_enemy() && b.actors()[j].alive)
             {
+                // S1 keeps the main target and adds the ground enemies on its tile.
                 let (x, y) = b.actors()[main].position();
                 let tile = (y.round_ties_even() as i32, x.round_ties_even() as i32);
                 *targets = vec![main];
@@ -772,7 +806,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let now = b.time();
         if let Some(rage) = b.actor_mut(i).content_mut().get_mut::<Rage>() {
-            rage.stacks = (rage.stacks - 1.).max(0.);
+            rage.stacks = (rage.stacks - 1.).max(0.); // each normal attack spends one rage stack
             rage.idle_until = now + c.rage_idle;
         }
     });

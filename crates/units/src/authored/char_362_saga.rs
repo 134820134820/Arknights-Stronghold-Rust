@@ -1,7 +1,7 @@
 use super::char_4221_ju::{DYING, apply_dying};
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{SpGainOptions, SpSource, Actor, Battle, Buff, DT, DamageEvent, Flag};
+use simcore_engine::engine::{Actor, Battle, Buff, DT, DamageEvent, Flag, SpGainOptions, SpSource};
 use std::rc::Rc;
 
 const S1: &str = "skcom_charge_cost[3]";
@@ -116,10 +116,13 @@ fn finish_s2(b: &mut Battle, target: usize, buff: &Buff) {
     }
 }
 
-fn cleanse(b: &mut Battle, i: usize, scale: f64, grid: &[[i32; 2]]) {
+// S2 gives DP and chooses its targets at the start of the cast, and strikes at the spell point.
+fn cleanse(b: &mut Battle, i: usize, scale: f64) {
     let amount = b.actors()[i].attack() * scale;
-    let targets = b.grid_targets(i, grid, true);
-    for j in targets.into_iter().take(6) {
+    for j in b.spell_targets(i) {
+        if !b.actors()[j].alive {
+            continue;
+        }
         let mut hit = DamageEvent::new(Some(i), DamageType::Phys, amount);
         hit.is_skill = true;
         hit.tags.push("saga:s2");
@@ -127,7 +130,7 @@ fn cleanse(b: &mut Battle, i: usize, scale: f64, grid: &[[i32; 2]]) {
         if b.actors()[j].alive {
             let mut buff = Buff::new("saga:s2check", Value::Null);
             buff.source = Some(i);
-            buff.left = 0.7;
+            buff.left = 0.7; // seconds the S2 check lasts
             buff.independent_limit = Some(99);
             buff.on_expire = Some(finish_s2);
             b.actor_mut(j).put(buff);
@@ -153,7 +156,7 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_damage_hit.on(0, false, |b, target, hit| {
         if let Some(config) = hit.source.and_then(|i| b.actors()[i].unit_config::<Saga>())
             && b.actors()[target].is_enemy()
-            && b.actors()[target].hp_below(config.bonus_below)
+            && b.actors()[target].hp_ratio() <= config.bonus_below
         {
             hit.multiplier *= config.bonus_damage;
         }
@@ -173,25 +176,29 @@ pub(super) fn install(h: &mut Hooks) {
             let (life, speed) = (config.life, config.speed);
             apply_dying(b, i, j, life, speed);
         }
-        let target = &b.actors()[j];
-        if let Some(c) = target.unit_config::<Saga>()
-            && target.alive
-            && !target.hidden
-            && target.hp_below(c.resist_at)
-            && c.resist_time > 0.
-            && !target
-                .content()
-                .get::<Cast>()
-                .is_some_and(|state| state.recovered)
-        {
-            let mut buff = Buff::new(
-                "talent:saga:qingming",
-                json!({"dodgePhys":c.dodge,"hpRegenRatio":c.regen}),
-            );
-            buff.left = c.resist_time;
-            let target = b.actor_mut(j);
-            target.content_mut().get_or_default::<Cast>().recovered = true;
-            target.put(buff);
+    });
+    h.install_unit.on(0, false, |b, j| {
+        if b.actors()[j].unit_config::<Saga>().is_some() {
+            b.hooks_mut().on_hp_tick(j, |b, j, ratio| {
+                let target = &b.actors()[j];
+                if let Some(c) = target.unit_config::<Saga>()
+                    && ratio <= c.resist_at + 1e-9
+                    && c.resist_time > 0.
+                    && !target
+                        .content()
+                        .get::<Cast>()
+                        .is_some_and(|state| state.recovered)
+                {
+                    let mut buff = Buff::new(
+                        "talent:saga:qingming",
+                        json!({"dodgePhys":c.dodge,"hpRegenRatio":c.regen}),
+                    );
+                    buff.left = c.resist_time;
+                    let target = b.actor_mut(j);
+                    target.content_mut().get_or_default::<Cast>().recovered = true;
+                    target.put(buff);
+                }
+            });
         }
     });
     h.on_kill_victim.on(0, false, |b, killer, j| {
@@ -214,17 +221,25 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         if skill.id == S2 {
-            let scale = c.scale;
             let shape = c.s2_grid.clone();
             let dp = c.dp_pulse;
             b.add_dp(i, dp);
-            cleanse(b, i, scale, shape.as_deref().unwrap_or(CROSS));
+            // S2 strikes at most 6 enemies.
+            let targets = b.grid_targets(i, shape.as_deref().unwrap_or(CROSS), true);
+            b.set_spell_targets(i, targets.into_iter().take(6).collect());
         } else if skill.id == S3 {
             let until = b.time() + skill.duration;
             let state = b.actor_mut(i).content_mut().get_or_default::<Cast>();
             state.elapsed = 0.;
             state.dp = 0.;
             state.until = until;
+        }
+    });
+    h.on_skill_spell.on(0, false, |b, i, skill| {
+        if skill.id == S2
+            && let Some(scale) = b.actors()[i].unit_config::<Saga>().map(|c| c.scale)
+        {
+            cleanse(b, i, scale);
         }
     });
     h.on_skill_tick.on_kit::<Saga>(|b, i, skill| {
@@ -242,6 +257,7 @@ pub(super) fn install(h: &mut Hooks) {
         state.elapsed += DT;
         let mut gained = 0.;
         for _ in 0..8 {
+            // At most 8 pulses are paid out in one tick.
             if state.elapsed + 1e-9 < interval || state.dp + pulse > total + 1e-9 {
                 break;
             }

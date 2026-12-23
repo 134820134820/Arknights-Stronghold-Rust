@@ -9,7 +9,6 @@ pub(super) struct Params {
     ratio: f64,
     jumps: usize,
     scale: f64,
-    range: f64,
     delay: f64,
 }
 
@@ -18,27 +17,27 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
         ratio: input.talent_or("epdamage.attack@ep_damage_ratio", 0.),
         jumps: (input.talent_or("epdamage.attack@max_target", 4.) - 1.)
             .ceil()
-            .clamp(0., 8.) as usize,
+            .clamp(0., 8.) as usize, // at most eight bounces
         scale: input.talent_or("epdamage.attack@chain.atk_scale", 0.85),
-        range: input.talent_or("epdamage.attack@projectile_range", 1.6),
         delay: input.talent_or("deathrattle.delay", 1.),
     }
 }
 
+// The bounce radius is fixed: neither range scaling nor the skill data changes it.
+const BOUNCE_RADIUS: f64 = 1.7;
 fn nearest_ally(
     battle: &Battle,
     source: usize,
     from: usize,
-    range: f64,
     seen: &[usize],
 ) -> Option<usize> {
     let (x, y) = battle.actors()[from].position();
     let mut best = None;
     let mut distance = f64::INFINITY;
-    for target in area_allies(battle, source, x, y, range).filter(|i| !seen.contains(i)) {
+    for target in area_allies(battle, source, x, y, BOUNCE_RADIUS).filter(|i| !seen.contains(i)) {
         let (tx, ty) = battle.actors()[target].position();
         let candidate = hypot(tx - x, ty - y);
-        if candidate <= range + 1e-9 && candidate < distance - 1e-9 {
+        if candidate < distance - 1e-9 {
             best = Some(target);
             distance = candidate;
         }
@@ -48,6 +47,7 @@ fn nearest_ally(
 
 pub(super) const HOOKS: Hooks = Hooks {
     requires_child: true,
+    // The attack deals element injury to its target, then bounces; damage and injury both fall off per bounce.
     dealt: Some(|battle, source, target, ability, _, _| {
         let Some(p) = ability.config::<Params>() else {
             return;
@@ -63,7 +63,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let mut previous = target;
         let mut scale = p.scale;
         for _ in 0..p.jumps {
-            let Some(next) = nearest_ally(battle, source, previous, p.range, &seen) else {
+            let Some(next) = nearest_ally(battle, source, previous, &seen) else {
                 break;
             };
             seen.push(next);
@@ -75,6 +75,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             scale *= p.scale;
         }
     }),
+    // After a delay, a defeated mage is replaced on the tile where it fell.
     death: Some(|battle, source, ability, _| {
         if let Some(p) = ability.config::<Params>() {
             battle.replace_on_tile(source, p.delay, 1, REBIRTH_OFFSET);

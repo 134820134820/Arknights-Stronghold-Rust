@@ -1,7 +1,8 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealOptions, StaticEnemy,
+    AttackType, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealOptions, SkippedDamageFilter,
+    StaticEnemy,
 };
 use simcore_model::math::hypot;
 use std::rc::Rc;
@@ -10,7 +11,7 @@ const S1: &str = "skchr_etlchi_1";
 const S2: &str = "skchr_etlchi_2";
 const S3: &str = "skchr_etlchi_3";
 const CANDLE_MIN_ATK: f64 = 0.35;
-const SICKLE_RADIUS: f64 = 1.5; // kits/shared/tier5.js: RING1.
+const SICKLE_RADIUS: f64 = 1.5;
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 #[derive(Clone, Debug)]
@@ -101,6 +102,7 @@ pub(super) fn configure(
         })
     };
     if let Some(TraitBehavior::Reaper { heal, .. }) = unit.profile.trait_behavior {
+        // Periodic damage does not trigger the trait's self-heal.
         unit.profile.trait_behavior = Some(TraitBehavior::Reaper {
             heal,
             ignore_buff_damage: true,
@@ -110,11 +112,12 @@ pub(super) fn configure(
         steal: n(first, "attack@steal_hp", 0.),
         steal_cap: n(first, "attack@steal_hp_max", 0.),
         dot: n(first, "magic_value", 0.),
-        dot_duration: n(first, "dot_duration", 5.),
-        dot_interval: n(first, "interval", 1.),
+        dot_duration: n(first, "dot_duration", 5.), // 萃血
+        dot_interval: n(first, "interval", 1.), // 萃血
         reborn_threshold: n(second, "hp_ratio", 0.),
         reborn_heal: n(second, "etlchi_t_2[heal].hp_ratio", 0.),
         reborn_resistance: n(second, "damage_resistance", 0.),
+        // The interval is at least 0.1 s, which bounds the hits per tick.
         sickle: (skill.id == S2).then(|| SickleSkill {
             interval: n(bb, "interval", 0.5).max(0.1),
             scale: n(bb, "atk_scale", 0.),
@@ -125,13 +128,14 @@ pub(super) fn configure(
     Ok(())
 }
 
+// 萃血: each tick deals a fixed amount of arts damage that counts as periodic, not as an attack.
 fn dot_tick(battle: &mut Battle, target: usize, buff: &Buff) {
     let Some(ticker) = buff.ticker else { return };
     let source = ticker.data as usize;
     let Some(config) = battle.actors()[source].unit_config::<Entlechia>() else {
         return;
     };
-    let event = DamageEvent::legacy(
+    let event = DamageEvent::from_tags(
         Some(source),
         DamageType::Arts,
         config.dot,
@@ -140,6 +144,7 @@ fn dot_tick(battle: &mut Battle, target: usize, buff: &Buff) {
     battle.deal_damage(target, event);
 }
 
+// 萃血: a new hit extends the periodic damage without resetting its clock, and steals max HP.
 fn steal(battle: &mut Battle, source: usize, target: usize, config: Entlechia) {
     let target_actor = &battle.actors()[target];
     if config.dot > 0. {
@@ -189,6 +194,7 @@ fn steal(battle: &mut Battle, source: usize, target: usize, config: Entlechia) {
     actor.put(Buff::new("etlchi:gain", json!({"hpFlat": stolen + amount})));
 }
 
+// 重盈: one heal per deployment, on falling to the HP threshold.
 fn reborn(battle: &mut Battle, unit: usize) {
     let actor = &battle.actors()[unit];
     let Some(config) = actor.unit_config::<Entlechia>().cloned() else {
@@ -197,7 +203,7 @@ fn reborn(battle: &mut Battle, unit: usize) {
     if !actor.alive
         || actor.hidden
         || actor.hp() <= 0.
-        || actor.hp_ratio() >= config.reborn_threshold
+        || actor.hp_ratio() > config.reborn_threshold + 1e-9
         || actor
             .content()
             .get::<TalentState>()
@@ -233,7 +239,7 @@ fn candle(b: &Battle, target: usize) -> Option<Candle> {
     b.actors()[target].content().get::<Candle>().copied()
 }
 
-/// `e.mem.candleOwner` of another kit (缇缇 S3 skips the 心烛 when it chains sleep).
+/// Also used by 缇缇 S3, which skips the 心烛 when it chains sleep.
 pub(super) fn is_candle(b: &Battle, target: usize) -> bool {
     candle(b, target).is_some()
 }
@@ -345,6 +351,10 @@ fn start(b: &mut Battle, owner: usize, skill: &SkillContent) {
         };
         let actor = b.actor_mut(i);
         actor.content_mut().insert(Candle { owner, original });
+        // The candle also filters skipped damage.
+        actor.content_mut().insert(SkippedDamageFilter(|b, target, event| {
+            candle(b, target).is_some_and(|c| Some(c.owner) == event.source)
+        }));
         let mut buff = Buff::new("etlchi:candle", Value::Null);
         buff.flags = json!({"unblockable": true, "noMove": true});
         actor.put(buff);
@@ -372,6 +382,7 @@ fn end(b: &mut Battle, owner: usize, _: bool) {
     }
 }
 
+// Other allies cannot keep a candle as target: it is replaced.
 fn redirect(b: &mut Battle, source: usize, targets: &mut Vec<usize>) {
     let owner = b.hook_owner().unwrap();
     if source == owner
@@ -397,6 +408,7 @@ fn redirect(b: &mut Battle, source: usize, targets: &mut Vec<usize>) {
     }
 }
 
+// Only the owner can damage a candle. Hits by anyone else are cancelled before mitigation.
 fn hit(b: &mut Battle, target: usize, damage: &mut DamageEvent) {
     let Some(c) = candle(b, target).filter(|c| Some(c.owner) == b.hook_owner()) else {
         return;
@@ -435,6 +447,13 @@ fn install_entlechia(b: &mut Battle, owner: usize) {
         .on_damage_taken
         .on_owned(owner, 0, false, |b, target, hit, _| {
             let source = b.hook_owner().unwrap();
+            // Skill and splash damage can steal from
+            // a living enemy. Damage over time and
+            // direct HP loss cannot. Exclude traps,
+            // prop-like enemies and marked candles. In
+            // particular the salt cannon cannot be stolen
+            // from, and a candle passing HP loss to
+            // its body does not trigger a second steal.
             if hit.source == Some(source)
                 && hit.attack_type != AttackType::Buff
                 && hit.kind != DamageType::Element
@@ -459,13 +478,7 @@ fn install_entlechia(b: &mut Battle, owner: usize) {
                 .reborn = false;
         }
     });
-    hooks
-        .on_damage_taken
-        .on_owned(owner, 0, false, |b, target, _, _| {
-            if b.hook_owner() == Some(target) {
-                reborn(b, target);
-            }
-        });
+    hooks.on_hp_tick(owner, |b, i, _| reborn(b, i));
     hooks
         .on_element_hit
         .on_owned(owner, 0, false, |b, target, damage| {

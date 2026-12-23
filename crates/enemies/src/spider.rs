@@ -1,5 +1,6 @@
+// The spider leader and its webs.
 use super::*;
-use simcore_engine::engine::BuffTicker;
+use simcore_engine::engine::{BuffTicker, EnemyShotTarget};
 use std::collections::BTreeMap;
 
 const WEB: &str = "enemy_9036_acweb";
@@ -85,23 +86,47 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 #[derive(Debug)]
 struct Leader {
     attack: f64,
+    action: Option<Action>,
     evade: f64,
     used_steps: u32,
     net: f64,
     rain: f64,
     rained: bool,
+    rain_field: Option<RainField>,
 }
 
 #[derive(Debug, Default)]
 struct Web {
+    summoned_at: Option<f64>,
     elapsed: f64,
     host: Option<Option<usize>>,
 }
 
-fn pick_by_hp(b: &mut Battle, i: usize, limit: usize, batch: usize, random: bool) -> Vec<usize> {
+#[derive(Clone, Copy)]
+enum Selection {
+    Attack,
+    Net,
+}
+
+impl Selection {
+    fn accepts(self, b: &Battle, i: usize, j: usize) -> bool {
+        // Net/Selector0 and Selector1 both require profession mask 639.
+        // enemy_can_target already rejects devices. Only Net excludes tokens.
+        b.enemy_can_target(i, j, true)
+            && (matches!(self, Self::Attack) || b.actors()[j].is_operator())
+    }
+}
+
+fn pick_by_hp(
+    b: &mut Battle,
+    i: usize,
+    limit: usize,
+    batch: usize,
+    selection: Selection,
+) -> Vec<usize> {
     let mut by_owner = BTreeMap::<String, Vec<usize>>::new();
     for j in 0..b.actors().len() {
-        if b.enemy_can_target(i, j, true) {
+        if selection.accepts(b, i, j) {
             by_owner
                 .entry(b.actor_player_id(j).unwrap_or_default().into())
                 .or_default()
@@ -116,7 +141,7 @@ fn pick_by_hp(b: &mut Battle, i: usize, limit: usize, batch: usize, random: bool
     };
     let mut targets = Vec::new();
     for mut group in by_owner.into_values() {
-        if random {
+        if matches!(selection, Selection::Net) {
             for j in (1..group.len()).rev() {
                 let k = (b.rng_draw() * (j + 1) as f64) as usize;
                 group.swap(j, k);
@@ -196,42 +221,113 @@ fn poison(b: &mut Battle, source: usize, target: usize, amount: f64, duration: f
     ally.put(buff);
 }
 
-fn acid_rain(b: &mut Battle, source: usize, rain: Rain, side: i32) {
-    let col = b.actors()[source].tile().1;
-    let end = b.time() + rain.duration;
-    b.every_effect(rain.interval, false, move |b| {
-        if !b.actors()[source].alive || b.time() > end + 1e-9 {
-            return false;
-        }
-        for enemy_side in [false, true] {
-            for i in 0..b.actors().len() {
-                let actor = &b.actors()[i];
-                if i == source
-                    || actor.is_enemy() != enemy_side
-                    || actor.is_device()
-                    || !actor.alive
-                    || actor.hidden
-                    || (actor.tile().1 - col).signum() != side
-                {
-                    continue;
-                }
-                let mut buff = Buff::new("reg:acid", json!({"aspd":rain.aspd}));
-                buff.left = rain.interval + 0.15;
-                b.actor_mut(i).put(buff);
-                if enemy_side {
-                    b.lose_hp(i, rain.damage, None, &[]);
-                } else {
-                    let mut hit = DamageEvent::new(Some(source), DamageType::True, rain.damage);
-                    hit.can_dodge = false;
-                    hit.ignore_select = true;
-                    hit.is_skill = true;
-                    hit.tags.push("enemyAbility");
-                    b.deal_damage(i, hit);
-                }
+const ACID: &str = "reg:acid";
+
+#[derive(Clone, Copy, Debug)]
+struct RainField {
+    side: i32,
+    col: i32,
+    end: f64,
+}
+
+impl RainField {
+    // Applies the rain to the units it covers now. The first refresh happens as the cast starts,
+    // before its animation ends.
+    fn refresh(self, b: &mut Battle, source: usize, rain: Rain) {
+        let remaining = self.end - b.time();
+        for (i, a) in b.actors_mut().iter_mut().enumerate() {
+            let covered = i != source
+                && !a.is_device()
+                && a.alive
+                && !a.hidden
+                && (a.tile().1 - self.col).signum() == self.side;
+            let attached = a
+                .buffs()
+                .iter()
+                .any(|v| v.key == ACID && v.source == Some(source));
+            if attached && !covered {
+                a.remove(ACID);
+            } else if covered && !attached {
+                // The attack speed change applies at once. Only the damage waits for its first interval.
+                let mut buff = Buff::new(ACID, json!({"aspd":rain.aspd}));
+                buff.left = remaining;
+                buff.source = Some(source);
+                buff.ticker = Some(BuffTicker {
+                    interval: rain.interval,
+                    acc: 0.,
+                    data: rain.damage,
+                    tick: acid_tick,
+                });
+                a.put(buff);
             }
         }
-        b.time() + rain.interval <= end + 1e-9
-    });
+    }
+}
+
+fn acid_tick(b: &mut Battle, i: usize, buff: &Buff) {
+    let (Some(source), Some(ticker)) = (buff.source, buff.ticker) else {
+        return;
+    };
+    if b.actors()[i].is_enemy() {
+        b.lose_hp(i, ticker.data, None, &[]);
+    } else {
+        let mut hit = DamageEvent::new(Some(source), DamageType::True, ticker.data);
+        hit.can_dodge = false;
+        hit.ignore_select = true;
+        hit.is_skill = true;
+        hit.tags.push("enemyAbility");
+        b.deal_damage(i, hit);
+    }
+}
+
+#[derive(Debug)]
+struct Action {
+    clip: super::helpers::AttackClip,
+    event: f64,
+    end: f64,
+    kind: ActionKind,
+}
+
+#[derive(Debug)]
+enum ActionKind {
+    Attack(Vec<usize>),
+    Net,
+    Rain,
+}
+
+impl Action {
+    fn skill(a: &Actor, kind: ActionKind, frames: f64, event: f64) -> Self {
+        let clip = Cast::Clip(frames * DT);
+        Self {
+            clip: Default::default(),
+            event: clip.at(a, event * DT),
+            end: clip.seconds(a),
+            kind,
+        }
+    }
+}
+
+// Shots of both variants home in at 10 tiles per second.
+fn shoot(b: &mut Battle, i: usize, targets: Vec<usize>, damage: f64, duration: f64) {
+    let atk = b.actors()[i].attack();
+    for j in targets {
+        if !is_ally(&b.actors()[j]) {
+            continue;
+        }
+        b.enemy_projectile(
+            i,
+            EnemyShotTarget::Homing(j),
+            10.,
+            false,
+            move |b, target, _, _| {
+                let Some(j) = target else { return };
+                let mut hit = DamageEvent::new(Some(i), DamageType::Phys, atk);
+                hit.is_attack = true;
+                b.deal_damage(j, hit);
+                poison(b, i, j, damage, duration);
+            },
+        );
+    }
 }
 
 fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
@@ -252,8 +348,9 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
     };
     let now = b.time();
     let a = b.actor_mut(i);
-    let can_cast = a.can_cast_enemy_skill(now, false);
-    let interval = a.interval();
+    let can_cast = super::helpers::observe_attack_state(a, now);
+    let interval = a.attack_period();
+    let rate = a.slow_down();
     let Some(s) = a.content_mut().get_mut::<Leader>() else {
         return;
     };
@@ -265,66 +362,158 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
     if can_cast {
         s.attack += DT;
     }
-    let attack = can_cast && s.attack >= interval;
+    // Skill timers keep running while control effects prevent a cast; each skill's cooldown starts when
+    // its cast ends. The main attack's interval restarts as the skill starts.
+    let casting = s.action.as_ref().map(|a| &a.kind);
+    if !matches!(casting, Some(ActionKind::Net)) {
+        s.net -= DT * rate;
+    }
+    if !matches!(casting, Some(ActionKind::Rain)) {
+        s.rain -= DT * rate;
+    }
+    let mut shots = None;
+    let mut web_shot = false;
+    if let Some(action) = &mut s.action {
+        let (release, done) = action.clip.advance(DT, can_cast, action.event, action.end);
+        match &mut action.kind {
+            ActionKind::Attack(targets) if release => shots = Some(std::mem::take(targets)),
+            ActionKind::Net => {
+                web_shot = release;
+                if done {
+                    s.net = *net_period;
+                }
+            }
+            ActionKind::Rain if done => {
+                if let Some(rain) = rain {
+                    s.rain = rain.cooldown;
+                }
+            }
+            _ => {}
+        }
+        if done {
+            s.action = None;
+        }
+    }
+    let attack = can_cast && s.action.is_none() && s.attack + 1e-9 >= interval;
+    let net_due = s.net <= 1e-9;
+    let rain_due = s.rain <= 1e-9;
+    s.rain_field = s.rain_field.filter(|field| now + 1e-9 < field.end);
+    let active_field = s.rain_field;
     if check {
         check_evade(a, p);
     }
-    if attack {
-        let targets = pick_by_hp(b, i, *attack_targets, *attack_batch, false);
-        if !targets.is_empty() {
-            if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() {
-                s.attack = 0.;
-            }
-            for j in targets {
-                let mut hit = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack());
-                hit.is_attack = true;
-                b.deal_damage(j, hit);
-                poison(b, i, j, *poison_damage, *poison_duration);
-            }
-            b.actor_mut(i).record_attack(now);
-        }
+    if let (Some(field), Some(rain)) = (active_field, *rain) {
+        field.refresh(b, i, rain);
     }
-    let can_cast = b.actors()[i].can_cast_enemy_skill(now, false);
-    let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() else {
+    if let Some(targets) = shots {
+        shoot(b, i, targets, *poison_damage, *poison_duration);
+    }
+    if web_shot {
+        shoot_webs(b, i, web, *net_targets, *net_batch);
+    }
+    if !attack {
         return;
-    };
-    s.net -= DT;
-    if s.net <= 1e-9 && can_cast {
-        s.net = *net_period;
-        spawn_webs(b, i, web, *net_targets, *net_batch);
     }
-    if let Some(rain) = *rain {
-        let can_cast = b.actors()[i].can_cast_enemy_skill(now, false);
-        let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() else {
-            return;
-        };
-        s.rain -= DT;
-        if s.rain <= 1e-9 && can_cast {
-            s.rain = rain.cooldown;
+    // Acid rain needs no target and takes the turn before the net.
+    // It holds the turn for 55 frames.
+    if let Some(rain) = *rain
+        && rain_due
+        && can_cast_skill(&b.actors()[i], now, "AcidRain")
+    {
+        let action = Action::skill(&b.actors()[i], ActionKind::Rain, 55., 55.);
+        let col = b.actors()[i].tile().1;
+        if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() {
+            s.attack = 0.;
+            s.action = Some(action);
             let side = if s.rained { 1 } else { -1 };
             s.rained = !s.rained;
-            acid_rain(b, i, rain, side);
+            let field = RainField {
+                side,
+                col,
+                end: now + rain.duration,
+            };
+            s.rain_field = Some(field);
+            field.refresh(b, i, rain);
         }
+        return;
+    }
+    // The net needs one candidate to be cast. The actual targets are drawn only at the cast's event,
+    // 31 frames into its 63.
+    if net_due
+        && can_cast_skill(&b.actors()[i], now, "Net")
+        && (0..b.actors().len()).any(|j| Selection::Net.accepts(b, i, j))
+    {
+        let action = Action::skill(&b.actors()[i], ActionKind::Net, 63., 31.);
+        if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() {
+            s.attack = 0.;
+            s.action = Some(action);
+        }
+        return;
+    }
+    let targets = pick_by_hp(b, i, *attack_targets, *attack_batch, Selection::Attack);
+    if !targets.is_empty() {
+        // The attack locks its targets as the cast starts and strikes at the attack event
+        // (frame 17 of 57 at base speed).
+        let a = b.actor_mut(i);
+        let Some((event, recovery)) = a
+            .enemy_definition()
+            .and_then(|d| d.attack_swing(a.interval(), a.slow_down()))
+        else {
+            b.record_missing_field(i, "acspider.attackTiming");
+            return;
+        };
+        // Scale the event at raw attack speed, but do not let fractional
+        // recovery hold the next turn past its whole-frame attack period.
+        let recovery = recovery.min((interval - event).max(0.));
+        if let Some(s) = a.content_mut().get_mut::<Leader>() {
+            s.attack = 0.;
+            s.action = Some(Action {
+                clip: Default::default(),
+                event,
+                end: event + recovery,
+                kind: ActionKind::Attack(targets),
+            });
+        }
+        a.record_attack(now);
     }
 }
 
-fn spawn_webs(b: &mut Battle, i: usize, web: &str, targets: usize, batch: usize) {
-    for j in pick_by_hp(b, i, targets, batch, true) {
-        let host = &b.actors()[j];
-        let (x, y) = host.position();
-        let parent = b.actors()[i].spawn_input();
-        // Summoned webs inherit the round's full enemy scale (only the leader uses the boss HP pool).
-        let mods = b.boss_summon_mods_for(i, 1.);
-        let input = json!({
-            "enemyKey": web, "countInTotal": false, "ownerPlayerId": b.actor_player_id(i),
-            "sourcePlayerId": parent["sourcePlayerId"], "mods": mods,
-            "route": {"motion":"WALK", "start":[y,x], "end":[y,x], "checkpoints":[["WAIT", 99999]]}
-        });
-        if let Some(k) = b.spawn_boss_enemy(input, Some((x, y)))
-            && let Some(s) = b.actor_mut(k).content_mut().get_mut::<Web>()
-        {
-            s.host = Some(Some(j));
-        }
+fn shoot_webs(b: &mut Battle, i: usize, web: &str, targets: usize, batch: usize) {
+    for j in pick_by_hp(b, i, targets, batch, Selection::Net) {
+        // The web flies at 10 tiles per second and its effect comes on the hit.
+        let web = web.to_owned();
+        b.enemy_projectile(
+            i,
+            EnemyShotTarget::Homing(j),
+            10.,
+            false,
+            move |b, target, _, _| {
+                if let Some(j) = target {
+                    spawn_web(b, i, &web, j);
+                }
+            },
+        );
+    }
+}
+
+fn spawn_web(b: &mut Battle, i: usize, web: &str, j: usize) {
+    let host = &b.actors()[j];
+    let (x, y) = host.position();
+    let parent = b.actors()[i].spawn_input();
+    // The web carries the round's health multiplier like any other enemy. The leader's own spawn mods
+    // leave it out, because its health comes from the leader pool.
+    let mods = b.boss_summon_mods_for(i, 1.);
+    let input = json!({
+        "enemyKey": web, "countInTotal": false, "ownerPlayerId": b.actor_player_id(i),
+        "sourcePlayerId": parent["sourcePlayerId"], "mods": mods,
+        "route": {"motion":"WALK", "start":[y,x], "end":[y,x], "checkpoints":[["WAIT", 99999]]}
+    });
+    let now = b.time();
+    if let Some(k) = b.spawn_boss_enemy(input, Some((x, y)))
+        && let Some(s) = b.actor_mut(k).content_mut().get_mut::<Web>()
+    {
+        s.summoned_at = Some(now);
+        s.host = Some(Some(j));
     }
 }
 
@@ -333,11 +522,16 @@ fn is_ally(a: &Actor) -> bool {
 }
 
 fn web_tick(b: &mut Battle, i: usize, duration: f64, loss: f64) {
+    let now = b.time();
     let a = b.actor_mut(i);
     let hp_loss = a.effective_max_hp() * loss;
     let Some(s) = a.content_mut().get_mut::<Web>() else {
         return;
     };
+    // Projectiles land before enemy ticks. A new web first updates on the following frame.
+    if s.summoned_at == Some(now) {
+        return;
+    }
     s.elapsed += DT;
     let host = s.host;
     if s.elapsed + 1e-9 >= 1. {
@@ -377,13 +571,20 @@ pub(super) const HOOKS: Hooks = Hooks {
         Some(Params::Leader {
             net_start, rain, ..
         }) => {
+            // The leader is self-bound (自缚), immune to displacement and unblockable.
+            let mut bound = Buff::new("reg:selfBound", Value::Null);
+            bound.persist = true;
+            bound.flags = json!({"selfBound":true,"unblockable":true,"noDisplace":true});
+            b.actor_mut(i).put(bound);
             b.actor_mut(i).content_mut().insert(Leader {
                 attack: f64::INFINITY,
+                action: None,
                 evade: 0.,
                 used_steps: 0,
                 net: *net_start,
                 rain: rain.map_or(f64::INFINITY, |rain| rain.initial),
                 rained: false,
+                rain_field: None,
             });
         }
         Some(Params::Web { taunt, .. }) => {
@@ -412,6 +613,20 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
     }),
     death: Some(|b, i, a, _| {
+        if matches!(
+            a.config::<Params>(),
+            Some(Params::Leader { rain: Some(_), .. })
+        ) {
+            for actor in b.actors_mut() {
+                if actor
+                    .buffs()
+                    .iter()
+                    .any(|v| v.key == ACID && v.source == Some(i))
+                {
+                    actor.remove(ACID);
+                }
+            }
+        }
         if matches!(a.config::<Params>(), Some(Params::Web { .. })) {
             let key = format!("reg:bind:{}", i + 1);
             for ally in b.actors_mut().iter_mut().filter(|a| is_ally(a)) {

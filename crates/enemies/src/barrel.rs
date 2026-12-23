@@ -1,3 +1,4 @@
+// The barrel's attack and aura.
 use super::*;
 pub(super) fn read(a: AbilityInput<'_>) -> (f64, Value) {
     (

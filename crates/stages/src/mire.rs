@@ -1,3 +1,7 @@
+// Mire stacks once per pulse, twice for sufficiently
+// heavy enemies, up to the stack cap. Each stack reduces
+// attack speed for every unit and movement speed for
+// enemies. Both penalties add to other percentage modifiers.
 use super::*;
 
 const KEY: &str = "terrain:mire";
@@ -71,11 +75,11 @@ impl Rule for Mire {
         }
         state.stacks = stacks;
         let aspd = self.aspd * stacks;
-        let mods = if enemy {
-            json!({"aspdPct":aspd,"movePct":self.movement * stacks})
+        let speed=(Attr::AspdPct,aspd);
+        actor.put(if enemy {
+            Buff::stats(KEY, [speed,(Attr::MovePct,self.movement * stacks)])
         } else {
-            json!({"aspdPct":aspd})
-        };
-        actor.put(Buff::new(KEY, mods));
+            Buff::stats(KEY, [speed])
+        });
     }
 }

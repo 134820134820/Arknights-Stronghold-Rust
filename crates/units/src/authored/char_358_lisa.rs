@@ -1,11 +1,11 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, BuffTicker};
 use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_lisa_1", "skchr_lisa_2", "skchr_lisa_3"];
 
-// shared/tier5.js AURA_IV / AURA_DUR: whileOn period and the lifetime of each refreshed aura buff.
+// Seconds between aura refreshes, and the lifetime of each refreshed buff.
 const AURA_IV: f64 = 0.25;
 const AURA_DUR: f64 = 0.5;
 const SP_AURA: &str = "aura:spRecovery";
@@ -19,12 +19,6 @@ struct Lisa {
     module_sp: f64,
     /// S3 狐火渺然 is the selected skill: its grid selects the allies that regenerate.
     fox: Option<Range>,
-}
-
-#[derive(Debug, Default)]
-struct FoxClock {
-    slow: f64,
-    heal: f64,
 }
 
 pub(super) fn configure(
@@ -96,92 +90,97 @@ fn fox_key(i: usize) -> String {
     format!("lisa:fox:{}", i + 1)
 }
 
+/// 技力光环·辅助: SP recovery for Supporters, held each frame while she is up. The strongest source counts.
 fn sp_aura(b: &mut Battle, i: usize, value: f64) {
-    if !b.actors()[i].alive {
-        return;
-    }
-    for j in allies_for(b, i) {
-        let a = &b.actors()[j];
-        if !a.is_operator() || a.profession() != Some("SUPPORT") {
-            continue;
-        }
-        let current = a.buffs.iter().find(|x| x.key == SP_AURA);
-        if current
-            .is_some_and(|x| x.mods()["spRecoveryFlat"].as_f64().unwrap_or(0.0) > value + 1e-9)
-        {
-            continue;
-        }
-        b.actor_mut(j).put(timed(
-            SP_AURA,
-            AURA_DUR,
-            None,
-            json!({"spRecoveryFlat": value}),
-        ));
-    }
+    let on = b.actors()[i].alive && !b.actors()[i].hidden;
+    let allies = if on { allies_for(b, i) } else { Vec::new() };
+    let candidates: Vec<usize> = b.ally_indices().collect();
+    b.lease_strongest(
+        candidates,
+        SP_AURA,
+        i,
+        value,
+        |b, j| {
+            let a = &b.actors()[j];
+            allies.contains(&j) && a.is_operator() && a.profession() == Some("SUPPORT")
+        },
+        |_, _| json!({"spRecoveryFlat": value}),
+    );
 }
 
-/// 画地为牢: every 停顿 enemy on her range carries the talent's 脆弱 (×scale_delta_to_one while S3 runs).
+/// 画地为牢: Fragile on each 停顿 enemy in range, from the frame it qualifies to the frame it does not.
+/// Stronger while S3 runs, so it is granted anew when the skill starts or ends.
+/// With several sources the strongest Fragile counts.
 fn fragile_aura(b: &mut Battle, i: usize, k: &Lisa) {
-    if !b.actors()[i].alive {
-        return;
+    let a = &b.actors()[i];
+    let on = a.alive && !a.hidden;
+    let v = k.fragile * if a.active { k.boost } else { 1.0 };
+    let enemies: Vec<usize> = (0..b.actors().len()).filter(|&j| b.actors()[j].is_enemy()).collect();
+    let last = b.actor_mut(i).content_mut().get_or_default::<FragileValue>();
+    let changed = last.0.is_some_and(|x| (x - v).abs() > 1e-12);
+    last.0 = Some(v);
+    if changed {
+        b.lease_status(enemies.clone(), Status::Fragile, i, v, |_, _| false);
     }
-    let v = k.fragile * if b.actors()[i].active { k.boost } else { 1.0 };
-    for e in b.current_range_targets(i, true, false, None, 0) {
-        let a = &b.actors()[e];
-        if a.alive && a.buffs.iter().any(|x| x.key == "sluggish") {
-            let mut event = StatusEvent::new(Status::Fragile, AURA_DUR);
-            event.value = Some(v);
-            b.apply_status(Some(i), e, event);
-        }
-    }
+    b.lease_status(enemies, Status::Fragile, i, v, |b, e| {
+        let x = &b.actors()[e];
+        on && x.alive
+            && !x.hidden
+            && !x.is_target_free()
+            && b.in_current_range(i, e)
+            && x.buffs.iter().any(|f| f.status_key() == "sluggish")
+    });
 }
 
+/// The Fragile value the talent aura granted last (fragile_aura).
+#[derive(Debug, Default)]
+struct FragileValue(Option<f64>);
+
+/// S3 狐火渺然: sluggish on enemies in range and healing for allies in the skill grid. Both are held each
+/// frame and end the frame a target leaves or the skill ends. The healing is HP regeneration of
+/// ATK × ratio, its value renewed every second; each source of it counts.
 fn fox_tick(b: &mut Battle, i: usize, k: &Lisa, grid: &Range) {
-    let clock = b.actor_mut(i).content_mut().get_or_default::<FoxClock>();
-    clock.slow += DT;
-    let slow = clock.slow >= AURA_IV;
-    if slow {
-        clock.slow = 0.0;
-    }
-    if slow {
-        for e in b.current_range_targets(i, true, false, None, 0) {
-            b.status(i, e, Status::Sluggish, AURA_DUR);
-        }
-    }
-    let clock = b.actor_mut(i).content_mut().get_or_default::<FoxClock>();
-    clock.heal += DT;
-    if clock.heal < 1.0 {
-        return;
-    }
-    clock.heal -= 1.0;
+    let a = &b.actors()[i];
+    let on = a.alive && !a.hidden && a.active;
+    let enemies: Vec<usize> = (0..b.actors().len()).filter(|&j| b.actors()[j].is_enemy()).collect();
+    b.lease_timed_status(i, enemies, Status::Sluggish, |b, e| {
+        let x = &b.actors()[e];
+        on && x.alive && !x.hidden && !x.is_target_free() && b.in_current_range(i, e)
+    });
     if !(k.heal_ratio > 0.0) {
         return;
     }
-    // hpRegen until the next refresh (a little longer so it never lapses); the skill end removes it
-    let v = b.actors()[i].s.atk * k.heal_ratio;
     let key = fox_key(i);
-    for j in 0..b.actors().len() {
-        let a = &b.actors()[j];
-        if a.is_enemy() || !a.alive || a.hidden || a.device || (j != i && isolated(a)) {
-            continue;
-        }
-        if b.inside_range(i, j, grid) {
-            b.actor_mut(j)
-                .put(timed(&key, 1.25, Some(i), json!({"hpRegen": v})));
-        }
-    }
-}
-
-fn fox_end(b: &mut Battle, i: usize) {
-    if !kit(b, i).is_some_and(|k| k.fox.is_some()) {
-        return;
-    }
-    let key = fox_key(i);
-    for j in 0..b.actors().len() {
-        if !b.actors()[j].is_enemy() && b.actors()[j].buffs.iter().any(|x| x.key == key) {
-            b.actor_mut(j).remove(&key);
-        }
-    }
+    let allies: Vec<usize> = b.ally_indices().collect();
+    b.lease_aura(
+        allies,
+        &key,
+        None,
+        Some(i),
+        |b, j| {
+            let a = &b.actors()[j];
+            on && a.alive && !a.hidden && !a.device && (j == i || !isolated(a)) && b.inside_range(i, j, grid)
+        },
+        || {
+            // The heal over time does nothing at once. Each recipient waits
+            // one full interval, including after leaving and re-entering.
+            let mut buff = timed(&key, f64::INFINITY, Some(i), Value::Null);
+            buff.ticker = Some(BuffTicker {
+                interval: 1.,
+                acc: 0.,
+                data: k.heal_ratio,
+                tick: |b, j, old| {
+                    let Some(i) = old.source else { return };
+                    let v = b.actors()[i].s.atk * old.ticker.as_ref().unwrap().data;
+                    let mut buff = timed(&old.key, f64::INFINITY, Some(i), json!({"hpRegen": v}));
+                    buff.seq = old.seq;
+                    buff.ticker = old.ticker;
+                    b.actor_mut(j).put(buff);
+                },
+            });
+            buff
+        },
+    );
 }
 
 fn install_owner(b: &mut Battle, owner: usize) {
@@ -190,24 +189,22 @@ fn install_owner(b: &mut Battle, owner: usize) {
     let Some(k) = kit(b, i) else {
         return;
     };
-    if k.support_sp > 0.0 {
-        let value = k.support_sp;
-        b.every_owned_effect(owner, AURA_IV, false, move |b| {
-            sp_aura(b, i, value);
-            true
-        });
-    }
-    if k.fragile > 0.0 {
-        let k = k.clone();
-        b.every_owned_effect(owner, AURA_IV, false, move |b| {
-            fragile_aura(b, i, &k);
-            true
-        });
-    }
+    let auras = k.clone();
+    b.hooks_mut().on_tick.on_owned(owner, 0, false, move |b, _| {
+        if auras.support_sp > 0.0 {
+            sp_aura(b, i, auras.support_sp);
+        }
+        if let Some(grid) = &auras.fox {
+            fox_tick(b, i, &auras, grid);
+        }
+        if auras.fragile > 0.0 {
+            fragile_aura(b, i, &auras);
+        }
+    });
     if k.module_sp > 0.0 {
         let sp = k.module_sp;
         b.every_owned_effect(owner, AURA_IV, false, move |b| {
-            if b.actors()[i].alive && !b.current_range_targets(i, true, false, None, 0).is_empty() {
+            if b.actors()[i].alive && b.range_has(i, false, 1) {
                 b.actor_mut(i).put(timed(
                     "lisa:module",
                     AURA_DUR,
@@ -218,34 +215,4 @@ fn install_owner(b: &mut Battle, owner: usize) {
             true
         });
     }
-    if k.fox.is_none() {
-        return;
-    }
-    let h = b.hooks_mut();
-    h.on_skill_open.on_owned(owner, 0, false, |b, i, _| {
-        if b.hook_owner() != Some(i) {
-            return;
-        }
-        if kit(b, i).is_some_and(|k| k.fox.is_some()) {
-            *b.actor_mut(i).content_mut().get_or_default::<FoxClock>() = FoxClock {
-                slow: AURA_IV,
-                heal: 0.0,
-            };
-        }
-    });
-    h.on_skill_tick.on_owned(owner, 0, false, |b, i, _| {
-        if b.hook_owner() != Some(i) {
-            return;
-        }
-        if let Some(k) = kit(b, i) {
-            if let Some(grid) = &k.fox {
-                fox_tick(b, i, &k, grid);
-            }
-        }
-    });
-    h.on_before_skill_cleanup.on_owned(owner, 0, false, |b, i| {
-        if b.hook_owner() == Some(i) {
-            fox_end(b, i);
-        }
-    });
 }

@@ -1,4 +1,3 @@
-
 use super::*;
 use simcore_engine::engine::{AttackType, Battle, Buff, Flag, StatusEvent, SummonPlacement};
 use simcore_model::{combat::Status, grid::Tile};
@@ -52,7 +51,7 @@ impl GiantParameters {
             .iter()
             .find(|skill| skill["prefabKey"] == "Attract")
             .and_then(|skill| number(&skill["spCost"]));
-        // Packs issued before the V3 update did not carry the summon record.
+        // The defaults cover packs without the summon record.
         Self {
             attack: number(&record["stats"]["atk"]).unwrap_or(920.),
             hp: number(&record["stats"]["maxHp"]).unwrap_or(21_000.),
@@ -74,6 +73,25 @@ impl GiantParameters {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn regulation_giant_uses_the_supplied_enemy_record() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("regulation_strategy_fixture.json")).unwrap();
+    let v3 = GiantParameters::from_record(&fixture["giant"]);
+    assert_eq!(v3.scaled_stats(10.), (2400., 39_600.));
+    assert_eq!(v3.attract_cost, 14.);
+    assert_eq!(v3.seated_block, 5.);
+
+    let v2 = GiantParameters::from_record(&Value::Null);
+    assert_eq!(v2.scaled_stats(10.), (920. * (1.5 + 0.01 * 3.), 22_260.));
+    assert_eq!(v2.attract_cost, 18.);
+    assert_eq!(v2.seated_block, 3.);
+}
+
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<Kjerag>()?.members)
+}
 
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
     let legacy = ctx.effect_id == "bondeffect_kjerag";
@@ -156,7 +174,7 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
         return;
     };
     let (attack, hp) = parameters.scaled_stats(battle.field_effects(seat).layers.live(BOND));
-
+    // The giant's combat stats as a summoned token.
     let def = json!({
         "id":GIANT, "charId":GIANT, "name":"“不眠雪山”", "type":"token",
         "profession":"TOKEN", "attackKind":"ranged", "projectile":"bolt",
@@ -208,6 +226,7 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
         b.actor_mut(unit).set_base_attack_and_hp(attack, hp);
         true
     });
+    // Registered after the giant's initial deployment.
     battle
         .hooks_mut()
         .on_attack
@@ -229,6 +248,23 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
         });
 }
 
+/// 神迹之声 pulls a lured enemy to the centre of the giant's tile, and the lure ends when the enemy stands there.
+/// Compare with the tile centre, not the giant's own position: the giant walks before it sits down and may rest
+/// off centre, which would hold the lured enemies forever.
+fn on_tile_centre((x, y): (f64, f64), (row, col): Tile) -> bool {
+    (x - f64::from(col)).abs() < 1e-6 && (y - f64::from(row)).abs() < 1e-6
+}
+
+#[cfg(test)]
+#[test]
+fn a_lure_ends_on_the_giants_tile_centre_wherever_the_giant_stands() {
+    // The giant sat down at (6.91, 9.0): its tile is row 9, column 7; the pull ends at (7.0, 9.0).
+    assert!(on_tile_centre((7.0, 9.0), (9, 7)));
+    assert!(!on_tile_centre((6.91, 9.0), (9, 7)));
+    assert!(!on_tile_centre((7.4, 9.0), (9, 7)));
+    assert!(!on_tile_centre((7.0, 8.5), (9, 7)));
+}
+
 fn set_form(battle: &mut Battle, giant: &mut Giant, snowy: bool) {
     giant.snowy = snowy;
     giant.quiet_since = battle.time();
@@ -245,9 +281,11 @@ fn set_form(battle: &mut Battle, giant: &mut Giant, snowy: bool) {
     } else {
         (GIANT_RADIUS, 0.)
     };
+    // As the giant, every target takes a normal hit; as the snowy mountain, it hits one target and
+    // splashes the others.
     battle
         .actor_mut(giant.unit)
-        .set_radial_attack_form(radius, block);
+        .set_radial_attack_form(radius, block, snowy);
 }
 
 fn tick_giant(battle: &mut Battle, seat: usize, now: f64) {
@@ -274,8 +312,7 @@ fn tick_giant(battle: &mut Battle, seat: usize, now: f64) {
         {
             return false;
         }
-        let (fx, fy) = e.position();
-        if !alive || (fx - x).abs() < 1e-6 && (fy - y).abs() < 1e-6 {
+        if !alive || on_tile_centre(e.position(), tile) {
             battle.actor_mut(i).remove("attract");
             return false;
         }
@@ -286,7 +323,7 @@ fn tick_giant(battle: &mut Battle, seat: usize, now: f64) {
     }
     giant.sp = (giant.sp + 1. / 30.).min(18.);
     if can_act {
-        // enemies.json Switch2Snowy and Attract use centre-radius queries.
+        // Both the form switch and the pull measure from centre to centre.
         let radius = if giant.snowy { 1.5 } else { 0.8 };
         if !giant.snowy || giant.sp >= giant.parameters.attract_cost - 1e-9 {
             let near: Vec<_> = battle
@@ -364,6 +401,11 @@ pub(super) fn install_hooks(h: &mut Hooks) {
         for (seat, first) in anchors.into_iter().enumerate() {
             spawn_giant(b, seat, first);
         }
+        if !b.player_effect_rosters().any(|(effects, _)| {
+            effects.seat_state.get::<Kjerag>().is_some_and(|kit| kit.giant.is_some())
+        }) {
+            return;
+        }
         b.hooks_mut().on_tick.on(0, false, |b, now| {
             for seat in 0..b.player_effect_rosters().count() {
                 tick_giant(b, seat, now);
@@ -372,26 +414,31 @@ pub(super) fn install_hooks(h: &mut Hooks) {
     }));
     h.on_damage_hit.on(0, false, |battle, target, hit| {
         let Some(source) = hit.source else { return };
+        let enemy = &battle.actors()[target];
+        if !enemy.is_enemy() || !enemy.alive {
+            return;
+        }
+        let frozen = enemy.flag(Flag::Freeze);
+        if !frozen && !enemy.flag(Flag::Cold) {
+            return;
+        }
         let Some((effects, local)) = battle.owner_effects(source) else {
             return;
         };
         let Some(kjerag) = effects.seat_state.get::<Kjerag>() else {
             return;
         };
-        let enemy = &battle.actors()[target];
-        if !enemy.is_enemy() || !enemy.alive {
-            return;
-        }
         if kjerag.giant.as_ref().is_some_and(|g| g.unit == source) {
             // Only the seated form gains the main-hit bonus against
             // frozen targets. Splash damage uses its own scale.
             if kjerag.giant.as_ref().is_some_and(|g| g.snowy)
-                && enemy.flag(Flag::Freeze) && hit.is_attack && hit.attack_type == AttackType::Normal {
+                && frozen
+                && hit.is_attack
+                && hit.attack_type == AttackType::Normal
+            {
                 hit.amount *= 3.5;
             }
-        } else if kjerag.members.contains(&local)
-            && (enemy.flag(Flag::Cold) || enemy.flag(Flag::Freeze))
-        {
+        } else if kjerag.members.contains(&local) {
             let scale = kjerag.cold + kjerag.cold_per_layer * effects.layers.live(BOND);
             if kjerag.base > 0. && scale > 0. {
                 hit.multiplier *= scale / kjerag.base;
@@ -399,14 +446,14 @@ pub(super) fn install_hooks(h: &mut Hooks) {
         }
     });
     h.on_attack_hit.on(0, false, |battle, source, target, _| {
-        if battle
-            .field_effects(battle.field_slot(source))
-            .seat_state
-            .get::<Kjerag>()
-            .and_then(|k| k.giant.as_ref())
-            .is_some_and(|g| g.unit == source && g.snowy)
-            && battle.actors()[target].alive
+        if battle.actors()[target].alive
             && battle.actors()[target].flag(Flag::Freeze)
+            && battle
+                .field_effects(battle.field_slot(source))
+                .seat_state
+                .get::<Kjerag>()
+                .and_then(|k| k.giant.as_ref())
+                .is_some_and(|g| g.unit == source && g.snowy)
         {
             battle.actor_mut(target).remove("freeze");
         }

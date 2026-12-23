@@ -76,6 +76,7 @@ pub(super) fn update(actor: &mut Actor, res: f64) {
     }
 }
 
+// Taking arts damage slows the attack speed for a while.
 fn arts_slow(
     battle: &mut Battle,
     target: usize,
@@ -98,6 +99,7 @@ fn arts_slow(
     battle.actor_mut(attacker).put(buff);
 }
 
+// On death, unless silenced, the enemy fires one last shot.
 fn death_shot(battle: &mut Battle, enemy: usize, ability: &EnemyAbility, _: Option<usize>) {
     let Some(shot) = ability.config::<Params>().and_then(|p| p.death_shot) else {
         return;
@@ -128,11 +130,11 @@ fn death_shot(battle: &mut Battle, enemy: usize, ability: &EnemyAbility, _: Opti
     let Some((target, _, _)) = best else {
         return;
     };
-    // ProjectileSystem.add falls back to the emitter when source is null and from is an actor.
+    // The dead enemy still counts as the shot's source.
     battle.enemy_projectile(
         enemy,
         EnemyShotTarget::Homing(target),
-        4.,
+        4., // Projectile speed.
         false,
         move |battle, target, _, _| {
             let Some(target) = target else { return };

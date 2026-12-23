@@ -15,7 +15,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
         "garrison_41_a" | "garrison_41_b" => false,
         _ => return false,
     };
-    // These rows have no explicit prob field so probPasses consumes no RNG draw.
+    // The supported rows have no `prob` value, so no random number is drawn.
     if !p["prob"].is_null() {
         return false;
     }
@@ -33,7 +33,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     true
 }
 pub(super) fn install(h: &mut Hooks) {
-    // installContent installs carrier talents before the garrison listeners.
+    // Carrier talents are installed before the garrison listeners.
     h.on_element_burst.on(-1, false, |b, _, _, target, _| {
         if !b.actors()[target].is_enemy() {
             return;

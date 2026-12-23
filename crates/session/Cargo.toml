@@ -1,0 +1,27 @@
+[package]
+name = "simcore-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+default-run = "simcore"
+
+[[bin]]
+name = "simcore"
+path = "src/main.rs"
+
+[[example]]
+name = "random"
+path = "../../examples/random.rs"
+
+[dependencies]
+simcore.workspace = true
+simcore-live.workspace = true
+simcore-match.workspace = true
+simcore-model.workspace = true
+simcore-season.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

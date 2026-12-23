@@ -63,7 +63,7 @@ pub(super) fn install(h: &mut Hooks) {
         if cfg.module_arts > 0.0
             && a.alive
             && hit.is_attack
-            && hit.attack_type != AttackType::Splash
+            && !hit.off_target
             && !hit.tags.contains(&"chain")
         {
             // The module deals additional Arts damage.

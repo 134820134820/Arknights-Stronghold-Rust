@@ -1,12 +1,20 @@
 use serde_json::Value;
 use simcore_engine::unit_content::*;
+use simcore_model::dynamic_attack_type;
+use simcore_model::heal_flight::{self, HealFlight};
 use simcore_model::json::{blackboard as n, number as num};
+
+/// A blackboard value `unit`'s kit cannot work without: an error naming the unit and key when it is missing.
+fn need(bb: &Value, key: &str, unit: &str) -> Result<f64, String> {
+    num(&bb[key]).ok_or_else(|| format!("{unit}: missing blackboard {key}"))
+}
 mod authored;
 pub mod layers;
 mod professions;
 use professions::attack_profile;
 
 pub fn install(hooks: &mut simcore_engine::engine::hooks::Hooks) {
+    // Profession traits are installed before the unit's talents and kit.
     professions::install(hooks);
     authored::install(hooks);
     hooks
@@ -35,6 +43,9 @@ fn grid(value: &Value) -> Option<Range> {
         .collect()
 }
 
+/// Require a living, present and selectable enemy.
+/// Sleeping, invulnerable and invisible enemies
+/// are excluded while their protection lasts.
 fn targetable_foe(a: &simcore_engine::engine::Actor) -> bool {
     a.is_selectable_foe()
 }
@@ -55,6 +66,8 @@ fn instant_kind(charges: usize) -> SkillKind {
     }
 }
 
+/// Applies the skill's base attack time bonus in seconds, as a percentage or as a final multiplier,
+/// depending on the layer given in the data.
 fn bat_layered(skill: &Value, mods: &mut Mods, fallback: f64) {
     let bb = &skill["bb"];
     let v = num(&bb["base_attack_time"])
@@ -74,7 +87,7 @@ fn bat_mod(change: f64, base: f64, interval_shorter: bool) -> f64 {
     }
 }
 
-// content/kits/ops/op-chen2.js AMMO_SKILL, evaluated on the selected skill record.
+// Recognizes an ammo skill by its description.
 fn uses_cartridges(description: &str) -> bool {
     description.match_indices("攻击装有").any(|(i, prefix)| {
         let tail = &description[i + prefix.len()..];
@@ -89,6 +102,7 @@ fn uses_cartridges(description: &str) -> bool {
 fn skill_definition(d: &Value) -> Result<SkillContent, String> {
     let trigger = &d["trigger"];
     let raw_rule = string(trigger, "rule", "DEFAULT");
+    // `MLYSS_WTRMAN` behaves as the default rule; its kit adds the trigger range.
     let rule = SkillTrigger::from_data(raw_rule)
         .or_else(|| (raw_rule == "MLYSS_WTRMAN").then_some(SkillTrigger::Default))
         .ok_or_else(|| format!("skill trigger {}", raw_rule.to_ascii_uppercase()))?;
@@ -99,12 +113,21 @@ fn skill_definition(d: &Value) -> Result<SkillContent, String> {
         "none" => SpType::None,
         sp_type => return Err(format!("unit skill SP behavior {sp_type}")),
     };
+    let id = string(d, "id", "skill");
+    let cast = SkillCast::of_skill(id, &d["bb"], n(d, "duration", 0.0));
+    // Only a cast that switches to the skill state plays the opening animation.
+    let switches = cast.as_ref().map_or(true, |cast| cast.switch);
     Ok(SkillContent {
-        id: string(d, "id", "skill").to_owned(),
+        channelled: simcore_model::skill_cast_state::ends_with_cast(id),
+        id: id.to_owned(),
         kind: SkillKind::Instant,
         sp_type,
         rule,
-        trigger_range: grid(&trigger["grid"]),
+        // A skill without a separate range uses the current attack range for its opening check.
+        trigger_range: grid(&trigger["grid"]).filter(|_| {
+            rule != SkillTrigger::ActiveRange
+                || grid(&d["rangeGrid"]).is_some_and(|g| !g.is_empty())
+        }),
         trigger_conditions: trigger["conditions"]
             .as_array()
             .into_iter()
@@ -117,7 +140,13 @@ fn skill_definition(d: &Value) -> Result<SkillContent, String> {
             .collect::<Result<_, _>>()?,
         trigger_skill_range: grid(&trigger["skillRangeGrid"]),
         trigger_custom_range: grid(&trigger["customRangeGrid"]),
-        begin_anim: d["beginAnim"].as_f64().filter(|v| *v > 0.).unwrap_or(0.),
+        begin_anim: d["beginAnim"]
+            .as_f64()
+            .filter(|v| *v > 0. && switches)
+            .unwrap_or(0.),
+        heal_flight: None,
+        replacement: simcore_model::replacement_skill::replacement(id),
+        cast,
         requires_free_summon_tile: false,
         trigger_allies: yes(trigger, "allies"),
         ally_targets: None,
@@ -133,6 +162,7 @@ fn skill_definition(d: &Value) -> Result<SkillContent, String> {
         init_sp: n(d, "initSp", 0.0).max(0.0),
         charges: n(d, "maxCharges", 1.0).max(1.0) as usize,
         ammo: 0,
+        finish_ammo_cycle: false,
         uses_cartridges: uses_cartridges(string(d, "description", "")),
         manual: string(d, "skillType", "MANUAL") == "MANUAL",
         activate_on_deploy: false,
@@ -141,13 +171,80 @@ fn skill_definition(d: &Value) -> Result<SkillContent, String> {
         mods: Vec::new(),
         attack: SkillAttack::default(),
         start: Vec::new(),
+        spell: Vec::new(),
         attack_allies_and_ignore_abnormal: false,
         release_funnel: None,
         periodic_damage_to_bound: None,
     })
 }
 
-fn attack_windup(v: &Value) -> Option<std::rc::Rc<AttackWindup>> {
+/// How a healing character's default attack heal travels: the heal ability that `attackWindup` names as
+/// the default, or the character's only heal ability when the pack names none.
+fn default_heal_flight(d: &Value, out: &UnitContent) -> Result<Option<HealFlight>, String> {
+    let ch = out.character_id.as_str();
+    if out.profile.damage != DamageType::Heal || out.profile.no_attack || !ch.starts_with("char_") {
+        return Ok(None);
+    }
+    let flight = match d["attackWindup"]["default"]["node"].as_str() {
+        Some(node) => heal_flight::node(ch, node),
+        None => {
+            let mut all = heal_flight::nodes(ch);
+            match (all.next(), all.next()) {
+                (Some((_, flight)), None) => Some(flight),
+                _ => None,
+            }
+        }
+    };
+    flight
+        .map(Some)
+        .ok_or_else(|| format!("no heal flight for {ch}'s default attack"))
+}
+
+/// The heal flight of `skill` while it is active: that of the attack it makes, else of its mode's attack, else
+/// of the skill itself. None keeps the default attack's.
+fn skill_heal_flight(d: &Value, ch: &str, skill: &str) -> Option<HealFlight> {
+    match d["attackWindup"]["skills"][skill]["node"].as_str() {
+        Some(node) if node.starts_with("Modes/") => heal_flight::node(ch, node),
+        Some(record) => heal_flight::skill(record),
+        None => mode_heal_flight(ch, skill).or_else(|| heal_flight::skill(skill)),
+    }
+}
+
+/// The heal flight of the attack in skill slot N's mode, then in that mode's phases in data order.
+/// Phases without a heal are passed over (as for 乌有's and 风絮's).
+fn mode_heal_flight(ch: &str, skill: &str) -> Option<HealFlight> {
+    let slot = skill.rsplit('_').next()?;
+    if slot.is_empty() || !slot.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mode_of = |node: &str| -> Option<(bool, String)> {
+        let mode = node.strip_prefix("Modes/")?.split('/').next()?;
+        let rest = mode.strip_prefix('S').or_else(|| mode.strip_prefix('s'))?;
+        let phase = match rest.strip_prefix(slot) {
+            Some("") => false,
+            Some(tail) if tail.starts_with('_') => true,
+            _ => return None,
+        };
+        Some((phase, mode.to_owned()))
+    };
+    let attack = |node: &str, mode: &str| {
+        node.strip_prefix("Modes/")
+            .and_then(|n| n.strip_prefix(mode))
+            .is_some_and(|n| n.starts_with("/Body/Attack") || n.starts_with("/Body/Heal"))
+    };
+    // The mode itself comes before its phases; data order otherwise.
+    let mut heals: Vec<_> = heal_flight::nodes(ch)
+        .filter_map(|(node, flight)| {
+            let (phase, mode) = mode_of(node)?;
+            attack(node, &mode).then_some((phase, flight))
+        })
+        .collect();
+    heals.sort_by_key(|&(phase, _)| phase);
+    heals.first().map(|&(_, flight)| flight)
+}
+
+/// Definition `attackWindup` { default, skills }; None when absent.
+fn attack_windup(v: &Value, skill: &Value) -> Option<std::rc::Rc<AttackWindup>> {
     use simcore_model::wave_content::attack_timing_record as record;
     if !v.is_object() {
         return None;
@@ -156,9 +253,26 @@ fn attack_windup(v: &Value) -> Option<std::rc::Rc<AttackWindup>> {
         .as_object()
         .into_iter()
         .flatten()
-        .map(|(id, r)| (id.clone(), record(r)))
+        .map(|(id, r)| {
+            let mut timing = record(r);
+            // The skill's blackboard overrides the default shot count and interval.
+            if skill["id"] == *id
+                && let Some((delta, count)) = timing.as_mut().and_then(|t| t.trigger_delta.as_mut())
+            {
+                let bb = &skill["bb"];
+                let prefix = if r["modes"].is_array() { "attack@" } else { "" };
+                if let Some(times) = bb[format!("{prefix}times")].as_f64() {
+                    *count = (times as usize).saturating_sub(1);
+                }
+                if let Some(gap) = bb[format!("{prefix}hit_interval")].as_f64() {
+                    *delta = gap;
+                }
+            }
+            (id.clone(), timing)
+        })
         .collect();
     Some(std::rc::Rc::new(AttackWindup {
+        melee: record(&v["default"]["melee"]),
         default: record(&v["default"]),
         skills,
     }))
@@ -230,6 +344,12 @@ pub fn from_data(record: &Value, mode: &str) -> Result<UnitContent, String> {
                 "ALL" => DeploymentPosition::Either,
                 _ => DeploymentPosition::Other,
             }),
+        place_on_ranged: d["placeOnRanged"] == true
+            || [&d["trait"], &d["traitBase"]].iter().any(|t| {
+                t.as_str()
+                    .or_else(|| t["desc"].as_str())
+                    .is_some_and(|t| t.contains("可以放置于远程位"))
+            }),
         tier: n(d, "tier", 1.0).floor().max(1.0) as u32,
         profession: string(d, "profession", "WARRIOR").into(),
         nation: string(d, "nation", "").into(),
@@ -242,7 +362,10 @@ pub fn from_data(record: &Value, mode: &str) -> Result<UnitContent, String> {
         kit_config: None,
         init_actor_state: None,
         install_owned_hooks: None,
+        skill_attack_mode: None,
+        after_reload: None,
         attack_condition: None,
+        kit_trigger: None,
         attack_hit_count: None,
         store_energy: None,
         initial_token_flags: Default::default(),
@@ -255,7 +378,7 @@ pub fn from_data(record: &Value, mode: &str) -> Result<UnitContent, String> {
         cultivate_atk: n(&record["cultivate"], "atk", 1.0),
         cultivate_def: n(&record["cultivate"], "def", 1.0),
         cultivate_hp: n(&record["cultivate"], "hp", 1.0),
-        attack_windup: attack_windup(&d["attackWindup"]),
+        attack_windup: attack_windup(&d["attackWindup"], &d["skill"]),
         immune: d["immune"]
             .as_array()
             .into_iter()
@@ -265,6 +388,10 @@ pub fn from_data(record: &Value, mode: &str) -> Result<UnitContent, String> {
             .collect(),
     };
     professions::add_initial_talents(d, &mut out.talents);
+    out.profile.heal_flight = default_heal_flight(d, &out)?;
+    out.profile.splash_dynamic = d["attackWindup"]["default"]["node"]
+        .as_str()
+        .is_some_and(|node| dynamic_attack_type::node(&out.character_id, node));
     match mode {
         "map" if authored::kit(&out.id).is_some() => {
             let mut record = d.clone();
@@ -297,6 +424,9 @@ pub fn from_data(record: &Value, mode: &str) -> Result<UnitContent, String> {
         }
         _ => return Err(format!("unit content mode {mode}")),
     }
+    if let Some(skill) = out.skill.as_mut() {
+        skill.heal_flight = skill_heal_flight(d, &out.character_id, &skill.id);
+    }
     Ok(out)
 }
 
@@ -307,6 +437,7 @@ fn generic_skill(d: &Value) -> Result<Option<SkillContent>, String> {
     }
     let mut sk = skill_definition(raw)?;
     let facts = &d["skillText"];
+    // The common charge-cost skill only grants DP.
     let bb = &raw["bb"];
     let dp = (sk.id.split('[').next() == Some("skcom_charge_cost"))
         .then(|| num(&bb["cost"]).filter(|cost| *cost > 0.))
@@ -337,6 +468,8 @@ fn generic_skill(d: &Value) -> Result<Option<SkillContent>, String> {
             .or_else(|| num(&bb[key]))
             .or_else(|| num(&bb[format!("skill@{key}")]))
     };
+    // Apply fixed skill modifiers first. Use the configured layer
+    // for listed keys and infer the layer only for unlisted ones.
     for (key, value) in layers::fixed_layer_mods(raw) {
         layers::merge_mod(&mut sk.mods, key, value);
     }
@@ -429,8 +562,13 @@ fn generic_skill(d: &Value) -> Result<Option<SkillContent>, String> {
         sk.attack.hits = attack("times")
             .filter(|v| *v > 1.0)
             .map(|v| v.min(10.0) as usize);
+        // Approximation: `attack@range_radius` is always taken as the splash radius, because the generic skill data
+        // does not say which attacks really deal area damage.
         sk.attack.splash_radius = num(&bb["attack@range_radius"]).filter(|v| *v > 0.0 && *v < 5.0);
-        sk.attack.no_attack = sk.kind == SkillKind::Duration && yes(facts, "genericStopAttack");
+        // a cast that holds SKILL for the whole skill already stops the attack
+        sk.attack.no_attack = sk.kind == SkillKind::Duration
+            && yes(facts, "genericStopAttack")
+            && !sk.cast.as_ref().is_ok_and(SkillCast::holds_with_skill);
         if sk.kind == SkillKind::Ammo {
             sk.ammo = plain("trigger_time")
                 .or_else(|| plain("ammo"))
@@ -604,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn condition_values_use_reference_thresholds() {
+    fn condition_values_use_exact_thresholds() {
         let protect = Talent::ProtectAura {
             ratio: 0.7,
             resistance: 0.1,

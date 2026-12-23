@@ -1,36 +1,37 @@
-use super::helpers::area_allies;
+use super::helpers::ally_centres_in_circle;
+use super::skill_sp::ChargedStrike;
 use super::*;
-
-#[derive(Debug, Default)]
-struct Strikes(u32);
 
 pub(super) fn read(input: AbilityInput<'_>) -> f64 {
     let sp = num(input.skill("aoeAttack"), "spCost", 0.);
-    if sp > 0. { sp + 1. } else { 3. }
+    if sp > 0. { sp } else { 2. }
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
+    attack_turn: Some(|b, i, a, own_only| {
+        if !own_only {
+            ChargedStrike::choose(b.actor_mut(i), *a.config::<f64>()?);
+        }
+        None
+    }),
     attack_profile: Some(|_, _| EnemyAttackProfile {
         radius: Some(1.5),
         ..Default::default()
     }),
-    prepare_strike: Some(|battle, i, ability, targets, _| {
+    prepare_strike: Some(|battle, i, _, targets, _| {
         let actor = &battle.actors()[i];
-        let n = actor.content().get::<Strikes>().map_or(0, |s| s.0);
-        if actor.flag(Flag::Silence) || (n + 1) as f64 % ability.config::<f64>().unwrap() != 0. {
+        if !ChargedStrike::selected(actor) {
             return;
         }
         let (x, y) = actor.position();
-        let area: Vec<_> = area_allies(battle, i, x, y, 2.).collect();
+        // The attack is an area hit centred on the drummer.
+        let area: Vec<_> = ally_centres_in_circle(battle, i, x, y, 2.).collect();
         if !area.is_empty() {
             *targets = area;
         }
     }),
-    after_attack: Some(|battle, i, _, _| {
-        let actor = battle.actor_mut(i);
-        if !actor.flag(Flag::Silence) {
-            actor.content_mut().get_or_default::<Strikes>().0 += 1;
-        }
+    after_attack: Some(|battle, i, a, targets| {
+        ChargedStrike::strike(battle.actor_mut(i), *a.config::<f64>().unwrap(), targets);
     }),
     ..Hooks::EMPTY
 };

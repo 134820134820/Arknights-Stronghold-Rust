@@ -48,7 +48,7 @@ fn damaged(
         }
         let mut event =
             DamageEvent::new(Some(unit), DamageType::Arts, b.actors()[unit].s.atk * scale);
-        // Bone blade deals Addition-type damage, so riders that exclude additional damage
+        // This is additional damage, like the Arcane rider. Effects that exclude additional damage
         // (Arcane, Kazimierz, Iberia, Yan) do not trigger from it.
         event.attack_type = AttackType::Addition;
         event.tags.extend(["item", "item:bone", "addition"]);

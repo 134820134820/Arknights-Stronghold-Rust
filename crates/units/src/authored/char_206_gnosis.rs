@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Battle, Buff, Flag, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, Flag, StatusEvent};
 use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_gnosis_1", "skchr_gnosis_2", "skchr_gnosis_3"];
@@ -66,6 +66,10 @@ pub(super) fn configure(
     }));
     Ok(())
 }
+
+/// skchr_gnosis_2: the cast started with full charges.
+#[derive(Debug, Default)]
+struct Enhanced(bool);
 
 fn visible_enemies(battle: &Battle, unit: usize) -> Vec<usize> {
     battle
@@ -188,7 +192,7 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
                 return;
             };
             if damage.is_attack
-                && damage.attack_type != AttackType::Splash
+                && !damage.off_target
                 && battle.actors()[target].is_enemy()
             {
                 battle.status(unit, target, Status::Cold, config.cold);
@@ -252,17 +256,14 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
             let Some(config) = battle.actors()[unit].unit_config::<Gnosis>().copied() else {
                 return;
             };
+            // S2 checks whether it is fully charged and chooses its targets at the start of the cast, before the
+            // skill spends its SP.
             if skill.id == SKILLS[1] {
                 let charged =
                     skill.charges > 1 && battle.actors()[unit].charges() >= skill.charges;
-                for target in battle.current_range_targets(unit, true, false, None, 0) {
-                    let amount = battle.actors()[unit].s.atk * config.cast_scale;
-                    battle.damage_non_attack(unit, target, DamageType::Arts, amount);
-                    battle.status(unit, target, Status::Cold, config.cast_cold);
-                    if charged {
-                        battle.status(unit, target, Status::Cold, config.cast_cold);
-                    }
-                }
+                battle.actor_mut(unit).content_mut().get_or_default::<Enhanced>().0 = charged;
+                let targets = battle.current_range_targets(unit, true, false, None, 0);
+                battle.set_spell_targets(unit, targets);
             } else if config.hypothermia {
                 battle
                     .actor_mut(unit)
@@ -270,6 +271,29 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
                     .get_or_default::<Deployment>()
                     .frozen
                     .clear();
+            }
+        });
+    // The hit comes on the spell, to the targets still alive.
+    hooks
+        .on_skill_spell
+        .on_owned(owner, 0, false, |battle, unit, skill| {
+            if battle.hook_owner() != Some(unit) || skill.id != SKILLS[1] {
+                return;
+            }
+            let Some(config) = battle.actors()[unit].unit_config::<Gnosis>().copied() else {
+                return;
+            };
+            let charged = battle.actors()[unit].content().get::<Enhanced>().is_some_and(|e| e.0);
+            for target in battle.spell_targets(unit) {
+                if !battle.actors()[target].alive {
+                    continue;
+                }
+                let amount = battle.actors()[unit].s.atk * config.cast_scale;
+                battle.damage_non_attack(unit, target, DamageType::Arts, amount);
+                battle.status(unit, target, Status::Cold, config.cast_cold);
+                if charged {
+                    battle.status(unit, target, Status::Cold, config.cast_cold);
+                }
             }
         });
     hooks

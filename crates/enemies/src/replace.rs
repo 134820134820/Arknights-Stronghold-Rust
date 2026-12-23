@@ -29,7 +29,7 @@ pub(super) fn tick(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
         let n = (count as f64).min(cap);
         if n > 0. {
             let mut b = Buff::new("reg:lord", json!({"atkPct":boost*n}));
-            b.left = 0.35;
+            b.left = 0.35; // Short duration: the aura keeps refreshing it.
             battle.actors_mut()[i].put(b);
         } else {
             battle.actors_mut()[i].remove("reg:lord");

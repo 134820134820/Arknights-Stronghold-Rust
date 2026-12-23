@@ -87,6 +87,10 @@ fn before_attack(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
     let Some(&c) = ability.config::<Confinement>() else {
         return;
     };
+    // A palsied prisoner's attack does not count toward its liberty.
+    if battle.actors()[i].buffs().iter().any(|b| b.key == "palsy") {
+        return;
+    }
     if battle.actors_mut()[i]
         .content_mut()
         .get_or_default::<ConfinementState>()

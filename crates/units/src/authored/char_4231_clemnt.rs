@@ -46,6 +46,7 @@ struct Storm {
     erosion: f64,
     vortex_damage: f64,
     splash_limit: usize,
+    splash_scale: f64,
 }
 
 #[derive(Debug)]
@@ -55,7 +56,10 @@ struct Cabin {
     distance: f64,
     moved: f64,
     mass: f64,
+    boarded: usize,
     passengers: Vec<usize>,
+    /// Every enemy this cabin has hit; a cabin hits each enemy only once.
+    hit: Vec<usize>,
     stopped: bool,
     pulse: f64,
 }
@@ -96,6 +100,8 @@ pub(super) fn configure(
             move_scale: 1. + val("attack@move_speed", -0.7),
             erosion: val("attack@water_element", 200.),
             vortex_damage: val("attack@physical_atk_scale", 0.),
+            // The splash scale is the product of the two scales in the data.
+            splash_scale: val("attack@aoe_atk_scale", 1.) * val("attack@splash_atk_scale", 1.),
             splash_limit: (val("attack@max_target", 5.) as usize).saturating_sub(1),
         }
     });
@@ -208,6 +214,7 @@ fn ground_target(b: &Battle, i: usize, j: usize) -> bool {
     a.is_enemy() && !a.is_flying() && !a.flag(Flag::Sleep) && b.can_target_with_profile(i, j)
 }
 
+// S2: splash around each skill hit. Ties follow enemy creation order.
 fn storm_splash(b: &mut Battle, i: usize, j: usize, impact: UnitImpact) {
     let Some(storm) = b.actors()[i].unit_config::<Clemnt>().and_then(|c| c.storm) else {
         return;
@@ -217,11 +224,10 @@ fn storm_splash(b: &mut Battle, i: usize, j: usize, impact: UnitImpact) {
     }
     let (x, y) = b.actors()[j].position();
     let mut targets =
-        b.ordered_foes_in_radius((x, y), SPLASH_RADIUS + 0.1, &[j], RadiusOrder::Body);
+        b.ordered_overlapping_foes((x, y), SPLASH_RADIUS, &[j], RadiusOrder::Body);
     targets.retain(|&target| {
         let actor = &b.actors()[target];
         !actor.is_flying()
-            && (actor.enemy_shape().is_none() || actor.body_near(x, y, SPLASH_RADIUS))
     });
     targets.sort_unstable();
     for target in targets.into_iter().take(storm.splash_limit) {
@@ -229,16 +235,18 @@ fn storm_splash(b: &mut Battle, i: usize, j: usize, impact: UnitImpact) {
         let mut hit = DamageEvent::new(
             Some(i),
             DamageType::Phys,
-            actor.attack() * actor.mul(Attr::AtkScaleMul),
+            actor.attack() * actor.mul(Attr::AtkScaleMul) * storm.splash_scale,
         );
         hit.is_attack = true;
         hit.attack_type = AttackType::Splash;
+        hit.off_target = true;
         hit.is_skill = true;
         hit.tags = vec!["skill", "clemnt:splash"];
         b.deal_damage(target, hit);
     }
 }
 
+// The buff key contains the caster, which keeps simultaneous casts by several operators apart.
 fn free_passengers(b: &mut Battle, i: usize, cabin: &mut Cabin) {
     let key = format!("clemnt:carry:{}", i + 1);
     for enemy in cabin.passengers.drain(..) {
@@ -247,11 +255,15 @@ fn free_passengers(b: &mut Battle, i: usize, cabin: &mut Cabin) {
     b.actor_mut(i).remove(CAST);
 }
 
+// The next tick starts the vortex's pulse clock.
 fn finish_cabin(b: &mut Battle, i: usize, cabin: &mut Cabin) {
     cabin.stopped = true;
+    // Forty frames from stopping to first damage, then thirty between hits.
+    cabin.pulse = -10. * DT;
     free_passengers(b, i, cabin);
 }
 
+// Sends the cabin along the facing. Its path ends at the first impassable or high-ground tile.
 fn start_cabin(b: &mut Battle, i: usize, storm: Storm) {
     let actor = &b.actors()[i];
     let origin = actor.tile();
@@ -270,7 +282,9 @@ fn start_cabin(b: &mut Battle, i: usize, storm: Storm) {
         distance,
         moved: 0.,
         mass: storm.mass,
+        boarded: 0,
         passengers: Vec::new(),
+        hit: Vec::new(),
         stopped: false,
         pulse: 0.,
     };
@@ -284,16 +298,17 @@ fn start_cabin(b: &mut Battle, i: usize, storm: Storm) {
     b.actor_mut(i).content_mut().insert(CabinState(Some(cabin)));
 }
 
+// The cabin catches enemies in a 1.1 x 1.1 box centred on it, in every direction.
 fn touches(actor: &Actor, x: f64, y: f64) -> bool {
-    let (ex, ey) = actor.position();
-    if let Some(shape) = actor.enemy_shape() {
-        let [x0, x1, y0, y1] = shape.bounds(ex, ey);
-        x1 >= x - CATCH_HALF && x0 <= x + CATCH_HALF && y1 >= y - CATCH_HALF && y0 <= y + CATCH_HALF
-    } else {
-        (ex - x).abs() <= CATCH_HALF + 1e-9 && (ey - y).abs() <= CATCH_HALF + 1e-9
-    }
+    actor.overlaps_box(x, y, CATCH_HALF, CATCH_HALF)
 }
 
+// Giant bosses never board, whatever their weight. They are exactly the enemies with a hit area of their own.
+fn giant(actor: &Actor) -> bool {
+    actor.enemy_shape().is_some()
+}
+
+// Boarding and ejection use the same strict ground path check.
 fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
     if skill.id != S2 || !b.actors()[i].alive || b.actors()[i].hidden {
         return;
@@ -315,6 +330,7 @@ fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
         let (x, y) = cabin.position();
         let tile = ((y + 0.5).floor() as i32, (x + 0.5).floor() as i32);
         let key = format!("clemnt:carry:{}", i + 1);
+        // A boarding unit only adds its mass and count; a passenger that leaves early gives neither back.
         for slot in (0..cabin.passengers.len()).rev() {
             let enemy = cabin.passengers[slot];
             let actor = &b.actors()[enemy];
@@ -324,42 +340,61 @@ fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
                 || actor.enemy_immune(StatusImmunity::Teleport)
                 || !b.battlefield().ground_reachable(actor.tile(), tile)
             {
-                cabin.mass += actor.mass();
                 cabin.passengers.remove(slot);
                 b.actor_mut(enemy).remove(&key);
             }
         }
         for enemy in 0..b.actors().len() {
-            if cabin.passengers.len() >= storm.capacity {
+            if cabin.boarded >= storm.capacity {
                 break;
             }
             let actor = &b.actors()[enemy];
+            // The cabin hits ground enemies that can be targeted; sleepers and passengers of another cabin cannot.
+            // An enemy that passes is hit once by this cabin, whether or not it then boards.
             if !actor.is_enemy()
                 || !actor.alive
                 || actor.hidden
                 || actor.is_flying()
+                || actor.flag(Flag::Untargetable)
+                || actor.flag(Flag::Invulnerable)
+                || actor.flag(Flag::Sleep)
+                || actor.stealthed()
+                || cabin.hit.contains(&enemy)
+                || !touches(actor, x, y)
+            {
+                continue;
+            }
+            cabin.hit.push(enemy);
+            if giant(actor)
                 || actor.flag(Flag::SelfBound)
                 || actor.enemy_immune(StatusImmunity::Teleport)
-                || cabin.passengers.contains(&enemy)
                 || actor.mass() > cabin.mass + 1e-9
-                || !touches(actor, x, y)
                 || !b.battlefield().ground_reachable(actor.tile(), tile)
             {
                 continue;
             }
             cabin.mass -= actor.mass();
+            cabin.boarded += 1;
             cabin.passengers.push(enemy);
             b.release(enemy);
+            // A passenger cannot act, cannot be blocked and is invulnerable. No selector picks it, not even those
+            // that reach sleepers (莫菲丝, 卡尔顿, 缇缇, 瑕光).
             let mut buff = Buff::new(&key, Value::Null);
-            buff.flags = json!({"noMove":true,"disarm":true,"unblockable":true});
+            buff.flags =
+                json!({"stun":true,"unblockable":true,"invulnerable":true,"untargetable":true});
             buff.source = Some(i);
             b.actor_mut(enemy).put(buff);
         }
+        // A passenger is moved onto the cabin only once it lags behind it, (passenger - cabin) . direction < 0.
+        // One still ahead of the cabin stays put until the cabin passes it.
+        let (dx, dy) = (f64::from(cabin.direction.1), f64::from(cabin.direction.0));
         for &enemy in &cabin.passengers {
             let actor = b.actor_mut(enemy);
             if actor.buffs().iter().any(|buff| buff.key == key) {
                 let (ex, ey) = actor.position();
-                actor.step_toward((x, y), hypot(x - ex, y - ey));
+                if (ex - x) * dx + (ey - y) * dy < 0. {
+                    actor.step_toward((x, y), hypot(x - ex, y - ey));
+                }
                 actor.clear_route();
             }
         }
@@ -369,7 +404,7 @@ fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
     } else {
         let key = format!("clemnt:vortex:{}", i + 1);
         let mut foes =
-            b.ordered_foes_in_radius(cabin.position(), VORTEX_RADIUS, &[], RadiusOrder::Body);
+            b.ordered_overlapping_foes(cabin.position(), VORTEX_RADIUS, &[], RadiusOrder::Body);
         foes.sort_unstable();
         for &enemy in &foes {
             let mut buff = Buff::new(&key, json!({"moveMul":storm.move_scale}));
@@ -381,7 +416,7 @@ fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
         if cabin.pulse >= 1. - 1e-9 {
             cabin.pulse -= 1.;
             for enemy in foes {
-                let mut hit = DamageEvent::legacy(
+                let mut hit = DamageEvent::from_tags(
                     Some(i),
                     DamageType::Element,
                     storm.erosion,
@@ -392,7 +427,7 @@ fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
                 hit.can_dodge = false;
                 b.deal_damage(enemy, hit);
                 if b.actors()[enemy].alive && b.actors()[enemy].hp() > 0. {
-                    let mut hit = DamageEvent::legacy(
+                    let mut hit = DamageEvent::from_tags(
                         Some(i),
                         DamageType::Phys,
                         b.actors()[i].attack() * storm.vortex_damage,
@@ -411,12 +446,13 @@ fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
 }
 
 fn bombard(b: &mut Battle, i: usize, (r, c): (i32, i32), cfg: Bomb) {
-    // JS locks the tile and snapshots ATK at launch. Each of the three shots holds battle completion.
+    // The tiles and ATK are fixed at launch. The battle cannot end before all three shots have landed.
     let keys =
         [(r, c), (r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1)].map(|(r, c)| (r * 21 + c) as u16);
     let atk = b.actors()[i].attack();
-    for shot in 0..3 {
-        b.after_effect(0.5 + f64::from(shot), true, move |b| {
+    // Every shot, the first included, waits a full period of 31 frames.
+    for shot in 1..=3 {
+        b.after_effect(f64::from(shot) * 31. * DT, true, move |b| {
             for j in 0.. {
                 if j >= b.actors().len() {
                     break;

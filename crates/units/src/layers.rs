@@ -1,3 +1,7 @@
+//! A stat change acts at one of four stages: flat changes alter the base before
+//! percentages, final additions and final multipliers come after them. The data
+//! names the stage of each modifier so that effects from several sources combine
+//! in the right order; without that record an attribute uses its default stage.
 use serde_json::Value;
 
 /// Attribute → its mod keys in the four layers (engine recalc: ((base + Flat) × max(0, 1 + Pct) + Final) × Mul).
@@ -133,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn layers_04_q2_prefab_layer_decides_the_mod_key() {
+    fn layer_decides_the_mod_key() {
         let s = skill();
         // 卡涅利安 S2-like: base_attack_time −0.6 is seconds (ADDITION), not a ratio
         assert_eq!(
@@ -157,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn layers_05_e_03_merge_adds_and_multiplies() {
+    fn attribute_layers_merge_adds_and_multiplies() {
         let mut mods = vec![];
         merge_mod(&mut mods, "defMul", 0.6);
         merge_mod(&mut mods, "defMul", 0.5);

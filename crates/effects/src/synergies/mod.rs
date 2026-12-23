@@ -8,8 +8,6 @@ use simcore_model::grid::Tile;
 struct Context<'a> {
     id: &'a str,
     player: &'a Value,
-    versioned: bool,
-    season: &'a Value,
     equipment: &'a Value,
     effect_id: &'a str,
     buffs: &'a Value,
@@ -87,6 +85,7 @@ impl LayerScale {
     }
 }
 
+// The tile under the entity's centre, including for large enemies.
 fn center_tile(actor: &Actor) -> Option<Tile> {
     let (x, y) = actor.position();
     let tile = (y.round_ties_even() as i32, x.round_ties_even() as i32);
@@ -95,18 +94,27 @@ fn center_tile(actor: &Actor) -> Option<Tile> {
 
 type Handler = fn(&Context<'_>, &mut PlayerEffects) -> Result<(), String>;
 
+/// Bond controllers are installed when player effects are built. A bench
+/// arrival joins the member lists of the controllers already there.
+fn installed<T: 'static>(battle: &simcore_engine::engine::Battle) -> bool {
+    battle
+        .player_effect_rosters()
+        .any(|(effects, _)| effects.seat_state.get::<T>().is_some())
+}
+
 // The installer applies layered passives first, then independent passives.
 include!(concat!(env!("OUT_DIR"), "/synergies.rs"));
 
 #[derive(Debug, Default)]
 struct PendingAddonRefresh(bool);
 
-/// garrison_23 (act3autochess_gar_effect_ursusexbondcnt): see ursus::add_kill_extra.
+/// Extra Ursus layers per kill, see ursus::add_kill_extra.
 pub(crate) fn ursus_kill_extra(effects: &mut PlayerEffects, normal: f64, power: f64) {
     ursus::add_kill_extra(effects, normal, power);
 }
 
 pub(super) fn install_core_timers(hooks: &mut Hooks) {
+    // Install all base bonds of one player before moving to the next.
     hooks.on_effect_setup.on(0, true, |b| {
         for seat in 0..b.player_effect_rosters().count() {
             yan::install_timer(b, seat);
@@ -118,6 +126,7 @@ pub(super) fn install_core_timers(hooks: &mut Hooks) {
 }
 
 pub(super) fn install_layer_refresh(hooks: &mut Hooks) {
+    // One deferred update per player for all of its layered add-on bonds.
     hooks
         .on_bond_layer_gain
         .on(0, false, |battle, player, bond, _, _, _, _| {
@@ -172,6 +181,7 @@ pub(super) fn install(
         return Ok(());
     }
     let bonds = &player["bonds"];
+    // Bonds granted by equipment join a unit's own bonds before members are counted.
     let effective_definitions: Vec<_> = list(&player["units"])
         .iter()
         .zip(definitions)
@@ -237,7 +247,7 @@ pub(super) fn install(
                 ("yanShip", _, _)
                     | ("sargonShip", _, "bondeffect_sargon")
                     | ("kjeragShip", _, "bondeffect_kjerag")
-                    // V3_1_1 makes the wind and stealth effects the defaults and reverses the two strategies.
+                    // The wind and stealth effects are the defaults; the two strategies switch to the other variants.
                     | ("kjeragShip", "bondeffect_kjerag", "bondeffect_kjerag_2")
                     | ("victoriaShip", _, "bondeffect_victoria_2")
                     | ("kazimierzShip", _, "bondeffect_kazimierz")
@@ -260,8 +270,6 @@ pub(super) fn install(
             &Context {
                 id,
                 player,
-                versioned: !data["family"].is_null(),
-                season: &data["season"],
                 equipment: &data["equipment"],
                 effect_id,
                 buffs,
@@ -279,4 +287,155 @@ pub(super) fn install(
         )?;
     }
     Ok(())
+}
+
+/// The seat's operators on or off the field, including those that joined from the hand.
+fn seat_operators(b: &simcore_engine::engine::Battle, seat: usize) -> Vec<usize> {
+    b.ally_indices()
+        .filter(|&i| b.actors()[i].is_operator() && b.field_slot(i) == seat)
+        .collect()
+}
+
+/// Bond effects are global buffs that every character takes when it deploys and filters by its own bonds, so an
+/// operator that joins from the hand gets them like the opening roster. Which bonds are active stays as it was.
+/// Resolve the arrival as a roster of one, then move its membership and buffs into the running seat state.
+pub(super) fn install_late(
+    battle: &mut simcore_engine::engine::Battle,
+    unit: usize,
+    player: &Value,
+    input: &Value,
+    data: &Value,
+) -> Result<(), String> {
+    use simcore_model::unit_content::DeploymentPosition;
+    let id = s(&input["chessId"]);
+    let mut definition = data["units"][id].clone();
+    let actor = &battle.actors()[unit];
+    definition["synergies"] = json!(actor.bonds);
+    let content = actor.unit_content().expect("bench actor has a kit");
+    if content.place_on_ranged {
+        definition["placeOnRanged"] = json!(true);
+    }
+    let position = match content.deployment_position {
+        Some(DeploymentPosition::Melee) => "MELEE",
+        Some(DeploymentPosition::Ranged) => "RANGED",
+        _ => "",
+    };
+    let roster = json!({
+        "units": [input],
+        "side": player["side"],
+        "bonds": player["bonds"],
+        "bondEffectOverrides": player["bondEffectOverrides"],
+    });
+    let seat = battle.field_slot(unit);
+    let (live, local) = battle
+        .owner_effects_mut(unit)
+        .expect("bench actor has a seat");
+    live.buffs.resize_with(local + 1, Vec::new);
+    let mut arrival = PlayerEffects {
+        layers: std::mem::take(&mut live.layers),
+        buffs: vec![Vec::new()],
+        ..PlayerEffects::default()
+    };
+    let installed = install(
+        &roster,
+        data,
+        &[position],
+        &[id.ends_with("_b")],
+        &[&definition],
+        &mut arrival,
+    );
+    live.layers = std::mem::take(&mut arrival.layers);
+    installed?;
+    join(live, &mut arrival, local);
+    for record in arrival.buffs.remove(0) {
+        let mut buff = simcore_engine::engine::Buff::new(&record.key, record.mods);
+        buff.flags = record.flags;
+        buff.persist = true;
+        battle.actor_mut(unit).put(buff);
+    }
+    egirship_1::install_late(battle, seat, local);
+    lethania::aura(battle, seat, None);
+    Ok(())
+}
+
+fn join(live: &mut PlayerEffects, arrival: &mut PlayerEffects, local: usize) {
+    for members in [
+        arcane::members,
+        doc::members,
+        egirship_1::members,
+        iberiaship_1::members,
+        kazimierzship_2::members,
+        kjerag::members,
+        lethania::members,
+        precision::members,
+        sargon::members,
+        siracusaship_2::members,
+        skillfulship_1::members,
+        ursus::members,
+        yan::members,
+    ] {
+        if members(arrival).is_some_and(|joining| !joining.is_empty())
+            && let Some(current) = members(live)
+        {
+            current.push(local);
+        }
+    }
+    raid::join(live, arrival, local);
+    victoria::join(live, arrival, local);
+    let member = |members: &[bool]| members.first() == Some(&true);
+    if arrival
+        .state
+        .get::<DamageShare>()
+        .is_some_and(|share| member(&share.members))
+        && let Some(share) = live.state.get_mut::<DamageShare>()
+    {
+        share.join(local);
+    }
+    if arrival
+        .state
+        .get::<BleedSynergy>()
+        .is_some_and(|bleed| member(&bleed.members))
+        && let Some(bleed) = live.state.get_mut::<BleedSynergy>()
+    {
+        bleed.members.resize(local + 1, false);
+        bleed.members[local] = true;
+    }
+    if arrival
+        .seat_state
+        .get::<SkillEndSp>()
+        .is_some_and(|swift| swift.is_member(0))
+        && let Some(swift) = live.seat_state.get_mut::<SkillEndSp>()
+    {
+        swift.join(local);
+    }
+    let sp = arrival.deployment_sp(0);
+    if sp > 0. {
+        live.grant_deployment_sp(local, sp);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn regulation_strategies_replace_the_default_effect_in_both_directions() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("regulation_strategy_fixture.json")).unwrap();
+    for bond in ["kjeragShip", "siracusaShip"] {
+        let row = &fixture["strategies"][bond];
+        let original = row["original"].as_str().unwrap();
+        let replacement = row["updated"].as_str().unwrap();
+        let member = row["member"].as_str().unwrap();
+        let player = json!({
+            "units": [{"chessId": member}],
+            "bonds": {bond: {"active": true, "count": 6, "tier": 2}},
+            "bondEffectOverrides": {original: replacement},
+        });
+        let data = json!({
+            "family": "regulation",
+            "synergies": {bond: {"effect_id": original, "core": true, "buffs": row["baseBuffs"]}},
+            "effects": {replacement: row["replacedBuffs"]},
+            "units": {member: {"synergies": [bond]}},
+        });
+        crate::prepare_player(&player, &data, &[json!({})], true)
+            .unwrap_or_else(|error| panic!("{bond}: {error}"));
+    }
 }

@@ -220,24 +220,31 @@ fn skill_hit(b: &mut Battle, i: usize, enemy: usize, scale: f64, tag: &'static s
     b.deal_damage(enemy, hit);
 }
 
+// S2 takes its targets when the cast starts.
+fn torture_targets(b: &mut Battle, i: usize) {
+    let Some(Torture { range, limit, .. }) = b.actors()[i].unit_config::<MarkedContent>().and_then(|c| c.s2.as_ref())
+    else {
+        return;
+    };
+    let limit = *limit;
+    let targets = b.grid_targets(i, &range.clone(), false).into_iter().take(limit).collect();
+    b.set_spell_targets(i, targets);
+}
+
+// When S2's spell fires, its DP change applies first, then the hit on each target still alive.
 fn torture(b: &mut Battle, i: usize) {
     let Some(content) = b.actors()[i].unit_config::<MarkedContent>() else {
         return;
     };
-    let Some(Torture {
-        range,
-        limit,
-        scale,
-        slow,
-        stun,
-    }) = &content.s2
-    else {
+    let Some(Torture { scale, slow, stun, .. }) = &content.s2 else {
         return;
     };
-    let (limit, scale, slow, stun, dp) = (*limit, *scale, *slow, *stun, content.skill_dp);
-    let targets = b.grid_targets(i, range, false);
+    let (scale, slow, stun, dp) = (*scale, *slow, *stun, content.skill_dp);
     b.add_dp(i, dp);
-    for enemy in targets.into_iter().take(limit) {
+    for enemy in b.spell_targets(i) {
+        if !b.actors()[enemy].alive {
+            continue;
+        }
         let slowed = b.actors()[enemy]
             .buffs
             .iter()
@@ -282,11 +289,12 @@ fn install_owned(b: &mut Battle, unit: usize) {
     let c = b.actors()[unit].unit_config::<MarkedContent>().unwrap();
     let blocking = c.block_atk > 0. || c.block_def > 0.;
     let h = b.hooks_mut();
-    h.on_damaged
-        .on_owned(unit, 0, false, |b, source, target, kind, _, _, _| {
+    // Additional damage (the hunt itself, item or bond effects) never starts a hunt.
+    h.on_damage_taken
+        .on_owned(unit, 0, false, |b, target, damage, _| {
             let owner = b.hook_owner().unwrap();
-            if source == Some(owner) {
-                marked_damage(b, owner, target, kind);
+            if damage.source == Some(owner) && damage.attack_type != AttackType::Addition {
+                marked_damage(b, owner, target, damage.kind);
             }
         });
     h.on_kill_victim.on_owned(unit, 0, false, |b, killer, _| {
@@ -319,12 +327,11 @@ fn install_owned(b: &mut Battle, unit: usize) {
         let Some(c) = b.actors()[i].unit_config::<MarkedContent>() else {
             return;
         };
-        let (punish, dp, stun) = (c.punish, c.skill_dp, c.skill_stun);
+        let (punish, stun) = (c.punish, c.skill_stun);
         if punish > 0.0 {
             if b.actors()[j].alive {
                 skill_hit(b, i, j, punish, "vulpisPunish");
             }
-            b.add_dp(i, dp);
         } else if stun > 0.0 && b.actors()[j].alive {
             b.status(i, j, Status::Stun, stun);
         }
@@ -332,10 +339,20 @@ fn install_owned(b: &mut Battle, unit: usize) {
     h.on_skill_open.on_owned(unit, 0, false, |b, i, k| {
         if b.hook_owner() == Some(i) {
             match k.id.as_str() {
-                S2 => torture(b, i),
+                // S1's DP change applies when the cast starts.
+                S1 => {
+                    let dp = b.actors()[i].unit_config::<MarkedContent>().map_or(0., |c| c.skill_dp);
+                    b.add_dp(i, dp);
+                }
+                S2 => torture_targets(b, i),
                 S3 if !k.no_events => marked_skill_start(b, i),
                 _ => {}
             }
+        }
+    });
+    h.on_skill_spell.on_owned(unit, 0, false, |b, i, k| {
+        if b.hook_owner() == Some(i) && k.id == S2 {
+            torture(b, i);
         }
     });
     h.on_skill_tick.on_owned(unit, 0, false, |b, i, k| {

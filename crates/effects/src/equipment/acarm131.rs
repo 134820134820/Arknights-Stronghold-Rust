@@ -1,22 +1,21 @@
 use super::*;
 use simcore_engine::engine::{Battle, DamageEvent, hooks::Subscription};
 use simcore_model::combat::DamageType;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 /// One copy of the item (own or lent). The cap and the step come from its blackboard.
 #[derive(Debug)]
 struct Supplement {
     carrier: usize,
-    tag: String,
+    tag: Rc<str>,
     add: f64,
     cap: f64,
 }
 
-/// The carrier keeps one running count across
-/// all copies. Ending a loan and lending the
-/// item again preserves that carrier's progress.
+/// acarm131 keys the carrier's shared blackboard by equipment instance.
+/// Keep the count across disposal and re-lending of the same copy.
 #[derive(Debug, Default)]
-struct CarrierCount(BTreeMap<usize, f64>);
+struct CarrierCount(BTreeMap<(usize, Rc<str>), f64>);
 
 pub(super) fn apply(carrier: usize, tag: &str, _: &str, p: &Value, effects: &mut PlayerEffects) {
     if add_copy(carrier, tag, p, effects).is_some() {
@@ -47,6 +46,12 @@ pub(super) fn lend(b: &mut Battle, carrier: usize, tag: &str, p: &Value) -> Opti
     None
 }
 
+/// Each copy counts its carrier's
+/// outgoing hits before the target
+/// resolves dodge, block or shields.
+/// The simulation therefore counts
+/// even a hit that a shield later
+/// absorbs in full.
 #[derive(Debug, Default)]
 struct Listening;
 
@@ -60,11 +65,10 @@ pub(super) fn ensure_listener(b: &mut Battle) {
 
 fn output(b: &mut Battle, _target: usize, hit: &mut DamageEvent, _amount: &mut f64) {
     let Some(carrier) = hit.source else { return };
+    // The simulation excludes elemental buildup and direct HP loss.
     if hit.kind == DamageType::Element || hit.tags.contains(&"hpLoss") {
         return;
     }
-    // Each copy the carrier holds, in list order, without collecting them; a copy is resolved to the first copy of
-    // the carrier with its tag, as the lookup by tag always did.
     let mut from = 0;
     loop {
         let Some((effects, local)) = b.owner_effects(carrier) else {
@@ -76,10 +80,7 @@ fn output(b: &mut Battle, _target: usize, hit: &mut DamageEvent, _amount: &mut f
         let Some(k) = (from..items.len()).find(|&k| items[k].carrier == local) else {
             return;
         };
-        let first = (0..items.len())
-            .find(|&f| items[f].carrier == local && items[f].tag == items[k].tag)
-            .unwrap_or(k);
-        damaged(b, carrier, first);
+        damaged(b, carrier, k);
         from = k + 1;
     }
 }
@@ -91,7 +92,7 @@ pub(super) fn dispose(carrier: usize, tag: &str, effects: &mut PlayerEffects) {
     };
     if let Some(index) = items
         .iter()
-        .position(|item| item.carrier == carrier && item.tag == tag)
+        .position(|item| item.carrier == carrier && item.tag.as_ref() == tag)
     {
         items.remove(index);
     }
@@ -108,15 +109,20 @@ fn damaged(b: &mut Battle, source: usize, index: usize) {
     let Some((effects, local)) = b.owner_effects_mut(source) else {
         return;
     };
-    let Some((add, cap)) = effects
+    let Some((tag, add, cap)) = effects
         .seat_state
         .get::<Vec<Supplement>>()
         .and_then(|items| items.get(index))
-        .map(|item| (item.add, item.cap))
+        .map(|item| (Rc::clone(&item.tag), item.add, item.cap))
     else {
         return;
     };
-    let count = effects.seat_state.get_or_default::<CarrierCount>().0.entry(local).or_default();
+    let count = effects
+        .seat_state
+        .get_or_default::<CarrierCount>()
+        .0
+        .entry((local, tag))
+        .or_default();
     let next = (*count + add).min(cap);
     if next <= *count {
         return;

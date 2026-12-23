@@ -1,6 +1,7 @@
+// 阿.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, Flag, HealOptions};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, HealOptions};
 use std::rc::Rc;
 
 const S1: &str = "skchr_haak_1";
@@ -141,8 +142,10 @@ fn front_ally(b: &Battle, i: usize, heal: bool) -> Option<usize> {
         .map(|(j, _, _)| j)
 }
 
+// S2 and S3 choose the ally at the start of the cast. The shot and its buff land at the spell point, and
+// 阿's own buff follows.
 fn stimulant(b: &mut Battle, i: usize) {
-    let Some(target) = front_ally(b, i, false) else {
+    let Some(target) = b.spell_targets(i).first().copied().filter(|&t| b.actors()[t].is_alive()) else {
         return;
     };
     let Some(c) = b.actors()[i].unit_config::<Haak>() else {
@@ -179,7 +182,7 @@ fn dice_hit(b: &mut Battle, j: usize, hit: &mut DamageEvent) {
     let Some(i) = hit.source.filter(|_| {
         hit.is_attack
             && hit.kind != DamageType::Element
-            && hit.attack_type != AttackType::Splash
+            && !hit.off_target
             && b.actors()[j].is_enemy()
     }) else {
         return;
@@ -197,6 +200,8 @@ fn dice_hit(b: &mut Battle, j: usize, hit: &mut DamageEvent) {
     let raises = if let Some(prior) = prior {
         prior.raises_damage
     } else {
+        // The effects are ATK, sluggish, stun and heal. One roll may grant all of them; otherwise a second draw
+        // picks one.
         let all = dice.all > 0. && b.rng_draw() < dice.all;
         let choice = if all { 0 } else { (b.rng_draw() * 4.) as usize };
         if (all || choice == 1) && dice.slow > 0. {
@@ -229,6 +234,7 @@ fn recovery(b: &mut Battle, i: usize) {
     else {
         return;
     };
+    // Active while HP is at least 80%.
     let want = a.is_alive() && !a.is_hidden() && a.hp() >= a.max_hp() * 0.8 - 1e-9;
     let has = a.buffs().iter().any(|buff| buff.key == RECOVERY);
     if want && !has {
@@ -241,6 +247,12 @@ fn recovery(b: &mut Battle, i: usize) {
 pub(super) fn install(h: &mut Hooks) {
     h.on_damage_hit.on(0, false, dice_hit);
     h.on_skill_open.on(0, false, |b, i, k| {
+        if matches!(k.id.as_str(), S2 | S3) && b.actors()[i].unit_config::<Haak>().is_some() {
+            let target = front_ally(b, i, false);
+            b.set_spell_targets(i, target.into_iter().collect());
+        }
+    });
+    h.on_skill_spell.on(0, false, |b, i, k| {
         if matches!(k.id.as_str(), S2 | S3) && b.actors()[i].unit_config::<Haak>().is_some() {
             stimulant(b, i);
         }

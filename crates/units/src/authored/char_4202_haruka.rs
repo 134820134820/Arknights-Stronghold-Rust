@@ -85,7 +85,7 @@ pub(super) fn configure(
         shelter_scale: n(b, "damage_resistance_scale", 1.),
         bubbles: n(t, "max_target_shield", 1.).floor().max(1.) as usize,
         extra_bubbles: n(b, "max_target_shield_add", 0.).floor() as usize,
-        delay: n(t, "interval", 0.5),
+        delay: n(t, "interval", 0.5), // delay before a hit bubble breaks, s
         heal: n(t2, "heal_scale", 0.),
         prob: n(t2, "prob", 0.),
         sp: n(t2, "sp", 0.),
@@ -109,6 +109,7 @@ fn up(b: &Battle, i: usize) -> bool {
     b.actors()[i].alive && !b.actors()[i].hidden
 }
 
+// At most one bubble per holder; the lowest HP ratio goes first.
 fn candidates(b: &Battle, i: usize, around: Option<usize>) -> Vec<usize> {
     let keys = b.actors()[i].range_keys();
     let mut out = Vec::new();
@@ -116,7 +117,7 @@ fn candidates(b: &Battle, i: usize, around: Option<usize>) -> Vec<usize> {
         let (r, c) = a.tile();
         let inside = if let Some(center) = around {
             let (y, x) = b.actors()[center].tile();
-            j != center && (y - r).abs().max((x - c).abs()) <= 1
+            j != center && (y - r).abs().max((x - c).abs()) <= 1 // the 8 tiles around the centre
         } else {
             keys.contains(&((r * 21 + c) as u16))
         };
@@ -154,6 +155,7 @@ fn shelter_buff(i: usize, c: Haruka, active: bool) -> Buff {
     f
 }
 
+// The bubble keeps the ATK at the time it was granted for its delayed heal.
 fn bubble(b: &mut Battle, i: usize, j: usize, c: Haruka) {
     let mut f = shelter_buff(i, c, b.actors()[i].active);
     let state = Bubble {
@@ -181,6 +183,7 @@ fn grant(b: &mut Battle, i: usize, c: Haruka) -> bool {
     granted
 }
 
+// Rescale in place: the buff keeps its seq, so a pending break still finds it.
 fn rescale(b: &mut Battle, i: usize, c: Haruka) {
     let active = b.actors()[i].active;
     for j in 0..b.actors().len() {
@@ -226,7 +229,7 @@ fn float_tick(b: &mut Battle, enemy: usize, f: &Buff) {
     let mut next = f.clone();
     next.ticker = Some(timer);
     b.actor_mut(enemy).put(next);
-    let mut damage = DamageEvent::legacy(
+    let mut damage = DamageEvent::from_tags(
         alive.then_some(i),
         DamageType::Arts,
         atk * c.dot_scale,
@@ -237,6 +240,7 @@ fn float_tick(b: &mut Battle, enemy: usize, f: &Buff) {
     b.deal_damage(enemy, damage);
 }
 
+// Levitates the enemy; the first damage comes after a short delay.
 fn levitate(b: &mut Battle, i: usize, enemy: usize, c: Haruka) {
     let a = &b.actors()[enemy];
     if !a.alive
@@ -267,6 +271,7 @@ fn levitate(b: &mut Battle, i: usize, enemy: usize, c: Haruka) {
 fn install_haruka(b: &mut Battle, unit: usize) {
     let mode = config(b, unit).unwrap().mode;
     let h = b.hooks_mut();
+    // 浮光泡影: grant a bubble after an attack, or at the end of the tick if no attack target was found.
     h.on_attack.on_owned(unit, 0, false, |b, i, _, _, _| {
         if b.hook_owner() != Some(i) {
             return;
@@ -283,11 +288,22 @@ fn install_haruka(b: &mut Battle, unit: usize) {
                 && !a.flag(Flag::Disarm)
                 && a.attack_cooldown() <= 0.
                 && b.had_attack_target(i) == Some(false)
-        }) && grant(b, i, c)
-        {
-            b.actor_mut(i).start_attack_interval();
+        }) {
+            if c.mode == 2 && a.active {
+                // In S3 a grant counts as an attack and starts the attack interval.
+                if grant(b, i, c) {
+                    b.actor_mut(i).start_attack_interval();
+                }
+            } else if !candidates(b, i, None).is_empty() {
+                b.begin_owner_action(i, |b, i| {
+                    if let Some(c) = config(b, i) {
+                        grant(b, i, c);
+                    }
+                });
+            }
         }
     });
+    // Damage from an enemy or an element burst schedules one break per bubble, and breaks only that instance.
     h.on_damaged
         .on_owned(unit, 0, false, |b, source, j, kind, amount, _, _| {
             let Some(src) = source.filter(|&src| b.actors()[src].is_enemy()) else {
@@ -346,6 +362,7 @@ fn install_haruka(b: &mut Battle, unit: usize) {
                 }
             });
         });
+    // S2 counts its uses per deployment; S3 rescales all bubbles already held.
     h.on_deploy.on_owned(unit, 0, false, |b, i, _| {
         if b.hook_owner() == Some(i) {
             b.actor_mut(i).content_mut().insert(Uses::default());
@@ -398,6 +415,7 @@ fn install_haruka(b: &mut Battle, unit: usize) {
         }
     });
     if mode == 1 {
+        // 幽隙栖萤: the splash is taken from the heal amount before HP is restored.
         h.on_heal
             .on_owned(unit, -1000, false, |b, source, j, amount, opts| {
                 let i = b.hook_owner().unwrap();
@@ -414,7 +432,7 @@ fn install_haruka(b: &mut Battle, unit: usize) {
                 if opts.regen || opts.self_heal || *amount <= 0. {
                     return;
                 }
-                let foes = b.ordered_foes_in_radius(
+                let foes = b.ordered_overlapping_foes(
                     b.actors()[j].position(),
                     c.retaliate_radius,
                     &[],

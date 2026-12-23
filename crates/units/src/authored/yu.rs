@@ -16,7 +16,7 @@ const AROUND8: [[i32; 2]; 8] = [
     [-1, -1],
     [-1, 0],
     [-1, 1],
-]; // kits/shared/tier6.js: AROUND8.
+];
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 #[derive(Debug, Copy, Clone)]
 struct Yu {
@@ -57,6 +57,7 @@ pub(super) fn configure(
     if s1 {
         k.kind = SkillKind::Duration;
         push_mod(&mut k.mods, "defPct", n(bb, "def", 0.));
+        // The taunt is permanent; the counter only works during the skill.
         u.talents.push(Talent::Permanent {
             key: "yu:host".into(),
             mods: vec![("taunt".into(), n(bb, "taunt_level", 1.))],
@@ -73,6 +74,7 @@ pub(super) fn configure(
         k.ally_targets = Some(false);
         if k.id == S2 {
             k.attack.damage = Some(DamageType::Arts);
+            // The burst covers the skill's own range.
             k.trigger_range = grid(&d["skill"]["rangeGrid"]);
         }
     }
@@ -105,6 +107,7 @@ fn burn(b: &mut Battle, i: usize, j: usize, scale: f64, tags: Vec<&'static str>)
     d.tags = tags;
     b.deal_damage(j, d);
 }
+// An enemy's hit counts even if it was blocked.
 fn observe_host(b: &mut Battle, i: usize, _: &Buff, hit: &DamageEvent, _: f64, _: bool) {
     let Some(source) = hit
         .source
@@ -177,7 +180,8 @@ fn install_yu(b: &mut Battle, i: usize) {
                 })
                 .collect();
             if ops.len() >= c.count {
-                if !c.s3 || !b.actors()[i].active {
+                // S3's ally aura runs from the spell on.
+                if !c.s3 || !b.actors()[i].active || b.actors()[i].spell_pending() {
                     ops = vec![i];
                 }
                 for j in ops {
@@ -220,7 +224,7 @@ fn install_yu(b: &mut Battle, i: usize) {
             let Some(c) = a.unit_config::<Yu>().copied() else {
                 return;
             };
-            if !a.active || !a.alive || a.hidden || source == i || c.wall_burn <= 0. {
+            if !a.active || a.spell_pending() || !a.alive || a.hidden || source == i || c.wall_burn <= 0. {
                 return;
             }
             let Some(w) = a.content.get::<Wall>() else {
@@ -249,7 +253,7 @@ fn install_yu(b: &mut Battle, i: usize) {
             let Some(c) = a.unit_config::<Yu>().copied() else {
                 return;
             };
-            if !a.active || !a.alive || a.hidden || c.wall_prob <= 0. {
+            if !a.active || a.spell_pending() || !a.alive || a.hidden || c.wall_prob <= 0. {
                 return;
             }
             let Some(w) = a.content_mut().get_mut::<Wall>() else {
@@ -303,6 +307,7 @@ fn install_yu(b: &mut Battle, i: usize) {
                 if (source == i
                     || (c.s3
                         && owner.active
+                        && !owner.spell_pending()
                         && owner.is_alive()
                         && !owner.is_hidden()
                         && attacker.is_operator()
@@ -320,7 +325,9 @@ fn install_yu(b: &mut Battle, i: usize) {
             });
     }
     let h = b.hooks_mut();
-    h.on_skill_open.on_owned(i, 0, false, |b, i, k| {
+    // S2: when the spell fires, every burst hit resolves first, then each target may be teleported. The targets are
+    // chosen just before the spell.
+    h.on_skill_spell.on_owned(i, 0, false, |b, i, k| {
         if b.hook_owner() != Some(i) {
             return;
         }
@@ -339,9 +346,17 @@ fn install_yu(b: &mut Battle, i: usize) {
             hit.tags.push("skill");
             b.deal_damage(target, hit);
         }
-        for target in targets {
-            b.relocate_enemy(target, destination, EnemyRelocation::ReachableGround);
-        }
+        // The targets and the destination stay as they were at the spell; survival and teleport immunity are checked
+        // now. Only walking enemies that are not under 自缚 and can reach the destination are moved.
+        b.after_effect(4. * simcore_engine::engine::DT, false, move |b| {
+            for target in targets {
+                if b.actors()[target].alive
+                    && !b.actors()[target].enemy_immune(simcore_model::combat::StatusImmunity::Teleport)
+                {
+                    b.relocate_enemy(target, destination, EnemyRelocation::ReachableGround);
+                }
+            }
+        });
     });
     h.on_skill_open.on_owned(i, 0, false, |b, i, k| {
         if b.hook_owner() != Some(i) {
@@ -352,7 +367,10 @@ fn install_yu(b: &mut Battle, i: usize) {
             buff.injury.observe = Some(observe_host);
             b.actor_mut(i).put(buff);
         }
-        if k.id != S3 {
+    });
+    // S3: the wall appears when the spell fires, along the facing fixed when the cast started.
+    h.on_skill_spell.on_owned(i, 0, false, |b, i, k| {
+        if b.hook_owner() != Some(i) || k.id != S3 {
             return;
         }
         let a = b.actor_mut(i);

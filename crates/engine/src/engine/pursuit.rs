@@ -1,5 +1,6 @@
+// Four-way ground movement for allied mobile summons.
 use super::*;
-use std::{cell::Cell, collections::VecDeque};
+use std::cell::Cell;
 
 const EPS: f64 = 1e-9;
 #[derive(Debug)]
@@ -14,12 +15,12 @@ pub(super) struct Pursuit {
     route: Option<Path>,
     trace: Option<Trace>,
 }
-/// Priority target-tracing timer; the active path holds its registered target.
+/// Search timer for the highest-hatred enemy; the active path holds the chosen target.
 #[derive(Debug)]
 struct Trace {
     search_at: f64,
 }
-/// Target re-search interval (seconds) for tracing summons.
+/// Seconds between target searches.
 const TRACE_SEARCH_PERIOD: f64 = 1.;
 #[derive(Debug)]
 struct Path {
@@ -31,8 +32,7 @@ struct Path {
 }
 
 fn reachable(e: &Actor, x: f64, y: f64, radius: f64) -> bool {
-    let collider = if e.enemy_shape().is_some() { 0. } else { 0.1 };
-    e.body_distance(x, y) <= radius + collider + EPS
+    e.overlaps_circle(x, y, radius)
 }
 
 fn attack_point(e: &Actor, (r, c): Tile) -> (f64, f64) {
@@ -53,44 +53,27 @@ fn reaches_from_tile(e: &Actor, tile: Tile, range: f64) -> bool {
 }
 
 fn route(grid: &Grid, start: Tile, goal: impl Fn(Tile) -> Option<Option<usize>>) -> Option<Path> {
-    if !grid.ground_passable(start) {
-        return None;
-    }
-    let mut prev = std::collections::HashMap::from([(start, start)]);
-    let mut q = VecDeque::from([start]);
-    while let Some(p) = q.pop_front() {
-        if let Some(target) = goal(p) {
-            let mut tiles = vec![p];
-            let mut t = p;
-            while t != start {
-                t = prev[&t];
-                tiles.push(t);
-            }
-            tiles.reverse();
-            let first = tiles.get(1);
-            return Some(Path {
-                index: usize::from(first.is_some()),
-                first_vertical: first.is_some_and(|t| t.0 != start.0),
-                tiles,
-                target,
-                version: grid.version,
-            });
-        }
-        for (dr, dc) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
-            let next = (p.0 + dr, p.1 + dc);
-            if grid.inside(next) && grid.ground_passable(next) && !prev.contains_key(&next) {
-                prev.insert(next, p);
-                q.push_back(next);
-            }
-        }
-    }
-    None
+    let (tiles, target) = grid.first_ground_path(start, goal)?;
+    let first = tiles.get(1);
+    Some(Path {
+        index: usize::from(first.is_some()),
+        first_vertical: first.is_some_and(|t| t.0 != start.0),
+        tiles,
+        target,
+        version: grid.version,
+    })
 }
 
-// Hatred score: clamp negative remaining route distance, then add the taunt tier.
+// Taunt tier first, then the enemy closest to its exit.
 fn enemy_hatred(taunt: f64, distance: f64) -> f64 {
     const TAUNT_GAP: f64 = 1e8;
     taunt * TAUNT_GAP - distance.clamp(-TAUNT_GAP, TAUNT_GAP)
+}
+
+impl Battle {
+    pub(crate) fn enemy_hatred(&self, j: usize) -> f64 {
+        enemy_hatred(self.actors[j].s.taunt, self.remaining(j))
+    }
 }
 
 impl Trace {
@@ -202,9 +185,10 @@ impl Battle {
         Ok(targets)
     }
 
-    /// Switch a pursuing summon to priority tile-tracing mode: walk to the tile of the enemy
-    /// with the highest hatred (ordered by taunt and remaining route distance, so a leader at
-    /// the end of its route is traced first). Being within attack range does not count as arriving.
+    /// Make a pursuing summon trace the enemy with the highest hatred, ordered by taunt and then by least
+    /// remaining route distance, so a leader standing at its route's end is traced first. It walks to that
+    /// enemy's root tile and searches again every second. Being within attack range does not count as
+    /// arriving.
     pub fn trace_front_enemy(&mut self, i: usize) -> SimResult<()> {
         let now = self.time();
         let Some(p) = self.actors.get_mut(i).and_then(|a| a.pursuit.as_mut()) else {
@@ -255,6 +239,7 @@ impl Battle {
         });
         let profile = &a.op.as_ref()?.profile;
         self.sort_enemy_targets(i, &mut candidates, profile.priority);
+        // Ally targets are left out only while the birth tile is focused.
         if include_ally_targets {
             candidates.extend(self.ally_targets_in_keys(i, &a.range_keys));
         }
@@ -292,7 +277,7 @@ impl Battle {
 
     fn tick_pursuit(&mut self, i: usize) {
         let mut p = self.actors[i].pursuit.take().unwrap();
-        let has_enemies = self.actors.iter().any(|a| a.is_enemy() && a.alive);
+        let has_enemies = self.field_foes().next().is_some();
         if Some(has_enemies) != p.had_enemies {
             p.had_enemies = Some(has_enemies);
             p.idle = (!has_enemies).then(|| self.actors[i].tile());
@@ -331,24 +316,29 @@ impl Battle {
                 p.route = None;
             }
             trace.search(self.time(), &self.grid, a.tile(), &mut p.route, || {
-                (0..self.actors.len())
+                self.field_foes()
+                    .map(|(j, _)| j)
                     .filter(|&j| self.can_target_enemy(j, aim))
                     .map(|j| (j, enemy_hatred(self.actors[j].s.taunt, self.remaining(j))))
                     .max_by(|(j, a), (k, b)| a.total_cmp(b).then(k.cmp(j)))
                     .map(|(j, _)| (j, self.actors[j].tile()))
             });
         } else {
-            let targets = (0..self.actors.len())
-                .filter(|&j| self.can_target_enemy(j, aim))
-                .collect::<Vec<_>>();
-            if targets
-                .iter()
-                .any(|&j| reachable(&self.actors[j], a.x, a.y, p.range))
-            {
-                p.route = None;
-                return;
+            // Selectability is checked before attack radius. Only a route rebuild needs a full target list:
+            // during an ordinary step the first reachable foe or the existing destination suffices.
+            let targets = || {
+                self.field_foes()
+                    .filter(|&(j, _)| self.can_target_enemy(j, aim))
+            };
+            let mut any = false;
+            for (_, foe) in targets() {
+                any = true;
+                if reachable(foe, a.x, a.y, p.range) {
+                    p.route = None;
+                    return;
+                }
             }
-            if targets.is_empty() && p.idle.is_none() {
+            if !any && p.idle.is_none() {
                 return;
             }
             let idle = p.idle;
@@ -357,12 +347,14 @@ impl Battle {
                 r.version == self.grid.version
                     && match r.target {
                         Some(j) => {
-                            targets.contains(&j) && reaches_from_tile(&self.actors[j], end, p.range)
+                            self.can_target_enemy(j, aim)
+                                && reaches_from_tile(&self.actors[j], end, p.range)
                         }
                         None => idle == Some(end),
                     }
             });
             if !current {
+                let targets: Vec<_> = targets().map(|(j, _)| j).collect();
                 p.route = route(&self.grid, a.tile(), |tile| {
                     if let Some(t) = idle {
                         return (t == tile).then_some(None);
@@ -434,8 +426,7 @@ impl Battle {
         if to_tile_only && r.index == r.tiles.len() {
             p.trace.as_mut().unwrap().reset(self.time(), &mut p.route);
         }
-        self.actors[i].fields.x = x;
-        self.actors[i].fields.y = y;
+        self.actors[i].set_position((x, y));
         if self.actors[i].tile() != start {
             self.refresh_range(i);
         }
@@ -497,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn ground_route_ties_and_obstacle_revisions_follow_the_reference() {
+    fn ground_route_ties_and_obstacle_revisions_are_stable() {
         let rect = json!({"r0":0,"r1":2,"c0":0,"c1":2});
         let mut grid = Grid::new(&rect, &json!(vec![3; 19 * 21])).unwrap();
         let start = (0, 0);

@@ -8,49 +8,73 @@ use crate::{
     number,
     waves::{Wave, with_bounties},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use simcore::field::FieldInput;
 use simcore_model::rng::derive;
 
-pub(crate) struct NormalBattleSetup {
-    wave: std::sync::Arc<Wave>,
-    spawns: Vec<Value>,
-}
-
-impl NormalBattleSetup {
-    pub(crate) fn opening_event(&self, round: i32, input: &Value, preview: bool) -> Value {
-        let mut event = json!({"input":input,"kind":"normal","round":round,"spawns":self.spawns,
-            "waveSpawns":self.wave.spawns,"routes":self.wave.routes});
-        if preview {
-            event["preview"] = json!(true);
-        }
-        event
-    }
+pub(super) struct Opening<'a> {
+    pub kind: &'static str,
+    pub round: i32,
+    pub wave: &'a Wave,
+    pub side: Option<&'a str>,
 }
 
 impl Match {
-    pub(crate) fn sanitize_spawns(&self, spawns: &[Value], owner: Option<&str>) -> Vec<Value> {
+    pub(super) fn sanitize_spawns(
+        &self,
+        mut spawns: Vec<Value>,
+        owner: Option<&str>,
+    ) -> Vec<Value> {
+        spawns.retain_mut(|s| {
+            if s["enemyKey"]
+                .as_str()
+                .and_then(|key| self.gd.enemy(key))
+                .is_none()
+            {
+                return false;
+            }
+            if !s["mods"].is_object() {
+                s["mods"] = json!({});
+            }
+            if let Some(owner) = owner.filter(|_| s["ownerPlayerId"].is_null()) {
+                s["ownerPlayerId"] = json!(owner);
+            }
+            let coins = number(&s["bounty"]["coins"]).trunc();
+            if coins > 0. && s["mods"]["bountyId"].is_null() && s["mods"]["bountyCoins"].is_null() {
+                s["mods"]["bountyCoins"] = json!(coins);
+            }
+            true
+        });
         spawns
-            .iter()
-            .filter_map(|s| {
-                self.gd.enemy(s["enemyKey"].as_str()?)?;
-                let mut s = s.clone();
-                if !s["mods"].is_object() {
-                    s["mods"] = json!({});
-                }
-                if let Some(owner) = owner.filter(|_| s["ownerPlayerId"].is_null()) {
-                    s["ownerPlayerId"] = json!(owner);
-                }
-                let coins = number(&s["bounty"]["coins"]).trunc();
-                if coins > 0.
-                    && s["mods"]["bountyId"].is_null()
-                    && s["mods"]["bountyCoins"].is_null()
-                {
-                    s["mods"]["bountyCoins"] = json!(coins);
-                }
-                Some(s)
-            })
-            .collect()
+    }
+
+    // Effects change the input and spawns in place.
+    pub(super) fn open_field(
+        &mut self,
+        seat: usize,
+        input: Value,
+        spawns: Vec<Value>,
+        opening: Opening<'_>,
+    ) -> (Value, Vec<Value>) {
+        let mut event =
+            json!({"input":null,"kind":opening.kind,"round":opening.round,"spawns":null});
+        event["input"] = input;
+        event["spawns"] = Value::Array(spawns);
+        if crate::ducklord::duck_for_round(self, seat).is_some() {
+            event["waveSpawns"] = Value::Array(opening.wave.spawns.clone());
+            event["routes"] = Value::Array(opening.wave.routes.clone());
+        }
+        if opening.kind != "normal" {
+            event["side"] = json!(opening.side);
+        }
+        let mut event = self.emit_effect(seat, "onBattleStart", event);
+        let input = event.get_mut("input").map(Value::take).unwrap_or_default();
+        let spawns = event.get_mut("spawns").map(Value::take).unwrap_or_default();
+        let Value::Array(spawns) = spawns else {
+            unreachable!("built-in spawns must be an array")
+        };
+        (input, spawns)
     }
 
     pub(crate) fn battle_header(&self, mut opts: Value) -> Value {
@@ -66,17 +90,8 @@ impl Match {
         if spec["seed"] == 0 {
             spec["seed"] = json!(1);
         }
-        if let Some(version) = self
-            .state
-            .version
-            .as_deref()
-            .or_else(|| self.gd.config()["version"]["id"].as_str())
-            .filter(|&v| v != "act2autochess")
-        {
+        if let Some(version) = self.gd.config()["version"]["id"].as_str() {
             spec["version"] = json!(version);
-        }
-        if self.state.rules["morphPairing"] == "plus" {
-            spec["morphPairing"] = json!("plus");
         }
         spec
     }
@@ -91,7 +106,7 @@ impl Match {
         for player in &mut players {
             Self::normalize_battle_player(player);
         }
-        FieldInput::native(header.into(), seed.max(1), players.into(), spawns.into())
+        FieldInput::new(header.into(), seed.max(1), players.into(), spawns.into())
     }
 
     fn normalize_battle_player(p: &mut Value) {
@@ -109,33 +124,6 @@ impl Match {
     }
 
     pub fn normal_opts(&mut self, seat: usize) -> Result<FieldInput, String> {
-        self.normal_opts_for(seat, false)
-    }
-
-    pub(crate) fn normal_opts_for(
-        &mut self,
-        seat: usize,
-        preview: bool,
-    ) -> Result<FieldInput, String> {
-        let setup = self.normal_battle_setup(seat)?;
-        let input = self.battle_input(seat, "L", 0, &Default::default(), false);
-        let ps = &self.players[seat];
-        let owner = ps.player_id.clone();
-        let seed = self.normal_seed(self.state.seed, seat);
-        let ev = setup.opening_event(self.state.round, &input, preview);
-        let ev = self.emit_effect(seat, "onBattleStart", ev);
-        let (player, spawns) = self.finish_opening(&setup, &input, &owner, ev);
-        let prefix = if preview { "r" } else { "n" };
-        let field = self.normal_header(&setup, format!("{prefix}:{owner}"), seed);
-        Ok(FieldInput::native(
-            field.into(),
-            seed.max(1),
-            vec![player].into(),
-            spawns.into(),
-        ))
-    }
-
-    pub(crate) fn normal_battle_setup(&self, seat: usize) -> Result<NormalBattleSetup, String> {
         let wave = self
             .state
             .wave
@@ -143,51 +131,48 @@ impl Match {
             .cloned()
             .map_err(|e| format!("normal wave: {e}"))?;
         let ps = &self.players[seat];
-        let owner = &ps.player_id;
-        let mut spawns =
-            with_bounties(&self.gd, self.state.round, &wave, &ps.bounties, owner, None);
+        let owner = ps.player_id.clone();
+        let mut spawns = with_bounties(
+            &self.gd,
+            self.state.round,
+            &wave,
+            &ps.bounties,
+            &owner,
+            None,
+        );
         for s in &mut spawns {
             s["ownerPlayerId"] = json!(owner);
         }
-        Ok(NormalBattleSetup { wave, spawns })
+        let input = self.battle_input(seat, "L", 0, &Default::default(), false);
+        let seed = self.normal_seed(self.state.seed, seat);
+        let (player, spawns) = self.open_field(
+            seat,
+            input,
+            spawns,
+            Opening {
+                kind: "normal",
+                round: self.state.round,
+                wave: &wave,
+                side: None,
+            },
+        );
+        let field = self.normal_header(&wave, format!("n:{owner}"), seed);
+        Ok(self.field(
+            field,
+            seed,
+            vec![player],
+            self.sanitize_spawns(spawns, Some(&owner)),
+        ))
     }
 
-    pub(crate) fn finish_opening(
-        &self,
-        setup: &NormalBattleSetup,
-        input: &Value,
-        owner: &str,
-        mut ev: Value,
-    ) -> (Value, Vec<Value>) {
-        let mut player = if ev["input"].is_object() {
-            ev["input"].take()
-        } else {
-            input.clone()
-        };
-        Self::normalize_battle_player(&mut player);
-        (
-            player,
-            self.sanitize_spawns(
-                ev["spawns"].as_array().unwrap_or(&setup.spawns),
-                Some(owner),
-            ),
-        )
-    }
-
-    pub(crate) fn normal_seed(&self, seed: u32, seat: usize) -> u32 {
+    fn normal_seed(&self, seed: u32, seat: usize) -> u32 {
         derive(
             seed,
             &format!("n:{}:{}", self.state.round, self.players[seat].seat),
         )
     }
 
-    pub(crate) fn normal_header(
-        &self,
-        setup: &NormalBattleSetup,
-        field_id: String,
-        seed: u32,
-    ) -> Value {
-        let wave = &setup.wave;
+    fn normal_header(&self, wave: &Wave, field_id: String, seed: u32) -> Value {
         let mut flags = self.gd.fight_flags(self.state.round);
         flags["layerGainsEnabled"] = json!(true);
         self.battle_header(json!({
@@ -200,38 +185,35 @@ impl Match {
         for res in results {
             self.state.sim_errors += res.result.errors();
             for (id, pp) in res.ordered_seats() {
-                let mut pp = if pp.is_null() {
-                    empty_per_player()
-                } else {
-                    pp.clone()
-                };
-                for field in ["layerGains", "tempLayerGains"] {
-                    if let Some(obj) = pp[field].as_object() {
-                        let filtered: serde_json::Map<_, _> = obj
-                            .iter()
-                            .filter(|(bond, _)| {
-                                !self.gd.no_stack(bond) && !self.bond_disabled_in_draw(bond)
-                            })
-                            .map(|(bond, n)| (bond.clone(), n.clone()))
-                            .collect();
-                        pp[field] = Value::Object(filtered);
-                    }
-                }
-                self.state.last_results.push((id.to_owned(), pp.clone()));
-                if let Some(seat) = self.players.iter().position(|p| p.player_id == id) {
-                    self.reconcile_command_chests(seat, &pp);
-                    if let Some(gains) = pp["layerGains"].as_object().filter(|g| !g.is_empty()) {
-                        self.players[seat].pending_layer_gains =
-                            serde_json::from_value(json!(gains)).ok();
-                    }
-                    if let Some(temp) = pp["tempLayerGains"].as_object().filter(|g| !g.is_empty()) {
-                        self.players[seat].pending_temp_layers =
-                            serde_json::from_value(json!(temp)).ok();
-                    }
-                }
+                self.finish_seat(id.to_owned(), pp.clone());
             }
         }
-        self.state.deadline = 0.;
+    }
+
+    fn finish_seat(&mut self, id: String, mut pp: Value) {
+        if pp.is_null() {
+            pp = empty_per_player();
+        }
+        for field in ["layerGains", "tempLayerGains"] {
+            if let Some(obj) = pp.get_mut(field).and_then(Value::as_object_mut) {
+                obj.retain(|bond, _| !self.gd.no_stack(bond));
+            }
+        }
+        if let Some(seat) = self.players.iter().position(|p| p.player_id == id) {
+            self.reconcile_command_chests(seat, &pp);
+            if pp["layerGains"].as_object().is_some_and(|g| !g.is_empty()) {
+                self.players[seat].pending_layer_gains =
+                    Deserialize::deserialize(&pp["layerGains"]).ok();
+            }
+            if pp["tempLayerGains"]
+                .as_object()
+                .is_some_and(|g| !g.is_empty())
+            {
+                self.players[seat].pending_temp_layers =
+                    Deserialize::deserialize(&pp["tempLayerGains"]).ok();
+            }
+        }
+        self.state.last_results.push((id, pp));
     }
 }
 
@@ -242,7 +224,6 @@ impl Flow {
             .map(|s| s.header()["fieldId"].as_str().unwrap().to_owned())
             .collect();
         self.specs = specs;
-        self.game.state.deadline = 0.; // instant scheduler
         self.queue(0, FlowEvent::RunFields);
     }
 
@@ -267,7 +248,7 @@ impl Flow {
         Ok(())
     }
 
-    pub fn submit_battles(
+    fn submit_battles(
         &mut self,
         results: &[FieldSettlement],
         boss: Option<&super::boss_rounds::BossResolution>,
@@ -298,22 +279,8 @@ impl Flow {
         Ok(())
     }
 
+    /// Fight every pending field to its end and settle it into the match.
     pub fn fight(&mut self, pack: &simcore::pack::Pack) -> Result<Vec<FieldSettlement>, String> {
-        let (results, resolution) = self.simulate_battles(pack)?;
-        self.submit_battles(&results, resolution.as_ref())?;
-        Ok(results)
-    }
-
-    pub fn simulate_battles(
-        &self,
-        pack: &simcore::pack::Pack,
-    ) -> Result<
-        (
-            Vec<FieldSettlement>,
-            Option<super::boss_rounds::BossResolution>,
-        ),
-        String,
-    > {
         if !self.battle_pending {
             return Err("no pending fields".into());
         }
@@ -326,8 +293,9 @@ impl Flow {
             let (results, resolution) = self.run_boss(runner)?;
             (results, Some(resolution))
         } else {
-            (runner.run_fields()?, None)
+            (runner.run_instant()?, None)
         };
-        Ok((results, resolution))
+        self.submit_battles(&results, resolution.as_ref())?;
+        Ok(results)
     }
 }

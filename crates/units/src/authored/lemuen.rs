@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use simcore_model::math::hypot;
 use simcore_engine::engine::{Actor, AttackType, Battle, Buff, DT, DamageEvent, Flag};
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use std::{
@@ -10,12 +11,17 @@ use std::{
 pub(super) const SKILLS: &[&str] = &["skchr_lemuen_1", "skchr_lemuen_2", "skchr_lemuen_3"];
 const WANTED: &str = "lemuen:wanted";
 const AIM: &str = "lemuen:aim";
+const RECOVER: &str = "lemuen:recover";
 const SHELL_TICK: f64 = 0.3;
 
 #[derive(Debug, Clone, Copy)]
 struct Lemuen {
     wanted_interval: f64,
     wanted_scale: f64,
+    // Module X talent change: the extra damage scale on her own hits.
+    wanted_self_add: f64,
+    // Module X trait: minimum distance, maximum distance, damage scale.
+    distance: Option<(f64, f64, f64)>,
     extradition_delay: f64,
     extradition_atk: f64,
     ammo: usize,
@@ -45,6 +51,7 @@ struct Wanted {
 #[derive(Debug, Default)]
 struct Cast {
     aim: Option<(usize, f64)>,
+    aim_ready_at: f64,
     locks: Vec<Lock>,
     progress: f64,
 }
@@ -93,10 +100,24 @@ pub(super) fn configure(
             k.ally_targets = Some(true);
         }
     }
+    let tb = &d["traitBb"];
+    let distance = match (tb.get("min_dist"), tb.get("max_dist"), tb.get("damage_scale")) {
+        (None, None, None) => None,
+        (Some(_), Some(_), Some(_)) => {
+            let (min, max) = (n(tb, "min_dist", 0.), n(tb, "max_dist", 0.));
+            if !(max > min) {
+                return Err(format!("{}: the module's max_dist must exceed min_dist", u.id));
+            }
+            Some((min, max, n(tb, "damage_scale", 0.)))
+        }
+        _ => return Err(format!("{}: the module's distance trait is incomplete", u.id)),
+    };
     u.install_owned_hooks = Some(install_lemuen);
     u.kit_config = Some(Rc::new(Lemuen {
         wanted_interval: n(t0, "interval", 8.),
         wanted_scale: n(t0, "damage_scale", 1.),
+        wanted_self_add: n(t0, "damage_scale_add", 0.),
+        distance,
         extradition_delay: n(t1, "interval", 20.),
         extradition_atk: n(t1, "atk", 0.),
         ammo: n(t1, "add_count", 0.).max(0.) as usize,
@@ -126,6 +147,7 @@ fn on_field(a: &Actor) -> bool {
     a.alive && !a.hidden
 }
 
+// Laterano operators, by nation or by group, team or secondary affiliation.
 fn laterano(a: &Actor) -> bool {
     super::group_tag::has_group_tag(a, "laterano")
 }
@@ -239,7 +261,15 @@ fn end_aim(b: &mut Battle, i: usize) {
 }
 
 fn aim_tick(b: &mut Battle, i: usize, k: &SkillContent, c: Lemuen) {
-    let mut aim = b.actors()[i].content.get::<Cast>().and_then(|s| s.aim);
+    let a = &b.actors()[i];
+    let Some(state) = a.content.get::<Cast>() else { return };
+    if b.time() + 1e-9 < state.aim_ready_at || a.buffs().iter().any(|f| f.key == RECOVER) {
+        return;
+    }
+    let mut aim = state.aim;
+    if aim.is_none() {
+        b.actor_mut(i).remove(AIM);
+    }
     let wanted = |a: &Actor| a.buffs.iter().any(|f| f.key == WANTED);
     if aim.is_some_and(|(j, _)| !on_field(&b.actors()[j]) || !wanted(&b.actors()[j])) {
         end_aim(b, i);
@@ -267,7 +297,6 @@ fn aim_tick(b: &mut Battle, i: usize, k: &SkillContent, c: Lemuen) {
         let mut aim = Buff::new(AIM, Value::Null);
         aim.flags = json!({"disarm":true});
         b.actor_mut(i).put(aim);
-        b.spend_skill_ammo(i, 1, Some(k));
         (j, 0.)
     };
     let time = time + DT;
@@ -281,6 +310,12 @@ fn aim_tick(b: &mut Battle, i: usize, k: &SkillContent, c: Lemuen) {
         return;
     }
     end_aim(b, i);
+    // The 35-frame recovery separates consecutive S2 locks within this cast.
+    let mut recovery = Buff::new(RECOVER, Value::Null);
+    recovery.left = 35. * DT;
+    recovery.flags = json!({"disarm":true});
+    b.actor_mut(i).put(recovery);
+    b.spend_skill_ammo(i, 1, Some(k));
     let mut d = DamageEvent::new(Some(i), DamageType::Phys, amount);
     d.can_dodge = false;
     d.is_skill = true;
@@ -339,7 +374,7 @@ fn blast(b: &mut Battle, i: usize, c: Lemuen, atk: f64, x: f64, y: f64) {
         b.ally_targets_in_radius(i, (x, y), c.radius[1])
             .into_iter()
             .map(|j| (j, f64::INFINITY)),
-    );
+    ); // uses the outer scale
     for (j, dist) in targets {
         let mut d = DamageEvent::new(
             Some(i),
@@ -348,6 +383,7 @@ fn blast(b: &mut Battle, i: usize, c: Lemuen, atk: f64, x: f64, y: f64) {
         );
         d.is_skill = true;
         d.attack_type = AttackType::Splash;
+        d.off_target = true;
         d.tags = vec!["skill", "bombard"];
         b.deal_damage(j, d);
     }
@@ -393,7 +429,21 @@ fn install_lemuen(b: &mut Battle, i: usize) {
             true
         });
     }
+    let distance = b.actors()[i].unit_config::<Lemuen>().unwrap().distance;
     let h = b.hooks_mut();
+    // Every hit she deals, of any damage type, gains damage_scale x the share of the distance
+    // between min_dist and max_dist (centre to centre), after defence.
+    if let Some((min, max, scale)) = distance {
+        h.on_damage_hit.on_owned(i, 0, false, move |b, j, d| {
+            let i = b.hook_owner().unwrap();
+            if d.source != Some(i) || d.kind == DamageType::Heal {
+                return;
+            }
+            let ((x0, y0), (x1, y1)) = (b.actors()[i].position(), b.actors()[j].position());
+            let dist = hypot(x1 - x0, y1 - y0);
+            d.multiplier *= 1. + scale * (dist.min(max) - min).max(0.) / (max - min);
+        });
+    }
     h.on_tick.on_owned(i, 0, false, |b, _| {
         let i = b.hook_owner().unwrap();
         let targets = wanted_targets(b);
@@ -459,14 +509,18 @@ fn install_lemuen(b: &mut Battle, i: usize) {
         if b.hook_owner() != Some(i) {
             return;
         }
+        let aim_ready_at = b.time() + 2. * DT;
         let a = b.actor_mut(i);
         if let Some(c) = a.unit_config::<Lemuen>().copied() {
             a.content_mut().insert(Cast {
+                aim_ready_at,
                 progress: c.lock_interval,
                 ..Cast::default()
             });
             if k.id == SKILLS[1] {
-                a.remove(AIM);
+                let mut wait = Buff::new(AIM, Value::Null);
+                wait.flags = json!({"disarm":true});
+                a.put(wait);
             }
         }
     });
@@ -496,6 +550,7 @@ fn install_lemuen(b: &mut Battle, i: usize) {
             std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<Cast>().locks);
         locks.truncate(33);
         end_aim(b, i);
+        b.actor_mut(i).remove(RECOVER);
         if up && !locks.is_empty() {
             fire(b, i, c, seq, atk, locks.into_iter());
         }
@@ -509,23 +564,30 @@ fn install_wanted(h: &mut Hooks) {
             reconcile(b);
         }
     });
+    // Every Laterano hit on a wanted enemy is scaled, whatever its damage type,
+    // not only attacks and skills.
     h.on_damage_hit.on(0, false, |b, j, d| {
-        if !(d.is_attack || d.is_skill)
-            || !d
-                .source
-                .is_some_and(|i| !b.actors()[i].is_enemy() && laterano(&b.actors()[i]))
+        if !d
+            .source
+            .is_some_and(|i| !b.actors()[i].is_enemy() && laterano(&b.actors()[i]))
             || !b.actors()[j].buffs.iter().any(|f| f.key == WANTED)
         {
             return;
         }
-        if let Some(scale) = b
-            .actors()
-            .iter()
-            .take(b.operator_count())
-            .filter(|a| on_field(a))
-            .filter_map(|a| a.unit_config::<Lemuen>().map(|c| c.wanted_scale))
-            .reduce(f64::max)
-        {
+        // Damage from 蕾缪安 herself takes her own scale.
+        let own = d
+            .source
+            .and_then(|i| b.actors()[i].unit_config::<Lemuen>())
+            .filter(|c| c.wanted_self_add != 0.)
+            .map(|c| c.wanted_scale + c.wanted_self_add);
+        if let Some(scale) = own.or_else(|| {
+            b.actors()
+                .iter()
+                .take(b.operator_count())
+                .filter(|a| on_field(a))
+                .filter_map(|a| a.unit_config::<Lemuen>().map(|c| c.wanted_scale))
+                .reduce(f64::max)
+        }) {
             d.multiplier *= scale;
         }
     });

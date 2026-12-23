@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent};
+use simcore_engine::engine::{AuraClock, Battle, Buff, DamageEvent};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 const S1: &str = "skchr_mizuki_1";
@@ -71,37 +72,71 @@ pub(super) fn configure(
     Ok(())
 }
 
-fn refresh(b: &mut Battle, i: usize, module: bool) {
+/// Enemies whose last talent check found them at or below the HP line.
+#[derive(Debug, Default)]
+struct Low(BTreeSet<usize>);
+
+/// Second talent: ATK up while any enemy in range was at or below the HP threshold at its last check. Each enemy
+/// is checked on entering the range and every 0.2 s after. The bonus does not stack over enemies, and an
+/// enemy that leaves or dies stops counting that frame.
+fn transference(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
-    if !a.alive || a.hidden {
-        return;
-    }
     let c = a.unit_config::<Mizuki>().unwrap();
-    let in_range = |j: usize| {
-        let enemy = &b.actors()[j];
-        enemy.is_enemy() && enemy.alive && !enemy.hidden && b.body_in_current_range(i, j)
-    };
-    if module {
-        let slow = (1. + c.slow).max(0.);
-        let enemies: Vec<_> = (0..b.actors().len()).filter(|&j| in_range(j)).collect();
-        for j in enemies {
-            let mut buff = Buff::new(&format!("mizuki:slow:{}", i + 1), json!({"moveMul": slow}));
-            buff.left = 0.25;
-            b.actor_mut(j).put(buff);
-        }
-    } else {
-        let has_buff = a.buffs().iter().any(|f| f.key == TRANSFERENCE);
-        let low_hp =
-            (0..b.actors().len()).any(|j| in_range(j) && b.actors()[j].hp_ratio() < c.threshold);
-        let atk = c.atk;
-        if low_hp && !has_buff {
-            b.actor_mut(i)
-                .put(Buff::new(TRANSFERENCE, json!({"atkPct": atk})));
-        }
-        if !low_hp && has_buff {
-            b.actor_mut(i).remove(TRANSFERENCE);
+    let (threshold, atk) = (c.threshold, c.atk);
+    let inside: Option<Vec<(usize, usize)>> = (a.alive && !a.hidden).then(|| {
+        (0..b.actors().len())
+            .filter(|&j| {
+                let e = &b.actors()[j];
+                e.is_enemy() && e.alive && !e.hidden && b.body_in_current_range(i, j)
+            })
+            .map(|j| (i, j))
+            .collect()
+    });
+    let now = b.time();
+    let due = b.pulse_aura(i, TRANSFERENCE, now, inside.as_deref(), |_| AuraClock { first: 0., interval: 0.2 });
+    let checked: Vec<(usize, bool)> =
+        due.into_iter().map(|(_, j)| (j, b.actors()[j].hp_ratio() <= threshold + 1e-9)).collect();
+    let a = b.actor_mut(i);
+    let low = &mut a.content_mut().get_or_default::<Low>().0;
+    low.retain(|&j| inside.as_ref().is_some_and(|v| v.contains(&(i, j))));
+    for (j, is_low) in checked {
+        if is_low {
+            low.insert(j);
+        } else {
+            low.remove(&j);
         }
     }
+    let want = !low.is_empty();
+    let has = a.buffs().iter().any(|f| f.key == TRANSFERENCE);
+    if want && !has {
+        a.put(Buff::new(TRANSFERENCE, json!({"atkPct": atk})));
+    } else if !want && has {
+        a.remove(TRANSFERENCE);
+    }
+}
+
+/// Module: slows the ground enemies in range, held each frame. The slows of several Mizukis all count.
+fn slowdown(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    let on = a.alive && !a.hidden;
+    let slow = (1. + a.unit_config::<Mizuki>().unwrap().slow).max(0.);
+    let key = format!("mizuki:slow:{}", i + 1);
+    let enemies: Vec<usize> = (0..b.actors().len()).filter(|&j| b.actors()[j].is_enemy()).collect();
+    b.lease_aura(
+        enemies,
+        &key,
+        None,
+        Some(i),
+        |b, j| {
+            let e = &b.actors()[j];
+            on && e.alive && !e.hidden && !e.is_flying() && !e.is_target_free() && b.body_in_current_range(i, j)
+        },
+        || {
+            let mut buff = Buff::new(&key, json!({"moveMul": slow}));
+            buff.source = Some(i);
+            buff
+        },
+    );
 }
 
 fn install_owned(b: &mut Battle, i: usize) {
@@ -156,16 +191,12 @@ fn install_owned(b: &mut Battle, i: usize) {
                 }
             }
         });
-    b.every_owned_effect(i, 0.1, false, move |b| {
-        refresh(b, i, false);
-        true
+    b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
+        transference(b, i);
+        if slow != 0. {
+            slowdown(b, i);
+        }
     });
-    if slow != 0. {
-        b.every_owned_effect(i, 0.2, false, move |b| {
-            refresh(b, i, true);
-            true
-        });
-    }
     if hp_loss > 0. {
         b.hooks_mut()
             .on_skill_attack_performed
@@ -184,7 +215,7 @@ fn install_owned(b: &mut Battle, i: usize) {
                         .count()
                         < 3
                 {
-                    b.lose_hp(i, c.hp_loss * a.max_hp(), None, &["skill", "selfLoss"]);
+                    b.apply_skipped_loss(i, c.hp_loss * a.max_hp(), None, &["skill", "selfLoss"]);
                 }
             });
     }

@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/op-slent2.js
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, Flag};
@@ -39,7 +38,7 @@ impl Shelter {
             scale: n(bb, "resistance_scale", 0.),
         }
     }
-    // op-slent2.js shelterOf
+    // Damage reduction grows by `scale` for each `step` of HP lost, down to `min_hp`, and is capped at 95%.
     fn value(self, hp: f64, scale: f64) -> f64 {
         let lost = (1. - hp).max(0.).min((1. - self.min_hp).max(0.));
         let steps = (lost / if self.step == 0. { 0.01 } else { self.step } + 1e-9).floor();
@@ -73,6 +72,41 @@ struct Memory {
     marked: BTreeSet<usize>,
     casts: u32,
     grave: bool,
+    grave_order: BTreeMap<usize, u64>,
+}
+
+#[derive(Debug, Default)]
+struct AuraSequence(u64);
+
+// S3 enables the earliest attached aura on each recipient.
+// Spending the protection leaves that aura in place until it detaches.
+fn track_grave_aura(b: &mut Battle, owner: usize) {
+    let mut order = std::mem::take(
+        &mut b
+            .actor_mut(owner)
+            .content_mut()
+            .get_or_default::<Memory>()
+            .grave_order,
+    );
+    let a = &b.actors()[owner];
+    if a.alive && !a.hidden {
+        order.retain(|&j, _| b.actors()[j].alive && in_keys(b, owner, j));
+        for j in 0..b.operator_count() {
+            if b.actors()[j].alive && in_keys(b, owner, j) {
+                order.entry(j).or_insert_with(|| {
+                    let seq = b.content_mut().get_or_default::<AuraSequence>();
+                    seq.0 += 1;
+                    seq.0
+                });
+            }
+        }
+    } else {
+        order.clear();
+    }
+    b.actor_mut(owner)
+        .content_mut()
+        .get_or_default::<Memory>()
+        .grave_order = order;
 }
 
 pub(super) fn configure(
@@ -116,7 +150,6 @@ pub(super) fn configure(
     u.board_token = Some(lamp_kit);
     Ok(())
 }
-// op-slent2.js lampKit
 fn lamp_kit(owner: &UnitContent, u: &mut UnitContent, raw: &Value) -> Result<bool, String> {
     if u.id != LAMP {
         return Ok(false);
@@ -143,7 +176,7 @@ fn lamp_kit(owner: &UnitContent, u: &mut UnitContent, raw: &Value) -> Result<boo
     }));
     Ok(true)
 }
-// op-slent2.js isRhine
+// Operators counted as 莱茵生命.
 fn rhine(a: &simcore_engine::engine::Actor) -> bool {
     a.is_operator()
         && matches!(
@@ -170,7 +203,6 @@ fn in_keys(b: &Battle, owner: usize, j: usize) -> bool {
         .range_keys()
         .contains(&((21 * r + c) as u16))
 }
-// op-slent2.js alliesOn
 fn allies_on(b: &Battle, o: usize, grid: Option<&[[i32; 2]]>) -> Vec<usize> {
     (0..b.actors().len())
         .filter(|&j| {
@@ -184,7 +216,7 @@ fn allies_on(b: &Battle, o: usize, grid: Option<&[[i32; 2]]>) -> Vec<usize> {
         })
         .collect()
 }
-// shared/tier1.js holdProtect
+// Damage reduction based on the ally's current HP; only the strongest source counts.
 fn protect(b: &mut Battle, o: usize, j: usize, s: Shelter, scale: f64) {
     let a = &b.actors()[j];
     let v = s.value(a.hp() / a.max_hp(), scale);
@@ -199,7 +231,7 @@ fn protect(b: &mut Battle, o: usize, j: usize, s: Shelter, scale: f64) {
         );
     }
 }
-// op-slent2.js giveBarrier
+// An operator that is already marked gets no second barrier.
 fn give_barrier(b: &mut Battle, o: usize, j: usize, c: Keeper, damage: Option<&mut f64>) {
     if !b.actors()[j].is_operator()
         || !b
@@ -224,7 +256,6 @@ fn give_barrier(b: &mut Battle, o: usize, j: usize, c: Keeper, damage: Option<&m
         b.actor_mut(j).put(v);
     }
 }
-// op-slent2.js talent install, TALENT_IV
 fn talent_tick(b: &mut Battle, o: usize, c: Keeper) {
     let key = format!("talent:slent2:regen#{}", o + 1);
     let active = b.actors()[o].alive && !b.actors()[o].hidden;
@@ -234,6 +265,7 @@ fn talent_tick(b: &mut Battle, o: usize, c: Keeper) {
         vec![]
     };
     let scale = if c.mode == 3 && b.actors()[o].active {
+        track_grave_aura(b, o);
         c.talent_scale
     } else {
         1.
@@ -283,7 +315,6 @@ fn talent_tick(b: &mut Battle, o: usize, c: Keeper) {
         b.actor_mut(j).remove(&key);
     }
 }
-// op-slent2.js withdrawLamps
 fn withdraw_lamps(b: &mut Battle, o: usize) {
     b.clear_skill_summon_stock(o, LAMP);
     b.withdraw_owned_devices(o);
@@ -333,6 +364,8 @@ pub(super) fn install(h: &mut Hooks) {
                     let m = b.actor_mut(i).content_mut().get_or_default::<Memory>();
                     m.casts += 1;
                     m.grave = true;
+                    m.grave_order.clear();
+                    track_grave_aura(b, i);
                 }
                 _ => {}
             }
@@ -392,24 +425,26 @@ pub(super) fn install(h: &mut Hooks) {
         {
             return;
         }
-        for o in 0..b.operator_count() {
-            let a = &b.actors()[o];
-            if let Some(c) = a.unit_config::<Keeper>().copied().filter(|_| {
-                a.alive
-                    && !a.hidden
-                    && a.active
-                    && a.content.get::<Memory>().is_some_and(|m| m.grave)
-                    && in_keys(b, o, j)
-            }) {
-                *prevented = true;
-                b.actor_mut(o).content_mut().get_or_default::<Memory>().grave = false;
-                let mut v = Buff::new(GRAVE, Value::Null);
-                v.left = c.duration;
-                v.flags = json!({"undying":true});
-                v.source = Some(o);
-                b.actor_mut(j).put(v);
-                break;
-            }
+        let first = (0..b.operator_count())
+            .filter_map(|o| {
+                let a = &b.actors()[o];
+                let c = a.unit_config::<Keeper>()?;
+                if c.mode != 3 || !a.alive || a.hidden || !a.active || !in_keys(b, o, j) {
+                    return None;
+                }
+                let m = a.content.get::<Memory>()?;
+                let order = m.grave_order.get(&j).copied().unwrap_or(u64::MAX);
+                Some((order, o, m.grave, c.duration))
+            })
+            .min_by_key(|row| row.0);
+        if let Some((_, o, true, duration)) = first {
+            *prevented = true;
+            b.actor_mut(o).content_mut().get_or_default::<Memory>().grave = false;
+            let mut v = Buff::new(GRAVE, Value::Null);
+            v.left = duration;
+            v.flags = json!({"undying":true});
+            v.source = Some(o);
+            b.actor_mut(j).put(v);
         }
     });
     h.on_fatal.on(-99, false, |b, j, _, _, prevented| {

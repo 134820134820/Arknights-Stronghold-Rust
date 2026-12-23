@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, DamageEvent, HealOptions};
-use simcore_model::combat::DamageType;
 
 #[derive(Clone, Copy, Debug)]
 struct Beak {
@@ -22,19 +21,14 @@ pub(super) fn apply(i: usize, _: &str, _: &str, p: &Value, effects: &mut PlayerE
 
 pub(super) fn install(h: &mut Hooks) {
     h.on_effect_setup.on(0, true, |b| {
-        b.hooks_mut().on_damage_taken.on(0, false, damaged);
+        // Triggers after damage is dealt, including lethal hits and equipment damage with a source,
+        // but not on direct HP loss or gauge changes.
+        b.hooks_mut().on_damage_applied.on(0, false, damaged);
     });
 }
-fn damaged(b: &mut Battle, target: usize, hit: &DamageEvent, amount: f64) {
+fn damaged(b: &mut Battle, target: usize, hit: &DamageEvent, amount: f64, _hp_removed: f64) {
     let Some(unit) = hit.source else { return };
-    let foe = &b.actors()[target];
-    if hit.kind == DamageType::Element
-        || hit.tags.contains(&"item")
-        || amount <= 0.
-        || !foe.is_enemy()
-        || !foe.alive
-        || foe.current_hp() <= 0.
-    {
+    if !b.actors()[target].is_enemy() {
         return;
     }
     let Some((effects, local)) = b.owner_effects(unit) else {
@@ -49,7 +43,16 @@ fn damaged(b: &mut Battle, target: usize, hit: &DamageEvent, amount: f64) {
             } else {
                 1.
             };
-            b.heal_with_options(unit, unit, amount * item.scale * mul, HealOptions::SELF);
+            // Only this drain heals through a healing ban.
+            b.heal_with_options(
+                unit,
+                unit,
+                amount * item.scale * mul,
+                HealOptions {
+                    ignore_heal_free: true,
+                    ..HealOptions::SELF
+                },
+            );
         }
     }
 }

@@ -92,38 +92,33 @@ pub(super) fn prepare(
     Ok(())
 }
 
-fn sync_flawless(battle: &mut Battle, unit: usize) {
-    if !battle.actors()[unit].is_operator()
-        || !battle
-            .owner_effects(unit)
-            .is_some_and(|(effects, _)| effects.seat_state.get::<Vec<Flawless>>().is_some())
-    {
-        return;
-    }
-    let actor = battle.actor_mut(unit);
-    let full = actor.is_alive() && actor.current_hp() >= actor.effective_max_hp() - 1e-6;
-    let Some(cards) = battle
-        .owner_effects(unit)
-        .and_then(|(effects, _)| effects.seat_state.get::<Vec<Flawless>>())
-    else {
-        return;
+// Keep one buff per pick, and preserve its order while active.
+fn sync_flawless(battle: &mut Battle, damaged: Option<usize>) {
+    let mut changes = Vec::new();
+    let mut check = |unit: usize| {
+        let actor = &battle.actors()[unit];
+        if !actor.is_operator() {
+            return;
+        }
+        let Some((effects, _)) = battle.owner_effects(unit) else {
+            return;
+        };
+        let full = actor.is_alive() && actor.current_hp() >= actor.effective_max_hp() - 1e-6;
+        for card in effects.seat_hooks::<Flawless>() {
+            let has = actor.buffs().iter().any(|buff| buff.key == card.key);
+            if full != has {
+                let buff = full.then(|| Buff::new(&card.key, card.mods.clone()));
+                changes.push((unit, card.key.clone(), buff));
+            }
+        }
     };
-    let changes: Vec<_> = cards
-        .iter()
-        .filter_map(|card| {
-            let has = battle.actors()[unit]
-                .buffs()
-                .iter()
-                .any(|buff| buff.key == card.key);
-            (full != has).then(|| {
-                (
-                    card.key.clone(),
-                    full.then(|| Buff::new(&card.key, card.mods.clone())),
-                )
-            })
-        })
-        .collect();
-    for (key, buff) in changes {
+    if let Some(unit) = damaged {
+        check(unit);
+    } else {
+        // Include late operators and fallen units that need their buff removed.
+        battle.ally_indices().for_each(check);
+    }
+    for (unit, key, buff) in changes {
         let actor = battle.actor_mut(unit);
         if let Some(buff) = buff {
             actor.put(buff);
@@ -133,17 +128,7 @@ fn sync_flawless(battle: &mut Battle, unit: usize) {
     }
 }
 
-fn refresh_flawless(battle: &mut Battle) {
-    if battle
-        .player_effect_rosters()
-        .any(|(effects, _)| effects.seat_state.get::<Vec<Flawless>>().is_some())
-    {
-        for unit in 0..battle.actors().len() {
-            sync_flawless(battle, unit);
-        }
-    }
-}
-
+// Each pick contributes to the recipient's heal before the full-HP check.
 fn recover_after_damage(battle: &mut Battle, unit: usize, damage: &DamageEvent, amount: f64) {
     let target = &battle.actors()[unit];
     if !(amount > 0.)
@@ -185,6 +170,7 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
                 .filter(|(_, a)| a.field_seat() == Some(seat))
                 .map(|(i, _)| i)
                 .collect();
+            // Row-gated cards come after the cards that are always enabled.
             let buffs: Vec<_> = cards
                 .iter()
                 .filter(|card| card.min_row.is_none())
@@ -206,18 +192,39 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
             }
         }
     });
-    hooks.on_battle_start.on(-10, false, refresh_flawless);
-    hooks
-        .on_damage_taken
-        .on(-2, false, |battle, unit, damage, amount| {
-            recover_after_damage(battle, unit, damage, amount);
-            sync_flawless(battle, unit);
-        });
+    hooks.on_roster_setup.on(0, true, |battle| {
+        let flawless = has_seat_hooks::<Flawless>(battle);
+        let recovery = battle
+            .player_effect_rosters()
+            .any(|(effects, _)| effects.seat_state.get::<SelfRecovery>().is_some());
+        if flawless {
+            battle
+                .hooks_mut()
+                .on_battle_start
+                .on(-10, false, |b| sync_flawless(b, None));
+        }
+        // Runs after the bond, garrison and equipment damage listeners.
+        if recovery || flawless {
+            battle
+                .hooks_mut()
+                .on_damage_taken
+                .on(-2, false, move |b, unit, damage, amount| {
+                    if recovery {
+                        recover_after_damage(b, unit, damage, amount);
+                    }
+                    if flawless {
+                        sync_flawless(b, Some(unit));
+                    }
+                });
+        }
+    });
     hooks.on_effect_setup.on(0, true, |battle| {
-        battle
-            .hooks_mut()
-            .on_tick
-            .on(0, false, |battle, _| refresh_flawless(battle));
+        if has_seat_hooks::<Flawless>(battle) {
+            battle
+                .hooks_mut()
+                .on_tick
+                .on(0, false, |b, _| sync_flawless(b, None));
+        }
     });
 }
 

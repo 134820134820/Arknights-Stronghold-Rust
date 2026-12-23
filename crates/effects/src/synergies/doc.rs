@@ -1,5 +1,16 @@
+// Each member grants regeneration to
+// allied operators and summons in its
+// current attack range. Overlapping
+// members contribute independently. An
+// ally loses a contribution when it leaves
+// that member's range or the member
+// leaves the field. Recovery starts on
+// entry and updates every 0.3 seconds
+// using the member's current ATK and the
+// player's layers. Healing restrictions
+// still allow this passive HP recovery.
 use super::*;
-use simcore_engine::engine::{Battle, Buff};
+use simcore_engine::engine::{Attr, Battle, Buff};
 
 const BOND: &str = "docShip";
 const SHELTER: &str = "bond:doc:res";
@@ -16,12 +27,16 @@ struct Doc {
     hp: (f64, f64),
     element: (f64, f64),
     shelter: Option<(f64, f64)>,
-    /// (member, target, next trigger time, EP_RECOVERY_PER_SEC written at the last trigger): one aura buff per pair.
+    /// (member, target, next trigger time, element recovery set at the last trigger): one aura buff per pair.
     pairs: Vec<(usize, usize, f64, f64)>,
     /// Frame buffers reused by aura_tick (no allocation per frame).
     spare: Vec<(usize, usize, f64, f64)>,
     due: Vec<usize>,
     targets: Vec<bool>,
+}
+
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<Doc>()?.members)
 }
 
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
@@ -64,7 +79,7 @@ fn covers(b: &Battle, seat: usize, i: usize, j: usize) -> bool {
         && b.body_in_current_range(i, j)
 }
 
-/// One trigger of member i's [aura] on target j: rewrite HP_RECOVERY_PER_SEC and EP_RECOVERY_PER_SEC from the
+/// One trigger of member i's aura on target j: set the HP and element recovery from the
 /// member's current ATK and the layers, and (power tier) the shelter on an operator. Returns the EP rate per second.
 fn trigger(b: &mut Battle, seat: usize, i: usize, j: usize) -> f64 {
     let effects = b.field_effects(seat);
@@ -78,12 +93,12 @@ fn trigger(b: &mut Battle, seat: usize, i: usize, j: usize) -> f64 {
     let power = b.actors()[i].attack();
     let rate = heal * power;
     if rate > 0. {
-        let mut buff = Buff::new(&regen_key(i), json!({"hpRegen": rate}));
+        let mut buff = Buff::stats(&regen_key(i), [(Attr::HpRegen, rate)]);
         buff.source = Some(i);
         b.actor_mut(j).put(buff);
     }
     if shelter > 0. && b.actors()[j].is_operator() {
-        let mut buff = Buff::new(SHELTER, json!({"dmgTakenMul":(1. - shelter).max(0.)}));
+        let mut buff = Buff::stats(SHELTER, [(Attr::DmgTakenMul, (1. - shelter).max(0.))]);
         buff.persist = true;
         b.actor_mut(j).put(buff);
     }
@@ -156,7 +171,7 @@ fn aura_tick(b: &mut Battle, seat: usize, start: usize) -> bool {
             b.actor_mut(j).remove(&regen_key(i));
         }
     }
-    // Targets no pair covers lose the shelter (a second removal of the same key is a no-op, as before).
+    // Targets no pair covers lose the shelter (a second removal of the same key is a no-op).
     targets.clear();
     targets.resize(actors, false);
     for &(_, j, _, _) in &pairs {

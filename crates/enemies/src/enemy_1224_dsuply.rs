@@ -5,7 +5,7 @@ pub(super) const SUPPLY_BUFFS: [&str; 2] = [
     "reg:supply:enemy_1224_dsuply",
     "reg:supply:enemy_1224_dsuply_2",
 ];
-const INTERVAL: f64 = 0.25;
+const INTERVAL: f64 = 0.25; // seconds between aura refreshes
 
 #[derive(Debug)]
 pub(super) struct Supply {
@@ -46,6 +46,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         ..Default::default()
     }),
     tick_hidden: true,
+    // The aura scales with the number of unsilenced carts of the same variant. Each refresh replaces the buff that
+    // variant already gave a creation.
     tick: Some(|battle, source, ability| {
         let Some(p) = ability.config::<Supply>() else {
             return;
@@ -78,7 +80,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             .filter(|a| a.is_alive() && is_creation(a))
         {
             let mut buff = Buff::new(buff_key, json!({"atkPct": attack}));
-            buff.left = 0.35;
+            buff.left = 0.35; // outlasts the 0.25 s refresh interval
             actor.content_mut().get_or_default::<SupplyRiders>().0[p.slot] = rider;
             actor.put(buff);
         }
@@ -92,7 +94,7 @@ mod tests {
 
     // Each active stack contributes to every bonus from this aura.
     #[test]
-    fn issue_05_b_03_stack_aura_apoptosis_rider_multiplies_valid_stacks() {
+    fn stack_aura_apoptosis_rider_multiplies_valid_stacks() {
         // Real talent: [attr_buff].atk 0.1, max_valid_stack_cnt 5, aura.ep_damage_ratio 0.1; creation ATK 1000.
         let (ratio, cap, attack) = (0.1, 5., 1000.);
         for (carts, expected) in [(1, 100.), (3, 300.), (5, 500.), (7, 500.)] {

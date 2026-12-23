@@ -124,6 +124,7 @@ pub(super) fn configure(
     }));
     Ok(())
 }
+// The attacker's position is checked when the damage lands.
 fn outside_range(b: &Battle, target: usize, hit: &DamageEvent) -> bool {
     matches!(hit.kind, DamageType::Phys | DamageType::Arts)
         && hit
@@ -147,7 +148,7 @@ fn drop_mark(b: &mut Battle, i: usize) -> Option<Mark> {
 }
 
 fn mark_attack(actor: &Actor) -> f64 {
-    // JS unit.s.atk also applies pending max-HP changes.
+    // Reading max HP first applies any pending max-HP change before ATK is read.
     actor.max_hp();
     actor.attack()
 }
@@ -164,7 +165,7 @@ fn burst_mark(b: &mut Battle, i: usize, paper: Paper, departing: bool) {
     if amount <= 0. {
         return;
     }
-    for enemy in b.centre_foes_in_radius(b.actors()[mark.target].position(), MARK_RADIUS) {
+    for enemy in b.foes_overlapping_circle(b.actors()[mark.target].position(), MARK_RADIUS) {
         let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
         hit.is_skill = true;
         hit.tags = vec!["skill", BURST_TAG];
@@ -311,6 +312,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.actor_mut(i).remove(OUTSIDE_DODGE);
         }
     });
+    // One roll per skill hit decides whether all the other enemies are pushed.
     h.on_attack_hit.on(0, false, |b, i, target, impact| {
         if !impact.is_skill() {
             return;

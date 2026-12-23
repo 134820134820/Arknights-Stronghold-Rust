@@ -1,9 +1,9 @@
-// server/sim/content/bonds/{core,regulation}.js — installYan, installYan2 and onLayers.
 use super::*;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, SummonPlacement};
 use simcore_model::combat::DamageType;
 
-const ELEMENTS: [&str; 5] = ["neural", "erosion", "burn", "apoptosis", "necrosis"];
+// The power tier draws one of these with equal probability; the draw indexes this order.
+const ELEMENTS: [&str; 5] = ["neural", "erosion", "burn", "apoptosis", "rampage"];
 const BOND: &str = "yanShip";
 const TAG: &str = "bond:yan";
 
@@ -26,6 +26,10 @@ impl Yan {
     fn modifiers(&self, layers: f64) -> Map<String, Value> {
         modifiers(self.base + self.per_layer * layers, 0., 0.)
     }
+}
+
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<Yan>()?.members)
 }
 
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
@@ -139,6 +143,7 @@ struct Summon {
     taken: f64,
 }
 
+// The share N% read from "总和的N%" in the text, 30% if absent or out of bounds.
 fn yanyou_share(text: &str) -> f64 {
     text.split_once("总和的")
         .and_then(|(_, tail)| tail.trim_start().split_once('%'))
@@ -250,11 +255,17 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
             });
         });
     hooks.on_effect_setup.on(0, true, |battle| {
-        battle
-            .hooks_mut()
-            .on_damage_taken
-            .on(0, false, apply_element_rider);
-
+        if battle.player_effect_rosters().any(|(effects, _)| {
+            effects
+                .seat_state
+                .get::<Yan>()
+                .is_some_and(|yan| yan.element.is_some())
+        }) {
+            battle
+                .hooks_mut()
+                .on_damage_taken
+                .on(0, false, apply_element_rider);
+        }
     });
 }
 
@@ -295,7 +306,7 @@ fn apply_element_rider(battle: &mut Battle, target: usize, damage: &DamageEvent,
     let roll = (battle.rng_draw() * ELEMENTS.len() as f64).floor() as usize;
     let amount = value * battle.actors()[source].attack();
     let mut rider = DamageEvent::new(Some(source), DamageType::Element, amount);
-    rider.element = Some(ELEMENTS.get(roll).copied().unwrap_or("burn"));
+    rider.element = Some(ELEMENTS[roll]);
     rider.tags.push(TAG);
     battle.deal_damage(target, rider);
 }
@@ -323,7 +334,7 @@ fn update_burst_recovery(battle: &mut Battle, seat: usize) -> bool {
                 .cloned()
                 .collect();
             for mut buff in active {
-                buff.left -= 0.5 * rate;
+                buff.left -= 0.5 * rate; // Shortens the burst's remaining duration.
                 actor.put(buff);
             }
         }

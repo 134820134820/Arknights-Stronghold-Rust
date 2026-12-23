@@ -23,13 +23,18 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
 }
 
 pub(super) fn install_hooks(hooks: &mut Hooks) {
-    hooks
-        .on_damage_taken
-        .on(-100, false, |battle, target, _, amount| {
-            if amount > 0.0 {
-                knock_out(battle, target);
-            }
-        });
+    hooks.on_roster_setup.on(0, true, |battle| {
+        if has_seat_hooks::<ReserveMark>(battle) {
+            battle
+                .hooks_mut()
+                .on_damage_taken
+                .on(-100, false, |battle, target, _, amount| {
+                    if amount > 0.0 {
+                        knock_out(battle, target);
+                    }
+                });
+        }
+    });
 }
 
 fn knock_out(battle: &mut Battle, target: usize) {

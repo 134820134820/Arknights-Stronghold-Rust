@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, StatusEvent};
 use std::rc::Rc;
 
 const S1: &str = "skchr_shwaz_1";
@@ -9,7 +9,7 @@ const S3: &str = "skchr_shwaz_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 const CROSSFIRE: &str = "talent:shwaz:crossfire";
-const AURA_EVERY: f64 = 0.5;
+const AURA_EVERY: f64 = 0.5; // seconds between aura refreshes
 
 #[derive(Debug)]
 struct Schwarz {
@@ -67,6 +67,8 @@ pub(super) fn configure(
     // Only ARC-X stage 3 raises the field talent above 10% and switches it to the squad.
     let squad = crossfire > 0.1;
     if squad {
+        // Reserves the squad buff's place in the order on every roster operator. `squad_crossfire` later fills in
+        // the snipers' and drops the rest.
         unit.talents.push(Talent::RosterPermanent {
             key: CROSSFIRE.into(),
             mods: Vec::new(),
@@ -98,7 +100,7 @@ fn hit(battle: &mut Battle, target: usize, damage: &mut DamageEvent) {
         return;
     };
     let (scale, front) = (config.scale, config.front);
-    if damage.attack_type != AttackType::Splash {
+    if !damage.off_target {
         let chance = if damage.is_skill {
             config.skill_chance
         } else {
@@ -142,6 +144,7 @@ fn is_sniper(ally: &simcore_engine::engine::Actor) -> bool {
     ally.is_operator() && ally.profession() == Some("SNIPER")
 }
 
+/// A stronger 交叉火力 from another source stays while it is still running.
 fn blocked_by_stronger(battle: &Battle, ally: usize, source: usize, amount: f64) -> bool {
     battle.actors()[ally].buffs().iter().any(|buff| {
         buff.key == CROSSFIRE
@@ -151,6 +154,7 @@ fn blocked_by_stronger(battle: &Battle, ally: usize, source: usize, amount: f64)
     })
 }
 
+// Field aura: 交叉火力 for the deployed 【狙击】 allies, except isolated ones.
 fn crossfire(battle: &mut Battle, source: usize, amount: f64) {
     let actor = &battle.actors()[source];
     if !actor.alive || actor.hidden {
@@ -179,11 +183,14 @@ fn crossfire(battle: &mut Battle, source: usize, amount: f64) {
         }
         let mut buff = Buff::new(CROSSFIRE, json!({"atkPct":amount}));
         buff.source = Some(source);
-        buff.left = AURA_EVERY + 0.1;
+        buff.left = AURA_EVERY + 0.1; // outlasts the refresh interval
         battle.actor_mut(ally).put(buff);
     }
 }
 
+// Every 【狙击】 operator of her squad gets the lasting buff when there is another one in the squad.
+// The empty roster talent placed by `configure` is filled in at the same place in the order for snipers and
+// dropped for the rest. A later 黑 gives it again: an equal value is replaced in place and becomes hers.
 fn squad_crossfire(battle: &mut Battle, source: usize, amount: f64) {
     let seat = battle.actors()[source].field_seat();
     // (j, seq, placeholder): every squad member's 交叉火力 — the empty placeholder, or one an earlier 黑 filled.

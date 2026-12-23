@@ -50,10 +50,7 @@ fn install_module(battle: &mut Battle, i: usize) {
     battle.every_owned_effect(i, 0.1, false, move |battle| {
         let key = "swllow:ground";
         let actor = &battle.actors()[i];
-        let in_range = actor.is_alive()
-            && !battle
-                .current_range_targets(i, true, true, None, 1)
-                .is_empty();
+        let in_range = actor.is_alive() && battle.range_has(i, true, 1);
         let has_buff = actor.buffs().iter().any(|buff| buff.key == key);
         match (in_range, has_buff) {
             (true, false) => battle

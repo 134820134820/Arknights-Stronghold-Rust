@@ -14,12 +14,8 @@ pub(super) fn apply(unit: usize, _: &str, _: &str, p: &Value, effects: &mut Play
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_before_status.on(0, false, |b, _, j, event| {
-        if !super::status_resistable(event.status)
-            || !b.actors()[j].is_enemy()
-            || !event.duration.is_finite()
-            || event.duration <= 0.
-        {
+    hooks.on_status_time_scale.on(0, false, |b, j, scale| {
+        if !b.actors()[j].is_enemy() {
             return;
         }
         for (effects, roster) in b.player_effect_rosters() {
@@ -27,7 +23,9 @@ pub(super) fn install(hooks: &mut Hooks) {
                 let carrier = roster.start + gas.unit;
                 let a = &b.actors()[carrier];
                 if a.alive && !a.hidden && b.body_in_current_range(carrier, j) {
-                    event.duration *= 1. + gas.extra;
+                    // acarm143 shares one override group across all carriers.
+                    *scale *= 1. + gas.extra;
+                    return;
                 }
             }
         }

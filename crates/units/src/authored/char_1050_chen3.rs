@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/op-chen3.js — char_1050_chen3
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag, HealOptions, InjuryDodge};
@@ -10,7 +9,7 @@ const S2: &str = "skchr_chen3_2";
 const S3: &str = "skchr_chen3_3";
 const DASH: &str = "skill:chen3:dash";
 const AFTER: &str = "skill:chen3:respawn";
-// op-chen3.js: fallback grids, slash interval and sword wave geometry.
+// Default grids, slash interval and sword wave geometry.
 const X_1: &[[i32; 2]] = &[
     [2, 0],
     [1, -1],
@@ -74,7 +73,7 @@ struct DashProfile {
 #[derive(Clone, Copy, Debug)]
 struct Dash {
     underway: bool,
-    time: f64,
+    first_slash: Option<f64>,
     done: usize,
     total: usize,
     target: Option<usize>,
@@ -198,7 +197,7 @@ fn unblocked(b: &mut Battle, i: usize, c: &Chen) {
     }
 }
 
-// op-chen3.js talents[1].install keeps elapsed time since the most recent applied damage.
+// Tracks the time since the most recent applied damage.
 fn tick(b: &mut Battle, _: f64) {
     let Some(i) = b.hook_owner() else { return };
     let Some(c) = b.actors()[i].unit_config::<Chen>().cloned() else {
@@ -247,8 +246,9 @@ fn finish_dash(b: &mut Battle, i: usize, dash: Dash, c: &DashProfile, duration: 
     let target = dash
         .target
         .filter(|&j| b.actors()[j].alive && !b.actors()[j].hidden);
-    // op-chen3.js landable: !downOn and (her own tile or !isReservedTile). isReservedTile also keeps the rest tile
-    // of a piece that waits to (re)deploy, which reserved(_, Some(i)) skips; her own tile lands home either way.
+    // She lands on the chosen tile only if it is free, else at home. `reserved(_, None)` also counts the
+    // rest tile of a piece waiting to (re)deploy, which `reserved(_, Some(i))` skips; her own tile lands
+    // her home either way.
     let tile = dash
         .landing
         .filter(|&p| target.is_some() && b.battlefield().can_stand(p) && !b.reserved(p, None))
@@ -273,8 +273,8 @@ fn handover(b: &Battle, i: usize, dash: &mut Dash, c: &DashProfile) -> bool {
         return true;
     }
     let point = a.position();
-    // op-chen3.js RETARGET_RADIUS: search the lost target's centre before the casting grid.
-    dash.target = nearest(b, b.foes_in_radius(point, 1.7), Some(target), point).or_else(|| {
+    // When the target is lost, search 1.7 tiles around its centre first, then the casting grid.
+    dash.target = nearest(b, b.foes_overlapping_circle(point, 1.7), Some(target), point).or_else(|| {
         nearest(
             b,
             b.grid_targets_unsorted(i, &c.grid, false),
@@ -299,12 +299,15 @@ fn dash_tick(b: &mut Battle, i: usize, c: &DashProfile, duration: f64) {
     };
     b.actor_mut(i)
         .set_skill_time_left(Some(duration.max(0.01) + DT));
-    dash.time += DT;
+    let Some(start) = dash.first_slash else {
+        return;
+    };
+    let elapsed = b.time() - start;
     if !handover(b, i, &mut dash, c) {
         finish_dash(b, i, dash, c, duration);
         return;
     }
-    while dash.done < dash.total && dash.time + 1e-9 >= SLASH_INTERVAL * dash.done as f64 {
+    while dash.done < dash.total && elapsed + 1e-9 >= SLASH_INTERVAL * dash.done as f64 {
         let Some(target) = dash.target else { break };
         dash.done += 1;
         let (x, y) = b.actors()[target].position();
@@ -321,14 +324,14 @@ fn dash_tick(b: &mut Battle, i: usize, c: &DashProfile, duration: f64) {
             return;
         }
     }
-    if dash.done >= dash.total && dash.time + 1e-9 >= SLASH_INTERVAL * dash.total as f64 {
+    if dash.done >= dash.total && elapsed + 1e-9 >= SLASH_INTERVAL * dash.total as f64 {
         finish_dash(b, i, dash, c, duration);
     } else {
         b.actor_mut(i).content_mut().insert(dash);
     }
 }
 
-// op-chen3.js waveBlocked: probe raw field terrain ahead of the current position.
+// Probe the terrain just ahead of the wave's current position.
 fn wave_blocked(b: &Battle, wave: &Wave) -> bool {
     let r = (wave.y + f64::from(wave.dr) * WAVE_PROBE + 0.5).floor() as i32;
     let c = (wave.x + f64::from(wave.dc) * WAVE_PROBE + 0.5).floor() as i32;
@@ -363,7 +366,7 @@ fn wave_tick(b: &mut Battle, i: usize, profile: WaveProfile) {
         wave.x += f64::from(wave.dc) * WAVE_SPEED * DT;
         wave.y += f64::from(wave.dr) * WAVE_SPEED * DT;
     }
-    let candidates = b.foes_in_radius((wave.x, wave.y), WAVE_HIT_RADIUS);
+    let candidates = b.foes_overlapping_circle((wave.x, wave.y), WAVE_HIT_RADIUS);
     b.actor_mut(i).content_mut().insert(Some(wave));
     for j in candidates {
         let target = &b.actors()[j];
@@ -471,7 +474,7 @@ pub(super) fn install(h: &mut Hooks) {
             );
             let dash = Dash {
                 underway: true,
-                time: 0.,
+                first_slash: None,
                 done: 0,
                 total: c.slashes,
                 target,
@@ -481,6 +484,16 @@ pub(super) fn install(h: &mut Hooks) {
                 b.actor_mut(i).content_mut().insert(dash);
             } else {
                 finish_dash(b, i, dash, &c, skill.duration);
+            }
+        }
+    });
+    // The opening clip has no hit of its own. The slashes start when it ends and keep
+    // its original target.
+    h.on_skill_spell.on(0, false, |b, i, k| {
+        if k.id == S2 {
+            let now = b.time();
+            if let Some(dash) = b.actor_mut(i).content_mut().get_mut::<Dash>() {
+                dash.first_slash = Some(now);
             }
         }
     });

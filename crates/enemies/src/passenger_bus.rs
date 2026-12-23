@@ -1,10 +1,11 @@
+// An enemy that carries other enemies and unloads them when it dies or leaks.
 use super::helpers::unblockable;
 use super::*;
 use simcore_engine::engine::hooks::Subscription;
 use simcore_model::{combat::DeathReason, math::hypot};
 
 const BOARD_RADIUS: f64 = 0.5;
-const UNLOAD_HALF: f64 = 0.2;
+const UNLOAD_HALF: f64 = 0.2; // Passengers land at a random offset within this distance on each axis.
 const CAMEL_SPEED_FLOOR: f64 = 0.1;
 
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +62,7 @@ fn unload(battle: &mut Battle, carrier: usize) {
     for passenger in std::mem::take(&mut state.passengers) {
         let (position, route) = if config.camel {
             let position = if battle.actors()[passenger].is_alive() {
+                // Draw x before y, in boarding order, to keep the random sequence stable.
                 let dx = -UNLOAD_HALF + 2. * UNLOAD_HALF * battle.rng_draw();
                 let dy = -UNLOAD_HALF + 2. * UNLOAD_HALF * battle.rng_draw();
                 (x + dx, y + dy)
@@ -141,6 +143,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             unblockable(actor);
             actor.set_movement_speed_floor(CAMEL_SPEED_FLOOR);
         }
+        // Passengers get off when the carrier is killed or leaks, but not when the round times out.
         let departure =
             b.hooks_mut()
                 .on_death_context

@@ -23,6 +23,10 @@ impl Precision {
     }
 }
 
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<Precision>()?.recipients)
+}
+
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
     let wide = ctx.tier >= 2;
     if wide && n(&ctx.p["silence"]) > 0. {
@@ -32,9 +36,13 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
         .definitions
         .iter()
         .enumerate()
+        // The wide form covers every unit that may stand on ranged tiles, wherever it stands: ranged and ALL
+        // positions, and melee operators with placeOnRanged.
         .filter(|&(i, unit)| {
             !unit.is_null()
-                && (ctx.member(unit) || wide && matches!(ctx.positions[i], "RANGED" | "ALL"))
+                && (ctx.member(unit)
+                    || wide
+                        && (matches!(ctx.positions[i], "RANGED" | "ALL") || unit["placeOnRanged"] == true))
         })
         .map(|(i, _)| i)
         .collect::<Vec<_>>();

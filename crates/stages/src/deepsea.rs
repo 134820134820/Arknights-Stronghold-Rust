@@ -1,3 +1,4 @@
+// Deep water terrain: damage, attack speed and movement effects.
 use super::*;
 
 const KEY: &str = "terrain:deepsea";
@@ -18,8 +19,8 @@ pub(super) fn build(data: &Value) -> Box<dyn Rule> {
     let n = |key, fallback| number(&bb[key]).unwrap_or(fallback);
     Box::new(Deepsea {
         damage: n("sea_drown[enemy].damage", 40.),
-        // sktok_tidectrl_* sea_drown[enemy]: ATTACK_SPEED MULTIPLIER (percentage layer) and MOVE_SPEED FINAL_SCALER
-        // (0.6 = x0.6).
+        // Add the attack speed penalty to other percentage bonuses.
+        // Multiply final movement speed by the movement factor.
         aspd: n("sea_drown[enemy].attack_speed", -0.6),
         movement: n("sea_drown[enemy].move_speed", 0.6),
     })
@@ -31,9 +32,9 @@ impl Rule for Deepsea {
     }
 
     fn enter(&self, actor: &mut Actor, _now: f64) {
-        actor.put(Buff::new(
+        actor.put(Buff::stats(
             KEY,
-            json!({"aspdPct":self.aspd,"moveMul":self.movement}),
+            [(Attr::AspdPct,self.aspd),(Attr::MoveMul,self.movement)],
         ));
     }
 

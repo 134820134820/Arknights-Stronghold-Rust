@@ -1,7 +1,6 @@
 use crate::{
     array,
     bonds_meta::layer_gain_room,
-    entries,
     match_state::Match,
     num, number,
     player_state::{PieceKind, PlayerState},
@@ -15,6 +14,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+// Columns between the left and right player's halves.
 const RIGHT_OFFSET: i32 = 8;
 
 #[derive(Debug, Serialize, serde::Deserialize)]
@@ -196,8 +196,8 @@ pub struct UniteBattleStart<'a> {
     pub spawns: &'a mut Vec<Value>,
 }
 
-/// The round's battleInput and onBattleStart run in this order for each helper.
-/// Dispatch may edit the input in place and return a replacement for the event's input.
+/// For each helper in order, `battle_input` builds the input, then `dispatch` runs the battle-start
+/// effects. `dispatch` may edit the input in place and return a replacement for it.
 pub fn unite_battle_opts(
     m: &mut Match,
     plan: &UnitePlan,
@@ -268,14 +268,6 @@ pub fn unite_battle_opts(
         );
     }
     (wave, players)
-}
-
-pub fn unite_survivors(plan: &UnitePlan, unite_result: &Value) -> BTreeMap<String, usize> {
-    survivor_counts(
-        plan,
-        entries(&unite_result["perPlayer"]).map(|(_, pp)| pp),
-        array(&unite_result["unspawned"]),
-    )
 }
 
 pub(crate) fn survivor_counts<'a>(

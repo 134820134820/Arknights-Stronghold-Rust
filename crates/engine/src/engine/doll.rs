@@ -1,3 +1,4 @@
+//! 傀儡师 trait: a fatal hit swaps in the substitute, with a 1 s switching animation each way.
 use super::hooks::Hooks;
 use super::*;
 

@@ -159,35 +159,43 @@ fn pull(b: &mut Battle, i: usize, force: f64, finale: bool) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    // S2 chooses its targets and cuts at the spell point.
+    h.on_skill_spell.on(0, false, |b, i, _| {
+        let Some(c) = b.actors()[i].unit_config::<Legend>() else {
+            return;
+        };
+        let Cuts::Burst {
+            grid,
+            limit,
+            scale,
+            free,
+            blocked,
+        } = &c.cuts
+        else {
+            return;
+        };
+        let targets = b.grid_targets(i, grid, true);
+        let (scale, free, blocked) = (*scale, *free, *blocked);
+        for enemy in targets.into_iter().take(*limit) {
+            let count = if b.actors()[enemy].blocker.is_some() {
+                blocked
+            } else {
+                free
+            };
+            for _ in 0..count {
+                if !b.actors()[enemy].alive {
+                    break;
+                }
+                hit(b, i, enemy, scale);
+            }
+        }
+    });
     h.on_skill_open.on(0, false, |b, i, _| {
         let Some(c) = b.actors()[i].unit_config::<Legend>() else {
             return;
         };
         match &c.cuts {
-            Cuts::Attack => {}
-            Cuts::Burst {
-                grid,
-                limit,
-                scale,
-                free,
-                blocked,
-            } => {
-                let targets = b.grid_targets(i, grid, true);
-                let (scale, free, blocked) = (*scale, *free, *blocked);
-                for enemy in targets.into_iter().take(*limit) {
-                    let count = if b.actors()[enemy].blocker.is_some() {
-                        blocked
-                    } else {
-                        free
-                    };
-                    for _ in 0..count {
-                        if !b.actors()[enemy].alive {
-                            break;
-                        }
-                        hit(b, i, enemy, scale);
-                    }
-                }
-            }
+            Cuts::Attack | Cuts::Burst { .. } => {}
             Cuts::Draw {
                 limit,
                 count,

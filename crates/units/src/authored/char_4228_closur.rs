@@ -264,7 +264,7 @@ fn recover(b: &mut Battle, i: usize, owner: usize, deployment: u32) {
     if !up(b, owner) || b.redeploy_home(i, RedeployCost::Free) {
         b.actor_mut(i).content_mut().insert(TacticalRefresh(0));
     } else {
-        // baseKit RETRY.
+        // Retry after 0.25 s.
         b.after_effect(0.25, false, move |b| recover(b, i, owner, deployment));
     }
 }
@@ -276,6 +276,7 @@ fn tick_supply(b: &mut Battle, i: usize) {
     }
     dp.elapsed += DT;
     let mut produced = 0.;
+    // At most 8 payouts per tick.
     for _ in 0..8 {
         if dp.elapsed + 1e-9 < dp.next || dp.given + dp.step > dp.total + 1e-9 {
             break;
@@ -313,6 +314,9 @@ fn slow(b: &mut Battle, i: usize, j: usize) {
     {
         return;
     }
+    // 抵抗 shortens her slow, and the 迟钝 it brings ends with it. The 迟钝 itself is not resistible, so the gas
+    // grenade, which lengthens resistible statuses, does not lengthen it.
+    let duration = duration * b.resist_scale(j);
     let now = b.time();
     let held = b
         .actor_mut(j)
@@ -328,7 +332,7 @@ fn slow(b: &mut Battle, i: usize, j: usize) {
         value / (1. - value)
     } else {
         99.
-    }; // slowMods.
+    };
     b.apply_strongest(
         j,
         "slowdown",
@@ -416,6 +420,10 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(owner) = b.actors()[i].summon_owner().filter(|&j| up(b, j)) else {
             return;
         };
+        if !b.actors()[i].uid().is_null() {
+            b.respawn_hand_token_after(i, delay);
+            return;
+        }
         let seq = b.actors()[i].deployment();
         b.keep_token_tile(i);
         b.actor_mut(i).content_mut().insert(TacticalRefresh(seq));
@@ -423,8 +431,9 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_damage_hit.on(0, false, |b, j, d| {
         let Some(i) = d.source else { return };
+        // Main hits on enemies blocked by her reinforcements are scaled before DEF.
         if d.is_attack
-            && d.attack_type != simcore_engine::engine::AttackType::Splash
+            && !d.off_target
             && let Some(c) = b.actors()[i].unit_config::<Setup>().copied()
             && let Some(blocker) = b.actors()[j].blocker()
             && reinforcements(b, i).contains(&blocker)

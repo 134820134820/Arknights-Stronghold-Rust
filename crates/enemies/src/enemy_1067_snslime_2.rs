@@ -25,8 +25,8 @@ pub(super) fn explode(battle: &mut Battle, source: usize, p: Params) {
     let Params { scale, cold } = p;
     let amount = actor.attack() * scale;
     battle.after_effect(1., false, move |battle| {
-        // SNSLIME_DELAY
-        let targets: Vec<_> = area_allies(battle, source, x, y, 1.65) // SNSLIME_RADIUS
+        // The burst comes after a 1 s delay.
+        let targets: Vec<_> = area_allies(battle, source, x, y, 1.65) // burst radius
             .filter(|&target| !battle.actors()[target].is_flying())
             .collect();
         for target in targets {

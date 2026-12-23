@@ -1,5 +1,5 @@
 use super::*;
-use std::{any::TypeId, cell::Cell, collections::HashMap};
+use std::{cell::Cell, collections::HashSet};
 
 #[derive(Clone, Debug)]
 pub struct Subscription(Rc<Cell<bool>>);
@@ -50,6 +50,10 @@ impl<F: Copy> Event<F> {
 }
 
 impl<F: Clone> Event<F> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn snapshot(&self) -> Rc<Vec<Listener<F>>> {
         Rc::clone(&self.0)
     }
@@ -129,80 +133,21 @@ capturing_event!(DamageTakenEvent(usize, &DamageEvent, f64));
 capturing_event!(DamageHitEvent(usize, &mut DamageEvent));
 capturing_event!(AttackEvent(usize, &[usize], bool, Option<&[(usize, u32)]>));
 capturing_event!(TickEvent(f64));
-
-type SkillTickFn = fn(&mut Battle, usize, &SkillContent);
-
-#[derive(Clone, Copy)]
-struct SkillTickHandler {
-    kit: Option<TypeId>,
-    run: SkillTickFn,
-}
-
-#[derive(Default)]
-pub struct SkillTickEvent {
-    all: Event<SkillTickHandler>,
-    by_kit: HashMap<Option<TypeId>, Rc<Vec<Listener<SkillTickHandler>>>>,
-}
+capturing_event!(SkillTickEvent(usize, &SkillContent));
 
 impl SkillTickEvent {
-    pub fn on(&mut self, priority: i32, once: bool, run: SkillTickFn) -> Subscription {
-        self.by_kit.clear();
-        self.all
-            .on(priority, once, SkillTickHandler { kit: None, run })
-    }
-
-    pub fn on_owned(
-        &mut self,
-        owner: usize,
-        priority: i32,
-        once: bool,
-        run: SkillTickFn,
-    ) -> Subscription {
-        self.by_kit.clear();
-        self.all
-            .on_owned(owner, priority, once, SkillTickHandler { kit: None, run })
-    }
-
-    /// A permanent priority-zero listener which only acts on the skill owner's fixed kit type.
-    pub fn on_kit<T: 'static>(&mut self, run: SkillTickFn) {
-        self.by_kit.clear();
-        self.all.on(
-            0,
-            false,
-            SkillTickHandler {
-                kit: Some(TypeId::of::<T>()),
-                run,
-            },
-        );
-    }
-
-    fn remove_owner(&mut self, owner: usize) {
-        let previous = self.all.0.len();
-        self.all.remove_owner(owner);
-        // remove_owner only deletes listeners. Equal lengths leave every cached list valid.
-        if self.all.0.len() != previous {
-            self.by_kit.clear();
-        }
-    }
-
-    fn snapshot(&self) -> Rc<Vec<Listener<SkillTickHandler>>> {
-        self.all.snapshot()
-    }
-
-    fn matching(&mut self, kit: Option<TypeId>) -> Rc<Vec<Listener<SkillTickHandler>>> {
-        // Preserve the current event's ordering and share each live removal handle with nested emissions.
-        Rc::clone(self.by_kit.entry(kit).or_insert_with(|| {
-            Rc::new(
-                self.all
-                    .0
-                    .iter()
-                    .filter(|l| l.callback.kit.is_none() || l.callback.kit == kit)
-                    .cloned()
-                    .collect(),
-            )
-        }))
+    /// Keep the same priority and ownership semantics as ordinary skill ticks.
+    pub fn on_kit<T: 'static>(&mut self, run: fn(&mut Battle, usize, &SkillContent)) {
+        self.on(0, false, move |battle, unit, skill| {
+            if battle.actors[unit].unit_config::<T>().is_some() {
+                run(battle, unit, skill);
+            }
+        });
     }
 }
+capturing_event!(
+    ModifierAppliedEvent(Option<usize>, Option<usize>, usize, f64, &AppliedModifier<'_>)
+);
 
 // Rc snapshots permit a nested hit to re-enter the same event. Registration never changes the
 // current dispatch; removing a subscription skips its remaining calls, including in the snapshot.
@@ -211,11 +156,19 @@ macro_rules! events {
         #[derive(Default)]
         pub struct Hooks {
             $($vis $name: events!(@event (fn(&mut Battle,$($ty),*)) $($event)?),)*
+            // Only set during unit registration. Custom registries remain unrestricted.
+            kits: Option<HashSet<String>>,
             depth: usize,
             owner: Option<usize>,
             stopped: [bool; 32],
         }
         impl Hooks {
+            pub fn may_use_kit(&self, kit: &str, skills: &[&str]) -> bool {
+                self.kits.as_ref().is_none_or(|keys| {
+                    keys.contains(kit) || skills.iter().any(|&id| keys.contains(id))
+                })
+            }
+
             pub fn remove_owner(&mut self, owner: usize) {
                 $( self.$name.remove_owner(owner); )*
             }
@@ -246,7 +199,6 @@ macro_rules! events {
                     self.fault.get_or_insert_with(|| format!("hook depth {}", stringify!($name)));
                     return;
                 }
-                let listeners = events!(@select $name, self, listeners $(, $arg)*);
                 self.hooks.stopped[frame] = false;
                 self.hooks.depth += 1;
                 let previous_owner = self.hooks.owner;
@@ -255,7 +207,7 @@ macro_rules! events {
                         continue;
                     }
                     self.hooks.owner = listener.owner;
-                    (events!(@callback $name, listener))(self, $($arg),*);
+                    (listener.callback)(self, $($arg),*);
                     if listener.once {
                         listener.handle.remove();
                     }
@@ -268,13 +220,6 @@ macro_rules! events {
             })*
         }
     };
-    (@select on_skill_tick, $b:ident, $all:ident, $unit:ident, $skill:ident) => {
-        $b.hooks.on_skill_tick.matching($b.actors[$unit].op.as_ref()
-            .and_then(|u| u.kit_config.as_deref()).map(Any::type_id))
-    };
-    (@select $name:ident, $b:ident, $all:ident $(, $arg:ident)*) => { $all };
-    (@callback on_skill_tick, $listener:ident) => { $listener.callback.run };
-    (@callback $name:ident, $listener:ident) => { $listener.callback };
     (@event ($callback:ty)) => { Event<$callback> };
     (@event ($callback:ty) $event:ty) => { $event };
 }
@@ -299,6 +244,8 @@ pub enum AppliedModifier<'a> {
     },
 }
 
+/// Listeners reserve shares of the original HP damage. Settlement runs their callbacks
+/// in reservation order after all listeners have returned.
 pub struct HpDamage {
     pub base: f64,
     pub amount: f64,
@@ -344,16 +291,21 @@ events! {
     pub on_blocked(blocker:usize, enemy:usize),
     pub on_damage_applied(target:usize, damage:&DamageEvent, amount:f64, hp_removed:f64),
     pub on_damage_before_apply(target:usize, damage:&mut DamageEvent, amount:&mut f64),
+    /// Resolve this event after dodge, block and
+    /// shields but before HP changes or death. A
+    /// shield may have absorbed the entire hit.
     pub on_damage_landing(target:usize, damage:&DamageEvent, amount:f64),
     pub on_damage_output(target:usize, damage:&mut DamageEvent, amount:&mut f64),
     pub on_dodge(target:usize, damage:&DamageEvent, cancelled:bool),
-    #[allow(dead_code)] pub on_element_hit(target:usize, damage:&mut DamageEvent),
+    pub on_element_hit(target:usize, damage:&mut DamageEvent),
     pub on_enemy_attack_start(enemy:usize, targets:&mut Vec<usize>),
     pub on_enemy_spawn(enemy:usize, at:(f64,f64)),
     pub on_palsy_trigger(enemy:usize, buff_seq:u64, keep:&mut bool),
-    #[allow(dead_code)] pub on_hp_damage(target:usize, damage:&DamageEvent, settlement:&mut HpDamage),
+    pub on_hp_damage(target:usize, damage:&DamageEvent, settlement:&mut HpDamage),
+    /// HP actually deducted, including deductions that emit no damage event.
+    pub on_hp_removed(target:usize, removed:f64),
     pub on_merchant_pay(unit:usize, cost:&mut f64, cancel:&mut bool),
-    #[allow(dead_code)] pub on_modifier_applied(source:Option<usize>, credit:Option<usize>, target:usize, amount:f64, modifier:&AppliedModifier<'_>),
+    pub on_modifier_applied(source:Option<usize>, credit:Option<usize>, target:usize, amount:f64, modifier:&AppliedModifier<'_>) = ModifierAppliedEvent,
     pub on_projectile_step(projectile:&mut ProjectileStep, cancel:&mut bool),
     pub on_boomerang_caught(unit:usize, flight:&ReturningAttack, point:(f64,f64)),
     pub on_boomerang_onward(unit:usize, flight:&ReturningAttack, target:Option<usize>, point:(f64,f64), handled:&mut bool),
@@ -373,6 +325,7 @@ events! {
     pub on_before_skill_cleanup(unit:usize),
     pub on_knockout(unit:usize),
     pub on_deploy(i:usize,initial:bool),
+    pub on_predefined_deployment_poll(seat:usize),
     pub on_before_attack(source:usize, targets:&mut Vec<usize>, is_skill:bool, profile:&mut StrikeProfile),
     pub on_select_attack_targets(source:usize, targets:&mut Vec<usize>),
     pub on_attack_end(source:usize),
@@ -384,6 +337,8 @@ events! {
     pub on_damage_taken(target:usize, damage:&DamageEvent, amount:f64) = DamageTakenEvent,
     pub on_fatal(target:usize, damage:&DamageEvent, hp_amount:f64, prevented:&mut bool),
     pub on_element_burst(source:Option<usize>,credit:Option<usize>,target:usize,element:&str),
+    /// Current time multiplier for a resistible effect. Only adjust scale, never the buff list.
+    pub on_status_time_scale(target:usize, scale:&mut f64),
     pub on_before_status(source:Option<usize>,target:usize,event:&mut StatusEvent),
     pub on_status_applied(source:Option<usize>,target:usize,event:&StatusEvent,entered:bool),
     pub on_doll_swap(unit:usize,doll:bool),
@@ -401,6 +356,8 @@ events! {
     pub on_enemy_death(unit:usize, killer:Option<usize>),
     pub on_before_skill_activate(unit:usize,skill:&SkillContent,cancel:&mut bool),
     pub on_skill_open(unit:usize,skill:&SkillContent),
+    /// The skill's spell (Battle::skill_spell): at the cast, or at its attack event after the pre-delay.
+    pub on_skill_spell(unit:usize,skill:&SkillContent),
     pub on_skill_start(unit:usize,skill:&SkillContent),
     pub on_skill_tick(unit:usize,skill:&SkillContent) = SkillTickEvent,
     pub on_skill_attack_performed(unit:usize, targets:&[usize]),
@@ -409,8 +366,24 @@ events! {
 }
 
 impl Hooks {
-    pub(super) fn build(install_units: fn(&mut Self), install_effects: fn(&mut Self)) -> Self {
+    /// Sample the live HP ratio once per tick, independently of the events emitted by a hit or heal.
+    pub fn on_hp_tick(&mut self, unit: usize, check: impl Fn(&mut Battle, usize, f64) + 'static) {
+        self.on_tick.on_owned(unit, 0, false, move |battle, _| {
+            let actor = &battle.actors()[unit];
+            if actor.alive && !actor.hidden && actor.hp() > 0. {
+                let ratio = actor.hp_ratio();
+                check(battle, unit, ratio);
+            }
+        });
+    }
+
+    pub(super) fn build(
+        install_units: fn(&mut Self),
+        install_effects: fn(&mut Self),
+        kits: Option<HashSet<String>>,
+    ) -> Self {
         let mut h = Self::default();
+        // A move deployment refreshes the terrain effect without resetting contact.
         h.on_deploy.on(90, false, |battle, unit, _| {
             if battle.actors[unit].is_move_deployment() {
                 let now = battle.time();
@@ -425,47 +398,70 @@ impl Hooks {
         });
         wave_runtime::install(&mut h);
         effect_runtime::install(&mut h);
+        h.kits = kits;
         install_units(&mut h);
+        h.kits = None;
         h
     }
+}
+
+/// Register in authored order, before the first deployment. A future reinforcement
+/// can already be listening while it is still on a bench or in a player's hand.
+pub(super) fn field_kits(units: &Value, effects: &Value) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    let mut include = |def: &Value| {
+        // A full loadout uses kitKey, a map actor uses id, and some listeners
+        // observe a character or a skill directly (including shared skills).
+        for v in [
+            &def["kitKey"],
+            &def["id"],
+            &def["charId"],
+            &def["skill"]["id"],
+        ] {
+            if let Some(key) = v.as_str() {
+                keys.insert(key.to_owned());
+            }
+        }
+    };
+    // The pack includes command reserves in units, for every player.
+    for area in ["units", "bench"] {
+        for seat in list(&units[area]) {
+            for row in list(seat) {
+                include(&row["definition"]);
+            }
+        }
+    }
+    for (_, def) in effects["mapUnits"].as_object().into_iter().flatten() {
+        include(def);
+    }
+    for (_, def) in effects["synergies"].as_object().into_iter().flatten() {
+        include(&def["summon"]);
+    }
+    keys
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn skill_tick_snapshots_preserve_order_and_live_handles() {
-        let mut event = SkillTickEvent::default();
-        let noop: SkillTickFn = |_, _, _| {};
-        let global = event.on(0, false, noop);
-        event.on_kit::<u8>(noop);
-        event.on_kit::<u16>(noop);
-        event.on_owned(4, 0, true, noop);
-        let kit = Some(TypeId::of::<u8>());
-        let live = |list: &[Listener<SkillTickHandler>]| {
-            list.iter()
-                .filter(|l| !l.handle.0.get())
-                .map(|l| (l.owner, l.callback.kit, l.once))
-                .collect::<Vec<_>>()
-        };
-        let old = event.matching(kit);
-        assert_eq!(
-            live(&old),
-            [
-                (None, None, false),
-                (None, kit, false),
-                (Some(4), None, true)
-            ]
-        );
-        assert_eq!(live(&event.matching(None)).len(), 2);
-        event.on_owned(7, 1, false, noop);
-        global.remove();
-        event.remove_owner(4);
-        assert_eq!(live(&old), [(None, kit, false)]);
-        assert_eq!(
-            live(&event.matching(kit)),
-            [(Some(7), None, false), (None, kit, false)]
-        );
+    fn kit_selection_covers_future_entries_and_skill_aliases() {
+        let units = json!({
+            "units":[[{"definition":{"kitKey":"board","charId":"alias"}}],
+                     [{"definition":{"skill":{"id":"shared"}}}]],
+            "bench":[[],[{"definition":{"kitKey":"reserve"}}]]
+        });
+        let effects = json!({
+            "mapUnits":{"m":{"id":"map"}},
+            "synergies":{"later":{"summon":{"id":"summon"}}}
+        });
+        let mut hooks = Hooks::default();
+        assert!(hooks.may_use_kit("unlisted", &[]));
+        hooks.kits = Some(field_kits(&units, &effects));
+        for key in ["board", "alias", "reserve", "map", "summon"] {
+            assert!(hooks.may_use_kit(key, &[]), "{key}");
+        }
+        assert!(hooks.may_use_kit("unlisted", &["other", "shared"]));
+        assert!(!hooks.may_use_kit("unlisted", &["other"]));
     }
 
     #[test]
@@ -515,10 +511,11 @@ impl Battle {
     ) {
         self.on_element_burst(source, credit, target, element);
     }
+    /// Listeners may scale one ally's share of the bard's regeneration.
     pub fn notify_bard_regen(&mut self, unit: usize, target: usize, value: &mut f64) {
         self.on_bard_regen(unit, target, value);
     }
-    /// A content-held status (a buff with its own key and a JS `status`) emits `statusApplied` itself.
+    /// For a status held as a buff with its own key: its content emits the status event itself.
     pub fn notify_status_applied(
         &mut self,
         source: Option<usize>,

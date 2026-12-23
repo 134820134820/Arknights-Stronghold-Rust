@@ -5,9 +5,16 @@ use simcore_model::{grid::Tile, math::hypot};
 
 const SHIELD: &str = "reg:shield";
 const MIRROR_BRANCH: &str = "boss_battle_multi_player";
-/// Discharge cast duration and damage event timing (seconds).
+/// Discharge plays a 2.933333 s animation and hits 2.433333 s in.
 const DISCHARGE_CAST: f64 = 2.933333;
 const DISCHARGE_EVENT: f64 = 2.433333;
+/// ShieldGen plays a 1.666667 s animation that attack speed can shorten but never lengthen; the shield goes
+/// up 0.866667 s in.
+const SHIELD_GEN: &str = "ShieldGen";
+const SHIELD_GEN_CLIP: f64 = 1.666667;
+const SHIELD_GEN_EVENT: f64 = 0.866667;
+/// Seconds between checks for being blocked, the first after one interval.
+const SHIELD_LISTENER: f64 = 0.1;
 
 #[derive(Debug)]
 pub(super) struct Params {
@@ -76,21 +83,25 @@ struct State {
     jump: Option<(usize, f64)>,
     weather: f64,
     discharge: f64,
-    /// A Discharge cast in progress: clip time played so far, whether its event has gone off.
-    cast: Option<super::helpers::AttackClip>,
-    /// Remaining cast time of the boosted attack after its hit.
+    /// A Discharge cast in progress.
+    cast: Option<DischargeCast>,
+    /// Time on the shield's trigger.
+    listener: f64,
+    /// Animation time left of the boosted attack after its hit.
     power: Option<f64>,
     spawn_col: i32,
 }
 
-/// Effective animation/cooldown rate under the strongest active slowdown debuff (clamped to 0.03..=4.0).
-fn slow_down(a: &Actor) -> f64 {
-    a.buffs()
-        .iter()
-        .filter(|buff| buff.key == "slowdown")
-        .filter_map(|buff| buff.mods().get("aspdPct").and_then(|v| v.as_f64()))
-        .fold(1_f64, |rate, pct| rate.min(1. + pct))
-        .clamp(0.03, 4.)
+/// A Discharge cast: seconds since it began, when it strikes and when it ends (fixed as it began), and
+/// whether it began blocked.
+#[derive(Debug)]
+struct DischargeCast {
+    elapsed: f64,
+    event: f64,
+    end: f64,
+    combat: bool,
+    /// The units in reach when Discharge began. Targets are chosen at the start, and the hit strikes these.
+    targets: Vec<usize>,
 }
 
 fn on_cross((r, c): Tile, (y, x): Tile) -> bool {
@@ -141,24 +152,57 @@ fn arts_and_neural(b: &mut Battle, i: usize, j: usize, scale: f64, ratio: f64) {
     elem(b, i, j, b.actors()[i].attack() * ratio, "neural");
 }
 
-fn tick(b: &mut Battle, i: usize, p: &Params) {
-    let a = b.actor_mut(i);
-    let shielded = a.buffs().iter().any(|buff| buff.key == SHIELD);
-    if a.blocker().is_some() {
-        if shielded {
-            a.remove(SHIELD);
-            if let Some(s) = a.content_mut().get_mut::<State>() {
-                s.boost = true;
-            }
+/// aceel[shield] goes on. If the eel is already blocked, it breaks at once into aceel[power-atk], as it
+/// does when the eel is blocked later.
+fn shield(a: &mut Actor, resistance: f64) {
+    let mut shield = Buff::new(SHIELD, json!({"physTakenMul": resistance, "artsTakenMul": resistance}));
+    shield.persist = true;
+    a.put(shield);
+    break_shield(a);
+}
+
+fn break_shield(a: &mut Actor) {
+    if a.blocker().is_some() && a.buffs().iter().any(|buff| buff.key == SHIELD) {
+        a.remove(SHIELD);
+        if let Some(s) = a.content_mut().get_mut::<State>() {
+            s.boost = true;
         }
-    } else if !shielded {
-        let mut shield = Buff::new(
-            SHIELD,
-            json!({"physTakenMul": p.resistance, "artsTakenMul": p.resistance}),
-        );
-        shield.persist = true;
-        a.put(shield);
     }
+}
+
+/// Every 0.1 s, an eel that has no shield, is not blocked and is out of combat casts ShieldGen, interrupting
+/// its current ability. It counts as in combat while blocked and, after that, until the ability it began there
+/// ends. ShieldGen ignores silence, has no cooldown and does not wait for the basic attack, but the eel must be
+/// able to act. It stands still for the cast, and the shield goes up partway through.
+fn shield_gen(b: &mut Battle, i: usize, p: &Params) {
+    let now = b.time();
+    let a = b.actor_mut(i);
+    tick_skill(a, SHIELD_GEN, 0.);
+    let Some(s) = a.content_mut().get_mut::<State>() else {
+        return;
+    };
+    s.listener += DT;
+    if s.listener < SHIELD_LISTENER - 1e-9 {
+        return;
+    }
+    s.listener -= SHIELD_LISTENER;
+    let discharge_in_combat = s.cast.as_ref().is_some_and(|cast| cast.combat);
+    let shielded = a.buffs().iter().any(|buff| buff.key == SHIELD);
+    let in_combat = a.blocker().is_some() || a.in_attack_state(now) || discharge_in_combat;
+    if shielded || in_combat || !a.can_cast_enemy_skill(now, false) || !skill_ready(a, SHIELD_GEN) {
+        return;
+    }
+    interrupt_casts(a);
+    let cast = Cast::AttackSpeed { clip: SHIELD_GEN_CLIP, max_scale: Some(1.) };
+    begin_skill(a, SHIELD_GEN, 0., cast.seconds(a));
+    let (at, resistance) = (cast.at(a, SHIELD_GEN_EVENT), p.resistance);
+    on_skill_event(b, i, SHIELD_GEN, at, move |b| shield(b.actor_mut(i), resistance));
+}
+
+fn tick(b: &mut Battle, i: usize, p: &Params) {
+    break_shield(b.actor_mut(i));
+    shield_gen(b, i, p);
+    let a = b.actor_mut(i);
     let Some(s) = a.content_mut().get_mut::<State>() else {
         return;
     };
@@ -173,60 +217,59 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
         strike_crowd(b, i, p, col, side);
     }
 
-    // Discharge casts in place of a basic attack once off cooldown and at least one target is inside the circle
-    // (a due boosted attack on a blocker takes priority). Both the cast and idle cooldown scale with slow_down,
-    // and the basic attack interval restarts when the cast ends.
+    // Discharge takes the place of a basic attack that is due, if at least one target is inside its circle.
+    // The boosted attack has higher priority, so one that is due on a blocker goes first. The slowdown in force at
+    // the start fixes both the cast's length and its hit time. The cooldown stands still during the cast and
+    // restarts when it ends, and so does the basic attack's interval. The idle cooldown also runs at the slowed rate.
     let now = b.time();
-    let (can_continue, silenced, rate, cooldown, wind, interval, blocked) = {
+    let (can_continue, can_start, rate, cooldown, wind, blocked, shield_gen) = {
         let a = &b.actors()[i];
-        let swing = a
-            .enemy_definition()
-            .and_then(|d| d.attack_swing(a.interval()));
-        let wind = if a.attack_cycle() {
-            0.
-        } else {
-            swing.map_or(0., |(wind, _)| wind)
-        };
+        let swing = a.enemy_definition().and_then(|d| d.attack_swing(a.interval(), a.slow_down()));
+        let wind = if a.attack_cycle() { 0. } else { swing.map_or(0., |(wind, _)| wind) };
+        // ShieldGen's trigger interrupts the current ability; no Discharge starts under its cast.
+        let shield_gen = skill_casting(a, SHIELD_GEN);
         (
-            a.can_cast_enemy_skill(now, false) && !a.flag(Flag::Unbalanced),
-            a.flag(Flag::Silence),
+            a.can_cast_enemy_skill(now, false) && !a.flag(Flag::Unbalanced) && !shield_gen,
+            can_cast_skill(a, now, "Discharge") && !shield_gen,
             slow_down(a),
             a.attack_cooldown(),
             wind,
-            a.interval(),
             a.blocker().is_some(),
+            shield_gen,
         )
     };
     let attack_due = cooldown <= 1e-9 || (cooldown > wind + 1e-9 && cooldown - DT <= wind + 1e-9);
     let (x, y) = b.actors()[i].position();
     let in_reach = |b: &Battle| -> Vec<usize> {
-        // Include the standard 0.25-tile target collision radius when checking circular reach.
         (0..b.actors().len())
             .filter(|&j| {
-                b.enemy_area_selectable(i, j) && in_radius(b, j, x, y, p.discharge_radius + 0.25)
+                b.enemy_area_selectable(i, j) && b.actors()[j].overlaps_circle(x, y, p.discharge_radius)
             })
             .collect()
     };
-    let any_target = !in_reach(b).is_empty();
+    let reach = in_reach(b);
+    let any_target = !reach.is_empty();
     let Some(s) = b.actor_mut(i).content_mut().get_mut::<State>() else {
         return;
     };
-    let mut fire = false;
+    let mut fire = None;
     let mut restart = false;
-    let mut hold = false;
-    if let Some(clip) = s.cast.as_mut() {
-        let (on_attack, ended) =
-            clip.advance(DT * rate, can_continue, DISCHARGE_EVENT, DISCHARGE_CAST);
-        fire = on_attack;
-        if ended {
+    let mut interrupted = false;
+    let mut hold = None;
+    if let Some(cast) = s.cast.as_mut() {
+        let before = cast.elapsed;
+        cast.elapsed += DT;
+        if can_continue && before < cast.event - 1e-6 && cast.elapsed >= cast.event - 1e-6 {
+            fire = Some(cast.targets.clone());
+        }
+        if !can_continue || cast.elapsed >= cast.end - 1e-6 {
             s.cast = None;
             s.discharge = p.discharge_period;
             restart = true;
-        } else {
-            hold = true;
+            interrupted = !can_continue;
         }
     } else {
-        // The boosted attack also restarts the next basic attack interval when its cast finishes.
+        // The interval to the next basic attack starts when the boosted attack's animation ends, not when it began.
         if let Some(left) = s.power.as_mut() {
             *left -= DT * rate;
             if *left <= 1e-9 {
@@ -235,37 +278,39 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
             }
         }
         s.discharge -= DT * rate;
-        if can_continue
-            && !silenced
-            && s.discharge <= 1e-9
-            && attack_due
-            && !(s.boost && blocked)
-            && s.power.is_none()
-            && any_target
+        if can_continue && can_start && s.discharge <= 1e-9 && attack_due
+            && !(s.boost && blocked) && s.power.is_none() && any_target
         {
-            s.cast = Some(Default::default());
-            hold = true;
+            let end = DISCHARGE_CAST / rate;
+            s.cast = Some(DischargeCast {
+                elapsed: 0.,
+                event: DISCHARGE_EVENT / rate,
+                end,
+                combat: blocked,
+                targets: reach,
+            });
+            hold = Some(end);
         }
     }
-    if fire {
-        for j in in_reach(b) {
-            arts_and_neural(b, i, j, p.discharge_scale, p.discharge_element);
+    if let Some(targets) = fire {
+        for j in targets {
+            if b.actors()[j].is_alive() && !b.actors()[j].is_hidden() {
+                arts_and_neural(b, i, j, p.discharge_scale, p.discharge_element);
+            }
         }
     }
     let a = b.actor_mut(i);
     if restart {
         // The next basic attack begins one full interval later and lands its wind-up after that.
-        a.set_attack_timing(interval + wind, None);
-    } else if hold {
-        // The leader stands for the cast; no basic attack begins meanwhile (see `attack_profile`).
-        a.set_attack_timing(cooldown, Some(now + 2. * DT));
+        a.set_attack_timing(a.attack_period() + wind, None);
     }
-}
-
-fn in_radius(b: &Battle, j: usize, x: f64, y: f64, r: f64) -> bool {
-    let (tx, ty) = b.actors()[j].position();
-    let (dx, dy) = (tx - x, ty - y);
-    dx * dx + dy * dy <= r * r + 1e-9
+    if let Some(end) = hold {
+        // The leader stands for the cast; no basic attack begins meanwhile (see `attack_profile`).
+        a.hold_turns(cast_turns(end));
+    }
+    if interrupted && !shield_gen {
+        a.set_held_turns(0);
+    }
 }
 
 fn dealt(b: &mut Battle, i: usize, target: usize, p: &Params) {
@@ -299,17 +344,17 @@ fn dealt(b: &mut Battle, i: usize, target: usize, p: &Params) {
         for _ in 0..(limit.ceil() as usize).min(8) {
             let (x, y) = b.actors()[from].position();
             let mut nearest = None;
-            let mut distance = p.chain_range;
+            let mut distance = f64::INFINITY;
             for j in 0..b.actors().len() {
                 if !b.enemy_area_selectable(i, j)
                     || seen.contains(&j)
-                    || !in_radius(b, j, x, y, p.chain_range)
+                    || !b.actors()[j].overlaps_circle(x, y, p.chain_range)
                 {
                     continue;
                 }
                 let (tx, ty) = b.actors()[j].position();
                 let d = hypot(tx - x, ty - y);
-                if d <= p.chain_range + 1e-9 && (nearest.is_none() || d < distance - 1e-9) {
+                if nearest.is_none() || d < distance - 1e-9 {
                     nearest = Some(j);
                     distance = d;
                 }
@@ -345,6 +390,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             weather: 0.,
             discharge: p.discharge_initial,
             cast: None,
+            listener: 0.,
             power: None,
             spawn_col: col,
         });
@@ -365,7 +411,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let rest = {
             let a = &b.actors()[i];
             a.enemy_definition()
-                .and_then(|d| d.attack_swing(a.interval()))
+                .and_then(|d| d.attack_swing(a.interval(), a.slow_down()))
                 .map_or(0., |(_, rest)| rest)
         };
         if event.is_attack

@@ -1,0 +1,230 @@
+use crate::support;
+
+use serde_json::{Value, json};
+use simcore::pack::Pack;
+use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_model::combat::DamageType;
+
+fn field(key: &str, hidden: bool) -> Value {
+    json!({
+        "version":"act3autochess@V3_1_1", "stageId":"act3autochess_m01", "seed":267030,
+        "kind":if hidden {"hidden"} else {"boss"}, "round":if hidden {15} else {14},
+        "rect":{"r0":0,"r1":5,"c0":0,"c1":20},
+        "boss":{"poolMax":996000,"poolHp":996000},
+        "players":[{"playerId":"ai_0","seat":0,"side":"L","units":[]}],
+        "spawns":[{"enemyKey":key,"tag":"boss","routeIndex":0,"time":0,"count":1}],
+        "routes":[{"motion":"WALK","start":[3,10],"end":[3,10],"steps":[{"t":"wait","s":999}]}]
+    })
+}
+
+fn build(pack: &Pack, spec: &Value) -> Battle {
+    let mut data = pack.resolve(spec).unwrap();
+    data["effect"] = pack.effects().clone();
+    let mut b = support::build(spec, &data).unwrap();
+    b.enable_match_events();
+    b
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn stationary_leaders_wait_at_the_exit_and_take_damage() {
+    let pack = support::pack();
+    for (key, hidden) in [
+        ("enemy_9029_acfnc", false),
+        ("enemy_9035_acspider", false),
+        ("enemy_9029_acfnc_2", true),
+        ("enemy_9035_acspider_2", true),
+    ] {
+        let mut spec = field(key, hidden);
+        let spawn_tick = if hidden { 120 } else { 117 };
+        spec["flags"] = json!({"leadIn":spawn_tick as f64 / 30.0});
+        spec["players"][0]["units"] = json!([{
+            "uid":1,"kind":"chess","chessId":"chess_char_3_16_a","row":3,"col":8,
+            "dir":"RIGHT","items":[],"skillIndex":1,"potential":6,"cultivate":3
+        }]);
+        let mut b = build(pack, &spec);
+        for _ in 0..=spawn_tick {
+            support::step(&mut b).unwrap();
+        }
+        let boss = b.actors().iter().position(|a| a.is_boss()).unwrap();
+        assert!(b.actors()[boss].is_alive(), "{key} leaked on spawn");
+        let wait = b.actors()[boss].route_wait_remaining().unwrap();
+        for _ in 0..180 {
+            support::step(&mut b).unwrap();
+        }
+        let a = &b.actors()[boss];
+        assert!(
+            a.is_alive() && a.route_wait_remaining().unwrap() < wait,
+            "{key}"
+        );
+        assert_eq!(a.tile(), (3, 10));
+        assert!(a.hp_ratio() < 1., "{key} took no damage");
+        assert!(!b.take_match_events().iter().any(|e| e[0] == "enemyLeak"));
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn only_the_leader_is_protected_and_portals_still_transport_enemies() {
+    let pack = support::pack();
+    let mut spec = field("enemy_9035_acspider", false);
+    // A mob shares the leader's wait and a part reaches its final leg.
+    spec["routes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"start":[2,2],"end":[2,2]}));
+    spec["spawns"].as_array_mut().unwrap().extend([
+        json!({"enemyKey":"enemy_1007_slime","time":0,"count":1,"routeIndex":0}),
+        json!({"enemyKey":"enemy_1007_slime","time":0,"count":1,"routeIndex":1,"tag":"part"}),
+    ]);
+    let mut b = build(pack, &spec);
+    // Three simultaneous actions at 0, 0.05 and 0.10 seconds.
+    for _ in 0..4 {
+        support::step(&mut b).unwrap();
+    }
+    assert!(b.actors().iter().any(|a| a.is_boss() && a.is_alive()));
+    let leaks = |b: &mut Battle| {
+        b.take_match_events()
+            .iter()
+            .filter(|e| e[0] == "enemyLeak")
+            .count()
+    };
+    assert_eq!(leaks(&mut b), 2);
+    // A summoned enemy reaching the portal must disappear for three seconds.
+    let summon = b
+        .spawn_boss_enemy(
+            json!({
+                "enemyKey":"enemy_1007_slime","route":{"start":[1,3],"end":[1,3]}
+            }),
+            None,
+        )
+        .unwrap();
+    support::step(&mut b).unwrap();
+    assert!(b.actors()[summon].is_hidden());
+    for _ in 0..92 {
+        support::step(&mut b).unwrap();
+    }
+    let mob = &b.actors()[summon];
+    assert!(mob.is_alive() && !mob.is_hidden());
+    assert_eq!(mob.tile(), (5, 10));
+    assert_eq!(leaks(&mut b), 0);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn leader_patrol_loops_and_a_finite_route_cannot_leak() {
+    let pack = support::pack();
+    for patrol in [false, true] {
+        let mut spec = field("enemy_9017_achunt", false);
+        spec["routes"][0] = json!({
+            "start":[3,10],"end":[3,10],
+            "steps":[{"t":if patrol {"patrol"} else {"move"},"p":[3,9]},
+                     {"t":"move","p":[3,10]}]
+        });
+        let mut b = build(pack, &spec);
+        let mut visits = 0;
+        let mut last_col = 10;
+        for _ in 0..900 {
+            support::step(&mut b).unwrap();
+            let a = b.actors().iter().find(|a| a.is_boss()).unwrap();
+            assert!(a.is_alive());
+            let col = a.tile().1;
+            if last_col != col && col == 9 {
+                visits += 1;
+            }
+            last_col = col;
+        }
+        if patrol {
+            assert!(visits >= 2, "patrol stopped after {visits} visits");
+        } else {
+            assert_eq!(visits, 1);
+            assert_eq!(last_col, 10);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn each_leader_hit_rounds_up_before_it_reaches_the_shared_pool() {
+    let mut b = build(support::pack(), &field("enemy_9035_acspider", false));
+    support::step(&mut b).unwrap();
+    let boss = b.actors().iter().position(|a| a.is_boss()).unwrap();
+    let before = b.actors()[boss].hp();
+    for amount in [10.25, 10.25, 299_999.5] {
+        b.lose_hp(boss, amount, None, &[]);
+    }
+    assert_eq!(before - b.actors()[boss].hp(), 22.);
+    let hits: Vec<_> = b
+        .take_match_events()
+        .into_iter()
+        .filter(|e| e[0] == "hit")
+        .map(|e| e[1].as_f64().unwrap())
+        .collect();
+    assert_eq!(hits, [11., 11.]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn leader_escorts_yield_one_step_per_spawn_without_rounding_each_step_to_field_ticks() {
+    for hidden in [false, true] {
+        let mut spec = field("enemy_9035_acspider", hidden);
+        spec["spawns"].as_array_mut().unwrap().push(json!({
+            "enemyKey":"enemy_1007_slime","time":0,"count":3,"interval":0,"routeIndex":0
+        }));
+        let mut b = build(support::pack(), &spec);
+        // Deadlines 0.05, 0.10, 0.15 first become visible on ticks 2, 3, 5.
+        for expected in [0, 0, 1, 2, 2, 3] {
+            support::step(&mut b).unwrap();
+            let escorts = b
+                .actors()
+                .iter()
+                .filter(|a| a.key() == "enemy_1007_slime")
+                .count();
+            assert_eq!(escorts, expected);
+        }
+    }
+}
+
+// This operator gains 2 Siracusa layers per kill. Those of the leader's own death come too late.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_blow_that_ends_a_leader_battle_adds_no_layers() {
+    let mut spec = field("enemy_9029_acfnc", false);
+    spec["flags"] = json!({"dpInit":100,"dpMax":100,"leadIn":0,"layerGainsEnabled":true});
+    // The mob waits short of the exit.
+    spec["routes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"motion":"WALK","start":[3,14],"end":[3,10],"steps":[{"t":"wait","s":999}]}));
+    spec["spawns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"enemyKey":"enemy_1007_slime","routeIndex":1,"time":0,"count":1}));
+    spec["players"][0]["units"] = json!([{
+        "uid":1,"kind":"chess","chessId":"chess_char_6_06_a","row":3,"col":2,"dir":"LEFT","items":[]
+    }]);
+    spec["players"][0]["bonds"] =
+        json!({"siracusaShip":{"active":true,"tier":1,"count":2,"layers":0}});
+    let mut b = build(support::pack(), &spec);
+    while b.time() < 1. || !b.actors()[0].is_alive() {
+        support::step(&mut b).unwrap();
+    }
+    let mut layers = vec![];
+    for boss in [false, true] {
+        let target = b
+            .actors()
+            .iter()
+            .position(|a| a.is_enemy() && a.is_boss() == boss)
+            .unwrap();
+        // Nothing can be hurt during its entrance, and a leader rejects single hits of 300000.
+        while b.actors()[target].is_alive() {
+            support::step(&mut b).unwrap();
+            assert!(b.time() < 20.);
+            let mut hit = DamageEvent::new(Some(0), DamageType::True, 2e5);
+            hit.no_sp = true;
+            b.deal_damage(target, hit);
+        }
+        layers.push(b.field_effects(0).layers.live("siracusaShip"));
+    }
+    assert_eq!(layers, [2., 2.]);
+}

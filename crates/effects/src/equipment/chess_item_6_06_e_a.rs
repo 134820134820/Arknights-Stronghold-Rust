@@ -40,7 +40,7 @@ pub(super) fn install(hooks: &mut Hooks) {
 
 fn attract(battle: &mut Battle, effect: GuardSystem) {
     let (x, y) = battle.actors()[effect.unit].position();
-    // enemiesInRadius keeps spawn order and includes stealthed enemies.
+    // Targets keep spawn order and include stealthed enemies.
     let targets: Vec<_> = battle
         .actors()
         .iter()

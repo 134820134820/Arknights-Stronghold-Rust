@@ -1,3 +1,4 @@
+// 早露.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag};
@@ -10,7 +11,8 @@ const S3: &str = "skchr_poca_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const STUDENT: &str = "talent:poca:students";
 const DRIVE: &str = "talent:poca:studentSkills";
-const STUDENT_TICK: f64 = 0.3;
+const STUDENT_TICK: f64 = 0.3; // seconds between student checks
+/// Members of 【乌萨斯学生自治团】.
 const STUDENTS: &[&str] = &[
     "char_196_sunbr",
     "char_115_headbr",
@@ -64,7 +66,7 @@ pub(super) fn configure(
         skill.attack.no_attack = true;
         skill.attack.projectile = Some(Projectile::Beam);
     }
-    // 学生楷模: statBuff on her team's students at the talent install, before the bonds' buffs.
+    // 学生楷模: a permanent buff on her team's students, applied before the bonds' buffs.
     let student_atk = n(t1, "atk", 0.);
     if student_atk.is_finite() && student_atk != 0. {
         unit.talents.push(Talent::RosterPermanent {
@@ -101,6 +103,10 @@ fn heavy(a: &Actor, c: Poca) -> bool {
     a.is_enemy() && a.mass() >= c.heavy_at
 }
 
+/// Count this player's student-group
+/// operators using a skill. Refresh
+/// every 0.3 seconds and whenever
+/// a student starts a skill.
 fn team(b: &Battle, i: usize) -> Vec<usize> {
     let seat = b.actors()[i].field_seat();
     b.actors()
@@ -257,10 +263,24 @@ pub(super) fn install(h: &mut Hooks) {
         let state = b.actor_mut(i).content_mut().get_or_default::<Avalanche>();
         state.cast += 1;
         state.left = c.strikes;
-        state.targets.clone_from(&targets);
+        state.targets = targets;
+    });
+    // S3 chooses its targets at the start of the cast; the binding and the strikes begin at the spell point.
+    h.on_skill_spell.on(0, false, |b, i, skill| {
+        if skill.id != S3 {
+            return;
+        }
+        let Some(c) = b.actors()[i].unit_config::<Poca>().copied() else {
+            return;
+        };
+        let Some(state) = b.actors()[i].content().get::<Avalanche>() else {
+            return;
+        };
         let cast = state.cast;
-        for j in targets {
-            b.status(i, j, Status::Bind, skill.duration);
+        for j in state.targets.clone() {
+            if !link_broken(&b.actors()[j]) {
+                b.status(i, j, Status::Bind, skill.duration);
+            }
         }
         b.after_effect(0., false, move |b| {
             if strike(b, i, cast) {

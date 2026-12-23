@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Debug)]
 pub(super) enum Action {
-    /// One unit's half-second pulse (area effects; a retry of its summoned piece). Registered per unit
+    /// One unit's half-second aura pulse. Registered per carrier
     /// before the battle starts: among timers due at the same instant these run first, in unit order; a
     /// timer due earlier in the same tick runs before them.
     UnitPulse(usize),
@@ -20,6 +20,7 @@ pub(super) enum Action {
     Bleed {
         source: usize,
         target: usize,
+        deployment: u32,
         amount: f64,
         left: u8,
     },
@@ -41,20 +42,30 @@ pub(super) struct Timer {
 impl Battle {
     pub(super) fn schedule_auras(&mut self) {
         for i in 0..self.n_ops {
-            // JS installs a kit and its timers before moving on to the next operator.
-            self.schedule(0., Action::UnitPulse(i));
+            // Each operator's kit and timers are installed completely before the next operator's.
+            self.schedule_talent_auras(i);
             self.install_unit(i);
             self.install_actor_hooks(i);
         }
     }
     pub(super) fn schedule(&mut self, delay: f64, action: Action) -> u64 {
         self.timer_seq += 1;
+        let due = self.time() + delay;
+        self.next_timer = self.next_timer.min(due);
         self.timers.push(Timer {
-            due: self.time() + delay,
+            due,
             seq: self.timer_seq,
             action,
         });
         self.timer_seq
+    }
+
+    /// The pending heal-over-time timers.
+    pub(super) fn recovery_timers_mut(&mut self) -> impl Iterator<Item = &mut area::HealingTimer> {
+        self.timers.iter_mut().filter_map(|t| match &mut t.action {
+            Action::Recovery(h) => Some(h),
+            _ => None,
+        })
     }
 
     pub(super) fn remove_actor_handlers(&mut self, owner: usize) {
@@ -71,10 +82,21 @@ impl Battle {
     pub(super) fn run_timers(&mut self) {
         let now = self.time() + 1e-9;
 
+        // Cancellation can leave a conservative, early wake-up. Do not
+        // retire other owners until at least one timer is genuinely due.
+        if self.next_timer > now {
+            return;
+        }
         if !self.timers.iter().any(|t| t.due <= now) {
+            self.next_timer = self
+                .timers
+                .iter()
+                .map(|t| t.due)
+                .fold(f64::INFINITY, f64::min);
             return;
         }
         let actors = &self.actors;
+        // Retire recurring enemy timers at the end of the frame in which the enemy leaves.
         self.timers.retain(|t| {
             !matches!(
                 t.action,
@@ -83,7 +105,15 @@ impl Battle {
             )
         });
         let mut due = std::mem::take(&mut self.due_timers);
-        due.extend(self.timers.extract_if(.., |t| t.due <= now));
+        self.next_timer = f64::INFINITY;
+        due.extend(self.timers.extract_if(.., |t| {
+            if t.due <= now {
+                true
+            } else {
+                self.next_timer = self.next_timer.min(t.due);
+                false
+            }
+        }));
         due.sort_by(|a: &Timer, b| a.due.total_cmp(&b.due).then(a.seq.cmp(&b.seq)));
         // A callback registered while draining the snapshot is first eligible next tick.
         for mut timer in due.drain(..) {
@@ -123,10 +153,14 @@ impl Battle {
                     Action::Bleed {
                         source,
                         target,
+                        deployment,
                         amount,
                         left,
                     } => {
-                        if !self.actors[*target].alive || !self.actors[*source].alive {
+                        if !self.actors[*target].alive
+                            || self.actors[*target].seq != *deployment
+                            || !self.actors[*source].alive
+                        {
                             None
                         } else {
                             self.deferred_bleed_tick(*source, *target, *amount);
@@ -141,6 +175,7 @@ impl Battle {
                     if timer.due <= now {
                         timer.due = self.time() + interval;
                     }
+                    self.next_timer = self.next_timer.min(timer.due);
                     self.timers.push(timer);
                     break;
                 }

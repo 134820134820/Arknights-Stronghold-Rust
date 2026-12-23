@@ -11,7 +11,8 @@ pub(super) fn read(a: AbilityInput<'_>) -> Params {
     Params {
         delay: a.talent_or("Attack.delay", 1.),
         fuse: a.talent_or("Attack.attack@projectile_delay_time", 4.),
-        radius: a.talent_or("Attack.attack@projectile_radius", 1.1),
+        // The shell's blast radius is 1 tile unless the data overrides it.
+        radius: a.talent_or("Attack.attack@projectile_range", 1.),
     }
 }
 pub(super) const HOOKS: Hooks = Hooks {

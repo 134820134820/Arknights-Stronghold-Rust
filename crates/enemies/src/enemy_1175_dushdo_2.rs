@@ -24,26 +24,18 @@ fn tick(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
         return;
     }
     let (x, y) = actor.position();
-    let bat = actor.enemy_definition().unwrap().bat;
-    let partner = battle.actors().iter().find(|peer| {
+    // Each guard owns its own aura. A distant guard
+    // cannot suppress the aura of a closer one.
+    let nearby = battle.actors().iter().any(|peer| {
         matches!(peer.key(), "enemy_1174_duholy" | "enemy_1174_duholy_2")
-            && peer.is_alive()
-            && !peer.is_hidden()
-            && peer.body_near(x, y, 3.)
+            && ally_field::in_partner_range(peer, x, y)
     });
-    if let Some(peer) = partner {
-        let radius = peer
-            .enemy_ability()
-            .and_then(|a| a.config::<ally_field::Params>())
-            .map_or(1.1, |p| p.radius);
-        let (px, py) = peer.position();
-        if bat > 0. && simcore_model::math::hypot(px - x, py - y) <= radius + 1e-9 {
-            let mut buff = Buff::new(
-                "ab:shadowSync",
-                json!({"batPct":ability.config::<f64>().unwrap() / bat}),
-            );
-            buff.left = 0.6;
-            battle.actor_mut(i).put(buff);
-        }
+    if nearby {
+        let mut buff = Buff::new(
+            "ab:shadowSync",
+            json!({"batFlat":ability.config::<f64>().unwrap()}),
+        );
+        buff.left = 0.6;
+        battle.actor_mut(i).put(buff);
     }
 }

@@ -43,7 +43,7 @@ pub(super) fn blast(
             .chain(enemies)
             .filter(|&j| {
                 let t = &b.actors()[j];
-                t.is_alive() && !t.is_flying() && t.body_near(x, y, r)
+                t.is_alive() && !t.is_flying() && t.overlaps_circle(x, y, r)
             })
             .collect();
         for j in targets {

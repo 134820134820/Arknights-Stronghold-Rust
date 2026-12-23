@@ -60,6 +60,7 @@ pub(super) fn configure(
     Ok(())
 }
 
+// The timed heavy-injury state, shared by the operators who can put an ally into it.
 pub(super) fn apply_dying(
     battle: &mut Battle,
     source: usize,
@@ -67,6 +68,9 @@ pub(super) fn apply_dying(
     life: f64,
     speed: f64,
 ) {
+    // Only one cripple effect can occupy the
+    // same group. The salt cannon already holds
+    // one, so it rejects the incoming cripple.
     if battle.actors()[target].buffs().iter().any(|b| b.key == "cripple1") {
         return;
     }
@@ -177,6 +181,8 @@ fn install_owner(b: &mut Battle, owner: usize) {
             .on_damage_hit
             .on_owned(owner, 0, false, |battle, j, damage| {
                 let i = battle.hook_owner().unwrap();
+                // Against a sufficiently heavy target, scale the
+                // damage before defence. Skill damage also qualifies.
                 if damage.source != Some(i) {
                     return;
                 }

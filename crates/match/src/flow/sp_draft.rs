@@ -1,3 +1,4 @@
+// Choice validation and application live in choices.rs.
 use super::phases::{DecisionKind, Flow};
 use crate::{array, choices::generate_draft, match_state::Phase};
 use serde_json::json;
@@ -22,8 +23,7 @@ impl Flow {
         };
         draft.as_object_mut().unwrap().extend(
             json!({
-                "order":self.draw_order(&alive),"idx":0,"picks":{},"taken":{},
-                "untimed":self.game.solo_untimed(),"turnDeadline":0
+                "order":self.draw_order(&alive),"idx":0,"picks":{},"taken":{}
             })
             .as_object()
             .unwrap()
@@ -31,9 +31,8 @@ impl Flow {
         );
         self.game.state.phase = Phase::SpDraft;
         self.game.state.sp = draft;
-        self.game.set_deadline(None, false);
         self.game.start_sp_turn();
-        self.request_human_card();
+        self.request_card();
     }
 
     fn sp_turn(&self) -> Option<usize> {
@@ -41,24 +40,14 @@ impl Flow {
         self.player_index(s["order"][s["idx"].as_u64()? as usize].as_str()?)
     }
 
-    pub fn available_sp_cards(&self) -> Vec<usize> {
-        array(&self.game.state.sp["cards"])
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| self.game.sp_card_available(c).then_some(i))
-            .collect()
-    }
-
-    pub(crate) fn request_human_card(&mut self) {
+    pub(crate) fn request_card(&mut self) {
         if let Some(seat) = self.sp_turn()
-            && !self.available_sp_cards().is_empty()
+            && array(&self.game.state.sp["cards"])
+                .iter()
+                .any(|card| self.game.sp_card_available(card))
         {
             self.request(seat, DecisionKind::Card);
-        }
-    }
-
-    pub(crate) fn finish_sp_draft(&mut self) {
-        if self.game.state.phase == Phase::SpDraft {
+        } else {
             self.enter_prep();
         }
     }

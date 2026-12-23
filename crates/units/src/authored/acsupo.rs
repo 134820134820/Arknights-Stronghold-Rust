@@ -7,7 +7,7 @@ const S1: &str = "skchr_acsupo_1";
 const S2: &str = "skchr_acsupo_2";
 const S3: &str = "skchr_acsupo_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
-const AURA_IV: f64 = 0.25;
+const AURA_IV: f64 = 0.25; // aura refresh interval, in seconds
 const AURA_DUR: f64 = 0.4;
 const SYNC: &str = "acsupo:t1";
 
@@ -110,8 +110,8 @@ fn pulse_allies(b: &mut Battle, i: usize, c: Raidian) {
     let speed = c.ally_speed * if s3_active(b, i) { c.boost } else { 1. };
     for j in 0..b.actors().len() {
         let a = &b.actors()[j];
-        // battle.alliesFor(unit): every deployed ally but a device (a summon or a hidden one too), then allySelectable —
-        // reading another ally's `.s.flags.isolated` syncs its HP.
+        // Every deployed ally but a device counts, summons and hidden ones too, unless it is isolated.
+        // Reading another ally's isolated flag also syncs its HP.
         if a.is_enemy() || !a.is_alive() || a.is_device() || (j != i && a.is_isolated()) {
             continue;
         }
@@ -200,6 +200,7 @@ fn install_raidian(b: &mut Battle, i: usize) {
     }
     if c.phys_cut > 0. || c.arts_cut > 0. {
         if b.content().get::<LureOwners>().is_none() {
+            // Registered once, when the first owner is installed, which fixes its place among equal priorities.
             b.hooks_mut().on_damage_hit.on(300, false, lure_hit);
         }
         b.content_mut().get_or_default::<LureOwners>().0.push(i);

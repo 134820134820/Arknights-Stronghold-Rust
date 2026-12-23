@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, Flag};
+use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, Flag, StatusEvent};
 use simcore_model::combat::{DamageType, Status};
 use std::cell::Cell;
 
@@ -11,7 +11,7 @@ const STATUSES: [Status; 6] = [
     Status::Cold,
     Status::Palsy,
     Status::Groundbind,
-];
+]; // The random draw indexes this list, so the order matters.
 const SPEED: &str = "bond:siracusa";
 const STEALTH: &str = "bond:siracusa:stealth";
 
@@ -37,7 +37,7 @@ struct Siracusa {
     aspd_per_layer: f64,
     assassin: Option<Assassin>,
     six: Option<Power>,
-    /// siracusa_power next_time of each member (roster index): the earliest next status roll.
+    /// The earliest next status roll of each member (roster index).
     next_roll: std::collections::HashMap<usize, f64>,
 }
 
@@ -50,6 +50,10 @@ struct Power {
     count: f64,
     damage: f64,
     damage_per_layer: f64,
+}
+
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<Siracusa>()?.members)
 }
 
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
@@ -101,6 +105,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
     Ok(())
 }
 
+// The pseudo-random distribution constant whose average rate is `probability`, found by 50 bisection steps.
 fn prd_constant(probability: f64) -> f64 {
     if !(0. < probability && probability < 1.) {
         return if probability >= 1. { 1. } else { 0. };
@@ -137,6 +142,9 @@ fn end_stealth(battle: &mut Battle, unit: usize) {
 
 pub(super) fn install_hooks(hooks: &mut Hooks) {
     hooks.on_effect_setup.on(0, false, |b| {
+        if !installed::<Siracusa>(b) {
+            return;
+        }
         b.hooks_mut()
             .on_deploy
             .on(0, false, |b, unit, _| deploy(b, unit));
@@ -211,7 +219,7 @@ fn roll_regulation_status(b: &mut Battle, target: usize, hit: &DamageEvent, _: f
         return;
     }
     if b.rng_draw() < power.probability {
-        // siracusa_power: next_time = now + create_cd only after Dice succeeds.
+        // The wait before the next roll starts only when a roll succeeds.
         if let Some((effects, _)) = b.owner_effects_mut(source)
             && let Some(cfg) = effects.seat_state.get_mut::<Siracusa>()
         {
@@ -224,7 +232,8 @@ fn roll_regulation_status(b: &mut Battle, target: usize, hit: &DamageEvent, _: f
             duration
         };
         let status = STATUSES[(b.rng_draw() * STATUSES.len() as f64) as usize];
-        b.status(source, target, status, duration);
+        let event = StatusEvent::abnormal_creator(status, duration);
+        b.apply_status(Some(source), target, event);
     }
 }
 
@@ -236,6 +245,7 @@ fn status_roll_ready(now: f64, next: f64) -> bool {
     now + 1e-9 >= next
 }
 
+// One pulse for each qualified enemy, in encounter order.
 fn pulse(b: &mut Battle, p: Power, credit: usize) {
     let Some((effects, _)) = b.owner_effects(credit) else {
         return;
@@ -271,9 +281,11 @@ fn pulse(b: &mut Battle, p: Power, credit: usize) {
                 break;
             };
             let (dx, dy) = (candidate.x - x, candidate.y - y);
+            // The splash compares map positions, without body radii.
             if crate::located_enemy(candidate) && dx * dx + dy * dy <= 1.1 * 1.1 + 1e-9 {
                 let mut hit = DamageEvent::periodic(amount, Some(credit));
                 hit.attack_type = AttackType::Splash;
+                hit.off_target = true;
                 hit.tags.push("bond:siracusa");
                 b.deal_damage(k, hit);
             }
@@ -320,7 +332,7 @@ fn damaged(battle: &mut Battle, target: usize, event: &DamageEvent, _: f64) {
     if !target_actor.is_enemy()
         || !target_actor.alive
         || event.kind == DamageType::Element
-        || event.attack_type == AttackType::Splash
+        || event.attack_type != AttackType::Normal
         || event.tags.iter().any(|tag| {
             matches!(*tag, "dot" | "periodic" | "addition" | "item" | "hpLoss")
                 || tag.starts_with("bond:")
@@ -395,6 +407,7 @@ mod tests {
         rolled
     }
 
+    // after a status lands the member waits 0.2 s before the next roll.
     #[test]
     fn status_roll_has_a_create_cd() {
         // One attack that hits five enemies in the same tick: one roll, not five.

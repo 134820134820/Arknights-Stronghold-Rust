@@ -42,6 +42,8 @@ pub struct PlayerEffects {
     pub seat_state: ContentState,
 }
 
+/// Cap each layer count and
+/// their combined total at 999.
 pub const BOND_LAYER_CAP: f64 = 999.;
 
 /// Track one player's bond layers in first-gain
@@ -139,7 +141,12 @@ impl BondLayers {
 
     /// Effects use the sum of fixed and temporary layers, capped at 999.
     pub fn live(&self, id: &str) -> f64 {
-        let temp = self.temp(id);
+        self.live_excluding_temp(id, 0.)
+    }
+
+    /// Exclude pending battle-start grants before applying the combined cap.
+    pub fn live_excluding_temp(&self, id: &str, pending: f64) -> f64 {
+        let temp = self.temp(id) - pending;
         let fixed = self.fixed(id);
         if temp > 0. {
             (fixed + temp).min(BOND_LAYER_CAP.max(fixed))
@@ -225,15 +232,6 @@ pub struct HitModifiers {
     pub weak_hit: bool,
     pub weak_enemy_hit: bool,
     pub weak_enemy_calculation: bool,
-    pub additional_arts: Option<AdditionalArts>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct AdditionalArts {
-    pub base: f64,
-    pub per_layer: f64,
-    pub bond: &'static str,
-    pub tag: &'static str,
 }
 
 #[derive(Debug, Default)]
@@ -419,21 +417,9 @@ impl PlayerEffects {
         ])
     }
 
-    /// Project native hit reactions onto battle actor IDs. Deployment grants stay in player-local state.
+    /// Project native hit reactions onto battle actor IDs. Deployment grants and hit modifiers stay in player-local
+    /// state (`Battle::unit_hit_modifiers`).
     pub fn append_shared_hit_effects(&mut self, other: &mut Self, first_actor: usize) {
-        if let Some(source) = other.state.get::<Vec<HitModifiers>>() {
-            let modifiers = self.state.get_or_default::<Vec<HitModifiers>>();
-            modifiers.resize(first_actor, HitModifiers::default());
-            modifiers.extend_from_slice(source);
-        }
-        if let Some(hooks) = other.state.get_mut::<Vec<WeakEquipment>>() {
-            let combined = self.state.get_or_default::<Vec<WeakEquipment>>();
-            combined.extend(
-                std::mem::take(hooks)
-                    .into_iter()
-                    .map(|hook| WeakEquipment(hook.0 + first_actor)),
-            );
-        }
         if let Some(hooks) = other.state.get_mut::<Vec<ColdOnDamage>>() {
             let combined = self.state.get_or_default::<Vec<ColdOnDamage>>();
             combined.extend(std::mem::take(hooks).into_iter().map(|mut hook| {
@@ -462,6 +448,17 @@ pub struct DamageShare {
     pub members: Vec<bool>,
     pub ratio: f64,
     pub thorns: Option<Thorns>,
+}
+
+impl DamageShare {
+    /// An operator that joined from the bench shares damage and answers hits on its own cooldown.
+    pub fn join(&mut self, unit: usize) {
+        self.members.resize(unit + 1, false);
+        self.members[unit] = true;
+        if let Some(thorns) = &mut self.thorns {
+            thorns.last_at.resize(unit + 1, f64::NEG_INFINITY);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -505,13 +502,24 @@ impl SkillEndSp {
             milestone_sp,
         }
     }
+
+    pub fn is_member(&self, unit: usize) -> bool {
+        self.members.get(unit) == Some(&true)
+    }
+
+    /// An operator that joined from the bench.
+    pub fn join(&mut self, unit: usize) {
+        self.members.resize(unit + 1, false);
+        self.members[unit] = true;
+    }
+
     /// At a living operator's skill end, roll once
     /// for both the member's SP gain and the powered
     /// layer bonus. Apply eligible gains separately,
     /// member first. Skip the roll if neither applies.
     pub fn on_skill_end(&self, unit: usize, layers: f64, rng: &mut Rng) -> [f64; 2] {
         let chance = (self.base_prob + self.prob_per_stack * layers).clamp(0.0, 1.0);
-        let member = self.members.get(unit) == Some(&true);
+        let member = self.is_member(unit);
         let milestone = self.milestone.is_some_and(|level| layers >= level);
         if !(member || milestone) || rng.draw() >= chance {
             return [0.0, 0.0];
@@ -585,6 +593,11 @@ impl ConcealOnDamage {
 
 #[derive(Debug)]
 enum ReviveTrigger {
+    Shared {
+        unit: usize,
+        limit: i64,
+        used: std::rc::Rc<std::cell::Cell<i64>>,
+    },
     Guaranteed {
         unit: Option<usize>,
         left: i64,
@@ -594,7 +607,6 @@ enum ReviveTrigger {
         bond: &'static str,
         probability: (f64, f64),
         sp: f64,
-        last_attempt: Vec<Option<f64>>,
     },
 }
 
@@ -605,16 +617,22 @@ pub struct ReviveOnExit {
 }
 
 impl ReviveOnExit {
+    pub fn shared(
+        priority: u8,
+        unit: usize,
+        limit: i64,
+        used: std::rc::Rc<std::cell::Cell<i64>>,
+    ) -> Self {
+        Self {
+            priority,
+            trigger: ReviveTrigger::Shared { unit, limit, used },
+        }
+    }
+
     /// Ground operators entering after the roster snapshot can also trigger a field-wide roll.
     pub fn add_ground_operator(&mut self, actor: usize) {
-        if let ReviveTrigger::Roll {
-            eligible,
-            last_attempt,
-            ..
-        } = &mut self.trigger
-        {
+        if let ReviveTrigger::Roll { eligible, .. } = &mut self.trigger {
             eligible.resize(actor + 1, false);
-            last_attempt.resize(actor + 1, None);
             eligible[actor] = true;
         }
     }
@@ -633,7 +651,6 @@ impl ReviveOnExit {
         probability: (f64, f64),
         sp: f64,
     ) -> Self {
-        let last_attempt = vec![None; eligible.len()];
         Self {
             priority,
             trigger: ReviveTrigger::Roll {
@@ -641,7 +658,6 @@ impl ReviveOnExit {
                 bond,
                 probability,
                 sp,
-                last_attempt,
             },
         }
     }
@@ -660,53 +676,57 @@ impl ReviveOnExit {
         }
     }
 
-    /// Call in priority order after exit bookkeeping. Mark a successful free deploy with `record_deploy`.
+    /// Call in priority order after exit bookkeeping. `answered` is true once an earlier revive stood the
+    /// operator up or handed it a card. A revive is a card for the next spawn; a counted one spends its
+    /// count as it hands the card out.
     pub fn on_exit(
         &mut self,
         unit: usize,
         reason: DeathReason,
-        alive: bool,
+        answered: bool,
         removed: bool,
-        at: f64,
         layers: &BondLayers,
         rng: &mut Rng,
     ) -> bool {
-        if alive || removed {
+        if answered || removed {
             return false;
         }
         match &mut self.trigger {
+            ReviveTrigger::Shared {
+                unit: wearer,
+                limit,
+                used,
+            } => {
+                if reason != DeathReason::Killed || unit != *wearer || used.get() >= *limit {
+                    return false;
+                }
+                used.set(used.get() + 1);
+                true
+            }
             ReviveTrigger::Guaranteed {
                 unit: recipient,
                 left,
             } => {
-                reason == DeathReason::Killed
+                let granted = reason == DeathReason::Killed
                     && *left > 0
-                    && recipient.is_none_or(|index| unit == index)
+                    && recipient.is_none_or(|index| unit == index);
+                if granted {
+                    *left -= 1;
+                }
+                granted
             }
+            // The template has no once-per-frame guard: every knock-out rolls.
             ReviveTrigger::Roll {
                 eligible,
                 bond,
                 probability: (base, per_layer),
-                last_attempt,
                 ..
             } => {
                 let chance = (*base + *per_layer * layers.live(bond)).clamp(0., 1.);
-                if reason != DeathReason::Killed
-                    || eligible.get(unit) != Some(&true)
-                    || last_attempt[unit] == Some(at)
-                    || rng.draw() >= chance
-                {
-                    return false;
-                }
-                last_attempt[unit] = Some(at);
-                true
+                reason == DeathReason::Killed
+                    && eligible.get(unit) == Some(&true)
+                    && rng.draw() < chance
             }
-        }
-    }
-
-    pub fn record_deploy(&mut self) {
-        if let ReviveTrigger::Guaranteed { left, .. } = &mut self.trigger {
-            *left -= 1;
         }
     }
 }
@@ -736,47 +756,98 @@ impl ColdOnDamage {
     }
 }
 
-/// A map effect is identified by real alias keys, not by its display name or band ID.
-pub fn is_map_grant(buff: &Value) -> bool {
-    buff["key"] == "auto_chess_change_map"
-        && buff["p"].as_object().is_some_and(|params| {
-            params.keys().any(|key| {
-                (key.starts_with("char_") || key.starts_with("trap_")) && key.contains('#')
-            })
-        })
-}
-
-/// Resolve the player's match-wide preset list in the order the reference reads it.
-pub fn match_bands<'a>(player: &'a Value, data: &'a Value) -> impl Iterator<Item = &'a str> {
-    let bands = crate::json::list(&player["contentInfo"]["matchBands"]);
-    let bands = if bands.is_empty() {
-        std::slice::from_ref(&player["bandId"])
+/// The current skill replaces the opening preset's battle effect rows.
+pub fn preset_rows<'a>(player: &Value, effects: &'a Value) -> Result<&'a [Value], String> {
+    let band = player["bandId"].as_str().unwrap_or_default();
+    let command = player["commandEffectId"].as_str().unwrap_or_default();
+    if band.is_empty() && command.is_empty() {
+        return Ok(&[]);
+    }
+    let record = if command.is_empty() {
+        &effects["presets"][band]["buffs"]
     } else {
-        bands
+        &effects["effects"][command]
     };
-    bands.iter().filter_map(|band| {
-        let id = band.as_str()?;
-        Some(data["presets"][id]["effectRef"].as_str().unwrap_or(id))
+    record.as_array().map(Vec::as_slice).ok_or_else(|| {
+        format!("unsupported preset record (bandId={band}, commandEffectId={command})")
     })
 }
 
-pub fn medic_band(data: &Value, id: &str) -> bool {
-    const BAND: &str = "band_amedic";
-    id == BAND || data["presets"][id]["effectRef"] == BAND
+pub fn is_map_grant(buff: &Value) -> bool {
+    buff["key"] == "auto_chess_change_map"
+}
+
+pub struct MapGrant<'a> {
+    at_least: bool,
+    threshold: u64,
+    pub aliases: Vec<(&'a str, bool)>,
+}
+
+impl MapGrant<'_> {
+    pub fn applies(&self, golden: u64) -> bool {
+        if self.at_least {
+            golden >= self.threshold
+        } else {
+            golden <= self.threshold
+        }
+    }
+}
+
+pub fn map_grant<'a>(buff: &'a Value, effects: &Value) -> Result<Option<MapGrant<'a>>, String> {
+    if !is_map_grant(buff) {
+        return Ok(None);
+    }
+    if !buff["bbKey"].is_null() {
+        return Err(format!("unexpected battle key {}", buff["bbKey"]));
+    }
+    let params = buff["p"].as_object().ok_or("missing map parameters")?;
+    let at_least = match buff["p"]["common_condition"].as_str() {
+        Some("condition_golden_chess_ge") => true,
+        Some("condition_golden_chess_le") => false,
+        _ => {
+            return Err(format!(
+                "unknown condition {}",
+                buff["p"]["common_condition"]
+            ));
+        }
+    };
+    let threshold = buff["p"]["cnt"]
+        .as_u64()
+        .ok_or("invalid golden chess threshold")?;
+    let mut aliases = Vec::new();
+    for (alias, value) in params {
+        if matches!(alias.as_str(), "cnt" | "common_condition") {
+            continue;
+        }
+        let Some((unit, slot)) = alias.split_once('#') else {
+            return Err(format!("invalid map alias {alias:?}"));
+        };
+        if !matches!(unit, "char_605_cmedic" | "char_613_acmedc")
+            || !matches!(slot, "1" | "2_multi_only" | "3" | "4_multi_only")
+            || !effects["mapUnits"][unit].is_object()
+        {
+            return Err(format!("unsupported map alias {alias}"));
+        }
+        let visible = match value.as_u64() {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return Err(format!("invalid visibility for {alias}: {value}")),
+        };
+        aliases.push((alias.as_str(), visible));
+    }
+    if aliases.is_empty() {
+        return Err("missing map aliases".into());
+    }
+    Ok(Some(MapGrant {
+        at_least,
+        threshold,
+        aliases,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn match_bands_uses_explicit_list_or_falls_back_to_the_opening_band() {
-        let data = json!({"presets":{"alias":{"effectRef":"band_amedic"}}});
-        let mut player = json!({"bandId":"alias"});
-        assert!(match_bands(&player, &data).eq(["band_amedic"]));
-        player["contentInfo"]["matchBands"] = json!(["other", "alias", "other"]);
-        assert!(match_bands(&player, &data).eq(["other", "band_amedic", "other"]));
-    }
 
     #[test]
     fn marked_attack_draws_even_with_certain_result() {
@@ -815,40 +886,26 @@ mod tests {
                 bond: "bond",
                 probability: (0., 0.01),
                 sp: 5.0,
-                last_attempt: vec![None],
             },
         };
-        assert!(!counted.on_exit(
-            0,
-            DeathReason::Retreat,
-            false,
-            false,
-            0.0,
-            &layers,
-            &mut rng
-        ));
-        assert!(counted.on_exit(0, DeathReason::Killed, false, false, 0.0, &layers, &mut rng));
-        assert!(counted.on_exit(0, DeathReason::Killed, false, false, 0.0, &layers, &mut rng));
-        counted.record_deploy();
-        assert!(!counted.on_exit(0, DeathReason::Killed, false, false, 0.0, &layers, &mut rng));
+        assert!(!counted.on_exit(0, DeathReason::Retreat, false, false, &layers, &mut rng));
+        // the one counted revive is spent as its card is handed out
+        assert!(counted.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
+        assert!(!counted.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
         assert_eq!(rolled.sp_on_exit(0, DeathReason::Killed), 5.0);
-        assert!(!rolled.on_exit(
-            0,
-            DeathReason::Retreat,
-            false,
-            false,
-            0.0,
-            &layers,
-            &mut rng
-        ));
-        assert!(!rolled.on_exit(0, DeathReason::Killed, false, false, 0.0, &layers, &mut rng));
+        assert!(!rolled.on_exit(0, DeathReason::Retreat, false, false, &layers, &mut rng));
+        assert!(!rolled.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
         layers.settle("bond", 100., 100., 999., None);
-        assert!(rolled.on_exit(0, DeathReason::Killed, false, false, 0.0, &layers, &mut rng));
+        assert!(rolled.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
+        // No once-per-frame guard here: a second knock-out rolls again.
+        assert!(rolled.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
+        // A knock-out an earlier revive already answered does not roll.
         let after_roll = rng.0;
-        assert!(!rolled.on_exit(0, DeathReason::Killed, false, false, 0.0, &layers, &mut rng));
+        assert!(!rolled.on_exit(0, DeathReason::Killed, true, false, &layers, &mut rng));
         assert_eq!(rng.0, after_roll);
     }
 
+    // at 40+ layers a member's +12 and the all-operator +15 come from one shared Dice.
     #[test]
     fn swift_gains_share_one_roll() {
         let swift = SkillEndSp::new(
@@ -867,9 +924,7 @@ mod tests {
             match swift.on_skill_end(0, 40.0, &mut rng) {
                 [12.0, 15.0] => both += 1,
                 [0.0, 0.0] => {}
-                other => {
-                    panic!("split gains {other:?}");
-                }
+                other => panic!("split gains {other:?}"),
             }
             let mut again = Rng::new(seed);
             again.draw();

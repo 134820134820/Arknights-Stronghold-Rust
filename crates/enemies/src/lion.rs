@@ -6,8 +6,8 @@ const PIECES: [&str; 3] = [
     "enemy_10030_vtwand",
 ];
 const HELD: &str = "boss:equipHeld";
-const EQUIP_CLIP: f64 = 3.667;
-const REPEL_CLIP: f64 = 5.667;
+const EQUIP_CLIP: f64 = 110. / 30.;
+const REPEL_CLIP: f64 = 170. / 30.;
 const REPEL_EVENT: f64 = 4.3;
 
 #[derive(Debug)]
@@ -170,7 +170,8 @@ fn decree(b: &mut Battle, i: usize, sk: &Value, p: &Params) {
         if let Some(j) = holder {
             give(b, j, piece, p);
         } else {
-            // Summoned pieces inherit the round's enemy scale multipliers.
+            // The pieces carry the round's enemy multipliers like every other enemy. They are untargetable and
+            // invulnerable here, so nothing reads those yet.
             let mods = b.boss_summon_mods_for(i, 1.);
             let spawn = json!({"enemyKey":PIECES[piece],"tag":"part","countInTotal":false,"mods":mods,
                 "route":{"start":tile,"end":tile,"checkpoints":[{"type":"WAIT","time":99999}]}});
@@ -286,11 +287,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             b.record_missing_field(i, "content.lion");
             return;
         };
-        // Self-sacrifice settles at cast end for both normal and interrupted casts.
-        if state
-            .suicide
-            .is_some_and(|(end, _)| !can_cast || now + 1e-9 >= end)
-        {
+        // When the cast ends, normally or interrupted, the boss dies.
+        if state.suicide.is_some_and(|(end, _)| !can_cast || now + 1e-9 >= end) {
             let (_, amount) = state.suicide.take().unwrap();
             b.lose_boss_life(amount);
             b.kill_wave_actor(i, None);
@@ -348,7 +346,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             return None;
         };
         let equip_ready = state.equip_left <= 1e-9 && state.sp >= p.cost;
-        let repel = state.repel_left <= 1e-9 && !p.repel.is_null() && !a.flag(Flag::Silence);
+        let repel = state.repel_left <= 1e-9 && !p.repel.is_null() && can_cast_skill(a, now, "Suicide");
         let equip = equip_ready && !targets(b, i).is_empty();
         let use_equip = match (equip, repel) {
             (true, true) => {
@@ -375,8 +373,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             state.repel_left = (num(&p.repel, "cooldown", 0.) + REPEL_CLIP).max(DT);
             state.suicide = Some((now + REPEL_CLIP, num(&p.repel["bb"], "value", 0.).abs()));
             let scale = num(&p.repel["bb"], "atk_scale", 0.);
-            // Repel waits for its attack event at REPEL_EVENT rather than hitting at cast start,
-            // and is lost if the cast is interrupted beforehand.
+            // The hit lands at REPEL_EVENT, not as the cast begins, and is lost if the lion cannot finish the
+            // cast.
             let started = b.time();
             b.after_effect(REPEL_EVENT, false, move |b| {
                 if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), started) {

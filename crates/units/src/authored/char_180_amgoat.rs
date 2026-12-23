@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, AttackType, Battle, Buff, DamageEvent, hooks::Hooks};
+use simcore_engine::engine::{Actor, Attr, Battle, Buff, DamageEvent, hooks::Hooks};
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use std::rc::Rc;
 
@@ -50,7 +50,7 @@ pub(super) fn configure(
     let aura = n(t0, "atk", 0.);
     let ignite_first = v("atk_scale", 1.);
     unit.kit_config = Some(Rc::new(Amgoat {
-        skill: *SKILLS.iter().find(|&&id| id == skill.id).unwrap(),
+        skill: SKILLS.iter().find(|&&id| id == skill.id).unwrap(),
         aura,
         // CCR-X's carried version starts at module stage 2, where the season blackboard raises this bonus.
         carried: pen > 0. && aura > 0.16,
@@ -130,7 +130,7 @@ fn deploy(b: &mut Battle, i: usize) {
     b.gain_skill_points(i, sp, SpSource::Talent, SpGainOptions::default());
     if aspd > 0. {
         b.actor_mut(i)
-            .put(Buff::new("talent:amgoat:wildfire", json!({"aspd":aspd})));
+            .put(Buff::stats("talent:amgoat:wildfire", [(Attr::Aspd, aspd)]));
     }
 }
 
@@ -146,7 +146,7 @@ fn aura(b: &mut Battle, i: usize) -> bool {
         if !a.alive || a.is_enemy() || a.is_device() {
             continue;
         }
-        // alliesFor reads every other ally's stats before installAura selects Casters.
+        // The aura takes Casters; other isolated allies are excluded.
         if (i != j && a.is_isolated()) || !a.is_operator() || a.profession() != Some("CASTER") {
             continue;
         }
@@ -161,7 +161,7 @@ fn aura(b: &mut Battle, i: usize) -> bool {
                 })
         });
         if !stronger {
-            let mut buff = Buff::new(AURA, json!({"atkPct":value}));
+            let mut buff = Buff::stats(AURA, [(Attr::AtkPct, value)]);
             buff.left = 0.6;
             buff.source = Some(i);
             b.actor_mut(j).put(buff);
@@ -243,7 +243,7 @@ pub(super) fn install(h: &mut Hooks) {
         if b.actors()[t].is_enemy()
             && d.is_attack
             && d.is_skill
-            && d.attack_type != AttackType::Splash
+            && !d.off_target
             && !d.tags.contains(&IGNITE)
         {
             if let Some(i) = d.source.filter(|&i| {
@@ -257,7 +257,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_damage_taken.on(0, false, |b, t, d, _| {
         if d.is_attack
-            && d.attack_type != AttackType::Splash
+            && !d.off_target
             && !d.tags.contains(&IGNITE)
             && elite(&b.actors()[t])
         {
@@ -283,7 +283,7 @@ pub(super) fn install(h: &mut Hooks) {
             d.is_attack = true;
             d.is_skill = true;
             if splash {
-                d.attack_type = AttackType::Splash;
+                d.off_target = true;
             }
             d.tags.push(IGNITE);
             d

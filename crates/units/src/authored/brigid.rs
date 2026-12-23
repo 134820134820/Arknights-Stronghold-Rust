@@ -71,6 +71,7 @@ pub(super) fn configure(
     Ok(())
 }
 
+// S1's next bounce: prefer a target not hit yet, then the smallest centre distance.
 fn bounce(
     battle: &mut Battle,
     unit: usize,
@@ -80,7 +81,7 @@ fn bounce(
     mut seen: Vec<usize>,
     left: usize,
 ) {
-    const RING: f64 = 1.5; // kits/shared/tier1.js RING1
+    const RING: f64 = 1.7; // radius the bounce looks for its next target in
     if let Some(target) = previous {
         seen.push(target);
     }
@@ -91,7 +92,7 @@ fn bounce(
             dx * dx + dy * dy
         };
         battle
-            .ordered_foes_in_radius(point, RING, previous.as_slice(), RadiusOrder::Body)
+            .ordered_overlapping_foes(point, RING, previous.as_slice(), RadiusOrder::Body)
             .into_iter()
             .min_by(|&a, &b| {
                 seen.contains(&a)
@@ -137,6 +138,7 @@ fn install_brigid(battle: &mut Battle, unit: usize) {
     let cfg = *battle.actors()[unit].unit_config::<Brigid>().unwrap();
     let hooks = battle.hooks_mut();
     if cfg.dodge > 0. {
+        // Clear the previous deployment's dodge.
         hooks.on_deploy.on_owned(unit, 0, false, |battle, unit, _| {
             if battle.hook_owner() == Some(unit) {
                 let actor = battle.actor_mut(unit);
@@ -144,6 +146,7 @@ fn install_brigid(battle: &mut Battle, unit: usize) {
                 actor.remove(DODGE);
             }
         });
+        // Grant the dodge once, after the configured number of hits.
         hooks
             .on_damage_output
             .on_owned(unit, 0, false, |battle, _, damage, amount| {
@@ -171,6 +174,7 @@ fn install_brigid(battle: &mut Battle, unit: usize) {
             });
     }
     if cfg.near > 1. {
+        // The module multiplier applies once to each hit, delayed cuts included.
         hooks
             .on_damage_hit
             .on_owned(unit, 0, false, |battle, target, damage| {
@@ -190,6 +194,7 @@ fn install_brigid(battle: &mut Battle, unit: usize) {
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
+    // An S2 attack carries its slow with it once fired.
     hooks
         .on_main_attack_hit
         .on(0, false, |battle, unit, target, impact| {
@@ -208,6 +213,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                 );
             }
         });
+    // In S1 and S2 the skill decides every leg of the boomerang after the first impact.
     hooks
         .on_boomerang_onward
         .on(0, false, |battle, unit, flight, target, point, handled| {

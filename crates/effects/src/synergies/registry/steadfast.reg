@@ -1,1 +1,1 @@
-lookup 300 "steadShip"
+lookup 300 "steadShip" => install_hooks

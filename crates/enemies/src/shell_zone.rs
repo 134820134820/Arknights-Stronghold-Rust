@@ -1,3 +1,4 @@
+// Shells that splash on impact and leave a burning zone.
 use super::helpers::area_allies;
 use super::*;
 pub(super) fn read(a: AbilityInput<'_>) -> (f64, f64, f64) {

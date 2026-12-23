@@ -2,6 +2,31 @@ use super::super::*;
 use super::effects::{InjuryCleanup, injury};
 use super::helpers::DamageOrigin;
 
+/// The talent is a global aura over its owner's own units.
+/// Talents are fixed for the battle, but a provider may fall, redeploy or join from the bench between hits.
+#[derive(Debug, Default)]
+struct NationBonuses {
+    providers: Vec<(usize, f64)>,
+    scanned: usize,
+}
+
+impl NationBonuses {
+    fn strongest(&mut self, actors: &[Actor], seat: Option<usize>) -> f64 {
+        for (i, a) in actors.iter().enumerate().skip(self.scanned) {
+            for talent in a.op.iter().flat_map(|op| &op.talents) {
+                if let Talent::NationAttackScale { scale } = talent {
+                    self.providers.push((i, *scale));
+                }
+            }
+        }
+        self.scanned = actors.len();
+        self.providers
+            .iter()
+            .filter(|&&(i, _)| actors[i].alive && actors[i].field_owner == seat)
+            .fold(0., |best, &(_, scale)| best.max(scale))
+    }
+}
+
 impl Battle {
     pub(in crate::engine) fn attack_damage_with_skill(
         &mut self,
@@ -13,10 +38,7 @@ impl Battle {
         is_skill: bool,
         source_attack: Option<u32>,
     ) -> f64 {
-        let a = &self.actors[source];
-        let melee = a
-            .enemy_ability()
-            .is_some_and(|ability| (self.registry.waves.attack_profile)(a, ability).melee_damage);
+        let melee = self.actors[source].enemy_attack_profile().melee_damage;
         let path = if melee { AttackPath::Melee } else { path };
         let mut event = DamageEvent::new(Some(source), kind, amount);
         event.path = Some(path);
@@ -53,8 +75,10 @@ impl Battle {
         if !self.actors[j].alive || self.actors[j].hidden {
             return 0.;
         }
+        // Dodged or blocked hits still count as incoming
+        // hits for skills triggered by being attacked.
         if self.actors[j].flag(Flag::Invulnerable) {
-            self.hit_taken(j, &event);
+            self.hit_taken(j, None);
             return 0.;
         }
         if self.sleep_blocks(j, &event) || self.liftoff_evades(j, &event) {
@@ -69,7 +93,7 @@ impl Battle {
             return 0.;
         }
         if self.actors[j].flag(Flag::Invulnerable) {
-            self.hit_taken(j, &event);
+            self.hit_taken(j, None);
             return 0.;
         }
         if self.sleep_blocks(j, &event) {
@@ -79,22 +103,25 @@ impl Battle {
             self.apply_gauge(j, event);
             return 0.;
         }
-        if source.is_some() && event.calculation == Calculation::Base {
+        if source.is_some()
+            && event.calculation == Calculation::Base
+            && !self.hooks.on_damage_calculate.is_empty()
+        {
             self.on_damage_calculate(j, &mut event);
-        }
-        if event.cancel || !self.actors[j].alive {
-            return 0.;
-        }
-        if self.actors[j].flag(Flag::Invulnerable) {
-            self.hit_taken(j, &event);
-            return 0.;
-        }
-        if self.sleep_blocks(j, &event) {
-            return 0.;
-        }
-        if event.kind == DamageType::Element {
-            self.apply_gauge(j, event);
-            return 0.;
+            if event.cancel || !self.actors[j].alive {
+                return 0.;
+            }
+            if self.actors[j].flag(Flag::Invulnerable) {
+                self.hit_taken(j, None);
+                return 0.;
+            }
+            if self.sleep_blocks(j, &event) {
+                return 0.;
+            }
+            if event.kind == DamageType::Element {
+                self.apply_gauge(j, event);
+                return 0.;
+            }
         }
         let kind = event.kind;
         let mut amount = event.amount;
@@ -110,6 +137,8 @@ impl Battle {
                 }
             }
         }
+        // Apply the faction attack bonus before the
+        // target's defence or resistance reduces the damage.
         if event.calculation != Calculation::Resolved
             && t.enemy.is_some()
             && matches!(
@@ -118,15 +147,10 @@ impl Battle {
             )
             && let Some((a, c)) = a.and_then(|a| a.op.as_ref().map(|c| (a, c)))
         {
-            let best = self.actors[..self.n_ops]
-                .iter()
-                .filter(|a| a.alive)
-                .flat_map(|a| &a.op.as_ref().unwrap().talents)
-                .filter_map(|talent| match talent {
-                    Talent::NationAttackScale { scale } => Some(*scale),
-                    _ => None,
-                })
-                .fold(0., f64::max);
+            let best = self
+                .content
+                .get_or_default::<NationBonuses>()
+                .strongest(&self.actors, a.field_owner);
             amount *= Talent::nation_attack_multiplier(
                 best,
                 &c.nation,
@@ -134,10 +158,9 @@ impl Battle {
                 a.hp.get() / a.s.hp,
             );
         }
-        let (physical, arts) = self.mitigated_phys_arts(j, source, &event, amount, true);
         let mut damage = match kind {
-            DamageType::Phys => physical,
-            DamageType::Arts => arts,
+            DamageType::Phys => event.physical_damage(a, t, amount),
+            DamageType::Arts => event.arts_damage(a, t, amount, true),
             DamageType::True => amount,
             DamageType::Elemental => {
                 amount
@@ -179,7 +202,7 @@ impl Battle {
         } else {
             0.
         };
-        if source.is_some() {
+        if source.is_some() && !self.hooks.on_damage_before_apply.is_empty() {
             self.on_damage_before_apply(j, &mut event, &mut damage);
             if event.cancel || !self.actors[j].alive {
                 return 0.;
@@ -203,6 +226,21 @@ impl Battle {
                 return 0.;
             }
         }
+        // SP for being hit is gained before the target's buffs can dodge or block.
+        // Hits rejected earlier and direct HP loss never get here.
+        let target = &self.actors[j];
+        if !event.no_sp
+            && origin != DamageOrigin::Deepsea
+            && let Some(skill) = target.op.as_ref().and_then(|op| op.skill.as_ref())
+            && skill.sp_type == SpType::Hurt
+            && !(target.active
+                && matches!(
+                    skill.kind,
+                    SkillKind::Duration | SkillKind::Ammo | SkillKind::Toggle
+                ))
+        {
+            self.gain_skill_points(j, 1., SpSource::Hurt, SpGainOptions::default());
+        }
         let (stopped, cancelled, after) = injury(
             self,
             j,
@@ -212,8 +250,11 @@ impl Battle {
             event.can_dodge && origin != DamageOrigin::EnemyBleed,
         );
         if stopped {
-            self.hit_taken(j, &event); // dodged / blocked (a full shield notifies through HP)
+            self.hit_taken(j, Some(&event)); // dodged / blocked (a full shield notifies through HP)
         }
+        // Mark a fully absorbed hit as cancelled. Effects
+        // that exclude cancelled damage must still
+        // distinguish full absorption from a partial shield.
         let hit_counted = damage > 0.0
             && (self.actors[j].flag(Flag::HitCount) || self.actors[j].flag(Flag::HitCountArts));
         let hit_rejected = hit_counted
@@ -226,6 +267,7 @@ impl Battle {
         if !stopped && !hit_cancelled && source.is_some() {
             self.on_damage_landing(j, &event, damage);
         }
+        // Callbacks wait until HP loss and any resulting departure have settled.
         let removed = if stopped {
             0.
         } else {
@@ -239,4 +281,25 @@ impl Battle {
         }
         removed
     }
+}
+
+#[test]
+fn nation_bonus_rechecks_provider_life_on_each_hit() {
+    let mut bonuses = NationBonuses {
+        providers: vec![(0, 0.1), (1, 0.3), (2, 0.5)],
+        scanned: 3,
+    };
+    let mut roster = [Actor::default(), Actor::default(), Actor::default()];
+    // Another player's provider never counts.
+    roster[2].fields.alive = true;
+    roster[2].field_owner = Some(1);
+    roster[0].fields.alive = true;
+    roster[1].fields.alive = false;
+    assert_eq!(bonuses.strongest(&roster, None), 0.1);
+    roster[1].fields.alive = true;
+    assert_eq!(bonuses.strongest(&roster, None), 0.3);
+    roster[1].fields.alive = false;
+    assert_eq!(bonuses.strongest(&roster, None), 0.1);
+    roster[0].fields.alive = false;
+    assert_eq!(bonuses.strongest(&roster, None), 0.);
 }

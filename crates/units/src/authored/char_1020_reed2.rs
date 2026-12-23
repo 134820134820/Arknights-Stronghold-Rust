@@ -33,7 +33,15 @@ struct Reed {
 #[derive(Debug, Default)]
 struct ReedState {
     elapsed: f64,
-    carriers: Vec<(usize, f64)>,
+    carriers: Vec<Fireballs>,
+}
+
+#[derive(Debug)]
+struct Fireballs {
+    carrier: usize,
+    deployment: u32,
+    start: f64,
+    ready: [f64; 3],
 }
 
 struct Fireball;
@@ -56,7 +64,7 @@ pub(super) fn configure(
             skill.duration = duration;
         }
     } else {
-        // reed2 selfAtk takes the first unprefixed or skill-prefixed atk, excluding talent@.
+        // Her own ATK bonus is the first plain or skill-prefixed `atk`, excluding `talent@` keys.
         let atk = bb
             .as_object()
             .and_then(|bb| {
@@ -79,7 +87,6 @@ pub(super) fn configure(
         None
     };
     let prob = n(t0, "prob", 0.);
-    // Defaults from chess_char_6_08-reed2.js.
     unit.install_owned_hooks = Some(install_owned);
     unit.kit_config = Some(Rc::new(Reed {
         prob,
@@ -95,7 +102,7 @@ pub(super) fn configure(
         incantation,
         corner: n(&d["moduleTalents"], "damage_scale", 1.),
         targets,
-        cooldown: n(bb, "cooldown", 1.5).max(0.1),
+        cooldown: n(bb, "cooldown", 1.5).max(0.1) + 2. * DT,
         fireball: n(bb, "atk_scale", 1.),
     }));
     Ok(())
@@ -110,6 +117,7 @@ fn scorch(b: &mut Battle, i: usize, j: usize, c: Reed) {
         return;
     }
     let a = &b.actors()[i];
+    // While her skill is active, the scorch lasts as long as the skill has left.
     let duration = if a.active {
         a.time_left.max(0.1)
     } else {
@@ -122,6 +130,7 @@ fn scorch(b: &mut Battle, i: usize, j: usize, c: Reed) {
         old.map_or(Value::Null, |v| v.mods().clone())
     };
     let mut buff = Buff::new(SCORCH, mods);
+    // A refresh extends the scorch but keeps its first source.
     buff.source = old.map_or(Some(i), |v| v.source);
     buff.left = old.map_or(duration, |v| duration.max(v.left));
     b.actor_mut(j).put(buff);
@@ -133,6 +142,8 @@ fn scorch(b: &mut Battle, i: usize, j: usize, c: Reed) {
 }
 
 fn start_fireballs(b: &mut Battle, i: usize, c: Reed) {
+    // Allies whose centre tile is in the grid and who can be selected. Reading another ally's isolated
+    // flag also brings its current HP up to date, so the syncing read is used.
     let mut carriers = b
         .allies_in_grid(i)
         .into_iter()
@@ -155,47 +166,50 @@ fn start_fireballs(b: &mut Battle, i: usize, c: Reed) {
         buff.source = Some(i);
         b.actor_mut(j).put(buff);
     }
-    b.actor_mut(i)
-        .content_mut()
-        .get_or_default::<ReedState>()
-        .carriers = carriers.into_iter().map(|j| (j, 0.)).collect();
+    // The three projectiles spawn on frame six and can hit from frame seven.
+    let start = b.time();
+    let balls = carriers.into_iter().map(|carrier| Fireballs {
+        carrier,
+        deployment: b.actors()[carrier].deployment(),
+        start,
+        ready: [start + DT; 3],
+    }).collect();
+    b.actor_mut(i).content_mut().get_or_default::<ReedState>().carriers = balls;
 }
 
 fn tick_fireballs(b: &mut Battle, i: usize, c: Reed) {
     let mut carriers = std::mem::take(
-        &mut b
-            .actor_mut(i)
-            .content_mut()
-            .get_or_default::<ReedState>()
-            .carriers,
+        &mut b.actor_mut(i).content_mut().get_or_default::<ReedState>().carriers,
     );
-    for (ally, elapsed) in &mut carriers {
-        if !live(&b.actors()[*ally]) {
+    let now = b.time();
+    for balls in &mut carriers {
+        let ally = balls.carrier;
+        if !live(&b.actors()[ally]) || b.actors()[ally].deployment() != balls.deployment {
             continue;
         }
-        *elapsed += DT;
-        if *elapsed + 1e-9 < c.cooldown {
-            continue;
-        }
-        *elapsed -= c.cooldown;
-        let mut targets = b.range_targets_in_index_order(*ally, false);
-        if targets.is_empty() {
-            targets = b.range_targets_in_index_order(i, false);
-        }
-        b.sort_enemy_targets(*ally, &mut targets, None);
-        if let Some(&j) = targets.first() {
+        // The fireballs orbit at 150 degrees/s on a fixed radius and hit ground enemies only. Each ball
+        // keeps moving during its own cooldown, including while out of contact.
+        let phase = (now - balls.start) * 150_f64.to_radians();
+        for (slot, ready) in balls.ready.iter_mut().enumerate() {
+            if now + 1e-9 < *ready || !live(&b.actors()[ally]) || !b.actors()[i].active {
+                continue;
+            }
+            let angle = phase + std::f64::consts::TAU * slot as f64 / 3.;
+            let Some(j) = orbit_contact(b, b.actors()[ally].position(), 0.5, angle, 0.6, true) else {
+                continue;
+            };
+            *ready = now + c.cooldown;
             let mut damage =
                 DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].s.atk * c.fireball);
             damage.is_skill = true;
             damage.tags = vec!["skill", "fireball"];
-            damage.mark::<Fireball>(*ally);
+            damage.mark::<Fireball>(ally);
             b.deal_damage(j, damage);
         }
     }
-    b.actor_mut(i)
-        .content_mut()
-        .get_or_default::<ReedState>()
-        .carriers = carriers;
+    if b.actors()[i].active {
+        b.actor_mut(i).content_mut().get_or_default::<ReedState>().carriers = carriers;
+    }
 }
 
 fn tick_scorch(b: &mut Battle, i: usize, c: Reed) {
@@ -235,7 +249,7 @@ pub(super) fn install(h: &mut Hooks) {
         else {
             return;
         };
-        // tier6.js aura and reed2's module pulse.
+        // The module's check: she deals more damage while another operator in range is injured.
         b.every_owned_effect(i, 0.25, false, move |b| {
             if live(&b.actors()[i])
                 && b.injured_allies_in_range(i)
@@ -250,18 +264,19 @@ pub(super) fn install(h: &mut Hooks) {
         });
     });
     h.on_skill_open.on(0, false, |b, i, skill| {
-        let Some(c) = b.actors()[i].unit_config::<Reed>().copied() else {
-            return;
-        };
-        match skill.id.as_str() {
-            S2 => start_fireballs(b, i, c),
-            S3 => {
-                b.actor_mut(i)
-                    .content_mut()
-                    .get_or_default::<ReedState>()
-                    .elapsed = 0.
-            }
-            _ => {}
+        if skill.id == S3 && b.actors()[i].unit_config::<Reed>().is_some() {
+            b.actor_mut(i)
+                .content_mut()
+                .get_or_default::<ReedState>()
+                .elapsed = 0.
+        }
+    });
+    // S2 picks its allies and hands out the fireballs when its spell lands, not at the cast's start.
+    h.on_skill_spell.on(0, false, |b, i, skill| {
+        if skill.id == S2
+            && let Some(c) = b.actors()[i].unit_config::<Reed>().copied()
+        {
+            start_fireballs(b, i, c);
         }
     });
     h.on_skill_tick.on_kit::<Reed>(|b, i, skill| {
@@ -287,8 +302,8 @@ pub(super) fn install(h: &mut Hooks) {
                     .carriers,
             );
             let key = format!("reed2:fireball:{}", i + 1);
-            for (j, _) in carriers {
-                b.actor_mut(j).remove(&key);
+            for balls in carriers {
+                b.actor_mut(balls.carrier).remove(&key);
             }
         }
     });
@@ -381,6 +396,7 @@ fn install_owned(b: &mut Battle, owner: usize) {
                         DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].s.atk * c.burst);
                     damage.is_skill = true;
                     damage.attack_type = AttackType::Splash;
+                    damage.off_target = true;
                     damage.tags = vec!["skill", "scorch"];
                     b.deal_damage(j, damage);
                     scorch(b, i, j, c);

@@ -1,12 +1,15 @@
+// Attack profiles and trait behaviour of the professions and their branches.
 use super::{authored, n, num, status, string, yes};
 use serde_json::{Value, json};
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, DamageEvent, DeathReason, HealOptions, SummonPlacement, hooks::Hooks,
+    AttackType, AuraClock, Battle, Buff, DamageEvent, DeathReason, HealOptions, SummonPlacement,
+    hooks::Hooks,
 };
 use simcore_model::unit_content::{
     AttackProfile, Chain, DamageType, DollProfile, Funnel, Projectile, Status, Talent,
     TargetPriority, TraitBehavior,
 };
+use std::collections::BTreeMap;
 
 pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, String> {
     let (attack, damage, projectile, can_hit_fly) = match string(d, "profession", "WARRIOR") {
@@ -38,6 +41,7 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
         splash_scale: 1.0,
         aftershocks: None,
         splash_others_only: false,
+        splash_dynamic: false,
         fly_scale: 1.0,
         blocked_scale: 1.0,
         front_scale: None,
@@ -56,6 +60,7 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
         binding_attack: None,
         reinforcement_scale: None,
         far_heal_scale: None,
+        heal_flight: None,
         trait_behavior: None,
     };
     use authored::ProfessionConfig;
@@ -95,7 +100,8 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
         "fortress" => fortress(&mut p),
         "soulcaster" => soulcaster(&mut p, tb),
         "aoesniper" => {
-            p.splash_radius = 1.1;
+            // Artillery shells hit a 1.0-tile circle.
+            p.splash_radius = 1.0;
             p.projectile = Projectile::Bomb;
         }
         "splashcaster" => {
@@ -195,6 +201,7 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
             p.reinforcement_scale = Some(n(tb, "atk_scale", 1.5));
         }
         "agent" | "hookmaster" => p.can_hit_fly = true,
+        // The dodge and taunt of this branch are added in `add_initial_talents`.
         "stalker" => p.all_in_range = true,
         "alchemist" => {
             p.attack = "ranged".into();
@@ -249,6 +256,7 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
             });
         }
         "healer" => p.far_heal_scale = Some(n(tb, "heal_scale", 0.8)),
+        // These branches use the plain profession defaults.
         "watchman" | "supportiveranger" | "primguard" => {}
         "" | "notchar1" | "artsprotector" | "closerange" | "primcaster" | "corecaster"
         | "physician" | "underminer" | "ritualist" | "summoner" | "protector" | "guardian"
@@ -277,6 +285,7 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
         "none" => p.no_attack_unless_skill = true,
         _ => {}
     }
+    // This branch throws a boomerang whatever its generic projectile is.
     if d["subProf"] == "loopshooter" && p.attack == "ranged" {
         p.projectile = Projectile::Boomerang;
     }
@@ -309,6 +318,7 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
 }
 
 pub(super) fn add_initial_talents(d: &Value, talents: &mut Vec<Talent>) {
+    // The trait buff comes before the unit's own talents.
     if string(d, "subProf", "") == "stalker" {
         let dodge = n(&d["traitBb"], "prob", 0.5);
         talents.push(Talent::Permanent {
@@ -325,10 +335,9 @@ pub(super) fn add_initial_talents(d: &Value, talents: &mut Vec<Talent>) {
 const PHALANX: &str = "trait:phalanxGuard";
 const LIBRATOR_RAMP: &str = "trait:libratorRamp";
 const LIBRATOR_BLOCK: &str = "trait:libratorBlock";
-const BARD_IV: f64 = 0.25;
-const BARD_DUR: f64 = 0.5;
 const COLS: i32 = 21;
 
+// Applied before the kit's talents.
 pub(super) const SKYWALKER: TraitBehavior = TraitBehavior::InitialFlag {
     key: "trait:skywalker",
     flag: "blockFly",
@@ -337,7 +346,7 @@ pub(super) const SKYWALKER: TraitBehavior = TraitBehavior::InitialFlag {
 #[derive(Debug, Default)]
 struct Ramp(f64);
 
-/// installReaperHeal state; `generation` stands in for cancelling the pending delivery.
+/// Reaper heal queue; `generation` stands in for cancelling the pending delivery.
 #[derive(Debug)]
 struct ReaperHeal {
     window_end: f64,
@@ -362,7 +371,7 @@ impl Default for ReaperHeal {
     }
 }
 
-/// Live multiplier of the reaper `profile.selfHeal`, set by kits that rewrite it during a skill
+/// Live multiplier of the reaper trait's self-heal, set by kits that change it during a skill
 /// (圣约送葬人 S3 `trait_ratio`). `None` keeps the trait value.
 #[derive(Debug, Default)]
 pub(crate) struct ReaperHealScale(pub Option<f64>);
@@ -409,7 +418,7 @@ fn reaper_schedule(b: &mut Battle, i: usize) {
         let st = b.actor_mut(i).content_mut().get_or_default::<ReaperHeal>();
         let amount = st.queue.pop_front().unwrap_or(0.0);
         // the next deadline is reserved before healing can trigger nested output callbacks
-        st.next_heal_at = now + 0.12;
+        st.next_heal_at = now + 0.1;
         b.heal_with_options(i, i, amount, SELF_THROUGH);
         reaper_schedule(b, i);
     });
@@ -435,10 +444,11 @@ fn self_heal_output(b: &mut Battle, target: usize, hit: &mut DamageEvent, amount
             heal,
             ignore_buff_damage,
         }) => {
+            // Filter first, so that ignored damage does not use up a queue slot.
             if ignore_buff_damage && hit.attack_type == AttackType::Buff {
                 return;
             }
-            // A kit may rewrite `unit.profile.selfHeal` while it runs; the queue snapshots the live value.
+            // A kit may change the self-heal ratio while it runs; the queue snapshots the live value.
             let heal = b.actors()[i]
                 .content()
                 .get::<ReaperHealScale>()
@@ -470,10 +480,12 @@ fn behavior(b: &Battle, i: usize) -> Option<TraitBehavior> {
     b.actors()[i].unit_content()?.profile.trait_behavior
 }
 
+// Besiegers choose the heaviest enemy by current weight.
 pub(super) fn besieger(profile: &mut AttackProfile) {
     profile.priority = Some(TargetPriority::Heaviest);
 }
 
+// Long-range shells, and a separate attack on near targets.
 pub(super) fn fortress(profile: &mut AttackProfile) {
     profile.trait_behavior = Some(TraitBehavior::CloseMelee);
     profile.attack = "ranged".into();
@@ -483,6 +495,7 @@ pub(super) fn fortress(profile: &mut AttackProfile) {
     profile.ground_only = true;
 }
 
+// Attacks also reach the enemies blocked by the owner's summons; 回光黯淡's SOC-X multiplies ATK against them.
 pub(super) fn soulcaster(profile: &mut AttackProfile, trait_bb: &serde_json::Value) {
     profile.trait_behavior = Some(TraitBehavior::OwnedSummonBlockRange {
         blocked_scale: super::n(trait_bb, "atk_scale", 1.),
@@ -495,6 +508,7 @@ pub(super) fn geek(trait_bb: &serde_json::Value) -> TraitBehavior {
     }
 }
 
+// Merchants pay DP every `interval` seconds.
 fn install_merchant(b: &mut Battle, i: usize, interval: f64, base_cost: f64) {
     b.every_owned_effect(i, interval, false, move |b| {
         if !b.actors()[i].is_alive() {
@@ -519,14 +533,9 @@ fn install_merchant(b: &mut Battle, i: usize, interval: f64, base_cost: f64) {
 
 fn install_hp_drain(b: &mut Battle, i: usize, ratio: f64) {
     b.every_owned_effect(i, 1., false, move |b| {
-        let a = b.actor_mut(i);
+        let a = &b.actors()[i];
         if a.is_alive() && !a.is_hidden() {
-            let loss = a.max_hp() * ratio;
-            if a.hp() - loss < 1. {
-                a.set_current_hp(a.hp().min(1.));
-            } else {
-                b.lose_hp(i, loss, Some(i), &[]);
-            }
+            b.pay_nonlethal_hp_cost(i, a.max_hp() * ratio);
         }
         true
     });
@@ -576,7 +585,7 @@ fn librator_block(b: &mut Battle, i: usize) {
     }
 }
 
-/// Battle.alliesInGrid: deployed visible non-device allies whose tile is in the unit's range, 孤立 ones aside.
+/// Deployed, visible allies whose tile is in the unit's range, without devices and those under 孤立.
 pub(super) fn allies_in_grid(b: &Battle, by: usize) -> Vec<usize> {
     let keys = b.actors()[by].range_keys();
     (0..b.actors().len())
@@ -590,26 +599,76 @@ pub(super) fn allies_in_grid(b: &Battle, by: usize) -> Vec<usize> {
                 && r >= 0
                 && c >= 0
                 && keys.contains(&((r * COLS + c) as u16))
-                // allySelectable reads `a.s.flags.isolated`, which rescales the ally's current HP.
+                // Other isolated allies are excluded.
                 && (j == by || !a.is_isolated())
         })
         .collect()
 }
 
-pub(super) fn bard_regen(b: &mut Battle, bard: usize, ally: usize, value: f64, duration: f64) {
-    if !b.actors()[ally].alive || !(value > 0.0) {
-        return;
+/// Each ally's bard regen from this bard's last trigger on it.
+#[derive(Debug, Default)]
+struct BardHeld(BTreeMap<usize, f64>);
+
+/// One frame of a bard's trait heal on the allies in `inside` (None while it is off). `first` s after an ally
+/// comes in, and every 1 s from then on, its HP recovery per second is set to the bard's ATK x ratio; it ends
+/// the frame the ally leaves. 魔王 and 浊心斯卡蒂 each count separately.
+pub(super) fn bard_aura(
+    b: &mut Battle,
+    bard: usize,
+    first: f64,
+    ratio: f64,
+    inside: Option<Vec<usize>>,
+) {
+    let pairs: Option<Vec<(usize, usize)>> = inside
+        .as_ref()
+        .map(|v| v.iter().map(|&j| (bard, j)).collect());
+    let now = b.time();
+    let due = b.pulse_aura(bard, "trait:bard", now, pairs.as_deref(), |_| AuraClock {
+        first,
+        interval: 1.,
+    });
+    let key = format!("trait:bard:{}", bard + 1);
+    let mut held = std::mem::take(
+        &mut b
+            .actor_mut(bard)
+            .content_mut()
+            .get_or_default::<BardHeld>()
+            .0,
+    );
+    held.retain(|j, _| inside.as_ref().is_some_and(|v| v.contains(j)));
+    let value = b.actors()[bard].s.atk * ratio;
+    for (_, j) in due {
+        let mut v = value;
+        b.notify_bard_regen(bard, j, &mut v);
+        held.insert(j, v.max(0.));
     }
-    let mut v = value;
-    b.notify_bard_regen(bard, ally, &mut v);
-    if v > 0.0 {
-        let mut buff = Buff::new(&format!("trait:bard:{}", bard + 1), json!({"hpRegen": v}));
-        buff.left = duration;
-        buff.source = Some(bard);
-        b.actor_mut(ally).put(buff);
+    for j in 0..b.actors().len() {
+        let mine = b.actors()[j]
+            .buffs()
+            .iter()
+            .find(|f| f.key == key && f.source == Some(bard))
+            .map(|f| (f.seq, n(f.mods(), "hpRegen", 0.)));
+        match (held.get(&j), mine) {
+            (Some(&v), Some((_, old))) if (old - v).abs() <= 1e-12 => {}
+            (Some(&v), mine) => {
+                let mut buff = Buff::new(&key, json!({"hpRegen": v}));
+                buff.source = Some(bard);
+                if let Some((seq, _)) = mine {
+                    buff.seq = seq;
+                }
+                b.actor_mut(j).put(buff);
+            }
+            (None, Some((seq, _))) => b.actor_mut(j).remove_by_seq(seq),
+            (None, None) => {}
+        }
     }
+    b.actor_mut(bard)
+        .content_mut()
+        .get_or_default::<BardHeld>()
+        .0 = held;
 }
 
+// The generic tactician reinforcement uses the owner's base stats.
 pub(super) const GENERIC_REINFORCEMENT: &str = "token_tactician_reinforce";
 fn deploy_reinforcement(b: &mut Battle, owner: usize, _: bool) {
     let actor = &b.actors()[owner];
@@ -634,20 +693,18 @@ fn deploy_reinforcement(b: &mut Battle, owner: usize, _: bool) {
     b.set_reinforcement(owner, token);
 }
 
+/// A bard's trait heal on the allies in her range, its first trigger `first` s after an ally comes in.
 pub(super) fn install_bard(
     b: &mut Battle,
     i: usize,
+    first: f64,
     ratio: impl Fn(&simcore_engine::engine::Actor) -> f64 + 'static,
 ) {
-    b.every_owned_effect(i, BARD_IV, false, move |b| {
+    b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
         let a = &b.actors()[i];
-        if a.alive && !a.hidden {
-            let v = a.s.atk * ratio(a);
-            for j in allies_in_grid(b, i) {
-                bard_regen(b, i, j, v, BARD_DUR);
-            }
-        }
-        true
+        let r = ratio(a);
+        let inside = (a.alive && !a.hidden).then(|| allies_in_grid(b, i));
+        bard_aura(b, i, first, r, inside);
     });
 }
 
@@ -772,6 +829,7 @@ fn install_profession_hooks(b: &mut Battle, unit: usize) {
                 });
         }
         Some(TraitBehavior::OwnedSummonBlockRange { .. }) => {
+            // The hit multiplier is installed before the extra-range update.
             b.hooks_mut()
                 .on_damage_hit
                 .on_owned(unit, 0, false, |b, target, hit| {
@@ -805,7 +863,7 @@ fn install_profession_hooks(b: &mut Battle, unit: usize) {
         Some(TraitBehavior::Geek { hp_drain }) => install_hp_drain(b, unit, hp_drain),
         // continuous regeneration is an aura: stun does not stop it
         Some(TraitBehavior::Bard { ratio }) => {
-            install_bard(b, unit, move |_| ratio);
+            install_bard(b, unit, 0., move |_| ratio);
         }
         _ => {}
     }
@@ -830,6 +888,7 @@ pub(super) fn trait_attack_speed(d: &Value, id: &str) -> Result<Option<f64>, Str
     Ok(speed)
 }
 
+// Installed after the unit's own kit.
 pub(super) fn install_trait_attack_speed(b: &mut Battle, unit: usize) {
     let actor = &b.actors()[unit];
     if actor.is_summon()
@@ -859,7 +918,8 @@ fn refresh_attack_speed(b: &mut Battle) {
     const KEY: &str = "trait:attack_speed";
     let Some(unit) = b.hook_owner() else { return };
     let actor = &b.actors()[unit];
-    let wanted = actor.alive && b.unsorted_range_targets(unit).len() >= 2;
+    // The bonus needs at least two targets in range.
+    let wanted = actor.alive && b.attack_range_has(unit, 2);
     let has = actor.buffs().iter().any(|buff| buff.key == KEY);
     if wanted && !has {
         if let Some(aspd) = actor.unit_content().and_then(|op| op.trait_attack_speed) {

@@ -87,6 +87,7 @@ pub(super) fn set_echo_form(actor: &mut Actor, form: Form) {
     actor.put(buff);
 }
 
+// Earned pulses resolve first in, first out, including the pulse earned by a lethal hit.
 pub(super) fn echo_hit(b: &mut Battle, enemy: usize) {
     let a = b.actor_mut(enemy);
     if !a.is_alive() {
@@ -113,7 +114,7 @@ pub(super) fn echo_hit(b: &mut Battle, enemy: usize) {
             return;
         };
         let (x, y) = b.actors()[enemy].position();
-        let targets: Vec<_> = area_allies(b, enemy, x, y, 1.6).collect(); // ECHO_PULSE_RADIUS.
+        let targets: Vec<_> = area_allies(b, enemy, x, y, 1.6).collect(); // 1.6: pulse radius
         for target in targets {
             hurt(b, Some(enemy), target, attack * p.pulse, DamageType::Arts);
             elem(b, enemy, target, attack * p.element, "apoptosis");
@@ -135,6 +136,7 @@ pub(super) fn echo_hit(b: &mut Battle, enemy: usize) {
     }
 }
 
+// 合奏: all living echoes fire in actor order.
 fn ensemble(b: &mut Battle, p: Params) {
     for i in 0..b.actors().len() {
         let a = b.actor_mut(i);
@@ -149,7 +151,7 @@ fn ensemble(b: &mut Battle, p: Params) {
         let (radius, ratio) = match echo.form {
             Form::Gold => (0.8, p.gold.ensemble),
             Form::Dark => (1.6, p.dark.ensemble),
-        }; // ECHO_ENSEMBLE_RADIUS.
+        }; // ensemble radius
         let targets: Vec<_> = area_allies(b, i, x, y, radius).collect();
         for target in targets {
             hurt(b, Some(i), target, b.actors()[i].attack(), DamageType::Arts);

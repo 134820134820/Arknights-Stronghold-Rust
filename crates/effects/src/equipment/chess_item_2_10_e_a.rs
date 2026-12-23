@@ -61,6 +61,9 @@ pub(super) fn apply(i: usize, tag: &str, _: &str, p: &Value, effects: &mut Playe
 
 pub(super) fn install(h: &mut Hooks) {
     h.on_effect_setup.on(0, true, |b| {
+        if !may_have_item::<Glove>(b) {
+            return;
+        }
         b.hooks_mut()
             .on_damage_taken
             .on(0, false, |b, unit, damage, amount| {
@@ -151,6 +154,7 @@ fn reset(b: &mut Battle, unit: usize, change: fn(&mut Glove)) {
 mod tests {
     use super::*;
 
+    // once hurt, the glove gives no attack speed until the next deployment.
     #[test]
     fn glove_ends_on_damage_until_redeploy() {
         let mut effects = PlayerEffects::default();

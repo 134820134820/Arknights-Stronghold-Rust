@@ -1,9 +1,10 @@
-//! Input validation: every field of a battle specification is either consumed by the core, known to be
-//! unread by the reference engine, or required to hold its neutral value. Anything else is rejected with
-//! the field's name, and so are non-canonical encodings the reference engine would coerce.
+//! Input validation: every field of a battle specification is either consumed by the core, known to
+//! have no effect, or required to hold its neutral value. Anything else is rejected with the field's
+//! name, and so are non-canonical encodings.
 use serde_json::Value;
 use simcore_model::battle_spec::{
-    BOND, BOSS, CONTENT_INFO, CarryState, FLAGS, MARK, PLAYER, SPAWN, SPAWN_MODS, TOP, UNIT,
+    BOND, BOSS, CONTENT_INFO, CarryState, FLAGS, MAP_SOURCE, MARK, PLAYER, SPAWN, SPAWN_MODS, TOP,
+    UNIT,
 };
 
 use simcore_model::{grid::FieldRect, json::num};
@@ -85,6 +86,7 @@ impl BattleKind {
     }
 }
 
+/// Validated inputs of one field. Content records are borrowed in their original order.
 #[derive(Debug)]
 pub struct BattleInput<'a>(FieldValues<'a>);
 
@@ -100,9 +102,9 @@ pub struct FieldValues<'a> {
     pub kind: BattleKind,
     pub seed: u32,
     pub rect: FieldRect,
+    pub mode: &'a Value,
     pub stage_id: &'a str,
     pub version: &'a Value,
-    pub mode: &'a Value,
     pub wave_id: Option<&'a str>,
     pub players: &'a [Value],
     pub spawns: &'a [Value],
@@ -120,7 +122,7 @@ pub struct FieldValues<'a> {
     pub pool: Option<(f64, f64)>,
 }
 
-/// Borrowed season rows for this field. The JS adapter gets all three groups from one object.
+/// Borrowed season rows for this field.
 #[derive(Clone, Copy)]
 pub struct FieldData<'a> {
     pub stage: &'a Value,
@@ -129,7 +131,8 @@ pub struct FieldData<'a> {
 }
 
 impl<'a> FieldData<'a> {
-    pub fn recorded(data: &'a Value) -> Self {
+    /// One value that holds all three kinds of rows.
+    pub fn shared(data: &'a Value) -> Self {
         Self {
             stage: data,
             roster: data,
@@ -216,8 +219,7 @@ fn decode_fields<'a>(
     } else {
         empty(&spec["boss"], "boss")?;
     }
-    empty(&spec["morphPairing"], "morphPairing")?;
-    // The reference coerces `(Number(seed) >>> 0) || 1`; only the canonical form is accepted.
+    // Only a nonzero seed is accepted.
     let seed = seed.filter(|&n| n != 0).ok_or("spec value seed")?;
     text_or_null(&spec["modeId"], "modeId")?;
     let stage_id = spec["stageId"].as_str().ok_or("spec value stageId")?;
@@ -277,10 +279,10 @@ fn decode_fields<'a>(
                 }
                 // V3 achunt wave overrides preserve both forms of the same radius.
                 let stats = &o["stats"];
-                if let Some(raw) = stats.get("rawRangeRadius") {
-                    if raw.as_f64().is_none() || raw.as_f64() != stats["rangeRadius"].as_f64() {
-                        return Err("spec value enemyOverrides.stats.rawRangeRadius".into());
-                    }
+                if let Some(raw) = stats.get("rawRangeRadius")
+                    && (raw.as_f64().is_none() || raw.as_f64() != stats["rangeRadius"].as_f64())
+                {
+                    return Err("spec value enemyOverrides.stats.rawRangeRadius".into());
                 }
             }
         }
@@ -342,6 +344,26 @@ fn decode_fields<'a>(
                 .all(Value::is_string)
             {
                 return Err("spec value contentInfo.matchBands".into());
+            }
+            for field in ["mapCommands", "globalMapEffects"] {
+                let label = format!("contentInfo.{field}");
+                let mut seats = std::collections::BTreeSet::new();
+                for source in list(&info[field], &label)? {
+                    keys(source, MAP_SOURCE, &label)?;
+                    let seat = source["seat"]
+                        .as_u64()
+                        .filter(|&n| n < 4)
+                        .ok_or_else(|| format!("spec value {label}.seat"))?;
+                    if field == "mapCommands" && !seats.insert(seat) {
+                        return Err(format!("duplicate {label} seat {seat}"));
+                    }
+                    text_or_null(&source["bandId"], &format!("{label}.bandId"))?;
+                    if source["effectId"].as_str().is_none_or(str::is_empty)
+                        || source["goldenChess"].as_u64().is_none()
+                    {
+                        return Err(format!("spec value {label} effectId or goldenChess"));
+                    }
+                }
             }
         }
         for e in list(&player["playerEffects"], "playerEffects")? {
@@ -604,7 +626,7 @@ mod tests {
         assert!(!normal.rect.contains(8, 0) && !normal.rect.contains(12, 11));
         assert_eq!(normal.time_limit, 60.);
         assert!(normal.layer_gains && normal.pool.is_none());
-        // A spec without leadIn starts its schedule immediately at fight start.
+        // A spec without the opening starts its schedule with the fight.
         assert_eq!((normal.lead_in, normal.start_cool), (0., 3.));
         spec["flags"] = json!({"leadIn":3.9,"startOpCooldown":4.1});
         let opened = decode(&spec).unwrap();

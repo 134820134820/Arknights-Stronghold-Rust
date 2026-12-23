@@ -51,7 +51,7 @@ pub(super) fn configure(
     ]);
     Ok(true)
 }
-// catShield.valid restricts the connection to a living deployed operator.
+// Only a living deployed operator can be connected.
 fn valid(a: &Actor) -> bool {
     a.alive && !a.hidden && !a.device && !a.is_enemy() && !a.is_summon()
 }
@@ -82,7 +82,7 @@ fn give(b: &mut Battle, i: usize, j: usize, ratio: f64) {
     shield.set_absorption((shield.absorption() + amount).min(cap));
     target.put(shield);
 }
-// catShield.pick visits the range in grid order. Each target can have just one live connection.
+// Visits the range in grid order. Each target can have just one live connection.
 fn pick(b: &mut Battle, i: usize) {
     let target = b.range_tiles_of(i).find_map(|tile| {
         let j = b
@@ -103,7 +103,7 @@ fn pick(b: &mut Battle, i: usize) {
         give(b, i, j, c.maximum);
     }
 }
-// catShield's timer reconnects immediately when the former patient is gone.
+// Reconnects immediately when the former patient is gone.
 fn tick(b: &mut Battle, i: usize, c: Crawler) -> bool {
     if !b.actors()[i].alive {
         return false;

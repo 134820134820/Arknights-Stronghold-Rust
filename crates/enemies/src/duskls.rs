@@ -80,17 +80,20 @@ fn prevent_death(battle: &mut Battle, i: usize, ability: &EnemyAbility) -> bool 
     ember.flags = json!({"disarm":true,"stealth":true});
     ember.persist = true;
     actor.put(ember);
+    enter_rebirth(battle, i);
+    battle.schedule_wave(REBIRTH + delay, Revive(i), false);
+    true
+}
+
+fn enter_rebirth(battle: &mut Battle, i: usize) {
+    let actor = battle.actor_mut(i);
     let mut reborn = Buff::new(REBORN, Value::Null);
     reborn.flags = json!({"invulnerable":true,"untargetable":true,"unblockable":true,"noMove":true,"noDisplace":true});
     reborn.left = REBIRTH;
     actor.put(reborn);
 
-    // The newly installed stealth is switched off by this release too.
     battle.release(i);
     battle.actor_mut(i).clear_route();
-    // At REBIRTH JS resets ability cooldowns. Ember has no cooldown-bearing ability.
-    battle.schedule_wave(REBIRTH + delay, Revive(i), false);
-    true
 }
 
 #[derive(Debug)]
@@ -98,21 +101,33 @@ struct Revive(usize);
 
 impl WaveTimer for Revive {
     fn fire(&mut self, battle: &mut Battle) -> Option<f64> {
-        let actor = battle.actor_mut(self.0);
-        if actor.is_alive() {
-            let original_hp = actor
-                .content_mut()
-                .get_mut::<Option<Ember>>()?
-                .take()?
-                .original_hp;
-            actor.remove(HIT_COUNT);
-            actor.set_base_hp(original_hp);
-            actor.set_full();
-            actor.remove(EMBER);
-            actor.remove(REBORN);
-            actor.clear_route();
-            actor.reset_attack_cooldown();
+        let i = self.0;
+        let until = battle.time() + REBIRTH;
+        let actor = battle.actor_mut(i);
+        if !actor.is_alive() {
+            return None;
         }
+        // The rebirth restores the original max HP as it begins; normal behaviour resumes only once it ends.
+        let state = actor.content_mut().get_mut::<Option<Ember>>()?.as_mut()?;
+        state.reborn_until = until;
+        let original_hp = state.original_hp;
+        actor.remove(HIT_COUNT);
+        actor.set_base_hp(original_hp);
+        actor.set_full();
+        actor.clear_unbalance();
+        battle.cleanse_enemy_rebirth(i);
+        enter_rebirth(battle, i);
+
+        battle.after_effect(REBIRTH, false, move |battle| {
+            let actor = battle.actor_mut(i);
+            if actor.is_alive() {
+                actor.content_mut().insert(None::<Ember>);
+                actor.remove(EMBER);
+                actor.remove(REBORN);
+                actor.clear_route();
+                actor.reset_attack_cooldown();
+            }
+        });
         None
     }
 }

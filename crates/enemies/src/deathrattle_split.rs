@@ -9,7 +9,7 @@ pub(super) struct Split {
 impl Split {
     pub(super) fn from_input(input: &AbilityInput<'_>) -> Self {
         Self {
-            // JS uses i < cnt, even for battle-specific fractional overrides.
+            // A fractional count, possible in battle-specific overrides, rounds up.
             count: input.talent_or("deathrattle.cnt", 0.).ceil().clamp(0., 8.) as usize,
             delay: input.talent_or("deathrattle.delay", 0.2),
             offset: input.talent_or("deathrattle.offset_bound", 0.2),

@@ -1,3 +1,4 @@
+// Blocking suppresses the enemy's stealth.
 use super::*;
 
 pub const STEALTH_BUFF: &str = "ab:stealth";

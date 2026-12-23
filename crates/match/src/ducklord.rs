@@ -117,6 +117,7 @@ fn duck_picks(
             let s = &base[i];
             let e = m.gd.enemy(s["enemyKey"].as_str()?)?;
             let frac = j as f64 / last;
+            // The window bounds get a small tolerance for rounding.
             (!truthy(&s["tag"])
                 && s["countInTotal"] != false
                 && e["rank"] != "BOSS"
@@ -170,6 +171,7 @@ fn apply_duck_picks(spawns: &mut Vec<Value>, picks: &[(Action, usize)], key: &st
             if picks.contains(&(a, first + j)) {
                 spawn["enemyKey"] = json!(key);
                 spawn["tag"] = json!("duck");
+                // Each duck is worth 1 coin.
                 spawn["bounty"] = json!({"coins":1,"ownerPlayerId":owner});
                 if let Some(mods) = spawn["mods"].as_object_mut() {
                     mods.shift_remove("slot");
@@ -184,20 +186,31 @@ fn apply_duck_picks(spawns: &mut Vec<Value>, picks: &[(Action, usize)], key: &st
     *spawns = normal;
 }
 
+// Only the duck effect reads the original unmodified wave in a built-in
+// battle-start event. Keep its eligibility check and its application together.
+pub(crate) fn duck_for_round(m: &Match, seat: usize) -> Option<Map<String, Value>> {
+    let ps = &m.players[seat];
+    std::iter::once(ps)
+        .chain(m.alive_players().filter(|p| p.player_id != ps.player_id))
+        .find_map(|p| duck_params(m, p))
+        .filter(|p| m.state.round >= p.get("round").and_then(int).unwrap_or(1))
+}
+
+impl Match {
+    /// Some enemies of this round may be ducks, which pay for the kill without a bounty.
+    pub fn meets_ducks(&self, seat: usize) -> bool {
+        duck_for_round(self, seat).is_some()
+    }
+}
+
 pub(crate) fn duck_global(m: &Match, seat: usize, ev: &mut Value) {
     if !matches!(ev["kind"].as_str(), Some("normal" | "boss" | "hidden")) {
         return;
     }
-    let ps = &m.players[seat];
-    let Some(params) = std::iter::once(ps)
-        .chain(m.alive_players().filter(|p| p.player_id != ps.player_id))
-        .find_map(|p| duck_params(m, p))
-    else {
+    let Some(params) = duck_for_round(m, seat) else {
         return;
     };
-    if m.state.round < params.get("round").and_then(int).unwrap_or(1) {
-        return;
-    }
+    let ps = &m.players[seat];
     if let Some((picks, key)) = duck_picks(m, seat, ev, &params)
         && let Some(spawns) = ev["spawns"].as_array_mut()
     {

@@ -68,6 +68,7 @@ fn warn(b: &mut Battle, i: usize) {
 }
 fn install_warning(b: &mut Battle, unit: usize) {
     let h = b.hooks_mut();
+    // Registered so that it runs before terrain stealth is refreshed.
     h.on_tick
         .on_owned(unit, 0, false, |b, _| warn(b, b.hook_owner().unwrap()));
     h.on_battle_start.on_owned(unit, 0, false, |b| warn(b, b.hook_owner().unwrap()));
@@ -85,6 +86,8 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         let t = &b.actors()[j];
+        // The module increases damage against a target recovering from an
+        // elemental burst. The skill's own elemental damage also qualifies.
         if t.is_enemy() && c.burst_scale > 1. && t.flag(Flag::BurstLock) && d.kind != DamageType::Element {
             d.multiplier *= c.burst_scale;
         }

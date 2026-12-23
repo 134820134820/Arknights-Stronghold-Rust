@@ -31,9 +31,10 @@ pub(super) fn build(data: &Value) -> Box<dyn Rule> {
 impl Rule for Speedup {
     fn enter(&self, actor: &mut Actor, _now: f64) {
         if actor.is_enemy() {
-            actor.put(Buff::new(MOVE_SPEED, json!({"moveMul": self.movement})));
+            actor.put(Buff::stats(MOVE_SPEED, [(Attr::MoveMul, self.movement)]));
         } else if actor.profession().is_some_and(|p| PROFESSIONS.contains(&p)) {
-            actor.put(Buff::new(ATTACK_SPEED, json!({"aspd": self.aspd})));
+            actor.put(Buff::stats(ATTACK_SPEED, [(Attr::Aspd, self.aspd)]));
         }
     }
 }
+

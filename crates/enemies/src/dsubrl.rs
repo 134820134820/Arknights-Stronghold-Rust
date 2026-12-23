@@ -4,7 +4,7 @@ use simcore_engine::engine::DamageEvent;
 use simcore_model::combat::Status;
 
 const PULSE_INTERVAL: f64 = 1.;
-const DEFAULT_RADIUS: f64 = 1.6;
+const DEFAULT_RADIUS: f64 = 1.6; // used when the enemy has no range radius
 const PULSE_TAG: &str = "nestPulse";
 
 #[derive(Clone, Copy, Debug)]
@@ -19,18 +19,20 @@ struct PulseClock(f64);
 pub(super) fn read(input: AbilityInput<'_>) -> Nest {
     Nest {
         neural_ratio: input.talent_or("EpDamage.ep_damage_ratio", 0.),
+        // Statuses on it last half as long by default. This is separate from the timed Resist status.
         status_resistance: (-input.talent_or("Buff.one_minus_status_resistance", -0.5)).min(1.),
     }
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    // kitDsubrl suppresses normal attacks and gives immunity to Sluggish.
+    // It never attacks normally and is immune to Sluggish.
     attack_profile: Some(|_, _| EnemyAttackProfile {
         suppress: true,
         ..Default::default()
     }),
     spawn: Some(spawn),
     tick: Some(tick),
+    // The pulse clock keeps advancing while the nest is off the field; pulses due then are skipped.
     tick_hidden: true,
     ..Hooks::EMPTY
 };
@@ -41,14 +43,11 @@ fn spawn(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
         return;
     };
     if nest.status_resistance > 0. {
-        let mut buff = Buff::new(
-            "ab:statusRes",
-            json!({"statusResistance":nest.status_resistance}),
-        );
+        let mut buff = Buff::new("ab:statusRes", json!({"statusResistance":nest.status_resistance}));
         buff.persist = true;
         battle.actor_mut(enemy).put(buff);
     }
-    // kitDsubrl listens to damaged rather than attack damage, including a shielded pulse.
+    // The neural rider follows any damage taken from a pulse, even one a shield absorbs.
     if nest.neural_ratio > 0. {
         battle
             .hooks_mut()
@@ -90,7 +89,7 @@ fn tick(battle: &mut Battle, enemy: usize, _: &EnemyAbility) {
         .filter(|&radius| radius > 0.)
         .unwrap_or(DEFAULT_RADIUS);
     let targets: Vec<_> = area_allies(battle, enemy, x, y, radius).collect();
-    // kitDsubrl uses hurt with dodge enabled and the nest tag for its damaged listener.
+    // The pulse can be dodged; its tag lets the neural rider recognize it.
     for target in targets {
         let mut pulse = DamageEvent::new(
             Some(enemy),

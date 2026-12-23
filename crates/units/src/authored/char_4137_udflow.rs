@@ -57,7 +57,7 @@ fn dot_tick(b: &mut Battle, target: usize, buff: &Buff) {
     } else {
         cfg.damage
     };
-    let mut dot = DamageEvent::legacy(Some(i), DamageType::Arts, amount, vec!["dot"]);
+    let mut dot = DamageEvent::from_tags(Some(i), DamageType::Arts, amount, vec!["dot"]);
     dot.can_dodge = false;
     b.deal_damage(target, dot);
 }

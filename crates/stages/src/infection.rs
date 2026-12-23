@@ -1,3 +1,4 @@
+// Infection terrain: damage, attack speed and ATK effects.
 use super::*;
 
 const KEY: &str = "terrain:infection";
@@ -22,12 +23,10 @@ pub(super) fn build(data: &Value) -> Box<dyn Rule> {
 
 impl Rule for Infection {
     fn refresh(&self, actor: &mut Actor, _tile: Option<usize>, _now: f64) {
-        if let Some(mut buff) = actor.buffs().iter().find(|b| b.key == KEY).cloned() {
-            buff.left = buff.left.max(self.duration);
-            actor.put(buff);
+        if actor.reapply_terrain(KEY, self.duration) {
             return;
         }
-        let mut buff = Buff::new(KEY, json!({"atkPct":self.atk,"aspd":self.aspd}));
+        let mut buff = Buff::stats(KEY, [(Attr::AtkPct,self.atk),(Attr::Aspd,self.aspd)]);
         buff.left = self.duration;
         actor.put(buff);
     }

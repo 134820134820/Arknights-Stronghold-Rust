@@ -122,9 +122,10 @@ fn bless(b: &mut Battle, i: usize) {
     }
 }
 
-fn peak(b: &mut Battle) {
-    let sources: Vec<_> = (0..b.actors().len())
-        .filter_map(|i| {
+fn peak(b: &mut Battle, _: f64, slots: &[usize]) {
+    let sources: Vec<_> = slots
+        .iter()
+        .filter_map(|&i| {
             let a = &b.actors()[i];
             let c = *a.unit_config::<Pallas>()?;
             Some((
@@ -241,13 +242,13 @@ pub(super) fn install(h: &mut Hooks) {
             bless(b, i);
         }
     });
-    h.on_skill_tick.on(0, false, |b, i, k| {
+    h.on_skill_tick.on_kit::<Pallas>(|b, i, k| {
         if k.id == S3 {
             bless(b, i);
         }
     });
     h.on_skill_end.on(0, false, |b, i, _| bless(b, i));
-    h.on_ally_death.on(0, false, |b, i| bless(b, i));
+    h.on_ally_death.on(0, false, bless);
     h.install_unit.on(0, false, |b, i| {
         #[derive(Debug)]
         struct PeakTick;
@@ -255,7 +256,7 @@ pub(super) fn install(h: &mut Hooks) {
             && b.content().get::<PeakTick>().is_none()
         {
             b.content_mut().insert(PeakTick);
-            b.hooks_mut().on_tick.on(0, false, |b, _| peak(b));
+            on_kit_tick::<Pallas>(b.hooks_mut(), peak);
         }
     });
 }

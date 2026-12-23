@@ -12,12 +12,18 @@ pub(super) struct Params {
 
 const BEGIN: f64 = 0.6;
 const LOOP: f64 = 1.0;
-const END: f64 = 0.267;
+const END: f64 = 8. / 30.;
 
 pub(super) fn read(input: AbilityInput<'_>) -> Params {
     let shots = input.talent_or("Boom.attack@times", 3.).max(1.);
     Params {
         shots,
+        // The three sprays land 0.6, 1.6 and 2.6 seconds
+        // after casting starts. The simulation assumes
+        // the ending animation follows the last spray
+        // immediately. The cast ends around 2.87
+        // seconds, then the attacker is disarmed for
+        // three seconds before it can begin another cast.
         gap: LOOP,
         pause: END + input.talent_or("Boom.attack@attack_cd", 3.) + BEGIN - LOOP,
         blast: input.talent_or("Boom.atk_scale", 1.),

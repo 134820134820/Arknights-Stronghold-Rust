@@ -190,6 +190,8 @@ pub(super) fn install(hooks: &mut Hooks) {
         b.after_effect(delay, false, move |b| {
             let a = &b.actors()[i];
             if a.alive && a.active && a.content.get::<Activation>().is_some_and(|s| s.0 == seq) {
+                // Mode 3 never attacks, so no regular attack can follow the final burst.
+                b.switch_attack_mode(i, 3);
                 burst(b, i);
             }
         });

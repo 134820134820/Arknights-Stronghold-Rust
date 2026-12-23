@@ -1,4 +1,7 @@
-use super::{common::SETTLE, phases::Flow};
+use super::{
+    common::SETTLE,
+    phases::{Flow, FlowEvent},
+};
 use crate::{
     array,
     bonds_meta::layer_gain_room,
@@ -30,6 +33,18 @@ pub(crate) fn credited_kills_of(result: &Value) -> f64 {
 pub(crate) fn stat_add(ps: &mut PlayerState, key: &str, add: f64) {
     ps.stats
         .insert(key.into(), json!(number(&ps.stats[key]) + add));
+}
+
+/// Statistics that ordinary rounds and leader battles both count.
+pub(crate) fn add_battle_stats(ps: &mut PlayerState, result: &Value, perfect: bool) {
+    stat_add(ps, "leaks", count_leaks(result) as f64);
+    stat_add(ps, "kills", number(&result["killed"]));
+    stat_add(ps, "dmgDealt", number(&result["damageDealt"]));
+    stat_add(ps, "healing", number(&result["healingDone"]));
+    if perfect {
+        stat_add(ps, "perfectRounds", 1.);
+    }
+    ps.credited_kills += credited_kills_of(result);
 }
 
 pub(crate) fn battle_coins(result: &Value) -> f64 {
@@ -69,6 +84,10 @@ pub(crate) fn settle_bounties(ps: &mut PlayerState, mut coins: f64, perfect: boo
         ps.pending_funds += coins;
         stat_add(ps, "fundsGained", coins);
     }
+    age_bounties(ps);
+}
+
+fn age_bounties(ps: &mut PlayerState) {
     for bounty in &mut ps.bounties {
         bounty["roundsLeft"] = json!(number(&bounty["roundsLeft"]) - 1.);
     }
@@ -76,10 +95,50 @@ pub(crate) fn settle_bounties(ps: &mut PlayerState, mut coins: f64, perfect: boo
 }
 
 impl Match {
+    /// Age the bounties of a round whose battle report is missing.
+    pub fn expire_observed_bounties(&mut self, seat: usize) {
+        age_bounties(&mut self.players[seat]);
+    }
+
+    /// One seat's report cannot tell its life points in a team: teammates heal and rescue each other and share the
+    /// leader's life pool.
+    pub fn needs_team_lp_readback(&self) -> bool {
+        !self.state.is_solo && self.players.len() > 1
+    }
+
+    /// Settle one seat from a reported battle result.
+    pub fn settle_observed(
+        &mut self,
+        seat: usize,
+        result: Value,
+        victory: Option<bool>,
+    ) -> Result<(), String> {
+        let ps = self.players.get(seat).ok_or("invalid seat")?;
+        self.state.last_results = vec![(ps.player_id.clone(), result.clone())];
+        if self.gd.is_leader_round(self.state.round) {
+            let perfect =
+                super::boss_rounds::perfect_boss(victory.ok_or("boss victory required")?, &result);
+            self.settle_boss_seat(seat, &result, perfect);
+        } else {
+            self.reconcile_command_chests(seat, &result);
+            self.settle_seats(None, None, Some(seat));
+        }
+        Ok(())
+    }
+
     pub fn settle(
         &mut self,
         plan: Option<&UnitePlan>,
         unite_result: Option<&crate::fields::BattleResult>,
+    ) {
+        self.settle_seats(plan, unite_result, None);
+    }
+
+    fn settle_seats(
+        &mut self,
+        plan: Option<&UnitePlan>,
+        unite_result: Option<&crate::fields::BattleResult>,
+        only: Option<usize>,
     ) {
         self.state.phase = Phase::Settle;
         for p in &mut self.players {
@@ -88,7 +147,6 @@ impl Match {
         }
         let survivors = plan
             .zip(unite_result)
-            .filter(|(_, r)| *r.synthetic() != true)
             .map(|(p, r)| survivor_counts(p, r.seats(), r.unspawned()));
         self.state.unite_result_view = match (plan, &survivors) {
             (Some(plan), Some(survivors)) if !plan.leakers.is_empty() => json!({
@@ -98,39 +156,41 @@ impl Match {
             _ => Value::Null,
         };
         let cap = self.gd.lp_cap_per_round();
+        let defer_loss = only.is_some() && self.needs_team_lp_readback();
         for seat in 0..self.players.len() {
             let ps = &mut self.players[seat];
-            if !ps.alive {
+            if !ps.alive || only.is_some_and(|i| i != seat) {
                 continue;
             }
             let id = ps.player_id.clone();
-            let r = self
+            // onBattleResult only reads the report: lend it to the event and put it back.
+            let index = self
                 .state
                 .last_results
                 .iter()
-                .find(|(pid, _)| *pid == id)
-                .map(|(_, r)| r.clone())
-                .unwrap_or_else(crate::fields::empty_per_player);
+                .position(|(pid, _)| *pid == id);
+            let r = index.map_or_else(crate::fields::empty_per_player, |i| {
+                self.state.last_results[i].1.take()
+            });
             let counted = count_leaks(&r);
             let loss = survivors
                 .as_ref()
                 .filter(|_| plan.is_some_and(|p| p.leakers.contains(&id)))
                 .map(|m| m.get(&id).copied().unwrap_or(0))
                 .unwrap_or(counted);
-            let loss = (loss as f64).min(f64::from(cap));
+            // Teammates may still catch these leaks, so they must not eliminate the seat.
+            let loss = if defer_loss {
+                0.
+            } else {
+                (loss as f64).min(f64::from(cap))
+            };
             if !self.state.unite_result_view.is_null() {
                 self.state.unite_result_view["losses"][&id] = json!(loss);
             }
             let perfect = perfect_normal(&r);
             ps.lp -= loss;
             stat_add(ps, "lpLost", loss);
-            stat_add(ps, "leaks", counted as f64);
-            stat_add(ps, "kills", number(&r["killed"]));
-            stat_add(ps, "dmgDealt", number(&r["damageDealt"]));
-            stat_add(ps, "healing", number(&r["healingDone"]));
-            if perfect {
-                stat_add(ps, "perfectRounds", 1.);
-            }
+            add_battle_stats(ps, &r, perfect);
             if loss > 0. || counted > 0 {
                 ps.stats.insert("perfectStreak".into(), json!(0));
             } else {
@@ -141,14 +201,11 @@ impl Match {
                 stat_add(ps, "kills", number(&up["killed"]));
                 stat_add(ps, "dmgDealt", number(&up["damageDealt"]));
             }
-            ps.credited_kills += credited_kills_of(&r) + credited_kills_of(up);
+            ps.credited_kills += credited_kills_of(up);
             settle_bounties(ps, round_coins(&r, up), perfect);
 
             for (bond, n) in entries(&r["layerGains"]) {
-                if self.gd.bond(bond).is_none()
-                    || self.gd.no_stack(bond)
-                    || self.bond_disabled_in_draw(bond)
-                {
+                if self.gd.bond(bond).is_none() || self.gd.no_stack(bond) {
                     continue;
                 }
                 let before = self.players[seat].layers.get(bond).copied().unwrap_or(0.);
@@ -165,29 +222,30 @@ impl Match {
             }
             let temp: serde_json::Map<_, _> = entries(&r["tempLayerGains"])
                 .filter_map(|(bond, n)| {
-                    self.gd
-                        .bond(bond)
-                        .filter(|_| !self.gd.no_stack(bond) && !self.bond_disabled_in_draw(bond))?;
-                    let add = n.as_f64()?.floor().min(1e4);
+                    self.gd.bond(bond).filter(|_| !self.gd.no_stack(bond))?;
+                    let add = n.as_f64()?.floor().min(1e4); // bounds one temporary layer gain
                     (add > 0.).then(|| (bond.to_owned(), json!(add)))
                 })
                 .collect();
             if !temp.is_empty() {
                 self.players[seat]
                     .deferred
-                    .insert("tempLayers".into(), json!(temp));
+                    .insert("tempLayers".into(), Value::Object(temp));
             }
-            self.emit_effect(
-                seat,
-                "onBattleResult",
-                json!({"result":r,"lpLoss":loss,"perfect":perfect,"unite":unite_result.map(|u| u.recording())}),
-            );
+            let mut event = json!({"result":null,"lpLoss":loss,"perfect":perfect,"unite":null});
+            event["result"] = r;
+            if let Some(extra) = unite_result {
+                event["unite"] = extra.to_value();
+            }
+            let mut event = self.emit_effect(seat, "onBattleResult", event);
+            if let Some(i) = index {
+                self.state.last_results[i].1 = event["result"].take();
+            }
             self.players[seat].deferred.shift_remove("tempLayers");
             self.recompute_player(seat);
         }
         self.eliminate_broken();
         self.fields.clear();
-        self.set_deadline(Some(f64::from(SETTLE) / 1000.), self.solo_untimed());
     }
 
     pub(crate) fn eliminate_broken(&mut self) {
@@ -207,6 +265,7 @@ impl Flow {
         result: Option<&crate::fields::BattleResult>,
     ) {
         self.game.settle(plan, result);
+        self.queue(SETTLE, FlowEvent::AfterSettle);
     }
 
     pub(crate) fn after_settle(&mut self) {
@@ -221,8 +280,6 @@ impl Flow {
         let m = &mut self.game;
         m.state.ended = true;
         m.state.phase = Phase::Result;
-        m.set_deadline(None, false);
-        m.clock.dispose();
         let outcome = Outcome {
             victory,
             hidden_cleared,

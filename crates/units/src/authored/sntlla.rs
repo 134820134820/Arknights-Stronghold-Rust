@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, Flag, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, StatusEvent};
 use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_sntlla_2"];
@@ -95,13 +95,13 @@ pub(super) fn install(h: &mut Hooks) {
             || a.hidden
             || a.flag(Flag::Stun)
             || a.flag(Flag::Disarm)
-            || b.current_range_targets(i, true, false, None, 1).is_empty()
+            || !b.range_has(i, false, 1)
         {
             return;
         }
         let a = &b.actors()[i];
         let (r, c) = a.tile();
-        let interval = a.interval();
+        let interval = a.attack_period();
         b.actor_mut(i).content_mut().get_or_default::<Ice>().cd = interval;
         for offset in 0..3 {
             let line = (row + offset) % 3;
@@ -131,7 +131,7 @@ pub(super) fn install(h: &mut Hooks) {
 fn impact(b: &mut Battle, i: usize, x: f64, y: f64) {
     let cfg = *b.actors()[i].unit_config::<Sntlla>().unwrap();
     let mut hit = vec![];
-    for j in b.foes_in_radius((x, y), 1.5) {
+    for j in b.foes_overlapping_circle((x, y), 1.5) {
         let mut d = DamageEvent::new(
             Some(i),
             DamageType::Arts,
@@ -139,7 +139,7 @@ fn impact(b: &mut Battle, i: usize, x: f64, y: f64) {
         );
         d.is_attack = true;
         d.is_skill = true;
-        d.attack_type = AttackType::Splash;
+        d.off_target = true;
         d.tags = vec!["skill", "iceSpike"];
         b.deal_damage(j, d);
         if b.actors()[j].alive && cfg.cold > 0. {

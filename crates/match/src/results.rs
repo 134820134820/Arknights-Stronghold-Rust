@@ -3,7 +3,6 @@ use crate::{
     board::parse_key,
     bonds_meta::{activated_layers, bond_list},
     gamedata::GameData,
-    int,
     match_state::Match,
     number,
     player_state::{PieceKind, PlayerState},
@@ -163,18 +162,12 @@ pub fn build_result(m: &Match, outcome: &Outcome) -> Value {
     let gd = &m.gd;
     let mut players: Vec<_> = m.players.iter().collect();
     players.sort_by_key(|ps| ps.seat);
-    let contenders: Vec<_> = players
-        .iter()
-        .copied()
-        .filter(|ps| ps.deferred.get("aiTakeoverRound").and_then(int).is_none())
-        .collect();
-    let titles = assign_titles(gd, &contenders, outcome.victory);
+    let titles = assign_titles(gd, &players, outcome.victory);
     let team_rounds = if outcome.victory {
         gd.boss_round() + i32::from(outcome.hidden_cleared)
     } else {
         m.state.round.min(gd.boss_round()).saturating_sub(1).max(0)
     };
-    let test = m.state.deferred.get("test") == Some(&Value::Bool(true));
     let rows: Vec<_> = players.into_iter().map(|ps| {
         let rounds_passed = match ps.eliminated_round {
             Some(round) if !ps.alive => round.saturating_sub(1).max(0),
@@ -208,21 +201,16 @@ pub fn build_result(m: &Match, outcome: &Outcome) -> Value {
         }
         stats.insert("activatedLayers".into(), json!(activated_layers(&ps.bonds)));
 
-        let takeover = ps.deferred.get("aiTakeoverRound").and_then(int);
-        let awards = !test && takeover.is_none();
         let mut row = json!({
             "playerId":ps.player_id,"seat":ps.seat,"left":ps.left,"alive":ps.alive,
             "victory":cleared,"roundsPassed":rounds_passed,"creditedKills":ps.credited_kills,
             "eliminatedRound":ps.eliminated_round,"lp":ps.lp.max(0.),"bandId":ps.band_id,"lineup":lineup,
-            "bonds":bonds,"stats":stats,"title":if awards { titles.get(&ps.player_id) } else { None },
-            "trophies":if awards { trophies_for(gd,rounds_passed,cleared && outcome.hidden_cleared) } else { 0. },
-            "reward":if awards { reward_for(gd,rounds_passed) } else { 0. },
+            "bonds":bonds,"stats":stats,"title":titles.get(&ps.player_id),
+            "trophies":trophies_for(gd,rounds_passed,cleared && outcome.hidden_cleared),
+            "reward":reward_for(gd,rounds_passed),
         });
         if let Some(name) = ps.deferred.get("name") {
             row["name"] = name.clone();
-        }
-        if let Some(round) = takeover {
-            row["aiTakeoverRound"] = json!(round);
         }
         row
     }).collect();
@@ -232,19 +220,14 @@ pub fn build_result(m: &Match, outcome: &Outcome) -> Value {
         "teamLp":m.state.team_lp.map(|lp| js_round(lp).max(0.)),
         "modeId":m.state.mode_id,"difficulty":m.state.difficulty,"stageId":m.state.stage_id,
         "bossId":m.state.boss_id,"hiddenBossId":m.state.hidden_boss_id,"seed":m.state.seed,
-        "durationMs":m.state.deferred.get("startedAt").and_then(Value::as_f64).map(|at| (m.clock.now() - at).max(0.)),
+        "durationMs":m.state.elapsed_ms,
         "players":rows,
     });
-    if let Some(version) = m.state.version.as_deref().filter(|v| !v.is_empty()) {
+    if let Some(version) = m.gd.config()["version"]["id"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+    {
         out["version"] = json!(version);
-    }
-    if test {
-        out["test"] = json!(true);
-        let n = m.state.deferred.get("testActions").map_or(0., number);
-        out["testActions"] = json!(n.trunc().rem_euclid(4_294_967_296.) as u32 as i32);
-        if m.state.deferred.get("testReplayable") == Some(&Value::Bool(false)) {
-            out["testReplayable"] = json!(false);
-        }
     }
     out
 }

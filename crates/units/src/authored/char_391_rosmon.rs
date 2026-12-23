@@ -1,3 +1,4 @@
+// 迷迭香 and her tactical gear.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent};
@@ -138,6 +139,7 @@ fn install_gear(b: &mut Battle, owner: usize) {
             for j in a.blocked_enemies().to_vec() {
                 if b.actors()[j].alive {
                     let mut buff = Buff::new("token:rosmonGear", json!({"defFlat":v}));
+                    // A refreshed buff keeps its first source and the longer time.
                     let held = b.actors()[j]
                         .buffs()
                         .iter()
@@ -151,7 +153,12 @@ fn install_gear(b: &mut Battle, owner: usize) {
     }
 }
 
+const STABLE: &str = "rosmon:stable";
+
 fn install_rosmon(b: &mut Battle, owner: usize) {
+    b.hooks_mut().on_death.on_owned(owner, 0, false, |b, i| {
+        detach_ally_aura(b, i, STABLE);
+    });
     let mode = b.actors()[owner].unit_config::<Rosmon>().unwrap().mode;
     let h = b.hooks_mut();
     h.on_damage_taken.on_owned(owner, 0, false, |b, j, e, _| {
@@ -206,8 +213,9 @@ fn install_rosmon(b: &mut Battle, owner: usize) {
             if !casters.is_empty() {
                 let j = casters[(b.rng_draw() * casters.len() as f64) as usize];
                 for k in [i, j] {
-                    b.actor_mut(k)
-                        .put(Buff::new("rosmon:stable", json!({"atkPct":c.stable})));
+                    b.apply_strongest(
+                        k, STABLE, f64::INFINITY, c.stable, json!({"atkPct":c.stable}), Some(i),
+                    );
                 }
             }
         });

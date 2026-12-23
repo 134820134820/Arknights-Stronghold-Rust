@@ -20,10 +20,11 @@ struct Nymph {
     aspd_stacks: usize,
     field_wide: bool,
     attack_speed: f64,
+    burst_sp: f64,
     burst_scale: f64,
-    /// nymph_t_1[ep_damage] trigger interval (uniequip_003_nymph sets 0.7).
+    /// Interval of the talent's element damage (0.7 with module Y).
     soul_interval: f64,
-    /// S1 nymph_s_1[ep_damage] extra_ep_damage_scale: element damage on a target in apoptosis burst.
+    /// S1's extra element damage on a target in apoptosis burst.
     burst_extra: f64,
     /// S3 attack@split_atk_scale / magic_atk_scale: attacks on a target in apoptosis burst deal element damage.
     burst_element: Option<f64>,
@@ -65,6 +66,8 @@ pub(super) fn configure(
             skill.kind = SkillKind::Charges;
             skill.attack.enabled = true;
             skill.attack.attack_scale = Some(scale);
+            // S2's shot can still deliver the blast to the target's original position, without a direct hit or fear.
+            skill.attack.emit_to_input_position = true;
             Some(Shock {
                 fear: n(bb, "fear", 0.),
                 radius: n(bb, "projectile_range", 1.5),
@@ -88,9 +91,12 @@ pub(super) fn configure(
         skill_soul: n(bb, "element_atk_scale", soul),
         attack_per_stack: n(t1, "atk", 0.),
         max_stacks: n(t1, "max_stack_cnt", 10.).max(1.) as usize,
+        // Attack speed activates at ten stacks even though
+        // ATK can continue growing to twelve stacks.
         aspd_stacks: n(t1, "stack_cnt_check", n(t1, "max_stack_cnt", 10.)).max(1.) as usize,
         field_wide: !t1["stack_cnt_check"].is_null(),
         attack_speed: n(t1, "attack_speed", 0.),
+        burst_sp: n(&d["moduleTalents"], "sp_recovery_per_sec", 0.),
         burst_scale: n(&d["traitBb"], "damage_scale", 1.),
         soul_interval: n(t0, "nymph_t_1[ep_damage].interval", 1.).max(DT),
         burst_extra,
@@ -99,6 +105,7 @@ pub(super) fn configure(
     Ok(())
 }
 
+// Periodic elemental damage of the first talent, dealt only while the target's element burst lasts.
 fn soul_tick(b: &mut Battle, j: usize, buff: &Buff) {
     let (Some(i), Some(ticker)) = (buff.source, buff.ticker) else {
         return;
@@ -116,6 +123,7 @@ fn soul_tick(b: &mut Battle, j: usize, buff: &Buff) {
     }
 }
 
+// Puts the first talent's periodic elemental damage on an enemy in element burst.
 fn soul(b: &mut Battle, i: usize, j: usize, scale: f64) {
     let interval = b.actors()[i]
         .unit_config::<Nymph>()
@@ -135,7 +143,7 @@ fn soul(b: &mut Battle, i: usize, j: usize, scale: f64) {
         .cloned()
         .unwrap_or_else(|| {
             let mut f = Buff::new(&key, Value::Null);
-            f.left = 0.1; // JS minimum duration for a new talent buff
+            f.left = 0.1; // a new talent buff lasts at least 0.1 s
             f.source = Some(i);
             f.ticker = Some(BuffTicker {
                 interval,
@@ -154,7 +162,27 @@ fn soul(b: &mut Battle, i: usize, j: usize, scale: f64) {
 
 fn install_nymph(b: &mut Battle, owner: usize) {
     let cfg = *b.actors()[owner].unit_config::<Nymph>().unwrap();
+    if cfg.burst_sp > 0. {
+        // The module accepts every recovery type. All matching
+        // enemies feed the same override key on the caster.
+        b.every_owned_effect(owner, DT, false, move |b| {
+            let key = "nymph:burstSp";
+            let a = &b.actors()[owner];
+            let present = a.buffs().iter().any(|f| f.key == key);
+            let enabled = a.is_alive() && !a.is_hidden() && b.actors().iter().enumerate().any(|(j, e)| {
+                e.is_enemy() && e.is_alive() && !e.is_hidden()
+                    && e.flag(Flag::BurstLock) && b.body_in_current_range(owner, j)
+            });
+            if enabled && !present {
+                b.actor_mut(owner).put(Buff::new(key, json!({"spRecoveryFlat": cfg.burst_sp})));
+            } else if !enabled && present {
+                b.actor_mut(owner).remove(key);
+            }
+            true
+        });
+    }
     let h = b.hooks_mut();
+    // First talent: any damage she deals can apply the periodic elemental damage.
     h.on_damage_taken
         .on_owned(owner, 0, false, |b, j, d, amount| {
             let i = b.hook_owner().unwrap();
@@ -180,11 +208,13 @@ fn install_nymph(b: &mut Battle, owner: usize) {
                 soul(b, i, j, if d.is_skill { c.skill_soul } else { c.soul });
             }
         });
+    // Second talent: the stacks start from zero on each deployment.
     h.on_deploy.on_owned(owner, 0, false, |b, i, _| {
         if b.hook_owner() == Some(i) {
             b.actor_mut(i).content_mut().insert(KeyStacks::default());
         }
     });
+    // Second talent: a 凋亡 burst on an enemy in range gives a stack.
     h.on_element_burst
         .on_owned(owner, 0, false, |b, _, _, j, element| {
             if element != "apoptosis" || !b.actors()[j].is_enemy() {
@@ -195,7 +225,9 @@ fn install_nymph(b: &mut Battle, owner: usize) {
             let Some(c) = a.unit_config::<Nymph>().copied() else {
                 return;
             };
-            if !a.alive || a.hidden || (!c.field_wide && !b.body_in_current_range(i, j)) {
+            // An enemy that cannot be targeted when its burst starts gives no stack.
+            if !a.alive || a.hidden || (!c.field_wide && !b.body_in_current_range(i, j)) || b.actors()[j].is_target_free()
+            {
                 return;
             }
             let a = b.actor_mut(i);
@@ -213,6 +245,7 @@ fn install_nymph(b: &mut Battle, owner: usize) {
             ));
         });
     if cfg.burst_scale > 1. {
+        // Module talent: her hits on enemies in element burst are scaled.
         h.on_damage_hit.on_owned(owner, 0, false, |b, j, d| {
             if d.source != b.hook_owner() {
                 return;
@@ -268,10 +301,11 @@ fn install_nymph(b: &mut Battle, owner: usize) {
             if shock.radius > 0. {
                 let caster = &b.actors()[i];
                 let amount = caster.attack() * shock.scale * caster.mul(Attr::AtkScaleMul);
+                // The second hit comes 0.33 s later and includes the main target.
                 b.after_effect(0.33, false, move |b| {
-                    for target in b.centre_foes_in_radius(centre, shock.radius) {
+                    for target in b.foes_overlapping_circle(centre, shock.radius) {
                         let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
-                        hit.attack_type = AttackType::Splash;
+                        hit.off_target = true;
                         hit.is_attack = true;
                         hit.is_skill = true;
                         b.deal_damage(target, hit);
@@ -279,6 +313,7 @@ fn install_nymph(b: &mut Battle, owner: usize) {
                 });
             }
         });
+    // First talent: attack hits use S1's `attack@ep_damage_ratio`.
     h.on_attack_hit
         .on_owned(owner, 0, false, |b, i, j, impact| {
             if b.hook_owner() != Some(i) {

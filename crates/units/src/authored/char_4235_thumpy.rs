@@ -7,6 +7,7 @@ use simcore_model::{combat::Status, grid::Tile};
 use std::{collections::HashSet, rc::Rc};
 
 pub(super) const SKILLS: &[&str] = &["skchr_thumpy_1", "skchr_thumpy_2", "skchr_thumpy_3"];
+/// Trigger tiles of the larger-area skills, used only when the data names no trigger rule.
 const GLUE_TRIGGER: &[[i32; 2]] = &[[0, 0], [0, 1], [1, 1], [-1, 1], [0, 2]];
 const BELT_TRIGGER: &[[i32; 2]] = &[[0, 0], [0, 1], [0, 2], [0, 3], [0, 4]];
 const SOLE: &str = "talent:thumpy:sole";
@@ -48,6 +49,8 @@ struct State {
     marks: HashSet<usize>,
     area: Option<Rc<Area>>,
     acc: f64,
+    belt_started: bool,
+    belt_next: std::collections::BTreeMap<(usize, u32), f64>,
 }
 
 #[derive(Debug, Default)]
@@ -78,7 +81,7 @@ pub(super) fn configure(
     }
     if mode != Mode::Push {
         s.ally_targets = Some(false);
-        // the data's Official list when it has one (autocast: the owner's larger-area ACTIVE_RANGE withdrawn there)
+        // the data's own auto-cast rule when it has one
         if s.rule != SkillTrigger::Official {
             s.rule = SkillTrigger::ActiveRange;
             s.trigger_range = Some(if mode == Mode::Glue { GLUE_TRIGGER } else { BELT_TRIGGER }.to_vec());
@@ -101,7 +104,7 @@ pub(super) fn configure(
         scale: n(bb, "atk_scale", 0.),
         interval: n(bb, "interval", if mode == Mode::Glue { 0.7 } else { 1. }).max(0.05),
         slow: n(bb, "sluggish", 0.),
-        rate: n(bb, "conveyor_speed", 0.) / 30. * 20., // CONVEYOR_FRAMES / CONVEYOR_FPS
+        rate: n(bb, "conveyor_speed", 0.) / 30. * 20., // Conveyor clip: 20 frames at 30 FPS.
         mass: n(bb, "mass_level", 4.),
         taken: n(t0, "ep_damage_scale", 1.),
         dealt: n(&d["traitBb"], "ep_damage_scale", 1.),
@@ -128,7 +131,7 @@ fn front(a: &Actor) -> Tile {
     (f.0 - p.0, f.1 - p.1)
 }
 
-// glueTiles: spread from the last sprayed tile that has not spread yet.
+// Spread from the last sprayed tile that has not spread yet.
 fn glue_tiles(b: &Battle, unit: usize, count: usize) -> Vec<Tile> {
     let actor = &b.actors()[unit];
     let home = actor.tile();
@@ -200,6 +203,29 @@ fn pulse(b: &mut Battle, unit: usize, k: Kit, area: &Area) {
                 targets.push(id);
             }
         }
+        // An enemy entering the belt is affected at once and then on its own timer; leaving the belt removes it.
+        // Membership is refreshed every tick.
+        let now = b.time();
+        let mut next = std::mem::take(
+            &mut b
+                .actor_mut(unit)
+                .content_mut()
+                .get_or_default::<State>()
+                .belt_next,
+        );
+        next.retain(|&(id, seq), _| targets.contains(&id) && b.actors()[id].deployment() == seq);
+        targets.retain(|&id| {
+            let due = next.entry((id, b.actors()[id].deployment())).or_insert(now);
+            if now + 1e-9 < *due {
+                return false;
+            }
+            *due += k.interval;
+            true
+        });
+        b.actor_mut(unit)
+            .content_mut()
+            .get_or_default::<State>()
+            .belt_next = next;
         for id in targets {
             pulse_hit(b, unit, id, k, false);
         }
@@ -229,7 +255,7 @@ fn carry(b: &mut Battle, k: Kit, area: &Area) {
         let e = &b.actors()[id];
         let tile_at = |x: f64, y: f64| ((y + 0.5).floor() as i32, (x + 0.5).floor() as i32);
         let (x, y) = e.position();
-        let tile = (y.round_ties_even() as i32, x.round_ties_even() as i32); // tileKeyOf
+        let tile = (y.round_ties_even() as i32, x.round_ties_even() as i32); // nearest tile
         if !e.is_enemy()
             || !e.alive
             || e.hidden
@@ -243,9 +269,9 @@ fn carry(b: &mut Battle, k: Kit, area: &Area) {
         }
         let (mut nx, mut ny) = (x - fc * step, y - fr * step);
         if !b.battlefield().ground_passable(tile_at(nx, ny)) {
-            let tile = tile_at(x, y); // carry uses Math.round for the wall clamp, not tileKeyOf.
+            let tile = tile_at(x, y); // nearest tile, for the wall clamp
             if fc != 0. {
-                nx = f64::from(tile.1) - fc * (0.5 - 0.2); // BELT_EDGE
+                nx = f64::from(tile.1) - fc * (0.5 - 0.2); // 0.2 tiles inside the belt's edge.
             } else {
                 ny = f64::from(tile.0) - fr * (0.5 - 1e-3); // carry's vertical edge
             }
@@ -349,8 +375,15 @@ pub(super) fn install(h: &mut Hooks) {
         }
         let state = b.actor_mut(unit).content_mut().get_or_default::<State>();
         state.area = Some(Rc::new(area));
-        state.acc = 0.;
-        run_area(b, unit, k, true);
+        // The belt first acts after 0.5 s (approximate).
+        if k.mode == Mode::Belt {
+            state.belt_started = false;
+            state.belt_next.clear();
+            state.acc = k.interval - 0.5;
+        } else {
+            state.acc = 0.;
+            run_area(b, unit, k, true);
+        }
     });
     h.on_skill_tick.on_kit::<Kit>(|b, unit, _| {
         if let Some(k) = cfg(b, unit).filter(|k| k.mode != Mode::Push) {
@@ -498,11 +531,23 @@ pub(super) fn install(h: &mut Hooks) {
 }
 
 fn run_area(b: &mut Battle, unit: usize, k: Kit, start: bool) {
-    // Leave the active area visible to nested damaged / elementBurst callbacks during pulses.
+    // Leave the active area visible to nested damage and elemental-burst callbacks during pulses.
     let state = b.actor_mut(unit).content_mut().get_or_default::<State>();
     let Some(area) = state.area.clone() else {
         return;
     };
+    if k.mode == Mode::Belt {
+        if !state.belt_started {
+            state.acc += DT;
+            if state.acc + 1e-9 < k.interval {
+                return;
+            }
+            state.belt_started = true;
+        }
+        carry(b, k, &area);
+        pulse(b, unit, k, &area);
+        return;
+    }
     let mut pulses = u32::from(start);
     if !start {
         state.acc += DT;
@@ -510,9 +555,6 @@ fn run_area(b: &mut Battle, unit: usize, k: Kit, start: bool) {
             state.acc -= k.interval;
             pulses += 1;
         }
-    }
-    if !start && k.mode == Mode::Belt {
-        carry(b, k, &area);
     }
     for _ in 0..pulses {
         if !b.actors()[unit].alive {

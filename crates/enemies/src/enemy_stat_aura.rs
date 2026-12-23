@@ -1,12 +1,12 @@
 use super::*;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Params {
     Defense { radius: f64, amount: f64 },
     Resistance { amount: f64 },
     // The chef grants nearby ground enemies +25 resistance and +50
-    // attack speed within 2.5 tiles. The simulation pulses every
-    // 0.5 s, applies flat bonuses and excludes the chef itself.
+    // attack speed within 2.5 tiles, excluding the chef itself.
     Chef { radius: f64, res: f64, aspd: f64 },
 }
 
@@ -29,68 +29,112 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
-#[derive(Debug)]
-struct AuraRadius(f64);
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Targets {
+    Operators,
+    OtherEnemies,
+    GroundPeers,
+    Phalanx,
+    AllEnemies,
+}
 
-fn chef_key(source: usize) -> String {
-    format!("ab:agactr:{}", source + 1)
+// An aura's effect lasts while the target stays in contact, and each source grants its own. Only the drones
+// share a single effect across sources.
+#[derive(Debug)]
+pub(super) struct Aura {
+    pub key: &'static str,
+    pub radius: f64,
+    pub targets: Targets,
+    pub shared: Option<f64>,
+    pub mods: Value,
+}
+
+impl Aura {
+    pub fn install(self, b: &mut Battle, i: usize) {
+        b.actor_mut(i).content_mut().insert(Rc::new(self));
+        b.hooks_mut()
+            .on_death_context
+            .on_owned(i, 40, false, |b, j, _, _, _| {
+                if b.hook_owner() == Some(j) {
+                    update(b, j, false);
+                }
+            });
+    }
+}
+
+pub(super) fn tick(b: &mut Battle, i: usize, _: &EnemyAbility) {
+    update(b, i, true);
+}
+
+fn update(b: &mut Battle, i: usize, active: bool) {
+    let source = &b.actors()[i];
+    let Some(aura) = source.content().get::<Rc<Aura>>().cloned() else {
+        return;
+    };
+    let (x, y) = source.position();
+    let drone = matches!(aura.targets, Targets::Operators | Targets::OtherEnemies);
+    let active = active && !source.is_hidden() && !(drone && source.flag(Flag::Silence));
+    let wants = |b: &Battle, j: usize| {
+        let a = &b.actors()[j];
+        active
+            && a.is_alive()
+            && !a.is_hidden()
+            && match aura.targets {
+                Targets::Operators => !a.is_enemy() && !a.is_device(),
+                Targets::OtherEnemies => j != i && a.is_enemy(),
+                Targets::GroundPeers => j != i && a.is_enemy() && !a.is_flying(),
+                Targets::Phalanx => {
+                    j != i && matches!(a.key(), "enemy_1169_duphlx" | "enemy_1169_duphlx_2")
+                }
+                Targets::AllEnemies => a.is_enemy(),
+            }
+            && a.overlaps_circle(x, y, aura.radius)
+    };
+    let candidates = 0..b.actors().len();
+    if let Some(value) = aura.shared {
+        b.lease_strongest(candidates, aura.key, i, value, wants, |_, _| {
+            aura.mods.clone()
+        });
+    } else {
+        b.lease_aura(candidates, aura.key, None, Some(i), wants, || {
+            let mut grant = Buff::new(aura.key, aura.mods.clone());
+            grant.source = Some(i);
+            grant
+        });
+    }
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    spawn: Some(|battle, i, ability| {
-        if matches!(ability.config::<Params>(), Some(Params::Chef { .. })) {
-            super::helpers::drop_aura_on_departure(battle, i, chef_key);
-        }
-        let actor = battle.actor_mut(i);
-        if matches!(ability.config::<Params>(), Some(Params::Resistance { .. })) {
-            let range = actor.enemy_definition().unwrap().range_radius;
-            actor
-                .content_mut()
-                .insert(AuraRadius(if range == 0. { 2.5 } else { range }));
-        }
+    spawn: Some(|b, i, ability| {
+        let aura = match *ability.config::<Params>().unwrap() {
+            Params::Defense { radius, amount } => Aura {
+                key: "ab:defdrn",
+                radius,
+                targets: Targets::OtherEnemies,
+                shared: Some(amount),
+                mods: json!({"defFlat":amount}),
+            },
+            Params::Resistance { amount } => {
+                let range = b.actors()[i].enemy_definition().unwrap().range_radius;
+                Aura {
+                    key: "ab:mrfly",
+                    radius: if range == 0. { 2.5 } else { range },
+                    targets: Targets::OtherEnemies,
+                    shared: Some(amount),
+                    mods: json!({"resFlat":amount}),
+                }
+            }
+            Params::Chef { radius, res, aspd } => Aura {
+                key: "ab:agactr",
+                radius,
+                targets: Targets::GroundPeers,
+                shared: None,
+                mods: json!({"resFlat":res,"aspd":aspd}),
+            },
+        };
+        aura.install(b, i);
     }),
+    tick_hidden: true,
     tick: Some(tick),
     ..Hooks::EMPTY
 };
-
-fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
-    let Some(params) = ability.config::<Params>() else {
-        return;
-    };
-    let actor = &mut battle.actors_mut()[source];
-    // Silence disables the drones' auras. The chef continues granting its aura while silenced.
-    let silenceable = !matches!(*params, Params::Chef { .. });
-    if (silenceable && actor.flag(Flag::Silence)) || !half_second_pulse(actor) {
-        return;
-    }
-    let (x, y) = actor.position();
-    let chef_key;
-    let (radius, key, mods) = match *params {
-        Params::Defense { radius, amount } => (radius, "ab:defdrn", json!({"defFlat": amount})),
-        Params::Resistance { amount } => {
-            let radius = actor.content().get::<AuraRadius>().unwrap().0;
-            (radius, "ab:mrfly", json!({"resFlat": amount}))
-        }
-        Params::Chef { radius, res, aspd } => {
-            chef_key = self::chef_key(source);
-            (
-                radius,
-                chef_key.as_str(),
-                json!({"resFlat": res, "aspd": aspd}),
-            )
-        }
-    };
-    let chef = matches!(*params, Params::Chef { .. });
-    let mut buff = Buff::new(key, mods);
-    buff.left = 0.5 + 0.1;
-    for (target, actor) in battle.actors_mut().iter_mut().enumerate() {
-        if target == source || !actor.is_enemy() || !actor.is_alive() {
-            continue;
-        }
-        if !actor.is_hidden() && !(chef && actor.is_flying()) && actor.body_near(x, y, radius) {
-            actor.put(buff.clone());
-        } else if chef {
-            actor.remove(key);
-        }
-    }
-}

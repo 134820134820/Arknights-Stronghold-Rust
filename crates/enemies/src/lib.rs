@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use simcore_engine::engine::{
     Actor, AttackPath, Battle, Buff, DT, DamageEvent, DeathReason, EnemyAttackProfile, Flag,
-    WaveChildSpawn, WaveRegistry, WaveTimer,
+    WaveChildSpawn, WaveRegistry, WaveSchedule, WaveTimer, cast_turns,
 };
 use simcore_model::{
     json::num,
@@ -80,6 +80,7 @@ impl Hooks {
 #[derive(Debug)]
 struct StatusRejection(fn(&Actor, Status) -> bool);
 
+// Cancels every status that `reject` accepts before it is applied.
 fn install_status_rejection(
     battle: &mut Battle,
     enemy: usize,
@@ -105,10 +106,26 @@ fn install_status_rejection(
     );
 }
 
+// Runs `check` whenever damage, healing or elemental damage is applied to the enemy.
+// Damage that skips hit events changes HP without running it.
+fn install_modifier_check(b: &mut Battle, i: usize, ability: &EnemyAbility, check: BattleHook) {
+    let ability = ability.clone();
+    b.hooks_mut()
+        .on_modifier_applied
+        .on_owned(i, 0, false, move |b, _, _, target, _, _| {
+            if target == i {
+                check(b, i, &ability);
+            }
+        });
+}
+
 struct AbilityInput<'a> {
     key: &'a str,
     record: &'a Value,
     overrides: &'a Value,
+    /// Set when a value the ability needs is missing: the enemy is then reported
+    /// unsupported (enemy_for_spawn).
+    missing: &'a std::cell::Cell<bool>,
 }
 
 impl AbilityInput<'_> {
@@ -125,6 +142,10 @@ impl AbilityInput<'_> {
             None => &self.record["skill"],
         }
     }
+    /// The skill `key` together with its family (family.rs).
+    fn enemy_skill(&self, key: &str) -> family::EnemySkill {
+        family::EnemySkill::read(self.key, key, self.skill(key).clone())
+    }
     fn talent(&self, key: &str) -> Option<f64> {
         simcore_model::json::number(
             self.overrides["talents"]["bb"]
@@ -135,6 +156,22 @@ impl AbilityInput<'_> {
 
     fn talent_or(&self, key: &str, fallback: f64) -> f64 {
         self.talent(key).unwrap_or(fallback)
+    }
+
+    /// A talent value the ability cannot work without.
+    fn talent_need(&self, key: &str) -> f64 {
+        self.talent(key).unwrap_or_else(|| {
+            self.missing.set(true);
+            f64::NAN
+        })
+    }
+
+    /// A blackboard value of skill `skill` the ability cannot work without.
+    fn skill_need(&self, skill: &str, key: &str) -> f64 {
+        simcore_model::json::number(&self.skill(skill)["bb"][key]).unwrap_or_else(|| {
+            self.missing.set(true);
+            f64::NAN
+        })
     }
 }
 
@@ -156,7 +193,17 @@ macro_rules! register_abilities {
     };
 }
 
+mod family;
 mod helpers;
+mod skill_slots;
+mod skill_sp;
+mod skill_turn;
+use skill_slots::{
+    any_cast_running, begin_skill, begin_skill_cast, cast_live, cast_running, cast_serial,
+    detach_skill, finish_skill_cast, hold_during_cast, interrupt_casts, on_skill_event,
+    reset_main_attack_at_cast_end, set_skill_timer, skill_casting, skill_ready, skill_timer,
+    skill_timer_out, stun_immune_cast, tick_mode_skill, tick_skill,
+};
 
 include!(concat!(env!("OUT_DIR"), "/abilities.rs"));
 
@@ -166,16 +213,26 @@ fn read_ability(
     overrides: &Value,
     _spawn: &Value,
 ) -> Option<EnemyAbility> {
-    let kind = record["kind"].as_str()?;
+    let kind = if record.is_null() {
+        // Native key registrations share a registry with pack ability kinds.
+        // An empty hook list must not select an archetype by accident.
+        key.strip_prefix("enemy_")?;
+        key
+    } else {
+        record["kind"].as_str()?
+    };
     let (slot, registration) = ABILITIES.iter().enumerate().find(|(_, a)| a.kind == kind)?;
-    Some((registration.read)(
+    let missing = std::cell::Cell::new(false);
+    let ability = (registration.read)(
         AbilityInput {
             key,
             record,
             overrides,
+            missing: &missing,
         },
         slot,
-    ))
+    );
+    (!missing.get()).then_some(ability)
 }
 
 fn hooks(ability: &EnemyAbility) -> &'static Hooks {
@@ -194,16 +251,15 @@ pub const REGISTRY: WaveRegistry = WaveRegistry {
             run(battle, i, ability);
         }
     },
-    tick: |b, i, ability| {
-        if let Some(run) = hooks(ability).tick
-            && (!b.actors()[i].is_hidden() || hooks(ability).tick_hidden)
-        {
-            run(b, i, ability);
-        }
-    },
-    before_tick: |a, ability| {
-        if let Some(run) = hooks(ability).before_tick {
-            run(a, ability);
+    schedule: |key, ability| {
+        let kit = hooks(ability);
+        WaveSchedule {
+            before_tick: kit.before_tick,
+            tick: kit.tick,
+            tick_hidden: kit.tick_hidden,
+            attack_turn: kit.attack_turn,
+            attack_profile: kit.attack_profile,
+            empty_attack: skill_turn::empty_attack(key),
         }
     },
     companion_death: |a| hooks(a).companion_death,
@@ -222,11 +278,6 @@ pub const REGISTRY: WaveRegistry = WaveRegistry {
             run(b, i, j, ability, event, amount);
         }
     },
-    attack_profile: |a, ability| {
-        hooks(ability)
-            .attack_profile
-            .map_or_else(EnemyAttackProfile::default, |run| run(a, ability))
-    },
     status_applied: |battle, i, ability, status| {
         if let Some(run) = hooks(ability).status_applied {
             run(battle, i, ability, status);
@@ -237,7 +288,6 @@ pub const REGISTRY: WaveRegistry = WaveRegistry {
             run(b, i, blocker, a)
         }
     },
-    attack_turn: |b, i, a, own| hooks(a).attack_turn.and_then(|run| run(b, i, a, own)),
     before_attack: |b, i, ability, targets, profile| {
         if let Some(run) = hooks(ability).prepare_strike {
             run(b, i, ability, targets, profile);
@@ -312,17 +362,110 @@ fn start_rebirth(
     }
 }
 
-#[derive(Debug)]
-struct SkillCooldown(f64);
-fn tick_cooldown(a: &mut Actor, initial: f64) -> bool {
-    if a.content().get::<SkillCooldown>().is_none() {
-        a.content_mut().insert(SkillCooldown(initial));
-    }
-    let left = &mut a.content_mut().get_mut::<SkillCooldown>().unwrap().0;
-    *left -= DT;
-    *left <= 1e-9
+/// Target selection radius of an enemy skill: the skill's `range_radius`, or else the enemy's own range
+/// radius, multiplied by `origin` when the range is `scaleble`. Targets count by their body (circle
+/// overlap).
+fn skill_select_radius(skill: &Value, actor: &Actor, origin: f64, scaleble: bool) -> f64 {
+    let range = || {
+        actor
+            .enemy_definition()
+            .expect("an enemy skill on a non-enemy")
+            .range_radius
+    };
+    let radius = simcore_model::json::number(&skill["bb"]["range_radius"]).unwrap_or_else(range);
+    if scaleble { radius * origin } else { radius }
 }
 
+/// Whether the enemy can cast `skill` now: alive, shown, not stunned, being born or displaced, and not
+/// silenced unless the skill ignores silence (family.rs).
+fn can_cast_skill(a: &Actor, now: f64, skill: &str) -> bool {
+    a.can_cast_enemy_skill(now, false)
+        && !(a.flag(Flag::Silence) && family::silenceable(a.key(), skill))
+}
+
+/// The slow factor on the enemy's clips (1: none).
+fn slow_down(a: &Actor) -> f64 {
+    a.slow_down()
+}
+
+/// How long one cast of an enemy skill lasts. The cast waits for its attack event and then for the rest
+/// of this time. A slow stretches both clip kinds: `Clip` plays at the slowed rate, and `AttackSpeed`
+/// may exceed its `max_scale`, up to that over the rate but at most 2.5. Length and events are fixed as
+/// the cast starts.
+#[derive(Clone, Copy, Debug)]
+enum Cast {
+    /// Follows attack speed: the clip is stretched by s = max(attack interval / clip, 0.1), at most
+    /// `max_scale` (None: no cap), and the cast lasts s × clip.
+    AttackSpeed { clip: f64, max_scale: Option<f64> },
+    /// Lasts as long as its animation clip.
+    Clip(f64),
+    /// A fixed number of seconds, whatever the attack speed or slow.
+    Specified(f64),
+}
+
+impl Cast {
+    fn seconds(self, actor: &Actor) -> f64 {
+        match self {
+            Cast::AttackSpeed { clip, .. } | Cast::Clip(clip) => clip * self.scale(actor),
+            Cast::Specified(seconds) => seconds,
+        }
+    }
+
+    /// The clip's playback scale (simcore_model::clip::playback_scale). The attack event moves with it.
+    /// `Cast::Clip` runs on its own length.
+    fn scale(self, actor: &Actor) -> f64 {
+        use simcore_model::clip::playback_scale;
+        match self {
+            Cast::AttackSpeed { clip, max_scale } => {
+                playback_scale(clip, None, max_scale, actor.interval(), slow_down(actor))
+            }
+            Cast::Clip(clip) => {
+                playback_scale(clip, Some(clip), None, actor.interval(), slow_down(actor))
+            }
+            Cast::Specified(_) => 1.,
+        }
+    }
+
+    /// When the event at `t` seconds of the unscaled clip comes in the cast. The skill's effect follows
+    /// that event.
+    fn at(self, actor: &Actor, t: f64) -> f64 {
+        t * self.scale(actor)
+    }
+}
+
+/// A cast of one of the enemy's skills in progress (skill_slots.rs keeps one per skill).
+#[derive(Debug)]
+struct SkillCast {
+    left: f64,
+    cooldown: f64,
+    /// Some: the main attack's cooldown restarts when the cast ends. The value tells whether that reset
+    /// waits for the first period.
+    reset_main: Option<bool>,
+    unbalance_until: f64,
+    /// When the enemy's latest palsy interruption ends, as of the cast's start: a later one interrupts the cast.
+    palsying_until: f64,
+    stun_immune: bool,
+}
+
+impl SkillCast {
+    /// A cast is interrupted by death, disappearing, stun, sleep, freeze, levitation, or a push or pull.
+    /// Silence, disarm, fear, losing the target, and being blocked or released do not interrupt it.
+    /// `stun_immune` ignores the plain stun only.
+    fn interrupted(&self, a: &Actor) -> bool {
+        let stunned = if self.stun_immune {
+            a.flag(Flag::Freeze) || a.flag(Flag::Levitate) || a.flag(Flag::Sleep)
+        } else {
+            a.flag(Flag::Stun)
+        };
+        !a.is_alive()
+            || a.is_hidden()
+            || stunned
+            || a.unbalance_until() > self.unbalance_until + 1e-9
+            || a.palsying_until() > self.palsying_until + 1e-9
+    }
+}
+
+// Position after the last movement, used to detect displacement; portal transitions do not count.
 #[derive(Debug, Default)]
 struct PreviousPosition(Option<(f64, f64, bool)>);
 
@@ -340,6 +483,8 @@ fn displaced(actor: &mut Actor) -> Option<(f64, f64, f64)> {
         .then_some((dx, dy, distance))
 }
 
+mod blink_state;
+mod channel;
 mod pollution;
 #[cfg(test)]
 mod tests;

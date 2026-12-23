@@ -48,6 +48,7 @@ pub(super) fn configure(
     if !d["skill"].is_null() {
         let mut sk = skill_definition(&d["skill"])?;
         sk.kind = SkillKind::Instant;
+        // The cannon waits for Weedy's third skill and has no independent automatic trigger.
         sk.rule = SkillTrigger::Never;
         u.skill = Some(sk);
     }
@@ -77,6 +78,17 @@ fn manhattan(b: &Battle, a: usize, z: usize) -> i32 {
     let (rr, cc) = b.actors()[z].tile();
     (r - rr).abs() + (c - cc).abs()
 }
+// The cannon takes its target when its cast starts and fires 10 frames in, if that target is still alive.
+fn aim(b: &mut Battle, j: usize) {
+    let Some(c) = b.actors()[j].unit_config::<Cannon>().cloned() else {
+        return;
+    };
+    let Some(i) = b.actors()[j].summon_owner() else {
+        return;
+    };
+    let target = nitrogen_target(b, j, i, &c.shot);
+    b.set_spell_targets(j, target.into_iter().collect());
+}
 fn shoot(b: &mut Battle, j: usize) {
     let Some(c) = b.actors()[j].unit_config::<Cannon>().cloned() else {
         return;
@@ -84,8 +96,18 @@ fn shoot(b: &mut Battle, j: usize) {
     let Some(i) = b.actors()[j].summon_owner() else {
         return;
     };
-    nitrogen(b, j, i, &c.shot, c.shot.force + c.force);
+    let Some(t) = b
+        .spell_targets(j)
+        .first()
+        .copied()
+        .filter(|&t| b.actors()[t].alive)
+    else {
+        return;
+    };
+    nitrogen_shell(b, j, i, &c.shot, c.shot.force + c.force, t);
 }
+/// Weedy's third skill activates each available
+/// cannon within the specified Manhattan distance.
 pub(super) fn trigger_within(b: &mut Battle, i: usize, dist: f64) {
     for j in 0..b.operator_count() {
         let a = &b.actors()[j];
@@ -115,7 +137,7 @@ fn install_cannon(b: &mut Battle, j: usize) {
             return;
         }
         if let Some(c) = b.actors()[j].unit_config::<Cannon>() {
-            b.respawn_hand_token_after(j, c.delay, 0.25)
+            b.respawn_hand_token_after(j, c.delay)
         }
     });
     h.on_tick.on_owned(j, 0, false, |b, _| {
@@ -156,9 +178,13 @@ fn install_cannon(b: &mut Battle, j: usize) {
         if b.hook_owner() != Some(j) {
             return;
         }
-        if b.actors()[j].unit_config::<Cannon>().is_some() {
-            shoot(b, j)
+        aim(b, j)
+    });
+    h.on_skill_spell.on_owned(j, 0, false, |b, j, _| {
+        if b.hook_owner() != Some(j) {
+            return;
         }
+        shoot(b, j)
     });
     h.on_attack_hit.on_owned(j, 0, false, |b, j, t, _| {
         if b.hook_owner() != Some(j) {

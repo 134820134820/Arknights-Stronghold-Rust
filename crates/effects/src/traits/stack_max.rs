@@ -50,6 +50,10 @@ pub(super) fn register(
         return true;
     }
     let required = ids(&p["filter_bond_ids"]);
+    // A Harmony operator matches
+    // a listed core bond even
+    // when neither Harmony nor
+    // the listed bond is active.
     let harmony = required
         .iter()
         .any(|id| enabled(&ctx.data["synergies"][id]["core"]));
@@ -66,6 +70,9 @@ pub(super) fn register(
     true
 }
 
+/// Accept any of the listed bonds,
+/// including Harmony when enabled. An
+/// empty list accepts every operator.
 fn bond_filter_passes(required: &[String], harmony: bool, bonds: &[String]) -> bool {
     required.is_empty()
         || required.iter().any(|bond| bonds.contains(bond))
@@ -73,7 +80,6 @@ fn bond_filter_passes(required: &[String], harmony: bool, bonds: &[String]) -> b
 }
 
 fn apply_stack_max(b: &mut Battle, seat: usize, rule: &StackMax) {
-    let regulation_hotfix = b.uses_regulation_hotfix();
     let start = b.player_effect_roster(seat).1.start;
     let source_id = start + rule.unit;
     let source = &b.actors()[source_id];
@@ -86,7 +92,7 @@ fn apply_stack_max(b: &mut Battle, seat: usize, rule: &StackMax) {
                 && bond_filter_passes(&rule.required, rule.harmony, &a.bonds)
                 && match rule.scope {
                     Scope::Global => true,
-                    Scope::Front => (regulation_hotfix && *i == source_id)
+                    Scope::Front => *i == source_id
                         || b.inside_range(source_id, *i, &[[0, 1]]),
                     Scope::Around => b.inside_range(source_id, *i, AROUND_8),
                 }
@@ -94,7 +100,7 @@ fn apply_stack_max(b: &mut Battle, seat: usize, rule: &StackMax) {
         .map(|(i, _)| i)
         .collect();
     for unit in recipients {
-        LayerGrant::change_caps(b.field_effects_mut(seat), unit - start, rule.change, regulation_hotfix);
+        LayerGrant::change_caps(b.field_effects_mut(seat), unit - start, rule.change);
     }
 }
 
@@ -112,6 +118,7 @@ pub(super) fn apply_rules(b: &mut Battle, seat: usize, first: usize) {
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
+    // A trait referenced as another's child runs at its parent's position only.
     hooks.on_battle_start.on(0, false, |b| {
         for seat in 0..b.player_effect_rosters().count() {
             apply_rules(b, seat, 0);
@@ -123,6 +130,7 @@ pub(super) fn install(hooks: &mut Hooks) {
 mod tests {
     use super::*;
 
+    // the trait lists two bonds; an operator with either qualifies.
     #[test]
     fn bond_filter_is_any_of_the_listed_bonds() {
         let required = ids(&json!("kjeragShip,skillfulShip"));
@@ -132,10 +140,13 @@ mod tests {
         assert!(bond_filter_passes(&required, false, &own(&["kjeragShip", "skillfulShip"])));
         assert!(!bond_filter_passes(&required, false, &own(&["yanShip"])));
         assert!(bond_filter_passes(&[], false, &own(&[])));
+        // Harmony qualifies whenever a listed bond is core, even before activation.
         assert!(!bond_filter_passes(&required, false, &own(&["maniShip"])));
         assert!(bond_filter_passes(&required, true, &own(&["maniShip", "yanShip"])));
     }
 
+    // Kjerag's core status alone qualifies a Harmony
+    // operator. Neither bond needs to be active.
     #[test]
     fn harmony_members_pass_the_kjerag_stack_cap_filter_without_activation() {
         for (mani, core, expect) in [(true, true, true), (false, true, true), (true, false, false)] {
@@ -149,7 +160,7 @@ mod tests {
                 "traits": {"garrison_227_a": {"active": true, "key": "act3autochess_gar_effect_bondstackmax",
                     "params": {"max_factor": 0.75, "range_id": "1-1", "filter_bond_ids": "kjeragShip,skillfulShip"}}}
             });
-            let effects = crate::prepare_player(&player, &data, &[json!({})], &Value::Null, true).unwrap();
+            let effects = crate::prepare_player(&player, &data, &[json!({})], true).unwrap();
             let rules = effects.seat_hooks::<StackMax>();
             assert_eq!(rules.len(), 1);
             assert_eq!(rules[0].harmony, expect, "mani {mani} core {core}");

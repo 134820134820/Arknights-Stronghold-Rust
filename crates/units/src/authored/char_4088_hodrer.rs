@@ -229,7 +229,7 @@ pub(super) fn install(h: &mut Hooks) {
             {
                 return false;
             }
-            b.lose_hp(i, loss, Some(i), &["hodrer:smoke"]);
+            b.apply_skipped_loss(i, loss, Some(i), &["hodrer:smoke"]);
             true
         });
     });

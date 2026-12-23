@@ -1,13 +1,13 @@
 // The soda bottle takes periodic true
-// damage equal to 120 per second,
-// applied in steps of 12 every 0.1 s.
-// Every 0.5 s it gains a movement stack
-// if it can move freely, up to 25 stacks.
-// Immobilization, stun or blocking resets
-// the count. When unblocked, each stack adds
-// 30% movement speed, summed with its other
-// percentage movement bonuses. Silence and
-// stun do not stop either periodic check.
+// damage equal to 120 per second, applied
+// in steps of 12 every 0.1 s. Every 0.5
+// s it gains a movement stack if it can
+// move freely, up to 25 stacks. Immobilization,
+// stun or blocking resets the count. When
+// unblocked, each stack adds 30% movement
+// speed, summed with its other percentage
+// movement bonuses. Silence and stun
+// do not stop either periodic check.
 use super::*;
 
 const DRAIN_INTERVAL: f64 = 0.1; // Time between self-damage ticks.

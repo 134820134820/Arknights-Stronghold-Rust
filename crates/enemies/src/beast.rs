@@ -1,9 +1,9 @@
-use super::helpers::{area_allies, hurt};
+use super::helpers::{ally_centres_in_circle, hurt};
 use super::*;
 use simcore_model::combat::DeathReason;
 
-const BASE_WEIGHT: f64 = 2.;
-const OVERLOAD_HP: f64 = 0.5; // kitBeast overload threshold.
+const OVERLOAD_HP: f64 = 0.5; // HP ratio that triggers the overload.
+// Only the matching tail enemy qualifies for this kill effect.
 const TAIL: &str = "enemy_2123_dyjsww";
 
 #[derive(Debug)]
@@ -31,6 +31,8 @@ struct Shockwave {
 #[derive(Debug, Default)]
 struct State {
     overloaded: bool,
+    resistance_timer: f64,
+    damage_cut: f64,
     elapsed: f64,
     ready: f64,
 }
@@ -67,9 +69,24 @@ pub(super) fn read(input: AbilityInput<'_>) -> Beast {
     }
 }
 
+// Whether the enemy counts as standing still. Only the interruption counts as palsying.
+// Flag::Stun includes sleep.
+fn stationary(actor: &Actor, palsying: bool) -> bool {
+    !actor.is_born()
+        && !actor.is_hidden()
+        && !actor.flag(Flag::Unbalanced)
+        && (actor.blocker().is_some()
+            || actor.flag(Flag::NoMove)
+            || actor.flag(Flag::Stun)
+            || palsying
+            || actor.flag(Flag::Freeze)
+            || actor.flag(Flag::Groundbind)
+            || actor.route_wait_remaining().is_some_and(|t| t > 0.))
+}
+
 fn shockwave(b: &mut Battle, i: usize, radius: f64, scale: f64) {
     let (x, y) = b.actors()[i].position();
-    let targets: Vec<_> = area_allies(b, i, x, y, radius).collect();
+    let targets: Vec<_> = ally_centres_in_circle(b, i, x, y, radius).collect();
     for target in targets {
         hurt(
             b,
@@ -133,8 +150,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let mut buff = Buff::new("reg:statusRes", json!({"statusResistance":p.resistance}));
         buff.persist = true;
         actor.put(buff);
-        actor.set_enemy_block_weight(BASE_WEIGHT);
-        // kitBeast.death runs for both kills and leaks.
+        // The departure runs for both kills and leaks.
         b.hooks_mut()
             .on_death_context
             .on_owned(i, 50, false, departure);
@@ -145,9 +161,25 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(p) = ability.config::<Beast>() else {
             return;
         };
+        let now = b.time();
         let actor = b.actor_mut(i);
-        let below_half = actor.effective_hp_ratio() < OVERLOAD_HP;
+        if p.combat.is_some() {
+            tick_skill(actor, "CombatAoe", 0.);
+        }
+        let below_half = actor.effective_hp_ratio() <= OVERLOAD_HP + 1e-9;
+        let still = stationary(actor, actor.palsying_until() > now);
         let state = actor.content_mut().get_or_default::<State>();
+        // The beast waits for its first 0.1 s check and swaps the
+        // two lasting damage reductions only on later checks.
+        state.resistance_timer += DT;
+        if state.resistance_timer + 1e-9 >= 0.1 {
+            state.resistance_timer = 0.;
+            state.damage_cut = if still {
+                p.stationary_cut
+            } else {
+                p.moving_cut
+            };
+        }
         let overload = below_half && !state.overloaded;
         state.overloaded |= overload;
         state.elapsed += DT;
@@ -162,29 +194,20 @@ pub(super) const HOOKS: Hooks = Hooks {
             );
             buff.persist = true;
             actor.put(buff);
-            actor.set_enemy_block_weight(BASE_WEIGHT + p.overload_weight);
+            // The overload adds to the block weight the enemy already has.
+            if let Some(def) = actor.enemy_definition() {
+                actor.set_enemy_block_weight(def.block_cnt + p.overload_weight);
+            }
         }
         if trample {
             shockwave(b, i, p.trample_radius, p.trample_scale);
         }
     }),
-    incoming: Some(|b, i, ability, hit| {
-        let Some(p) = ability.config::<Beast>() else {
-            return;
-        };
-        if matches!(hit.kind, DamageType::Phys | DamageType::Arts) {
-            let actor = &b.actors()[i];
-            let stopped = actor.blocker().is_some()
-                || actor.flag(Flag::NoMove)
-                || actor
-                    .route_wait_remaining()
-                    .is_some_and(|seconds| seconds > 0.);
-            let cut = if stopped {
-                p.stationary_cut
-            } else {
-                p.moving_cut
-            };
-            hit.multiplier *= (1. - cut).max(0.);
+    incoming: Some(|b, i, _, hit| {
+        if matches!(hit.kind, DamageType::Phys | DamageType::Arts)
+            && let Some(state) = b.actors()[i].content().get::<State>()
+        {
+            hit.multiplier *= (1. - state.damage_cut).max(0.);
         }
     }),
     blocked: Some(|b, i, _, ability| {
@@ -193,13 +216,26 @@ pub(super) const HOOKS: Hooks = Hooks {
         };
         let now = b.time();
         let actor = b.actor_mut(i);
-        if !actor.can_cast_enemy_skill(now, false) {
+        if !can_cast_skill(actor, now, "CombatAoe") {
             return;
         }
         let state = actor.content_mut().get_or_default::<State>();
         if now + 1e-9 >= state.ready {
             state.ready = now + combat.cooldown;
-            shockwave(b, i, combat.radius, combat.scale);
+            // The area attack winds up for 0.6 s of its 1.5 s animation, then
+            // its damage comes a separate half second later.
+            let clip = Cast::Clip(1.5);
+            let wind = clip.at(actor, 0.6);
+            let (radius, scale) = (combat.radius, combat.scale);
+            actor.interrupt_swing();
+            begin_skill(actor, "CombatAoe", combat.cooldown, clip.seconds(actor));
+            on_skill_event(b, i, "CombatAoe", wind, move |b| {
+                b.after_effect(0.5, false, move |b| {
+                    if b.actors()[i].is_alive() {
+                        shockwave(b, i, radius, scale);
+                    }
+                });
+            });
         }
     }),
     ..Hooks::EMPTY
@@ -208,8 +244,21 @@ pub(super) const HOOKS: Hooks = Hooks {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn issue_05_l_03_beast_death_spares_the_real_tail_id() {
-        // enemy_database has enemy_2123_dyjsww (后兽); 2125 is enemy_2125_dylnpp, no dyjsww.
+    fn beast_stops_during_palsy_or_sleep() {
+        use super::*;
+        let mut actor = Actor::default();
+        actor.put(Buff::new("palsy", Value::Null));
+        assert!(!stationary(&actor, false));
+        assert!(stationary(&actor, true));
+        let mut sleep = Buff::new("sleep", Value::Null);
+        sleep.flags = json!({"sleep":true});
+        actor.put(sleep);
+        assert!(stationary(&actor, false));
+    }
+
+    #[test]
+    fn beast_death_spares_the_real_tail_id() {
+        // The tail is 后兽, whose number differs from its neighbours'.
         assert_eq!(super::TAIL, "enemy_2123_dyjsww");
     }
 }

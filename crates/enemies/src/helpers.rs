@@ -1,7 +1,7 @@
 use super::*;
 
-// Leaving the attack state interrupts the ability even if control ends before the attack event.
-// Silence is checked when choosing the skill, not during an active cast.
+// Losing control during an attack interrupts it even if control returns before the attack event.
+// Silence is tested only when a skill is chosen, not during its cast.
 #[derive(Debug)]
 struct AttackInterruptedAt(f64);
 
@@ -28,7 +28,8 @@ pub(super) struct AttackClip {
 }
 
 impl AttackClip {
-    // Whether this tick crosses the attack event and whether the ability has finished (including interruption).
+    // Returns whether this tick crosses the attack event and whether the ability has finished
+    // (including by interruption).
     pub(super) fn advance(
         &mut self,
         dt: f64,
@@ -71,7 +72,7 @@ mod attack_clip_tests {
     }
 }
 
-// Alternate seats only within the highest blocker/taunt/regular tier.
+// Alternates between the players' units, but only within the highest blocker/taunt tier.
 pub(super) fn fair_order(battle: &Battle, source: usize, turn: &mut usize) -> Vec<usize> {
     let mut targets: Vec<_> = (0..battle.actors().len())
         .filter(|&target| battle.enemy_can_target(source, target, true))
@@ -110,6 +111,19 @@ pub(super) fn fair_order(battle: &Battle, source: usize, turn: &mut usize) -> Ve
     targets
 }
 
+/// Allies whose centre lies within the circle, with the same eligibility as a projectile hit.
+pub(super) fn ally_centres_in_circle(
+    battle: &Battle,
+    source: usize,
+    x: f64,
+    y: f64,
+    radius: f64,
+) -> impl Iterator<Item = usize> + '_ {
+    (0..battle.actors().len()).filter(move |&j| {
+        battle.actors()[j].centre_in_circle(x, y, radius) && battle.enemy_area_selectable(source, j)
+    })
+}
+
 pub(super) fn area_allies(
     battle: &Battle,
     source: impl Into<Option<usize>>,
@@ -120,7 +134,7 @@ pub(super) fn area_allies(
     let source = source.into();
     (0..battle.actors().len()).filter(move |&target| {
         let actor = &battle.actors()[target];
-        actor.body_near(x, y, radius)
+        actor.overlaps_circle(x, y, radius)
             && source.map_or_else(
                 || actor.is_ally_aura_target(),
                 |i| battle.enemy_area_selectable(i, target),
@@ -128,48 +142,47 @@ pub(super) fn area_allies(
     })
 }
 
+/// Multiply by a nonnegative final factor directly. For a
+/// negative adjustment, multiply by one plus that value.
 pub(super) fn final_scaler(v: f64) -> f64 {
     if v >= 0. { v } else { 1. + v }
 }
 
-pub(super) fn line_target(battle: &Battle, source: usize, dx: f64, dy: f64) -> Option<usize> {
-    line_target_within(battle, source, dx, dy, 6.)
+/// Target of a 直击 shot. Candidates are allies on the owner's tile row or column, across the whole map,
+/// whose offset (owner minus candidate) lies within [-0.5, 0.5] on x or within [-0.5, 0.1] on y. The
+/// highest taunt wins, then the latest deployed.
+pub(super) fn cross_target(b: &Battle, i: usize) -> Option<usize> {
+    let owner = &b.actors()[i];
+    let (x, y) = owner.position();
+    let (row, col) = owner.tile();
+    (0..b.actors().len())
+        .filter(|&j| {
+            let target = &b.actors()[j];
+            let (target_row, target_col) = target.tile();
+            let (tx, ty) = target.position();
+            b.enemy_can_target(i, j, true)
+                && (target_row == row || target_col == col)
+                && ((-0.5..=0.5).contains(&(x - tx)) || (-0.5..=0.1).contains(&(y - ty)))
+        })
+        .max_by(|&p, &q| {
+            let (a, c) = (
+                b.actors()[p].enemy_target_priority(),
+                b.actors()[q].enemy_target_priority(),
+            );
+            a.0.total_cmp(&c.0).then(a.1.cmp(&c.1))
+        })
 }
 
-/// The first ally on the source's row (dx) or column (dy) within `range`, nearest first.
-pub(super) fn line_target_within(
-    battle: &Battle,
-    source: usize,
-    dx: f64,
-    dy: f64,
-    range: f64,
-) -> Option<usize> {
-    let (x, y) = battle.actors()[source].position();
-    let mut best = None;
-    let mut nearest = f64::INFINITY;
-    for i in area_allies(battle, source, x, y, range) {
-        // DIRECT_REACH
-        let ally = &battle.actors()[i];
-        let (ox, oy) = (ally.x - x, ally.y - y);
-        let (row, col) = (oy.abs() < 0.5, ox.abs() < 0.5);
-        let aligned = if dx != 0. {
-            row && ox * dx > 0.
-        } else if dy != 0. {
-            col && oy * dy > 0.
-        } else {
-            row || col
-        };
-        if aligned {
-            let distance = simcore_model::math::hypot(ox, oy);
-            if distance < nearest - 1e-9 {
-                best = Some(i);
-                nearest = distance;
-            }
-        }
-    }
-    best
+/// The flight direction of a 直击 shot from the owner at the target `cross_target` chose: each axis's
+/// offset rounded to whole tiles, then its sign.
+pub(super) fn cross_direction(b: &Battle, i: usize, target: usize) -> (i32, i32) {
+    let direction = |delta: f64| ((delta + 0.5).floor() as i32).signum();
+    let (x, y) = b.actors()[i].position();
+    let (tx, ty) = b.actors()[target].position();
+    (direction(tx - x), direction(ty - y))
 }
 
+// Makes the target take `scale` times damage for `duration`; reapplying it extends the running buff.
 pub(super) fn expose(actor: &mut Actor, duration: f64, scale: f64) {
     if !actor.is_alive() || duration <= 0. {
         return;
@@ -233,6 +246,7 @@ pub(super) fn enemy_hit(
     battle.deal_damage(target, hit);
 }
 
+// Children spawn centred on `x`, 0.2 tiles apart.
 pub(super) fn child_row(x: f64, count: usize) -> impl Iterator<Item = f64> {
     (0..count).map(move |index| x + (index as f64 - (count - 1) as f64 / 2.) * 0.2)
 }
@@ -244,13 +258,28 @@ pub(super) fn unblockable(actor: &mut Actor) {
     actor.put(buff);
 }
 
-pub(super) fn low_hp_buff(actor: &mut Actor, ratio: f64, attack: f64) {
+// A buff held only while HP is under the threshold: healing above it removes the buff at once,
+// and it can trigger again.
+pub(super) fn low_hp_buff(
+    b: &mut Battle,
+    i: usize,
+    threshold: f64,
+    stat: &'static str,
+    value: f64,
+) {
     const KEY: &str = "ab:lowhp";
-    if actor.effective_hp_ratio() < ratio && !actor.buffs().iter().any(|buff| buff.key == KEY) {
-        let mut buff = Buff::new(KEY, json!({"atkPct": attack}));
-        buff.persist = true;
-        actor.put(buff);
-    }
+    b.hooks_mut().on_hp_tick(i, move |b, i, ratio| {
+        let actor = b.actor_mut(i);
+        let held = actor.buffs().iter().any(|buff| buff.key == KEY);
+        let active = ratio <= threshold + 1e-9;
+        if active && !held {
+            let mut buff = Buff::new(KEY, json!({(stat): value}));
+            buff.persist = true;
+            actor.put(buff);
+        } else if !active && held {
+            actor.remove(KEY);
+        }
+    });
 }
 
 pub(super) fn elem(
@@ -291,6 +320,12 @@ fn apply_elem(
     battle.deal_damage(target, damage);
 }
 
+// Clamp raw attack speed to at least 20 before
+// adding bonuses. A raw speed of zero with an
+// 80-point bonus therefore reaches 100. Older
+// packs may already include a base of 100.
+// Subtract the excess before applying the ramp
+// so both pack formats produce the same speed.
 const ASPD_MIN: f64 = 20.; // Lower bound for base attack speed.
 pub(super) fn aspd_floor(actor: &mut Actor, raw_zero_aspd: bool, extra_aspd: f64) {
     if !raw_zero_aspd {
@@ -309,6 +344,8 @@ pub(super) fn aspd_floor(actor: &mut Actor, raw_zero_aspd: bool, extra_aspd: f64
     actor.put(buff);
 }
 
+// For tokens whose HP is a number of hits: rounds it to a whole count of at least 1.
+// `supply_exempt` undoes the supply HP multiplier.
 pub(super) fn set_token_hits(a: &mut Actor, supply_exempt: bool) {
     let scale = num(&a.spawn_input()["mods"], "supplyHpMul", 1.);
     let hp = if supply_exempt && scale > 0. {
@@ -324,6 +361,7 @@ pub(super) fn set_token_hits(a: &mut Actor, supply_exempt: bool) {
     a.put(hits);
 }
 
+// Keeps a stationary leader fixed on its map tile.
 pub(super) fn bound_leader(actor: &mut Actor) {
     let mut buff = Buff::new("boss:selfBound", Value::Null);
     buff.persist = true;
@@ -331,6 +369,7 @@ pub(super) fn bound_leader(actor: &mut Actor) {
     actor.put(buff);
 }
 
+// Prefers higher DEF, then the ordinary attack priority.
 pub(super) fn by_defense(b: &Battle, enemy: usize, mut targets: Vec<usize>) -> Vec<usize> {
     b.sort_enemy_attack_targets(enemy, &mut targets);
     targets.sort_by(|&left, &right| {
@@ -341,6 +380,7 @@ pub(super) fn by_defense(b: &Battle, enemy: usize, mut targets: Vec<usize>) -> V
     targets
 }
 
+// Allies on the given tile and its four neighbours.
 pub(super) fn area_allies_in_cross(
     battle: &Battle,
     source: usize,
@@ -352,6 +392,7 @@ pub(super) fn area_allies_in_cross(
     })
 }
 
+// A floating enemy cannot be blocked or displaced but keeps its walking route.
 pub(super) fn set_float(actor: &mut Actor, enabled: bool) {
     const KEY: &str = "ab:float";
     if enabled {
@@ -364,6 +405,7 @@ pub(super) fn set_float(actor: &mut Actor, enabled: bool) {
     }
 }
 
+// Cuts damage that comes from the front.
 pub(super) fn front_guard(
     battle: &Battle,
     target: usize,
@@ -407,28 +449,6 @@ pub(super) fn double_hit(
     battle.deal_damage(target, event);
 }
 
-// An aura ends on all its recipients as soon as its source leaves the field,
-// including by death, leak or absorption. Other sources retain their grants.
-pub(super) fn drop_aura_on_departure(battle: &mut Battle, source: usize, key: fn(usize) -> String) {
-    #[derive(Debug)]
-    struct AuraKey(fn(usize) -> String);
-    battle.actor_mut(source).content_mut().insert(AuraKey(key));
-    battle
-        .hooks_mut()
-        .on_death_context
-        .on_owned(source, 40, false, |b, i, _, _, _| {
-            if b.hook_owner() != Some(i) {
-                return;
-            }
-            let Some(key) = b.actors()[i].content().get::<AuraKey>().map(|k| (k.0)(i)) else {
-                return;
-            };
-            for actor in b.actors_mut() {
-                actor.remove(&key);
-            }
-        });
-}
-
 // A unit that skips route waits keeps moving through
 // those checkpoints for the rest of its life. Removing
 // the source of that effect does not restore the waits.
@@ -463,13 +483,19 @@ fn projectile_selectable(a: &Actor) -> bool {
         && !a.flag(Flag::Untargetable)
         && !a.flag(Flag::Invulnerable)
         && !a.flag(Flag::Sleep)
+        // Camouflaged allies can be hit. Invisible
+        // and other untargetable allies are excluded.
         && !a.flag(Flag::Stealth)
 }
 
+/// Hit every selectable ally within the blast
+/// radius. Camouflage offers no protection, but
+/// invisibility and other untargetable states still do.
 pub(super) fn projectile_blast(battle: &Battle, x: f64, y: f64, radius: f64) -> Vec<usize> {
     (0..battle.actors().len())
         .filter(|&j| {
-            projectile_selectable(&battle.actors()[j]) && battle.actors()[j].body_near(x, y, radius)
+            projectile_selectable(&battle.actors()[j])
+                && battle.actors()[j].overlaps_circle(x, y, radius)
         })
         .collect()
 }

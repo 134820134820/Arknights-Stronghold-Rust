@@ -6,6 +6,7 @@ pub(super) const SKILLS: &[&str] = &["skcom_def_up[2]", "skchr_bubble_2"];
 #[derive(Debug, Clone, Copy)]
 struct Bubble {
     cut: f64,
+    /// The hit applies a final ATK factor, or a percentage reduction without layer data.
     cut_mod: (&'static str, f64),
     duration: f64,
     blocking: f64,
@@ -24,7 +25,7 @@ pub(super) fn configure(
         s.attack.no_attack = true;
         push_mod(&mut s.mods, "taunt", n(bb, "taunt_level", 0.));
     }
-    // JS installs the talent before bond and equipment passives.
+    // Holds the talent's place ahead of the bond and equipment passives.
     u.talents.push(Talent::Permanent {
         key: SPIKE_OBSERVER.into(),
         mods: Vec::new(),
@@ -48,6 +49,9 @@ fn spike(b: &mut Battle, i: usize, _: &Buff, d: &DamageEvent, _: f64, _: bool) {
     if !b.actors()[i].alive
         || !e.is_enemy()
         || !e.alive
+        // Bubble weakens any targetable attacker, even one in the
+        // air outside her normal attack profile. An invisible or
+        // otherwise untargetable attacker escapes the penalty.
         || e.hidden
         || e.flag(Flag::Untargetable)
         || e.stealthed()

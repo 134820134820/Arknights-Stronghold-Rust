@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, Flag, PushDirection, SkillActivation};
+use simcore_engine::engine::{Battle, Buff, DT, Flag, PushDirection, SkillActivation};
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use simcore_model::math::hypot;
 use std::rc::Rc;
@@ -36,6 +36,7 @@ struct Magazine {
     ammo: usize,
     bonus: usize,
     reloading: bool,
+    just_reloaded: bool,
     fill: bool,
     killed: bool,
     beast: Option<usize>,
@@ -95,6 +96,7 @@ pub(super) fn configure(
     }
     u.kit_config = Some(Rc::new(c));
     u.board_token = Some(sandbeast_kit);
+    u.after_reload = Some(|state| state.get::<Magazine>().is_some_and(|m| m.just_reloaded));
     Ok(())
 }
 fn sandbeast_kit(host: &UnitContent, u: &mut UnitContent, d: &Value) -> Result<bool, String> {
@@ -128,6 +130,7 @@ fn beast(b: &Battle, i: usize) -> Option<usize> {
 fn area_keys(b: &Battle, i: usize) -> Vec<usize> {
     beast(b, i).into_iter().collect()
 }
+// S3 changes the reload time while it is active.
 fn reload_interval(b: &Battle, i: usize, c: Hunter) -> f64 {
     (c.bat
         + if c.mode == 3 && b.actors()[i].active {
@@ -137,8 +140,10 @@ fn reload_interval(b: &Battle, i: usize, c: Hunter) -> f64 {
         })
     .max(0.05)
 }
+// Reloading from an empty magazine loads `extra` more rounds.
 fn start_reload(b: &mut Battle, i: usize, c: Hunter) {
-    let cd = reload_interval(b, i, c);
+    // The reload lasts 13 frames, and one extra tick passes before the next attack starts.
+    let cd = reload_interval(b, i, c) + DT;
     let m = magazine(b, i);
     m.reloading = true;
     if m.ammo == 0 {
@@ -148,18 +153,26 @@ fn start_reload(b: &mut Battle, i: usize, c: Hunter) {
 }
 fn finish_reload(m: &mut Magazine, c: Hunter) {
     m.reloading = false;
+    m.just_reloaded = true;
     m.ammo = (m.ammo + 1 + std::mem::take(&mut m.bonus)).min(c.max);
 }
+// Each deployment starts with a full magazine and no 入神 stacks.
 fn reset_trait(b: &mut Battle, i: usize, c: Hunter) {
     let m = magazine(b, i);
     m.ammo = c.max;
     m.bonus = 0;
     m.fill = false;
     m.reloading = false;
+    m.just_reloaded = false;
     m.stacks = 0;
     m.target = None;
 }
 fn can_attack(b: &mut Battle, i: usize) -> bool {
+    // The pre-movement target check runs before the last cooldown tick.
+    // Only enter/complete a reload when the attack is actually ready.
+    if b.actors()[i].attack_cooldown() > 0. {
+        return true;
+    }
     let c = *b.actors()[i].unit_config::<Hunter>().unwrap();
     let m = magazine(b, i);
     if m.reloading {
@@ -212,8 +225,10 @@ fn leave_beast(b: &mut Battle, i: usize, c: Beast) {
         m.ammo = (m.ammo + empty + m.bullets.min(c.collect)).min(hunter.max);
     }
     m.bullets = 0;
-    b.respawn_hand_token_when(i, c.respawn, 0.25, respawn_mul);
+    let period = c.respawn * respawn_mul(b, o);
+    b.respawn_hand_token_after(i, period);
 }
+// S1's hit: a kill adds `collect` rounds to the next reload.
 fn special_hit(b: &mut Battle, o: usize, j: usize, c: Hunter) {
     if !b.actors()[j].alive {
         magazine(b, o).bonus += c.collect;
@@ -304,12 +319,18 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_attack.on(0, false, |b, i, _, skill, _| {
-        if b.actors()[i]
-            .unit_config::<Hunter>()
-            .is_some_and(|c| c.mode != 1 || !skill)
-        {
-            let m = magazine(b, i);
+        let Some(mode) = b.actors()[i].unit_config::<Hunter>().map(|c| c.mode) else {
+            return;
+        };
+        // Any shot uses up the reloaded state.
+        let m = magazine(b, i);
+        let reloaded = std::mem::take(&mut m.just_reloaded);
+        if mode != 1 || !skill {
             m.ammo = m.ammo.saturating_sub(1);
+        }
+        // After the reloaded shot, the next one is a first attack again and plays the full opening animation.
+        if reloaded {
+            b.actor_mut(i).restart_attack_streak();
         }
     });
     h.on_damage_hit.on(0, false, |b, j, d| {
@@ -352,12 +373,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_skill_open.on(0, false, |b, i, _| {
         if let Some(c) = b.actors()[i].unit_config::<Hunter>().copied() {
-            if c.mode == 1 {
-                if !b.force_attack(i, None, false) {
-                    b.end_skill(i);
-                    b.add_skill_charge(i);
-                }
-            } else if c.mode == 3 {
+            if c.mode == 3 {
                 let m = magazine(b, i);
                 m.fill = true;
                 m.killed = false;
@@ -395,8 +411,8 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    on_kit_tick::<Hunter>(h, |b, _| {
-        for i in 0..b.actors().len() {
+    on_kit_tick::<Hunter>(h, |b, _, slots| {
+        for &i in slots {
             let a = &b.actors()[i];
             if a.unit_config::<Hunter>().is_some_and(|c| c.mode == 1)
                 && a.can_act()

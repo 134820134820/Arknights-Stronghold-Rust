@@ -92,7 +92,7 @@ pub(super) fn configure(
 
 fn bleed_tick(b: &mut Battle, j: usize, buff: &Buff) {
     if let (Some(i), Some(clock)) = (buff.source, buff.ticker) {
-        let mut damage = DamageEvent::legacy(
+        let mut damage = DamageEvent::from_tags(
             Some(i),
             DamageType::Arts,
             b.actors()[i].attack() * clock.data,
@@ -119,6 +119,7 @@ fn bleed(b: &mut Battle, i: usize, j: usize, c: Ines) {
         tick: bleed_tick,
     });
     if let Some(old) = b.actors()[j].buffs().iter().find(|f| f.key == key) {
+        // A refreshed bleed keeps its clock, source and place in the order; only its time is extended.
         buff = old.clone();
         buff.left = buff.left.max(c.bleed_duration);
     }
@@ -225,7 +226,7 @@ fn sentry_aura(b: &mut Battle, i: usize, c: Ines) {
     for j in b.operator_count()..b.actors().len() {
         let e = &b.actors()[j];
         if e.is_enemy() && e.is_alive() && !e.is_hidden() && b.body_in_keys(j, &keys) {
-            // tier4.js pulse: refresh every 0.2 s with a 0.25 s lifetime.
+            // Refreshed every 0.2 s, so it outlasts the interval slightly.
             let mut buff = Buff::new(&key, json!({"moveMul": c.move_mul}));
             buff.flags = json!({"reveal": true});
             buff.left = 0.25;
@@ -234,9 +235,9 @@ fn sentry_aura(b: &mut Battle, i: usize, c: Ines) {
     }
 }
 
+// S3 recalls the shadow sentry, if one is out, at the spell point. The ATK bonus is on from the start of the
+// cast.
 fn recall(b: &mut Battle, i: usize, c: Ines) {
-    b.actor_mut(i)
-        .put(Buff::new("ines:s3", json!({"atkPct": c.s3_atk})));
     let shadow = b.actor_mut(i).content_mut().get_or_default::<Shadows>();
     let Some((ax, ay)) = shadow.sentry_point.take() else {
         return;
@@ -412,9 +413,19 @@ fn install_ines(b: &mut Battle, owner: usize) {
         if let Some(c) = b.actors()[i].unit_config::<Ines>().copied() {
             match s.id.as_str() {
                 S2 => clear_aspd(b, i),
-                S3 => recall(b, i, c),
+                S3 => b
+                    .actor_mut(i)
+                    .put(Buff::new("ines:s3", json!({"atkPct": c.s3_atk}))),
                 _ => {}
             }
+        }
+    });
+    h.on_skill_spell.on_owned(owner, 0, false, |b, i, s| {
+        if b.hook_owner() == Some(i)
+            && s.id == S3
+            && let Some(c) = b.actors()[i].unit_config::<Ines>().copied()
+        {
+            recall(b, i, c);
         }
     });
     h.on_attack.on_owned(owner, 0, false, |b, i, _, skill, _| {

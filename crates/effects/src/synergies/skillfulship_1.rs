@@ -26,6 +26,10 @@ struct Skillful {
     wide: f64,
 }
 
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<Skillful>()?.members)
+}
+
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
     let members: Vec<_> = ctx
         .definitions
@@ -41,24 +45,14 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
             applied_layers: effects.layers.live(BOND),
             base: n(&ctx.p["base_attack_speed"]),
             per_layer: n(&ctx.p["attack_speed_per_stack"]),
-            wide: if ctx.versioned && ctx.season == "act1autochess" {
-                0.
-            } else {
-                number(&ctx.p["power_bond_stack_cnt"]).unwrap_or(f64::INFINITY)
-            },
+            wide: number(&ctx.p["power_bond_stack_cnt"]).unwrap_or(f64::INFINITY),
         });
     }
     Ok(())
 }
 
 pub(super) fn refresh(b: &mut Battle) {
-    let seats: Vec<_> = b
-        .player_effect_rosters()
-        .enumerate()
-        .filter(|(_, (effects, _))| effects.seat_state.get::<Skillful>().is_some())
-        .map(|(seat, _)| seat)
-        .collect();
-    for seat in seats {
+    for seat in 0..b.player_effect_rosters().count() {
         refresh_seat(b, seat);
     }
 }
@@ -86,6 +80,16 @@ fn refresh_seat(b: &mut Battle, seat: usize) {
     } else {
         &SIDES
     };
+    // Snapshot the seat once per poll. Keep encounter order for overlapping
+    // operators, including any that joined from the bench after setup.
+    let occupied: Vec<_> = b
+        .ally_indices()
+        .filter_map(|i| {
+            let ally = &b.actors()[i];
+            (ally.is_operator() && ally.alive && ally.field_seat() == Some(seat))
+                .then(|| (ally.tile(), i))
+        })
+        .collect();
     let mut covered = Vec::new();
     for i in skillful.members.iter().map(|&local| start + local) {
         let actor = &b.actors()[i];
@@ -106,12 +110,10 @@ fn refresh_seat(b: &mut Battle, seat: usize) {
             actor.rest_tile()
         };
         for &(dr, dc) in offsets {
-            if let Some((j, _)) = b.actors().iter().enumerate().find(|(_, ally)| {
-                ally.is_operator()
-                    && ally.alive
-                    && ally.field_seat() == actor.field_seat()
-                    && ally.tile() == (row + dr, col + dc)
-            }) && !covered.contains(&j)
+            if let Some(&(_, j)) = occupied
+                .iter()
+                .find(|(tile, _)| *tile == (row + dr, col + dc))
+                && !covered.contains(&j)
             {
                 covered.push(j);
             }
@@ -146,6 +148,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
         if b.player_effect_rosters()
             .any(|(effects, _)| effects.seat_state.get::<Skillful>().is_some())
         {
+            // Install the aura after the initial kits and core bonds.
             let h = b.hooks_mut();
             h.on_battle_start.on(0, false, refresh);
             h.on_deploy.on(0, false, |b, i, _| refresh_owner(b, i));
@@ -153,7 +156,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
             b.every_effect(0.25, false, |b| {
                 refresh(b);
                 true
-            });
+            }); // Refresh the aura every 0.25 s.
         }
     });
 }

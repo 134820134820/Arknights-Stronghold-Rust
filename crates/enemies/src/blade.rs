@@ -54,6 +54,7 @@ struct Blade {
 #[derive(Debug)]
 struct DiveSource(usize);
 
+// The nearest living leader this blade belongs to.
 fn leader(b: &Battle, i: usize) -> Option<usize> {
     let (x, y) = b.actors()[i].position();
     let distance = |a: &Actor| hypot(a.x - x, a.y - y);
@@ -65,6 +66,7 @@ fn leader(b: &Battle, i: usize) -> Option<usize> {
         .map(|(j, _)| j)
 }
 
+// Stun the units in the 3x3 area around the tile.
 fn stun_blast(b: &mut Battle, source: usize, blade: usize, (r, c): (i32, i32), p: &Params) {
     let targets: Vec<_> = b
         .actors()
@@ -145,6 +147,7 @@ fn shot_down(b: &mut Battle, i: usize, p: &Params) {
     b.actor_mut(i).put(buff);
 }
 
+// Blink to the route start and lock the lowest-ATK operator's tile.
 fn sortie(b: &mut Battle, i: usize, p: &Params) {
     let mut ops: Vec<_> = b
         .actors()
@@ -214,6 +217,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             .map_or(0., |d| d.range_radius);
         let mut candidates = b.enemy_skill_targets(i, if range > 0. { range } else { 1.6 });
         candidates.retain(|&target| !b.actors()[target].is_flying());
+        // Attack every ground target in range, in field order.
         candidates.sort_unstable();
         if !candidates.is_empty() {
             *targets = candidates;
@@ -267,6 +271,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         let now = b.time();
         let a = b.actor_mut(i);
         let can_cast = a.can_cast_enemy_skill(now, false);
+        // Silence only keeps skill 1 from starting; a dive in progress goes on.
+        let can_start = can_cast_skill(a, now, "1");
         let Some(blade) = a.content_mut().get_mut::<Blade>() else {
             return;
         };
@@ -275,14 +281,14 @@ pub(super) const HOOKS: Hooks = Hooks {
         match blade.form {
             Form::Dive(tile) if can_cast => {
                 let (r, c) = tile;
-                let step = a.movement_speed() * 0.5 * DT;
+                let step = a.movement_speed() * 0.5 * DT; // Movement speed 1 is 0.5 tiles per second.
                 if a.step_toward((f64::from(c), f64::from(r)), step) {
                     let source = leader(b, i).unwrap_or(i);
                     stun_blast(b, source, i, tile, p);
                     replace(b, i, p);
                 }
             }
-            Form::Hover if can_cast && ready => {
+            Form::Hover if can_start && ready => {
                 if (0..b.actors().len())
                     .any(|j| b.actors()[j].is_operator() && b.enemy_can_target(i, j, true))
                 {

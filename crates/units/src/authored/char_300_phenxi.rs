@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Attr, Battle, Buff, DT, DamageEvent, EnemyShotTarget, Flag, hooks::Hooks,
+    Attr, Battle, Buff, DT, DamageEvent, EnemyShotTarget, Flag, hooks::Hooks,
 };
 use std::rc::Rc;
 
@@ -41,6 +41,7 @@ pub(super) fn configure(
     k: &mut SkillContent,
 ) -> Result<(), String> {
     let bb = &d["skill"]["bb"];
+    // With the ISW module only the base talents apply.
     let isw = d["loadout"]["moduleId"] == "uniequip_004_phenxi";
     let bbs = &d["namedTalents"];
     let t0 = if isw && d["baseTalents"][0].is_object() {
@@ -61,11 +62,11 @@ pub(super) fn configure(
             mods: vec![("defIgnoreFlat".into(), pierce)],
         });
     }
-    unit.profile.splash_radius = 1.;
+    unit.profile.splash_radius = 1.; // in tiles
     match k.id.as_str() {
         S1 => {
             attack_bonus(k, bb);
-            k.attack.can_hit_fly = Some(false);
+            k.attack.can_hit_fly = Some(false); // S1 cannot hit flying enemies
             k.attack.splash_hits_fly = true;
         }
         S2 => k.kind = SkillKind::Instant,
@@ -124,7 +125,7 @@ fn blast(
     tag: &'static str,
     outer: Option<(f64, f64)>,
 ) {
-    for j in b.centre_foes_in_radius(point, radius) {
+    for j in b.foes_overlapping_circle(point, radius) {
         let a = &b.actors()[i];
         let (x, y) = b.actors()[j].position();
         let mut damage = scale;
@@ -141,7 +142,7 @@ fn blast(
         hit.is_skill = true;
         if outer.is_some() {
             hit.is_attack = true;
-            hit.attack_type = AttackType::Splash;
+            hit.off_target = true;
         }
         hit.tags = vec!["skill", tag];
         b.deal_damage(j, hit);
@@ -153,6 +154,7 @@ fn fire_shell(b: &mut Battle, i: usize, c: Fiammetta) {
     let (x, y) = a.position();
     let (dx, dy) = direction(&a.dir);
     let point = move |d| (x + dx * d, y + dy * d);
+    // The S2 shell flies 4 tiles ahead at 8 tiles per second and explodes in a radius of 1.5.
     let end = point(4.);
     b.enemy_projectile(
         i,
@@ -183,6 +185,7 @@ fn fire_s3(b: &mut Battle, i: usize, c: Fiammetta) {
     let a = &b.actors()[i];
     let (dx, dy) = direction(&a.dir);
     let (r, col) = a.tile();
+    // The farthest tile of her range straight ahead of her.
     let point = b
         .range_tiles_of(i)
         .filter_map(|(tr, tc)| {
@@ -210,7 +213,7 @@ fn fire_s3(b: &mut Battle, i: usize, c: Fiammetta) {
                     c.blast,
                     "phenxi:s3",
                     Some((c.core, c.mark)),
-                );
+                ); // S3 blast
             },
         );
     }
@@ -273,12 +276,13 @@ pub(super) fn install(h: &mut Hooks) {
                     return false;
                 }
                 if a.hp() > 1. && (c.floor <= 0. || a.hp_ratio() > c.floor) {
-                    let loss = (a.hp() * c.bleed - 1e-9).ceil().min(a.hp() - 1.);
-                    b.lose_hp(i, loss, Some(i), &["phenxi:bleed"]);
+                    let loss = (a.hp() * c.bleed - 1e-9).ceil();
+                    b.pay_nonlethal_hp_cost(i, loss);
                 }
                 true
             });
         }
+        // Also runs at the opening deployment, before the 灵巧 aura is refreshed.
         sync_peak(b, i, c);
         sync_speed(b, i, c);
     });
@@ -301,8 +305,13 @@ pub(super) fn install(h: &mut Hooks) {
             });
         }
     });
+    h.on_skill_spell.on(0, false, |b, i, k| {
+        if k.id == S2 && let Some(c) = b.actors()[i].unit_config::<Fiammetta>().copied() {
+            fire_shell(b, i, c);
+        }
+    });
     h.on_skill_open.on(0, false, |b, i, k| {
-        let Some(c) = b.actors()[i].unit_config::<Fiammetta>().copied() else {
+        let Some(_) = b.actors()[i].unit_config::<Fiammetta>().copied() else {
             return;
         };
         match k.id.as_str() {
@@ -312,7 +321,6 @@ pub(super) fn install(h: &mut Hooks) {
                     .content_mut()
                     .get_or_default::<Firing>()
                     .cast_at = Some(now);
-                fire_shell(b, i, c);
             }
             S3 => {
                 b.actor_mut(i)
@@ -342,7 +350,7 @@ pub(super) fn install(h: &mut Hooks) {
             targets.clear();
         }
     });
-    h.on_skill_tick.on(0, false, |b, i, k| {
+    h.on_skill_tick.on_kit::<Fiammetta>(|b, i, k| {
         let a = &b.actors()[i];
         if k.id != S3 || !a.alive || a.hidden || a.flag(Flag::Stun) {
             return;
@@ -350,7 +358,7 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = a.unit_config::<Fiammetta>().copied() else {
             return;
         };
-        let interval = a.interval();
+        let interval = a.attack_period();
         let disarmed = a.flag(Flag::Disarm);
         let firing = b.actor_mut(i).content_mut().get_or_default::<Firing>();
         firing.cooldown -= DT;

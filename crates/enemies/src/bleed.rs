@@ -1,3 +1,4 @@
+// Bleed, applied by both versions of 逐腐兽.
 use super::*;
 
 #[derive(Clone, Copy, Debug)]

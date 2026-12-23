@@ -121,6 +121,7 @@ fn install_silverash(b: &mut Battle, i: usize) {
                 1.
             };
             if t.is_enemy() && t.alive && t.hp() > 0. {
+                // The extra arts hit is computed separately and lands before the hit that triggers it.
                 let skill_scale = if a.active || (d.is_attack && d.is_skill) {
                     cfg.skill_scale
                 } else {

@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DT, DamageEvent, StatusEvent, TileCoverage, hooks::Hooks,
+    Battle, Buff, DT, DamageEvent, DeathReason, StatusEvent, TileCoverage, hooks::Hooks,
 };
 use std::rc::Rc;
 
@@ -102,9 +102,15 @@ fn apply_s2(b: &mut Battle, owner: usize, block: f64, defense: f64) {
     b.actor_mut(car).set_no_attack(true);
 }
 
-fn blast(b: &mut Battle, owner: usize, scale: f64, dp: f64) {
+// S1: the DP comes and the car is chosen when the cast starts; the car blows up when the spell fires.
+fn blast_open(b: &mut Battle, owner: usize, dp: f64) {
     b.add_dp(owner, dp);
-    let Some(car) = living_car(b, owner) else {
+    let car = living_car(b, owner).into_iter().collect();
+    b.set_spell_targets(owner, car);
+}
+
+fn blast(b: &mut Battle, owner: usize, scale: f64) {
+    let Some(car) = b.spell_targets(owner).first().copied().filter(|&car| b.actors()[car].alive) else {
         return;
     };
     let (r, c) = b.actors()[car].tile();
@@ -170,6 +176,7 @@ struct Point {
     sweeping: bool,
 }
 
+// Resolved talent values of the car; `old` names the packed field that holds the same value.
 fn car_stats(def: &Value) -> Car {
     let get = |key: &str, old: &str, default: f64| {
         def["talents"]
@@ -251,7 +258,7 @@ fn clear_owned(b: &mut Battle, owner: usize) {
                 TOKEN | crate::professions::GENERIC_REINFORCEMENT
             )
         {
-            b.withdraw_token(i);
+            b.retreat(i, DeathReason::Expired, true, false);
         }
     }
     b.actor_mut(owner)
@@ -342,7 +349,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_skill_open.on(0, false, |b, i, _| {
         match b.actors()[i].unit_config::<Skill>().copied() {
-            Some(Skill::Blast { scale, dp }) => blast(b, i, scale, dp),
+            Some(Skill::Blast { dp, .. }) => blast_open(b, i, dp),
             Some(Skill::Fortify { block, defense, .. }) => {
                 b.actor_mut(i)
                     .content_mut()
@@ -350,6 +357,11 @@ pub(super) fn install(h: &mut Hooks) {
                 apply_s2(b, i, block, defense);
             }
             None => {}
+        }
+    });
+    h.on_skill_spell.on(0, false, |b, i, _| {
+        if let Some(Skill::Blast { scale, .. }) = b.actors()[i].unit_config::<Skill>().copied() {
+            blast(b, i, scale);
         }
     });
     h.on_skill_tick.on_kit::<Skill>(|b, i, _| {
@@ -373,7 +385,8 @@ pub(super) fn install(h: &mut Hooks) {
             if let Some(car) = living_car(b, i) {
                 b.actor_mut(car).remove(S2_BUFF);
                 b.actor_mut(car).set_no_attack(false);
-                b.withdraw_token(car);
+                // The tactical kit replaces a recalled car with its own summon.
+                b.retreat(car, DeathReason::Expired, true, false);
             }
         }
     });

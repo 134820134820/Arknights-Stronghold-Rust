@@ -5,6 +5,7 @@ use super::*;
 pub(super) const HOOKS: Hooks = Hooks {
     supports_child: true,
     dealt: super::burn_hit::HOOKS.dealt,
+    // The attack also hits everyone in the cross of tiles around its target, as they stand when it lands.
     prepare_strike: Some(|battle, source, _, targets, _| {
         if let Some(&first) = targets.first() {
             let center = battle.actors()[first].tile();

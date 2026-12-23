@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, Battle, Buff, BuffTicker, DeathReason, SkillActivation,
+    Actor, Battle, Buff, BuffTicker, DeathReason,
 };
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use std::rc::Rc;
@@ -25,8 +25,7 @@ struct Plasma {
     interval: f64,
 }
 
-#[derive(Debug, Default)]
-struct Pending(Option<usize>);
+/// The bandage heal recovers no attack SP, so an SP cost of N means one in every N+1 heals.
 #[derive(Debug, Default)]
 struct SkipSp(bool);
 
@@ -41,10 +40,12 @@ pub(super) fn configure(
     k.trigger_heal = Some(true);
     let bandage = (k.id == SKILLS[0]).then(|| n(bb, "hp_ratio", 0.15));
     let plasma = if bandage.is_some() {
+        // S1 replaces an attack: it is ready once an ally in range is at half HP or less, and heals one of those.
         k.kind = instant_kind(k.charges);
-        k.rule = SkillTrigger::Never;
-        // Keep the spell active through this attack so the heal does not grant attack SP.
+        k.rule = SkillTrigger::Default;
+        k.trigger_allies = true;
         k.attack.enabled = true;
+        k.attack.heal_hp_at_most = Some(0.5);
         None
     } else {
         k.kind = SkillKind::Instant;
@@ -78,7 +79,7 @@ fn plasma(b: &mut Battle, source: usize, target: usize, cfg: Plasma) {
         tick: |b, target, buff| {
             if let Some(ticker) = buff.ticker {
                 let amount = b.actor_mut(target).effective_max_hp() * ticker.data;
-                b.lose_hp(target, amount, None, &["skill", "plasma"]);
+                b.apply_skipped_loss(target, amount, None, &["skill", "plasma"]);
             }
         },
     });
@@ -102,7 +103,7 @@ fn pick_ally(b: &mut Battle, source: usize, eligible: impl Fn(&Actor) -> bool) -
             if i == source {
                 return false;
             }
-            // alliesInGrid reads Isolation before the talent checks SP eligibility.
+            // Isolated allies are excluded, then the talent checks SP eligibility.
             !a.is_isolated() && eligible(a)
         })
         .map(|(i, _)| i)
@@ -166,30 +167,6 @@ fn install_owned(b: &mut Battle, i: usize) {
             });
     }
     if bandage {
-        b.hooks_mut()
-            .on_before_attack
-            .on_owned(i, 5, false, |b, i, targets, _, profile| {
-                if b.hook_owner() != Some(i) {
-                    return;
-                }
-                if b.actors()[i]
-                    .unit_config::<Warfarin>()
-                    .and_then(|c| c.bandage)
-                    .is_none()
-                    || profile.damage != DamageType::Heal
-                {
-                    return;
-                }
-                if let Some(&target) = targets.first()
-                    && b.actors()[target].hp_below(0.5)
-                    && b.activate_ready_skill(i, SkillActivation::Explicit)
-                {
-                    let now = b.time();
-                    let a = b.actor_mut(i);
-                    a.wait_for_next_skill_attack(now);
-                    a.content_mut().insert(Pending(Some(target)));
-                }
-            });
         b.hooks_mut().on_sp_gain.on_owned(i, 0, false, |b, i, amount, source, _| {
             if b.hook_owner() != Some(i) || source != SpSource::Attack {
                 return;
@@ -202,8 +179,8 @@ fn install_owned(b: &mut Battle, i: usize) {
         });
         b.hooks_mut()
             .on_attack
-            .on_owned(i, 0, false, |b, i, _, _, _| {
-                if b.hook_owner() != Some(i) {
+            .on_owned(i, 0, false, |b, i, targets, is_skill, _| {
+                if b.hook_owner() != Some(i) || !is_skill || !b.actors()[i].active {
                     return;
                 }
                 let Some(ratio) = b.actors()[i]
@@ -212,26 +189,29 @@ fn install_owned(b: &mut Battle, i: usize) {
                 else {
                     return;
                 };
-                if let Some(t) = b
-                    .actor_mut(i)
-                    .content_mut()
-                    .get_or_default::<Pending>()
-                    .0
-                    .take()
+                // The skill is this one attack: it ends at the strike, and the heal recovers no attack SP.
+                b.actor_mut(i).content_mut().get_or_default::<SkipSp>().0 = true;
+                if let Some(&t) = targets.first()
+                    && b.actors()[t].alive
                 {
-                    b.actor_mut(i).content_mut().get_or_default::<SkipSp>().0 = true;
-                    if b.actors()[t].alive {
-                        let amount = b.actor_mut(t).effective_max_hp() * ratio;
-                        b.heal(i, t, amount, false);
-                    }
-                    if b.actors()[i].active {
-                        b.end_skill(i);
-                    }
+                    let amount = b.actor_mut(t).effective_max_hp() * ratio;
+                    b.heal(i, t, amount, false);
                 }
+                b.end_skill(i);
             });
     } else {
+        // S2 picks a random ally when the cast starts and buffs it when the spell fires.
         b.hooks_mut()
             .on_skill_open
+            .on_owned(i, 0, false, |b, i, _| {
+                if b.hook_owner() != Some(i) || b.actors()[i].unit_config::<Warfarin>().and_then(|c| c.plasma).is_none() {
+                    return;
+                }
+                let target = pick_ally(b, i, |_| true);
+                b.set_spell_targets(i, target.into_iter().collect());
+            });
+        b.hooks_mut()
+            .on_skill_spell
             .on_owned(i, 0, false, |b, i, _| {
                 if b.hook_owner() != Some(i) {
                     return;
@@ -241,8 +221,10 @@ fn install_owned(b: &mut Battle, i: usize) {
                     .and_then(|c| c.plasma)
                 {
                     plasma(b, i, i, cfg);
-                    if let Some(target) = pick_ally(b, i, |_| true) {
-                        plasma(b, i, target, cfg);
+                    for target in b.spell_targets(i) {
+                        if b.actors()[target].alive {
+                            plasma(b, i, target, cfg);
+                        }
                     }
                 }
             });

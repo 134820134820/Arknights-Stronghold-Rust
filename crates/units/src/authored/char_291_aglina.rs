@@ -1,11 +1,11 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, hooks::Hooks};
+use simcore_engine::engine::{Attr, Battle, Buff, DT, MASS_LOSS, hooks::Hooks};
 use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_aglina_1", "skchr_aglina_2", "skchr_aglina_3"];
 
-// shared/tier5.js AURA_IV / AURA_DUR: whileOn period and the lifetime of each refreshed aura buff.
+// Seconds between aura refreshes, and the lifetime of each refreshed buff.
 const AURA_IV: f64 = 0.25;
 const AURA_DUR: f64 = 0.5;
 const WEIGHTLESS: &str = "aglina:weightless";
@@ -18,7 +18,7 @@ struct Aglina {
     weightless: bool,
 }
 
-/// S3 clock and the weightless buffs this unit applied (JS keeps `data.src`, not a buff source).
+/// S3 clock, and the weightless buffs this unit applied as (enemy, buff number).
 #[derive(Debug, Default)]
 struct WeightlessClock(f64, Vec<(usize, u64)>);
 
@@ -37,7 +37,7 @@ pub(super) fn configure(
     match skill.id.as_str() {
         "skchr_aglina_1" => {}
         "skchr_aglina_2" => {
-            // ratioBat: a positive value below 1 is the new interval ratio, else flat seconds ÷ base BAT.
+            // A positive value below 1 is the new interval ratio, else flat seconds ÷ base attack interval.
             let v = val("base_attack_time", 0.0);
             let bat = n(&d["stats"], "bat", 1.0);
             let pct = if v > 0.0 && v < 1.0 {
@@ -75,8 +75,8 @@ fn kit(b: &Battle, i: usize) -> Option<Aglina> {
     b.actors()[i].unit_config::<Aglina>().copied()
 }
 
-fn pulse(b: &mut Battle, j: usize, key: &str, mods: Value) {
-    let mut buff = Buff::new(key, mods);
+fn pulse(b: &mut Battle, j: usize, key: &str, stat: (Attr, f64)) {
+    let mut buff = Buff::stats(key, [stat]);
     buff.left = AURA_DUR;
     b.actor_mut(j).put(buff);
 }
@@ -85,10 +85,11 @@ fn weightless(b: &mut Battle, i: usize) {
     let left = b.actors()[i].time_left.max(0.1);
     for e in 0..b.actors().len() {
         let a = &b.actors()[e];
-        if !a.is_enemy() || !a.alive || a.buffs.iter().any(|x| x.key == WEIGHTLESS) {
+        // 失重 does not stack, whoever applied it: an enemy that already has one is skipped.
+        if !a.is_enemy() || !a.alive || b.override_holder(e, MASS_LOSS).is_some() {
             continue;
         }
-        let mut buff = Buff::new_status(WEIGHTLESS, json!({"massFlat": -1}));
+        let mut buff = Buff::new_status(WEIGHTLESS, json!({"massFlat": -1})).in_group(MASS_LOSS);
         buff.left = left;
         let seq = b.actors()[e].assign_buff_seq(&mut buff);
         b.actor_mut(e).put(buff);
@@ -153,7 +154,7 @@ fn install_auras(b: &mut Battle, i: usize) {
         b.every_owned_effect(i, AURA_IV, false, move |b| {
             if b.actors()[i].alive {
                 for j in allies_for(b, i) {
-                    pulse(b, j, "aglina:field", json!({"aspd": k.field_aspd}));
+                    pulse(b, j, "aglina:field", (Attr::Aspd, k.field_aspd));
                 }
             }
             true
@@ -164,7 +165,7 @@ fn install_auras(b: &mut Battle, i: usize) {
         b.every_owned_effect(i, AURA_IV, false, move |b| {
             if b.actors()[i].alive && !b.actors()[i].active {
                 for j in allies_for(b, i) {
-                    pulse(b, j, "aglina:parttime", json!({"hpRegen": k.part_time_hp}));
+                    pulse(b, j, "aglina:parttime", (Attr::HpRegen, k.part_time_hp));
                 }
             }
             true
@@ -172,13 +173,8 @@ fn install_auras(b: &mut Battle, i: usize) {
     }
     if k.module_sp > 0.0 {
         b.every_owned_effect(i, AURA_IV, false, move |b| {
-            if b.actors()[i].alive && !b.current_range_targets(i, true, false, None, 0).is_empty() {
-                pulse(
-                    b,
-                    i,
-                    "aglina:module",
-                    json!({"spRecoveryFlat": k.module_sp}),
-                );
+            if b.actors()[i].alive && b.range_has(i, false, 1) {
+                pulse(b, i, "aglina:module", (Attr::SpRecoveryFlat, k.module_sp));
             }
             true
         });

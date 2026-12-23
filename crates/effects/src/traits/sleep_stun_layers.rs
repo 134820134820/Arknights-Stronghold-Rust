@@ -12,9 +12,8 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     let (p, i) = (ctx.p, ctx.i);
     let (self_bonds, behind) = match s(&p["bond_type"]) {
         "bond_self" => (true, false),
-        // garrison_237 gives the tile behind only (range b-4 = [0,-1]); the carrier's own bonds come from its
-        // garrison_49 row. 237_b shares 49_b's text 「自身及身后一格」 (one sentence split into two rows), 237_a
-        // reads 「身后一格」: counting the carrier in 237_b too paid it twice. Upstream 1ca5da07.
+        // Range b-4 is the tile behind only. The carrier's own bonds come from its separate `bond_self` row
+        // (「自身及身后一格」 is split into two rows), so counting the carrier here would pay it twice.
         "bond_allinrange" if s(&p["bond_range_id"]) == "b-4" => (false, true),
         _ => return false,
     };
@@ -25,6 +24,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     {
         return false;
     }
+    // Nothing to do on fields that disable layer gains.
     if !ctx.layer_gains {
         return true;
     }

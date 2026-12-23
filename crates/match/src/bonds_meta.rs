@@ -12,7 +12,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 pub const HARMONY_BOND: &str = "maniShip";
 pub const DEPUTY_BOND: &str = "deputShip";
-pub const LAYER_CAP: f64 = 999.;
+pub const LAYER_CAP: f64 = 999.; // most layers a bond can hold
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BondState {
@@ -25,8 +25,8 @@ pub struct BondState {
 }
 pub type BondStates = BTreeMap<String, BondState>;
 
-pub fn piece_bonds(gd: &GameData, ps: &PlayerState, piece: &Piece, rules: &Value) -> Vec<String> {
-    piece_bonds_for_record(gd, ps.chess(gd, &piece.id), piece, rules)
+pub fn piece_bonds(gd: &GameData, ps: &PlayerState, piece: &Piece) -> Vec<String> {
+    piece_bonds_for_record(gd, ps.chess(gd, &piece.id), piece)
         .into_iter()
         .map(str::to_owned)
         .collect()
@@ -36,7 +36,6 @@ pub(crate) fn piece_bonds_for_record<'a>(
     gd: &'a GameData,
     rec: Option<&'a Value>,
     piece: &Piece,
-    rules: &Value,
 ) -> Vec<&'a str> {
     let mut out = rec
         .into_iter()
@@ -44,8 +43,7 @@ pub(crate) fn piece_bonds_for_record<'a>(
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
     let items = piece.items.as_deref().unwrap_or_default();
-    let plus = rules["morphPairing"] == "plus";
-    if !plus && items.len() < 2 {
+    if items.len() < 2 {
         return out;
     }
     let records: Vec<_> = items.iter().filter_map(|it| gd.item(&it.id)).collect();
@@ -56,9 +54,6 @@ pub(crate) fn piece_bonds_for_record<'a>(
             };
             if !out.contains(&id) {
                 out.push(id);
-            }
-            if plus {
-                break;
             }
         }
     }
@@ -82,7 +77,6 @@ struct Member<'a> {
 fn membership<'a>(
     gd: &'a GameData,
     ps: &'a PlayerState,
-    rules: &Value,
     pieces: impl Iterator<Item = (bool, &'a Piece)>,
     include_off: bool,
 ) -> (Vec<BondMembers>, i32) {
@@ -98,7 +92,7 @@ fn membership<'a>(
         let base = gd.base_id_of(&piece.id);
         let golden = gd.is_golden(&piece.id);
         golden_total += i32::from(on_board && golden);
-        for id in piece_bonds_for_record(gd, ps.chess(gd, &piece.id), piece, rules) {
+        for id in piece_bonds_for_record(gd, ps.chess(gd, &piece.id), piece) {
             if let Some(&index) = book.index.get(id).filter(|&&i| i < limit) {
                 members.push(Member {
                     index,
@@ -142,6 +136,28 @@ fn raw_count(rule: &BondRule, members: &BondMembers, golden: i32, bonus: i32) ->
     (count + bonus).max(0)
 }
 
+pub(crate) fn off_bond_counts(gd: &GameData, ps: &PlayerState) -> BTreeMap<String, i32> {
+    if gd.mode_inactive_bonds.is_empty() {
+        return BTreeMap::new();
+    }
+    let pieces = ps
+        .board
+        .iter()
+        .map(|(_, p)| (true, p))
+        .chain(ps.hand.iter().flatten().map(|p| (false, p)));
+    let (members, golden) = membership(gd, ps, pieces, true);
+    let book = &gd.bond_rules;
+    book.rules
+        .iter()
+        .zip(&members)
+        .skip(book.active_len)
+        .filter_map(|(rule, members)| {
+            let count = raw_count(rule, members, golden, bonus(ps, &rule.id));
+            (count > 0).then(|| (rule.id.clone(), count))
+        })
+        .collect()
+}
+
 fn layers_in(ps: &PlayerState, id: &str) -> f64 {
     ps.layers
         .get(id)
@@ -150,34 +166,62 @@ fn layers_in(ps: &PlayerState, id: &str) -> f64 {
         .unwrap_or(0.)
 }
 
-pub fn compute_bonds(gd: &GameData, ps: &PlayerState, rules: &Value) -> BondStates {
-    compute_bonds_without(gd, ps, rules, None)
-}
-
-pub(crate) fn compute_bonds_without(
-    gd: &GameData,
-    ps: &PlayerState,
-    rules: &Value,
-    without: Option<u64>,
-) -> BondStates {
-    let pieces = ps
-        .board
-        .iter()
-        .map(|(_, p)| (true, p))
-        .chain(ps.hand.iter().flatten().map(|p| (false, p)))
-        .filter(|(_, p)| Some(p.uid) != without);
-    let (members, golden) = membership(gd, ps, rules, pieces, false);
-    bonds_from_membership(gd, ps, members, golden)
+pub fn compute_bonds(gd: &GameData, ps: &PlayerState) -> BondStates {
+    current_bonds(gd, ps)
         .map(|(rule, bond)| (rule.id.clone(), bond))
         .collect()
 }
 
-fn bonds_from_membership<'a>(
-    gd: &'a GameData,
-    ps: &'a PlayerState,
-    members: Vec<BondMembers>,
-    golden: i32,
-) -> impl Iterator<Item = (&'a BondRule, BondState)> {
+/// Keep the seat's map and its keys across preparation steps. Membership is
+/// always read *after* eviction and refilling the hand, even for nested hooks.
+/// The active prefix of the rule book follows bond_ids, skipping disabled IDs.
+pub(crate) fn refresh_bonds<'g>(
+    gd: &'g GameData,
+    ps: &mut PlayerState,
+) -> (Vec<&'g str>, Vec<&'g str>) {
+    let mut bonds = std::mem::take(&mut ps.bonds);
+    let (mut activated, mut deactivated) = (Vec::new(), Vec::new());
+    let mut rows = current_bonds(gd, ps).peekable();
+    for id in &gd.bond_ids {
+        let (was, now) = if let Some((_, next)) = rows.next_if(|(rule, _)| rule.id == *id) {
+            let active = next.active;
+            let old = if let Some(previous) = bonds.get_mut(id) {
+                std::mem::replace(previous, next).active
+            } else {
+                bonds.insert(id.clone(), next);
+                false
+            };
+            (old, active)
+        } else {
+            (bonds.remove(id).is_some_and(|b| b.active), false)
+        };
+        if ps.alive && was != now {
+            if now {
+                activated.push(id.as_str());
+            } else {
+                deactivated.push(id.as_str());
+            }
+        }
+    }
+    drop(rows);
+    // A restored seat may have contained keys outside this season.
+    if bonds.len() != gd.bond_rules.active_len {
+        bonds.retain(|id, _| gd.bond_rules.index.contains_key(id));
+    }
+    ps.bonds = bonds;
+    (activated, deactivated)
+}
+
+fn current_bonds<'g>(
+    gd: &'g GameData,
+    ps: &PlayerState,
+) -> impl Iterator<Item = (&'g BondRule, BondState)> {
+    let pieces = ps
+        .board
+        .iter()
+        .map(|(_, p)| (true, p))
+        .chain(ps.hand.iter().flatten().map(|p| (false, p)));
+    let (members, golden) = membership(gd, ps, pieces, false);
     let book = &gd.bond_rules;
     let harmony = book
         .index
@@ -223,9 +267,14 @@ fn bonds_from_membership<'a>(
 }
 
 pub fn activated_layers(bonds: &BondStates) -> f64 {
-    bonds.values().filter(|b| b.active).map(|b| b.layers).sum()
+    // `sum` starts from -0.0, which JSON output would show.
+    bonds
+        .values()
+        .filter(|b| b.active)
+        .fold(0., |sum, b| sum + b.layers)
 }
 
+// The part of `gain` that still fits under the layer cap.
 pub fn layer_gain_room(before: f64, gain: f64) -> f64 {
     let before = if before.is_finite() {
         before.max(0.)
@@ -235,7 +284,7 @@ pub fn layer_gain_room(before: f64, gain: f64) -> f64 {
     gain.max(0.).min((LAYER_CAP - before).max(0.))
 }
 
-/// Default bondList projection used by settlement.
+/// Bond list used by settlement.
 pub(crate) fn bond_list(gd: &GameData, bonds: &BondStates) -> Vec<Value> {
     let mut rows: Vec<_> = bonds
         .iter()
@@ -299,6 +348,42 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn refresh_reuses_keys_and_reports_changes_in_season_order() {
+        let gd = GameData::new(
+            Arc::new(json!({"bonds":{
+                "z":{"thresholds":[1]}, "a":{"thresholds":[1]}, "x":{"thresholds":[1]}
+            }})),
+            "",
+        );
+        let seat = serde_json::from_value(json!({"playerId":"p","seat":0})).unwrap();
+        let mut ps = PlayerState::new(&gd, seat).unwrap();
+        let key = ps.bonds.get_key_value("z").unwrap().0.as_ptr();
+        ps.bonds.remove("a");
+        ps.bond_count_bonus.insert("z".into(), 2.);
+        ps.bond_count_bonus.insert("a".into(), 1.);
+        let expected: Vec<_> = gd
+            .bond_ids
+            .iter()
+            .filter(|id| *id != "x")
+            .map(String::as_str)
+            .collect();
+        assert_eq!(refresh_bonds(&gd, &mut ps), (expected.clone(), vec![]));
+        assert_eq!(ps.bonds.get_key_value("z").unwrap().0.as_ptr(), key);
+        ps.layers.insert("z".into(), 8.);
+        assert_eq!(refresh_bonds(&gd, &mut ps), (vec![], vec![]));
+        assert_eq!(
+            bond_snapshot(&ps.bonds),
+            bond_snapshot(&compute_bonds(&gd, &ps))
+        );
+        ps.bond_count_bonus.clear();
+        assert_eq!(refresh_bonds(&gd, &mut ps), (vec![], expected));
+        ps.alive = false;
+        ps.bond_count_bonus.insert("x".into(), 1.);
+        assert_eq!(refresh_bonds(&gd, &mut ps), (vec![], vec![]));
+        assert!(ps.bonds["x"].active);
+    }
+
+    #[test]
     fn lineup_counts_distinct_bases_and_deputy_counts_board_forms() {
         let gd = GameData::new(
             Arc::new(json!({
@@ -318,7 +403,7 @@ mod tests {
             "",
         );
         let seat = serde_json::from_value(json!({"playerId":"p","seat":0})).unwrap();
-        let mut ps = PlayerState::new(&gd, seat, &Value::Null, None).unwrap();
+        let mut ps = PlayerState::new(&gd, seat).unwrap();
         let piece = |uid, id| {
             serde_json::from_value::<Piece>(json!({
                 "uid":uid, "id":id, "kind":"chess", "poolCopies":1, "boughtRound":1, "meta":{}
@@ -330,10 +415,10 @@ mod tests {
         ps.board = board
             .into_iter()
             .enumerate()
-            .map(|(i, p)| (format!("9,{i}"), p))
+            .map(|(i, p)| (format!("9,{}", i + 2), p))
             .collect();
         ps.hand = hand.into_iter().map(Some).collect();
-        let computed = compute_bonds(&gd, &ps, &Value::Null);
+        let computed = compute_bonds(&gd, &ps);
         assert_eq!(computed["core"].count, 3);
         assert_eq!(computed["core"].harmony, Some(1));
         assert_eq!(computed["deputShip"].count, 1);

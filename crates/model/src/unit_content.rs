@@ -48,6 +48,8 @@ pub struct AttackProfile {
     pub splash_scale: f64,
     pub aftershocks: Option<(usize, f64)>,
     pub splash_others_only: bool,
+    /// The splash targets of the attack are SPLASH hits (dynamic_attack_type); otherwise NORMAL like the main one.
+    pub splash_dynamic: bool,
     pub fly_scale: f64,
     pub blocked_scale: f64,
     pub front_scale: Option<(Range, f64)>,
@@ -65,12 +67,17 @@ pub struct AttackProfile {
     pub stored_energy_cap: usize,
     pub binding_attack: Option<BindingAttack>,
     pub reinforcement_scale: Option<f64>,
+    /// Healer trait: heals are multiplied by this beyond 2 tiles (Chebyshev) of the healer.
     pub far_heal_scale: Option<f64>,
+    /// How the default attack's heal reaches its target (heal_flight; None for a unit that does not heal).
+    pub heal_flight: Option<crate::heal_flight::HealFlight>,
+    /// Profession trait run by the profession listeners.
     pub trait_behavior: Option<TraitBehavior>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum TraitBehavior {
+    /// Deploys the default reinforcement.
     Tactician,
     Craftsman,
     /// Prefer a melee attack on a blocked enemy, or an own-tile target if ranged targeting fails.
@@ -104,6 +111,7 @@ pub enum TraitBehavior {
     Bard {
         ratio: f64,
     },
+    /// A named, persistent flag installed before the kit's talents.
     InitialFlag {
         key: &'static str,
         flag: &'static str,
@@ -209,6 +217,8 @@ pub struct SkillAttack {
     pub no_attack: bool,
     pub damage: Option<DamageType>,
     pub projectile: Option<Projectile>,
+    /// A locked spell whose target has become invalid still fires, at the position chosen for it.
+    pub emit_to_input_position: bool,
     pub heal_count: Option<usize>,
     /// Extra chain jumps while this skill is active.
     pub heal_chain_extra_hops: Option<usize>,
@@ -241,6 +251,8 @@ impl HealBarrier {
 
 #[derive(Clone, Debug)]
 pub struct SkillContent {
+    /// The remaining effect is the cast itself (channel or linked strikes).
+    pub channelled: bool,
     pub id: String,
     pub kind: SkillKind,
     pub sp_type: SpType,
@@ -250,7 +262,17 @@ pub struct SkillContent {
     pub trigger_conditions: Vec<TriggerCondition>,
     pub trigger_skill_range: Option<Range>,
     pub trigger_custom_range: Option<Range>,
+    /// After a successful trigger, wait this many seconds
+    /// before the skill starts. Zero means an immediate cast.
+    /// How the skill's heal reaches its target while it is live, when not as the default attack's (the attack it
+    /// makes, or its root ability's heal).
+    pub heal_flight: Option<crate::heal_flight::HealFlight>,
+    /// The skill's ability takes the place of the owner's next attack.
+    pub replacement: Option<crate::replacement_skill::Replacement>,
     pub begin_anim: f64,
+    /// How a cast holds the owner in the skill state. An Err names what the core does not model;
+    /// casting such a skill is a fault.
+    pub cast: Result<SkillCast, String>,
     pub trigger_allies: bool,
     pub ally_targets: Option<bool>,
     pub requires_free_summon_tile: bool,
@@ -266,6 +288,8 @@ pub struct SkillContent {
     pub init_sp: f64,
     pub charges: usize,
     pub ammo: usize,
+    /// Keep the skill active through the final round's attack cycle.
+    pub finish_ammo_cycle: bool,
     pub uses_cartridges: bool,
     pub manual: bool,
     pub activate_on_deploy: bool,
@@ -273,7 +297,10 @@ pub struct SkillContent {
     pub no_events: bool,
     pub mods: Mods,
     pub attack: SkillAttack,
+    /// Actions at the cast's start.
     pub start: Vec<SkillStart>,
+    /// Actions on the skill's spell (at its attack event after the pre-delay, SkillCast::hit).
+    pub spell: Vec<SkillStart>,
     pub attack_allies_and_ignore_abnormal: bool,
     pub release_funnel: Option<ReleasedFunnel>,
     pub periodic_damage_to_bound: Option<PeriodicDamage>,
@@ -313,8 +340,10 @@ pub enum SkillStart {
         ground_only: bool,
     },
     SelfStatus(HitStatus),
+    /// The owner loses this share of its current HP.
+    LoseHp(f64),
+    /// A heal-chain attack and, for `duration` seconds, a heal of `heal` x ATK each second on those it healed.
     ChainRecovery {
-        ratio: f64,
         duration: f64,
         heal: f64,
     },
@@ -393,9 +422,6 @@ pub enum Talent {
         scale: f64,
     },
     StudentSkillAspdAura {
-        aspd: f64,
-    },
-    GroundRangeAttackSpeed {
         aspd: f64,
     },
     BurstDamageScale {
@@ -541,7 +567,7 @@ impl Talent {
     pub fn incoming_hit(&self, damage: DamageType, hp_ratio: f64) -> f64 {
         match *self {
             Self::ReducePhysicalAboveHp { ratio, resistance }
-                if damage == DamageType::Phys && hp_ratio > ratio =>
+                if damage == DamageType::Phys && hp_ratio + 1e-9 >= ratio =>
             {
                 1.0 - resistance
             }
@@ -579,6 +605,7 @@ impl Talent {
     }
 }
 
+/// Flags given to a summon at spawn, before or after the flags of its own definition.
 #[derive(Clone, Debug, Default)]
 pub struct TokenSpawnFlags {
     pub before: Vec<(&'static str, serde_json::Value)>,
@@ -593,15 +620,389 @@ pub enum DeploymentPosition {
     Other,
 }
 
-impl SkillContent {
-    /// The official list as data writes it ("" for any other rule).
-    pub fn trigger_conditions_label(&self) -> String {
-        self.trigger_conditions
-            .iter()
-            .map(|c| format!("{c:?}"))
-            .collect::<Vec<_>>()
-            .join("+")
+/// How a skill cast occupies its owner, resolved with the skill's blackboard.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkillCast {
+    /// The cast enters the skill state, interrupting the normal attack. Without it the skill casts in
+    /// place, plays no begin animation and the attack runs on.
+    pub switch: bool,
+    pub hold: CastHold,
+    /// After the cast ability ends the owner stays this long.
+    pub escape: f64,
+    /// The root ability is ready again when its cast ends.
+    pub reset_cd: bool,
+    /// When the root ability's spell lands; None only for a skill without cast data.
+    pub hit: Option<CastHit>,
+    pub targets: SpellTargets,
+    /// Seconds of chant before the skill.
+    pub chant: f64,
+    /// During the root ability's pre-delay the cast keeps the skill state even when its owner cannot
+    /// use abilities.
+    pub uninterruptible: bool,
+    /// A root ability that finds no target at its spell gives the SP back.
+    pub recover_sp: bool,
+    /// The spell goes off even with no target.
+    pub allow_no_target: bool,
+    /// SP recovers while the skill is in effect.
+    pub sp_while_affecting: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CastHold {
+    Instant,
+    /// The clip `t` at k = max(0.1, time / t), capped by `max_scale` when that is not negative; a None time is the
+    /// owner's attack interval.
+    Clip {
+        t: f64,
+        time: Option<f64>,
+        max_scale: f64,
+    },
+    /// A multi-hit clip that runs at least `min_post` past its last hit (at `last_hit` of the clip).
+    ClipMinPost {
+        t: f64,
+        time: Option<f64>,
+        max_scale: f64,
+        last_hit: f64,
+        min_post: f64,
+    },
+    /// Seconds; None is the owner's attack interval.
+    Time(Option<f64>),
+    /// Until the skill ends.
+    UntilSkillEnds,
+    /// The owner's state machine restarts here, as on a mode switch: the skill state ends with no escape
+    /// time.
+    Exit,
+    Sequence(Vec<CastHold>),
+    Parallel(Vec<CastHold>),
+    /// The first child to finish ends the group.
+    Race(Vec<CastHold>),
+}
+
+/// When a cast hold ends: after `seconds`, by leaving SKILL (`exit`, no escape time), or with the skill.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoldEnd {
+    pub seconds: f64,
+    pub exit: bool,
+}
+
+impl CastHold {
+    /// When the cast ability's hold of the SKILL state ends at this attack interval (infinite: with the skill).
+    pub fn end(&self, interval: f64) -> HoldEnd {
+        let done = |seconds| HoldEnd {
+            seconds,
+            exit: false,
+        };
+        match self {
+            CastHold::Instant => done(0.0),
+            CastHold::Exit => HoldEnd {
+                seconds: 0.0,
+                exit: true,
+            },
+            CastHold::UntilSkillEnds => done(f64::INFINITY),
+            CastHold::Clip { t, time, max_scale } => {
+                done(scale(*t, *time, *max_scale, interval) * t)
+            }
+            CastHold::ClipMinPost {
+                t,
+                time,
+                max_scale,
+                last_hit,
+                min_post,
+            } => {
+                let k = scale(*t, *time, *max_scale, interval);
+                done((k * t).max(k * last_hit + min_post))
+            }
+            CastHold::Time(time) => done(time.unwrap_or(interval)),
+            // children one after another; a child that exits ends the group there
+            CastHold::Sequence(parts) => {
+                let mut at = 0.0;
+                for part in parts {
+                    let end = part.end(interval);
+                    at += end.seconds;
+                    if end.exit {
+                        return HoldEnd {
+                            seconds: at,
+                            exit: true,
+                        };
+                    }
+                }
+                done(at)
+            }
+            // children together: the first exit ends SKILL, else the longest (Race: the shortest) child
+            CastHold::Parallel(parts) | CastHold::Race(parts) => {
+                let ends: Vec<_> = parts.iter().map(|p| p.end(interval)).collect();
+                if let Some(exit) = ends
+                    .iter()
+                    .filter(|e| e.exit)
+                    .map(|e| e.seconds)
+                    .reduce(f64::min)
+                {
+                    return HoldEnd {
+                        seconds: exit,
+                        exit: true,
+                    };
+                }
+                let pick = if matches!(self, CastHold::Race(_)) {
+                    f64::min
+                } else {
+                    f64::max
+                };
+                done(ends.iter().map(|e| e.seconds).reduce(pick).unwrap_or(0.0))
+            }
+        }
     }
+
+    /// Seconds the root ability stays on cooldown past its cast. A clip capped by `max_scale` plays
+    /// shorter than the ability's time, but the cooldown started at the cast still runs for all of it.
+    pub fn cooldown_past_cast(&self, interval: f64) -> f64 {
+        match self {
+            CastHold::Clip { time, .. } | CastHold::ClipMinPost { time, .. } => {
+                (time.unwrap_or(interval) - self.end(interval).seconds).max(0.0)
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+/// The clip's playback scale (crate::clip::playback_scale); operators have no slowdown.
+fn scale(t: f64, time: Option<f64>, max_scale: f64, interval: f64) -> f64 {
+    crate::clip::playback_scale(
+        t,
+        time,
+        (max_scale >= 0.0).then_some(max_scale),
+        interval,
+        1.0,
+    )
+}
+
+/// When the root ability's spell comes after its cast starts.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CastHit {
+    /// The first attack event, at `t` of the clip `clip`, played at the cast's scale.
+    Event {
+        t: f64,
+        clip: f64,
+        time: Option<f64>,
+        max_scale: f64,
+    },
+    Fixed(f64),
+    /// The clip has no hit event: the spell comes when the ability's duration, this hold, runs out.
+    AtEnd(CastHold),
+    /// A three-part animation's clips send the event `t` seconds in, or the duration (`timeout`) runs out first.
+    Within {
+        t: f64,
+        timeout: CastHold,
+    },
+    /// The begin clip of a channeling animation hits at `t`, scaled by min(1, D / `ends`) where D is the
+    /// duration, or D runs out first.
+    Channel {
+        t: f64,
+        ends: f64,
+        timeout: CastHold,
+    },
+}
+
+impl CastHit {
+    /// Seconds from the cast ability's start to its spell at this attack interval.
+    pub fn delay(&self, interval: f64) -> f64 {
+        match self {
+            CastHit::Event {
+                t,
+                clip,
+                time,
+                max_scale,
+            } => t * scale(*clip, *time, *max_scale, interval),
+            CastHit::Fixed(seconds) => *seconds,
+            CastHit::AtEnd(timeout) => {
+                let seconds = timeout.end(interval).seconds;
+                // Clip durations are exported to six decimals. Restore an exact
+                // frame boundary before the timer rounds up (e.g. 0.566667 s).
+                let boundary = (seconds * 30.).round() / 30.;
+                if matches!(timeout, CastHold::Clip { .. })
+                    && (seconds - boundary).abs() <= 0.000_000_5
+                {
+                    boundary
+                } else {
+                    seconds
+                }
+            }
+            CastHit::Within { t, timeout } => t.min(timeout.end(interval).seconds),
+            CastHit::Channel { t, ends, timeout } => {
+                let d = timeout.end(interval).seconds;
+                (t * (d / ends).min(1.0)).min(d)
+            }
+        }
+    }
+
+    /// Seconds the ability's clip plays at this attack interval (None: no clip of its own).
+    pub fn swing(&self, interval: f64) -> Option<f64> {
+        match self {
+            CastHit::Event {
+                clip,
+                time,
+                max_scale,
+                ..
+            } => Some(clip * scale(*clip, *time, *max_scale, interval)),
+            CastHit::Channel { timeout, .. } => Some(timeout.end(interval).seconds),
+            _ => None,
+        }
+    }
+}
+
+/// When the spell's ability takes its targets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpellTargets {
+    /// Taken at the cast's start; the spell lands on them.
+    AtStart,
+    /// Taken when the spell comes (for a multi-spell ability, the first spell).
+    AtSpell,
+    /// Before each spell the list is taken again once its main target is dead. The skill's trigger names that
+    /// target at the cast's start; without a trigger the first spell picks it. The skills that use this strike
+    /// several times from their own kits, which keep the target there.
+    KeepUnlessDead,
+}
+
+impl SkillCast {
+    /// The cast of `skill` from the built-in cast data. `bb` is the skill blackboard; the level's `duration`
+    /// stands in when the blackboard has no "duration".
+    pub fn of_skill(
+        skill: &str,
+        bb: &serde_json::Value,
+        duration: f64,
+    ) -> Result<SkillCast, String> {
+        use crate::skill_cast_state::{CastTime, Chant, Hit, Hold, Lookup, Targets, cast_state};
+        let value = |key: &str| {
+            bb[key]
+                .as_f64()
+                .or((key == "duration" && duration > 0.0).then_some(duration))
+        };
+        let at = |time: &CastTime| -> Result<Option<f64>, String> {
+            Ok(match time {
+                CastTime::AttackInterval => None,
+                CastTime::Fixed(v) => Some(*v),
+                CastTime::Blackboard(key) => Some(
+                    value(key)
+                        .ok_or_else(|| format!("skill {skill}: the data has no {key} value"))?,
+                ),
+                CastTime::BlackboardOr(key, default) => Some(value(key).unwrap_or(*default)),
+            })
+        };
+        fn go(
+            h: &Hold,
+            at: &dyn Fn(&CastTime) -> Result<Option<f64>, String>,
+        ) -> Result<CastHold, String> {
+            let all = |parts: &[Hold]| {
+                parts
+                    .iter()
+                    .map(|p| go(p, at))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            Ok(match h {
+                Hold::Instant => CastHold::Instant,
+                Hold::Exit => CastHold::Exit,
+                Hold::WhileActive => CastHold::UntilSkillEnds,
+                Hold::Clip { t, time, max_scale } => CastHold::Clip {
+                    t: *t,
+                    time: at(time)?,
+                    max_scale: *max_scale,
+                },
+                Hold::ClipMinPost {
+                    t,
+                    time,
+                    max_scale,
+                    last_hit,
+                    min_post,
+                } => CastHold::ClipMinPost {
+                    t: *t,
+                    time: at(time)?,
+                    max_scale: *max_scale,
+                    last_hit: *last_hit,
+                    min_post: *min_post,
+                },
+                Hold::Time(time) => CastHold::Time(at(time)?),
+                Hold::Sequence(parts) => CastHold::Sequence(all(parts)?),
+                Hold::Parallel(parts) => CastHold::Parallel(all(parts)?),
+                Hold::Race(parts) => CastHold::Race(all(parts)?),
+            })
+        }
+        match cast_state(skill) {
+            Lookup::Found(state) => Ok(SkillCast {
+                switch: state.switch,
+                hold: go(&state.hold, &at)?,
+                escape: state.escape,
+                reset_cd: state.reset_cd,
+                hit: match state.hit {
+                    Hit::Event {
+                        t,
+                        clip,
+                        time,
+                        max_scale,
+                    } => Some(CastHit::Event {
+                        t,
+                        clip,
+                        time: at(&time)?,
+                        max_scale,
+                    }),
+                    Hit::Fixed(seconds) => Some(CastHit::Fixed(seconds)),
+                    Hit::AtEnd(hold) => Some(CastHit::AtEnd(go(hold, &at)?)),
+                    Hit::Within { t, timeout } => Some(CastHit::Within {
+                        t,
+                        timeout: go(timeout, &at)?,
+                    }),
+                    Hit::Channel { t, ends, timeout } => Some(CastHit::Channel {
+                        t,
+                        ends,
+                        timeout: go(timeout, &at)?,
+                    }),
+                    Hit::Unsupported => {
+                        return Err(format!(
+                            "skill {skill}: this way of casting is not supported"
+                        ));
+                    }
+                },
+                targets: match state.targets {
+                    Targets::AtStart => SpellTargets::AtStart,
+                    Targets::AtSpell | Targets::AtFirstSpell => SpellTargets::AtSpell,
+                    Targets::KeepUnlessDead => SpellTargets::KeepUnlessDead,
+                },
+                chant: match state.chant {
+                    Chant::None => 0.0,
+                    Chant::Seconds(seconds) => seconds,
+                },
+                uninterruptible: state.uninterruptible,
+                recover_sp: state.recover_sp,
+                allow_no_target: state.allow_no_target,
+                sp_while_affecting: state.sp_while_affecting,
+            }),
+            Lookup::NoRecord => Ok(Self::without_record()),
+            Lookup::Unknown => Err(format!("skill {skill} is not one of this season's skills")),
+        }
+    }
+
+    /// A skill without cast data casts in place.
+    pub fn without_record() -> Self {
+        Self {
+            switch: false,
+            hold: CastHold::Instant,
+            escape: 0.0,
+            reset_cd: false,
+            hit: None,
+            targets: SpellTargets::AtStart,
+            chant: 0.0,
+            uninterruptible: false,
+            recover_sp: false,
+            allow_no_target: true,
+            sp_while_affecting: false,
+        }
+    }
+
+    /// The cast holds SKILL for as long as the skill runs.
+    pub fn holds_with_skill(&self) -> bool {
+        self.hold.end(1.0).seconds.is_infinite()
+    }
+}
+
+impl SkillContent {
     pub fn timed_at_deployment(&mut self, duration: f64) {
         self.kind = SkillKind::Duration;
         self.activate_on_deploy = true;

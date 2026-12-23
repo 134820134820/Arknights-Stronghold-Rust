@@ -26,6 +26,7 @@ pub(super) fn configure(
     Ok(())
 }
 
+// Members of the Ursus Student Self-Governing Group.
 pub(crate) fn is_student(id: &str) -> bool {
     matches!(
         id,
@@ -39,6 +40,7 @@ pub(crate) fn is_student(id: &str) -> bool {
     )
 }
 
+// S2 opens the ready skills of the students on the field, in deployment order.
 pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
         let Some(aspd) = b.actors()[i].unit_content().and_then(|unit| {
@@ -100,10 +102,11 @@ pub(super) fn install(h: &mut Hooks) {
             {
                 continue;
             }
+            // This skill still needs an enemy in range when 烈夏 opens it.
             if a.unit_content()
                 .and_then(|c| c.skill.as_ref())
                 .is_some_and(|k| k.id == "skchr_poca_3")
-                && b.current_range_targets(j, true, false, None, 1).is_empty()
+                && !b.range_has(j, false, 1)
             {
                 continue;
             }

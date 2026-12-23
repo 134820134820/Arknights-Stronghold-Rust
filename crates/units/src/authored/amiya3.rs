@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/ver-amiya3.js: amiya3.
 use super::*;
 use simcore_engine::engine::{AttackPath, Battle, Buff, DamageEvent, HealOptions, hooks::Hooks};
 use std::rc::Rc;
@@ -196,7 +195,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    // S1 attack.onHit travels with the shot, even after its caster exits.
+    // The S1 hit effect travels with the shot, even after its caster exits.
     h.on_attack_hit.on(0, false, |b, i, _, impact| {
         let Some(c) = b.actors()[i]
             .unit_config::<Hope>()

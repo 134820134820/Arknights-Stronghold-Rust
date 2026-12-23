@@ -1,3 +1,4 @@
+// Attraction moves the unit toward its assigned point.
 use super::*;
 
 #[derive(Debug)]
@@ -47,7 +48,7 @@ impl Battle {
                 if path.is_empty() {
                     path.push(a.goal);
                 } else if at_start && start == a.goal {
-                    // moveAttracted drops the start waypoint even when it is the entire path.
+                    // The start waypoint is dropped even when it is the entire path.
                     path.clear();
                 } else if !at_start && path.first() != Some(&start) {
                     path.insert(0, start);

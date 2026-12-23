@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) const HOOKS: Hooks = Hooks {
     requires_child: true,
+    // When the boat is destroyed, its crew continues along the remaining route.
     death: Some(|battle, source, _, _| {
         let (x, y) = battle.actors()[source].position();
         battle.spawn_child_at(

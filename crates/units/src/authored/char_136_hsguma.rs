@@ -12,7 +12,7 @@ const ARMOR: &str = "hsguma:armor";
 const THORNS: &str = "hsguma:thorns";
 const TANK_AURA: &str = "hsguma:def";
 const MODULE: &str = "hsguma:module";
-// tier4.js AURA and AURA_DUR.
+// Aura refresh period and duration, in seconds.
 const AURA_PERIOD: f64 = 0.2;
 const AURA_DURATION: f64 = 0.25;
 // Time the first shield cut from skill start and subsequent cuts from the preceding one.
@@ -28,6 +28,8 @@ struct Saw {
 #[derive(Clone, Copy, Debug)]
 struct Hoshiguma {
     block: f64,
+    block_atk: f64,
+    block_duration: f64,
     tank_def: f64,
     module_def: f64,
     /// S2 荆棘: the counter's ATK scale, only when S2 is the selected skill.
@@ -61,31 +63,50 @@ pub(super) fn configure(
         }
         _ => return Err(format!("unsupported Hoshiguma skill {}", skill.id)),
     }
-    // tier4.js tbb(def, i) reads def.talents[i].bb; the module's trait blackboard is def.traitBb.
     unit.kit_config = Some(Rc::new(Hoshiguma {
+        block_atk: n(&d["talents"][0]["bb"], "atk", 0.),
+        block_duration: n(&d["talents"][0]["bb"], "duration", 0.),
         block: n(&d["talents"][0]["bb"], "prob", 0.25),
         tank_def: n(&d["talents"][1]["bb"], "def", 0.06),
         module_def: n(&d["traitBb"], "def", 0.),
         thorns: (skill.id == S2).then(|| n(bb, "atk_scale", 0.65)),
     }));
+    // The data's talent list holds only the squad aura. At this stage the module
+    // also gives a separate DEF bonus to herself alone.
+    if unit.tier == 6 && d["loadout"]["moduleId"] == "uniequip_003_hsguma" {
+        unit.talents.push(Talent::Permanent {
+            key: "hsguma:personalDef".into(),
+            mods: vec![("defPct".into(), 0.06)],
+        });
+    }
     unit.install_owned_hooks = Some(install_hoshiguma);
     Ok(())
 }
 
+// Apply the persistent armour before the skill's thorns.
+// Both are present on roster units before deployment.
 fn install_injury(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
     let Some(c) = a.unit_config::<Hoshiguma>().copied() else {
         return;
     };
     if !a.buffs().iter().any(|buff| buff.key == ARMOR) {
-        // PRTS 星熊: unqualified damage block, including true damage; HP loss skips injury effects.
+        // Unqualified damage block, including true damage; HP loss skips injury effects.
         let mut armor = Buff::new(ARMOR, Value::Null);
         armor.persist = true;
         armor.injury.block_probability = c.block;
+        if c.block_atk > 0. {
+            armor.injury.on_block = Some(|b, i| {
+                let c = b.actors()[i].unit_config::<Hoshiguma>().unwrap();
+                let mut buff = Buff::new("hsguma:blockAtk", json!({"atkPct": c.block_atk}));
+                buff.left = c.block_duration;
+                b.actor_mut(i).put(buff);
+            });
+        }
         b.actor_mut(i).put(armor);
     }
     if c.thorns.is_some() && !b.actors()[i].buffs().iter().any(|buff| buff.key == THORNS) {
-        // PRTS 伤判效果: inverse damage still observes an instance cancelled by dodge/block.
+        // The counter still answers a hit cancelled by dodge or block.
         let mut thorns = Buff::new(THORNS, Value::Null);
         thorns.persist = true;
         thorns.injury.observe = Some(counter);
@@ -139,7 +160,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
 }
 
-// tier1.js byEnemyDamage: an enemy source, not source-less, not an element gauge hit, not HP loss.
+// Counters only damage from an enemy: not source-less damage, element gauge hits or HP loss.
 fn counter(b: &mut Battle, i: usize, _: &Buff, hit: &DamageEvent, _: f64, _: bool) {
     let a = &b.actors()[i];
     let Some(scale) = a.unit_config::<Hoshiguma>().and_then(|c| c.thorns) else {
@@ -184,7 +205,7 @@ fn install_hoshiguma(b: &mut Battle, i: usize) {
         }
         true
     });
-    // Module: DEF +20 % while blocking (kit.install, after the talents).
+    // Module: DEF +20 % while blocking (registered after the talents).
     let module_def = c.module_def;
     if module_def != 0. {
         b.every_owned_effect(i, 0.1, false, move |b| {

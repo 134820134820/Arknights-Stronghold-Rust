@@ -1,11 +1,9 @@
-
 use super::*;
 use serde_json::json;
 use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_swire_1", "skchr_swire_2"];
 const GUIDE: &str = "talent:swire_guide";
-const INTERVAL: f64 = 0.2;
 const NINE: [[i32; 2]; 9] = [
     [1, -1],
     [1, 0],
@@ -87,45 +85,42 @@ pub(super) fn configure(
     Ok(())
 }
 
+/// The value her grants were made with (the skill scales it).
+#[derive(Debug, Default)]
+struct Granted(Option<f64>);
+
+/// Talent 1: ATK for the allies in the talent grid (the skill's grid while S1 runs), held each frame.
+/// With several sources the strongest counts.
 fn refresh(b: &mut Battle, i: usize) {
     let holder = &b.actors()[i];
+    let on = holder.alive && !holder.hidden;
     let config = holder.unit_config::<Guide>().unwrap();
     let native_v3 = config.native_v3;
     let (grid, attack) = config.effect(holder.active);
     let tiles: Vec<_> = b.tiles_in_grid(i, grid).collect();
-    let interval = if native_v3 {
-        simcore_engine::engine::DT
-    } else {
-        INTERVAL
-    };
-    tier3::aura_matching(b, i, GUIDE, interval, |b, j| {
+    let wants = |b: &Battle, j: usize| {
         let ally = &b.actors()[j];
-        (!ally.is_enemy()
+        on && ally.alive
             && !ally.hidden
             && !ally.is_device()
             && (j == i || !ally.is_isolated())
-            && Guide::accepts_position(
-                native_v3,
-                j == i,
-                ally.unit_content().and_then(|u| u.deployment_position),
-            )
-            && tiles.contains(&ally.tile()))
-        .then(|| json!({"atkPct":attack}))
-    });
+            && Guide::accepts_position(native_v3, j == i, ally.unit_content().and_then(|u| u.deployment_position))
+            && tiles.contains(&ally.tile())
+    };
+    let allies: Vec<usize> = b.ally_indices().collect();
+    let last = b.actor_mut(i).content_mut().get_or_default::<Granted>();
+    let changed = last.0.is_some_and(|x| (x - attack).abs() > 1e-12);
+    last.0 = Some(attack);
+    if changed {
+        b.lease_strongest(allies.clone(), GUIDE, i, 0., |_, _| false, |_, _| Value::Null);
+    }
+    b.lease_strongest(allies, GUIDE, i, attack, wants, |_, _| json!({"atkPct": attack}));
 }
 
 fn install(b: &mut Battle, unit: usize) {
-    let native_v3 = b.actors()[unit].unit_config::<Guide>().unwrap().native_v3;
-    let interval = if native_v3 {
-        simcore_engine::engine::DT
-    } else {
-        INTERVAL
-    };
-    b.every_owned_effect(unit, interval, true, move |b| {
-        refresh(b, unit);
-        true
-    });
     let hooks = b.hooks_mut();
+    hooks.on_tick.on_owned(unit, 0, false, |b, _| refresh(b, b.hook_owner().unwrap()));
+    // The S1 mode swaps the talent's grid and value the moment it starts or ends.
     hooks.on_skill_open.on_owned(unit, 0, false, |b, i, _| {
         if b.hook_owner() == Some(i) {
             refresh(b, i);
@@ -136,13 +131,6 @@ fn install(b: &mut Battle, unit: usize) {
             refresh(b, i);
         }
     });
-    if native_v3 {
-        hooks.on_death.on_owned(unit, 0, false, |b, i| {
-            if b.hook_owner() == Some(i) {
-                tier3::aura_clear(b, i, GUIDE);
-            }
-        });
-    }
 }
 
 #[cfg(test)]

@@ -10,23 +10,26 @@ pub(super) enum TokenKind {
     Mobile,
 }
 
+/// A tile holder occupies the board. A mobile summon stands at continuous coordinates, shares space
+/// with units or bodies and blocks where it actually is.
 #[derive(Clone, Copy, Debug)]
 pub enum SummonPlacement {
     Tile,
     Mobile { x: f64, y: f64 },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum RedeployCost {
     Free,
-    BeforeDeploy,
-    AfterDeploy,
-    DiscountedAfterDeploy(fn(&Battle, usize) -> f64),
+    #[default]
+    Effective,
+    Base,
+    DiscountedBase(fn(&Battle, usize) -> f64),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Token {
-    pub(super) owner: usize,
+    pub(super) owner: Option<usize>,
     pub(super) kind: TokenKind,
     pub(super) removed: bool,
 }
@@ -36,24 +39,6 @@ struct HealThrough(BTreeSet<usize>);
 
 #[derive(Debug)]
 struct OriginalCombatForm(Stats, Rc<UnitContent>);
-
-#[derive(Debug, Default)]
-struct Dock {
-    ready_at: f64,
-    retry: bool,
-}
-
-#[derive(Debug, Default)]
-struct SkillSummonStock(std::collections::BTreeMap<String, usize>);
-
-#[derive(Clone, Copy)]
-enum ReturnClock {
-    Periodic(f64),
-    After(f64),
-}
-
-#[derive(Debug)]
-struct HandTokenDue(f64);
 
 #[derive(Debug, Default)]
 struct Reinforcement(Option<usize>);
@@ -66,16 +51,14 @@ pub(super) fn attach(
 ) -> SimResult<()> {
     for (i, row) in rows.iter().take(actors.len()).enumerate() {
         let mut defs = row["summons"].clone();
-        // Older packed fields supplied the selected reinforcement separately.
-        if let Some(legacy) = definitions.get(i).filter(|v| v.is_object()) {
-            let def = &legacy["definition"];
+        // The summon the operator comes with is given apart from the ones it can switch to.
+        if let Some(own) = definitions.get(i).filter(|v| v.is_object()) {
+            let def = &own["definition"];
             let id = def["id"]
                 .as_str()
                 .ok_or("missing reinforcement definition")?;
             if defs[id].is_null() {
-                let mut def = def.clone();
-                def["packed"] = legacy.clone();
-                defs[id] = def;
+                defs[id] = def.clone();
             }
         }
         if defs.as_object().is_some_and(|v| !v.is_empty()) {
@@ -111,7 +94,7 @@ pub(super) fn attach(
             return Err(format!("unsupported board token {}", actors[i].key));
         }
         actors[i].token = Some(Token {
-            owner,
+            owner: Some(owner),
             kind: TokenKind::Hand,
             removed: false,
         });
@@ -120,18 +103,52 @@ pub(super) fn attach(
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct BoardCards {
+    pub(super) cards: Vec<SummonCard>,
+    pub(super) selected: Vec<Option<usize>>,
+}
+
+impl BoardCards {
+    pub(super) fn attach(&mut self, start: usize, actors: &mut [Actor], rows: &[Value]) {
+        self.selected.resize(start + actors.len(), None);
+        let mut by_host_card = Vec::<(Option<usize>, String, usize)>::new();
+        for (local, actor) in actors.iter_mut().enumerate() {
+            let Some(token) = actor.token.filter(|t| t.kind == TokenKind::Hand) else {
+                continue;
+            };
+            let def = &rows[local]["definition"];
+            let shared = by_host_card.iter().find_map(|(owner, key, index)| {
+                (*owner == token.owner && key == actor.key()).then_some(*index)
+            });
+            let index = shared.unwrap_or_else(|| {
+                let index = self.cards.len();
+                self.cards.push(SummonCard::new(
+                    def,
+                    actor.key(),
+                    actor.op.as_ref().unwrap().stats.respawn_time,
+                ));
+                by_host_card.push((token.owner, actor.key.clone(), index));
+                index
+            });
+            if let Some(owner) = token.owner {
+                self.selected[owner].get_or_insert(index);
+            }
+            actor.summon_card = Some(index);
+            actor.summon_no_occupy = def["dontOccupyMaxDeployCnt"] == true;
+            actor.summon_no_state_update = def["dontUpdateState"] == true;
+            actor.summon_allows_overlap = def["allowOverlap"] == true;
+            actor.summon_excludes_walk_enemy = def["excludeOccupiedByWalkEnemy"] == true;
+            actor.summon_allows_walk_enemy_in_range = def["allowWalkEnemyInHostRange"] == true;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct MapSlots(pub(super) Vec<Tile>);
 
 #[derive(Debug)]
 struct BoundToOwnerSkill(bool);
-
-#[derive(Debug)]
-struct DeviceStock {
-    available: f64,
-    capacity: f64,
-    requires_owner: bool,
-}
 
 #[derive(Debug, Default)]
 struct MoveDeployment(bool);
@@ -197,21 +214,13 @@ fn extend_line(tiles: &mut BTreeSet<Tile>, (mut r, mut c): Tile, (end_r, end_c):
 #[derive(Debug)]
 struct SummonDefinitions(Value);
 
-/// Non-combat item/device tokens that cannot be selected by enemy attacks or skills.
-const TRAP_OR_ITEM_TOKENS: &[&str] = &[
-    "token_10008_cqbw_box",
-    "token_10009_weedy_cannon",
-    "token_10017_skadi2_dedant",
-    "token_10018_robrta_mach",
-    "token_10024_ebnhlz_rcube",
-    "token_10026_bgsnow_subbow",
-    "token_10027_ironmn_pile1",
-    "token_10027_ironmn_pile2",
-    "token_10029_slent2_protrb",
-    "token_10039_ulpia_block",
-    "token_10041_cathy_catsld",
-    "token_10054_phatm2_encdool",
-];
+/// A summon whose category lacks DEFAULT cannot be selected by any enemy attack or skill
+/// (「不会受到攻击」). The category is fixed for the summon's lifetime, except for rally-point tokens,
+/// which the table leaves out. Some kits also set the flag themselves.
+fn enemies_cannot_select(key: &str) -> bool {
+    use simcore_model::token_category::{DEFAULT, category};
+    category(key) & DEFAULT == 0
+}
 
 impl Actor {
     /// The selected operator form, skill and module determine the summon variant.
@@ -226,7 +235,7 @@ impl Actor {
                 self.persistent_token_flags(key, flags.clone());
             }
         }
-        if def["untargetable"] == true || TRAP_OR_ITEM_TOKENS.contains(&self.key.as_str()) {
+        if def["untargetable"] == true || enemies_cannot_select(&self.key) {
             self.persistent_token_flags("trait:untargetable", json!({"untargetable":true}));
         }
         let abnormal = list(&def["abnormal"]);
@@ -271,8 +280,7 @@ impl Actor {
         {
             self.fields.content.insert(ReservedTile(Some(self.tile())));
         }
-        self.fields.x = x;
-        self.fields.y = y;
+        self.set_position((x, y));
     }
 
     pub fn rest_tile(&self) -> Tile {
@@ -290,6 +298,7 @@ impl Actor {
             })
     }
 
+    /// Lets this one healer heal the unit even though it cannot normally be healed.
     pub fn allow_heal_from(&mut self, healer: usize) {
         self.fields
             .content
@@ -305,7 +314,7 @@ impl Actor {
     }
 
     pub fn summon_owner(&self) -> Option<usize> {
-        self.token.map(|token| token.owner)
+        self.token.and_then(|token| token.owner)
     }
 
     pub(super) fn has_tactician(&self) -> bool {
@@ -319,8 +328,33 @@ impl Actor {
     }
 
     /// Mobile summons travel without occupying a deployment tile.
+    pub(super) fn can_deploy_over_summon(&self) -> bool {
+        self.summon_allows_overlap || self.op.is_some() && !self.is_summon() && !self.is_device()
+    }
+
+    pub fn is_map_unit(&self) -> bool {
+        self.token.is_some_and(|t| t.kind == TokenKind::Map)
+    }
+
     pub fn mobile_summon(&self) -> bool {
         self.token.is_some_and(|t| t.kind == TokenKind::Mobile)
+    }
+
+    /// Ally reservations include downed operators. Only automatic placement
+    /// also excludes pieces waiting to enter the field.
+    fn reservation(&self, include_waiting: bool, can_overlap: bool) -> Option<Tile> {
+        if self.mobile_summon() {
+            return None;
+        }
+        if self.alive {
+            return (!(can_overlap && self.is_summon() && self.flag(Flag::DeployOverlap)))
+                .then(|| self.rest_tile());
+        }
+        if self.removed || self.op.is_none() || self.token.is_some_and(|t| t.removed) {
+            return None;
+        }
+        (include_waiting || self.is_waiting_operator() && self.seq != 0 && self.respawn.is_finite())
+            .then(|| self.rest_tile())
     }
 
     pub fn field_seat(&self) -> Option<usize> {
@@ -368,8 +402,9 @@ impl Battle {
     }
 
     pub fn free_summon_tiles(&self, owner: usize) -> impl Iterator<Item = Tile> + '_ {
+        let reserved = self.automatic_reservations();
         self.range_tiles_of(owner)
-            .filter(|&p| self.grid.can_stand_ranged(p) && !self.reserved(p, None))
+            .filter(move |&p| self.grid.can_stand_ranged(p) && !reserved.contains_tile(p))
     }
 
     pub fn free_ground_tiles_in_grid(
@@ -380,6 +415,7 @@ impl Battle {
     ) -> Vec<Tile> {
         let a = &self.actors[i];
         let (r, c) = a.tile();
+        let reserved = self.automatic_reservations();
         targeting::range_keys(grid, r, c, &a.dir, 0)
             .into_iter()
             .map(|key| {
@@ -390,7 +426,7 @@ impl Battle {
             })
             .filter(|&p| {
                 self.grid.can_stand(p)
-                    && !self.reserved(p, None)
+                    && !reserved.contains_tile(p)
                     && (!walkable || self.grid.ground_passable(p))
             })
             .collect()
@@ -417,7 +453,7 @@ impl Battle {
         }
     }
 
-    // Token copyInto: copy the source's base combat attributes and plain attack shape.
+    // Copy the source's base combat attributes and plain attack shape onto a token.
     pub fn copy_combat_form(&mut self, target: usize, source: usize, scale: f64, ranged: bool) {
         let Some(src) = self.actors[source].op.clone() else {
             return;
@@ -465,6 +501,7 @@ impl Battle {
         self.refresh_range(target);
     }
 
+    // Redeployment restores the original base stats and attack form.
     pub fn restore_combat_form(&mut self, i: usize) {
         let a = &mut self.actors[i];
         let Some(saved) = a.fields.content.get::<OriginalCombatForm>() else {
@@ -493,6 +530,7 @@ impl Battle {
         a.recalc();
         self.seq += 1;
         a.seq = self.seq;
+        a.opening_rank = None;
         a.aggro = i64::from(self.seq);
         a.deployed_at = time;
         if let Some(k) = a.op.as_ref().and_then(|c| c.skill.as_ref()) {
@@ -523,8 +561,7 @@ impl Battle {
             return false;
         }
         self.release(i);
-        self.actors[i].fields.x = p.1.into();
-        self.actors[i].fields.y = p.0.into();
+        self.actors[i].set_position((p.1.into(), p.0.into()));
         self.refresh_range(i);
         true
     }
@@ -536,6 +573,66 @@ impl Battle {
         }
     }
 
+    /// Orders `tiles` (in range order, already free of characters) for placing a token near enemies:
+    /// 1. tiles with a targetable ground enemy on them, by the least hatred of any enemy there, lowest first
+    ///    (on a tie within 0.001 the later tile goes first);
+    /// 2. for each targetable ground enemy in `owner`'s range, in range order, the tile nearest to it (the
+    ///    first of equals), unless already taken;
+    /// 3. the rest, shuffled.
+    pub fn better_enemy_tiles(&mut self, owner: usize, tiles: Vec<Tile>) -> Vec<Tile> {
+        const TIE: f64 = 0.001;
+        let foes: Vec<usize> = (0..self.actors.len())
+            .filter(|&j| self.can_target_enemy(j, targeting::Aim::default()))
+            .collect();
+        let mut first: Vec<(Tile, f64)> = Vec::new();
+        for &p in tiles.iter().rev() {
+            if !foes.iter().any(|&j| self.actors[j].tile() == p) {
+                continue;
+            }
+            let key = (0..self.actors.len())
+                .filter(|&j| {
+                    let e = &self.actors[j];
+                    e.is_enemy() && e.alive && !e.hidden && e.tile() == p
+                })
+                .map(|j| -self.enemy_hatred(j))
+                .fold(f64::NEG_INFINITY, f64::max);
+            let at = first
+                .iter()
+                .position(|&(_, k)| k > key + TIE)
+                .unwrap_or(first.len());
+            // walking the tiles backwards and inserting after equals puts a later tile ahead of an equal earlier one
+            first.insert(at, (p, key));
+        }
+        let mut ordered: Vec<Tile> = first.into_iter().map(|(p, _)| p).collect();
+        let range: Vec<Tile> = self.range_tiles_of(owner).collect();
+        for r in range {
+            for &j in &foes {
+                let e = &self.actors[j];
+                if e.tile() != r {
+                    continue;
+                }
+                let (x, y) = (e.x, e.y);
+                let nearest = tiles.iter().copied().fold(None::<(Tile, f64)>, |best, p| {
+                    let d = crate::math::hypot(f64::from(p.1) - x, f64::from(p.0) - y);
+                    match best {
+                        Some((_, bd)) if bd <= d => best,
+                        _ => Some((p, d)),
+                    }
+                });
+                if let Some((p, _)) = nearest
+                    && !ordered.contains(&p)
+                {
+                    ordered.push(p);
+                }
+            }
+        }
+        let mut rest: Vec<Tile> = tiles.into_iter().filter(|p| !ordered.contains(p)).collect();
+        self.shuffle_tiles(&mut rest);
+        ordered.extend(rest);
+        ordered
+    }
+
+    /// The tile where a melee summon is placed automatically.
     pub fn preferred_melee_summon_tile(&self, owner: usize) -> Option<Tile> {
         let a = &self.actors[owner];
         let foes: Vec<_> = self
@@ -577,8 +674,9 @@ impl Battle {
                 col as f64,
             ]
         };
+        let reserved = self.automatic_reservations();
         self.range_tiles_of(owner)
-            .filter(|&p| self.grid.can_stand(p) && !self.reserved(p, None))
+            .filter(|&p| self.grid.can_stand(p) && !reserved.contains_tile(p))
             .map(|p| (p, score(p)))
             .min_by(|(_, a), (_, b)| {
                 a.iter()
@@ -608,6 +706,7 @@ impl Battle {
         self.spawn_defined_token(Some(owner), &def, tile, SummonPlacement::Tile, configure)
     }
 
+    /// The nearest free tile in the best terrain class of the player's half.
     pub fn air_tile(&self, player: usize, taken: &[Tile]) -> Option<Tile> {
         let [r0, r1, mut c0, mut c1] = self.grid.rect;
         if self.field.players.len() > 1 {
@@ -619,13 +718,14 @@ impl Battle {
         }
         let mid = (f64::from(r0 + r1) / 2., f64::from(c0 + c1) / 2.);
         let held = &self.content.get::<MapSlots>()?.0;
+        let reserved = self.automatic_reservations();
         (r0..=r1)
             .flat_map(|r| (c0..=c1).map(move |c| (r, c)))
             .filter(|p| {
                 self.grid.combat_tile(*p)
                     && !taken.contains(p)
                     && !held.contains(p)
-                    && !self.reserved(*p, None)
+                    && !reserved.contains_tile(*p)
             })
             .min_by(|&a, &b| {
                 let rank = |p| {
@@ -754,128 +854,105 @@ impl Battle {
 
     pub fn withdraw_token(&mut self, i: usize) {
         if self.actors[i].alive && self.actors[i].token.is_some() {
-            self.retreat(i, DeathReason::Expired, true, false);
+            self.retreat(
+                i,
+                DeathReason::Expired,
+                self.actors[i].summon_card.is_none(),
+                false,
+            );
         }
     }
 
-    pub fn set_device_stock(
-        &mut self,
-        owner: usize,
-        capacity: f64,
-        initial: f64,
-        requires_owner: bool,
-    ) {
-        self.actors[owner].fields.content.insert(DeviceStock {
-            available: initial.min(capacity),
-            capacity,
-            requires_owner,
+    fn owner_card(&self, owner: usize) -> Option<usize> {
+        self.selected_summon_cards.get(owner).copied().flatten()
+    }
+
+    pub fn set_device_stock(&mut self, owner: usize, capacity: f64, initial: f64) {
+        let index = self.owner_card(owner).unwrap_or_else(|| {
+            let index = self.summon_cards.len();
+            self.summon_cards
+                .push(SummonCard::new(&Value::Null, "", 0.));
+            self.selected_summon_cards
+                .resize(self.selected_summon_cards.len().max(owner + 1), None);
+            self.selected_summon_cards[owner] = Some(index);
+            index
         });
+        let card = &mut self.summon_cards[index];
+        card.capacity = capacity;
+        card.stock = initial.min(capacity).max(0.);
+    }
+
+    pub fn set_summon_deploy_limit(&mut self, owner: usize, limit: usize) {
+        if let Some(index) = self.owner_card(owner) {
+            self.summon_cards[index].limit = limit;
+        }
+    }
+
+    pub fn summon_stock(&self, owner: usize) -> f64 {
+        self.owner_card(owner)
+            .map_or(0., |i| self.summon_cards[i].stock)
     }
 
     pub fn recharge_devices(&mut self, owner: usize, amount: f64) {
-        if let Some(stock) = self.actors[owner].fields.content.get_mut::<DeviceStock>() {
-            stock.available = (stock.available + amount.max(0.)).min(stock.capacity);
+        let now = self.time();
+        if let Some(index) = self.owner_card(owner) {
+            self.summon_cards[index].recharge(now, amount, false);
+        }
+    }
+
+    pub fn queue_summon_stock(&mut self, owner: usize, amount: f64) {
+        let now = self.time();
+        if let Some(index) = self.owner_card(owner) {
+            self.summon_cards[index].recharge(now, amount, true);
         }
     }
 
     pub fn withdraw_owned_devices(&mut self, owner: usize) {
-        for i in 0..self.n_ops {
+        // Devices created during combat are appended beyond the initial roster.
+        for i in 0..self.actors.len() {
             if i != owner && self.actors[i].summon_owner() == Some(owner) {
                 self.withdraw_token(i);
             }
         }
     }
 
-    fn waiting_summon_owner(&self, i: usize, deployment: Option<u32>) -> Option<usize> {
-        let actor = &self.actors[i];
-        actor
-            .token
-            .filter(|token| {
-                !actor.alive && !token.removed && deployment.is_none_or(|seq| actor.seq == seq)
-            })
-            .map(|token| token.owner)
+    pub fn return_stocked_device(&mut self, i: usize, delay: f64, payment: RedeployCost) {
+        self.keep_token_tile(i);
+        self.set_summon_redeploy_period(i, delay);
+        self.actors[i].return_payment = payment;
     }
 
-    fn retry_summon(
-        &mut self,
-        i: usize,
-        deployment: Option<u32>,
-        clock: ReturnClock,
-        attempt: impl Fn(&mut Battle, Option<usize>) -> Option<ReturnClock> + Copy + 'static,
-    ) {
-        let fire = move |b: &mut Battle| {
-            let owner = b.waiting_summon_owner(i, deployment);
-            attempt(b, owner)
-        };
-        match clock {
-            ReturnClock::Periodic(period) => {
-                self.every_effect(period, false, move |b| match fire(b) {
-                    Some(ReturnClock::Periodic(_)) => true,
-                    Some(next) => {
-                        b.retry_summon(i, deployment, next, attempt);
-                        false
-                    }
-                    None => false,
-                })
-            }
-            // A fresh after timer has a new ordering sequence and is timed from this tick.
-            ReturnClock::After(delay) => self.after_effect(delay, false, move |b| {
-                if let Some(next) = fire(b) {
-                    b.retry_summon(i, deployment, next, attempt);
-                }
-            }),
-        }
-    }
-
-    pub fn return_stocked_device(
-        &mut self,
-        i: usize,
-        delay: f64,
-        interval: Option<f64>,
-        payment: RedeployCost,
-    ) {
-        let Some(token) = self.actors[i].token.as_mut() else {
-            return;
-        };
-        token.removed = false;
-        let deployment = self.actors[i].seq;
-        let due = self.time() + delay.max(0.);
-        let start = interval.map_or(ReturnClock::After(delay.max(0.)), ReturnClock::Periodic);
-        self.retry_summon(i, Some(deployment), start, move |b, owner| {
-            let owner = owner?;
-            if let Some(period) = interval.filter(|_| b.time() + 1e-9 < due) {
-                return Some(ReturnClock::Periodic(period));
-            }
-            let ready = b.actors[owner]
-                .content
-                .get::<DeviceStock>()
-                .is_some_and(|stock| {
-                    stock.available > 0. && (!stock.requires_owner || b.actors[owner].alive)
-                });
-            if ready && b.redeploy_home(i, payment) {
-                if let Some(stock) = b.actors[owner].fields.content.get_mut::<DeviceStock>() {
-                    stock.available -= 1.;
-                }
-                None
-            } else {
-                // A Battle.every retry keeps its original phase while stock or DP is short.
-                Some(interval.map_or(ReturnClock::After(0.25), ReturnClock::Periodic))
-            }
-        });
-    }
-
+    /// Deploy a waiting piece at its current resting tile.
     pub fn redeploy_home(&mut self, i: usize, payment: RedeployCost) -> bool {
-        self.redeploy_at(i, payment, None, false)
+        self.redeploy_at(i, payment, None, None, false)
     }
 
-    pub fn redeploy_operator(&mut self, i: usize, tile: Option<Tile>, keep_sp: bool) -> bool {
+    /// Redeploy a waiting operator for free. A rebuild adds the supplied share of its total SP capacity.
+    pub fn redeploy_operator(
+        &mut self,
+        i: usize,
+        tile: Option<Tile>,
+        rebuild_sp: Option<f64>,
+    ) -> bool {
         self.actors.get(i).is_some_and(Actor::is_waiting_operator)
-            && self.redeploy_at(i, RedeployCost::Free, tile, keep_sp)
+            && self.redeploy_at(i, RedeployCost::Free, tile, rebuild_sp, false)
     }
 
     pub fn redeploy_token_at(&mut self, i: usize, tile: Tile) -> bool {
         self.actors.get(i).is_some_and(Actor::is_summon)
-            && self.redeploy_at(i, RedeployCost::Free, Some(tile), false)
+            && self.redeploy_at(i, RedeployCost::Free, Some(tile), None, false)
+    }
+
+    pub(super) fn redeploy_charge(&self, i: usize, payment: RedeployCost) -> Option<f64> {
+        let a = &self.actors[i];
+        match payment {
+            RedeployCost::Free => None,
+            RedeployCost::Effective => Some(a.redeployment_cost()),
+            RedeployCost::Base => Some(a.base_deployment_cost().max(0.)),
+            RedeployCost::DiscountedBase(discount) => {
+                Some((a.base_deployment_cost() - discount(self, i)).max(0.))
+            }
+        }
     }
 
     fn redeploy_at(
@@ -883,7 +960,8 @@ impl Battle {
         i: usize,
         payment: RedeployCost,
         tile: Option<Tile>,
-        keep_sp: bool,
+        rebuild_sp: Option<f64>,
+        force_reduce: bool,
     ) -> bool {
         let a = &self.actors[i];
         if a.op.is_none() || a.alive || a.removed || a.token.is_some_and(|t| t.removed) {
@@ -892,220 +970,92 @@ impl Battle {
         if tile.is_some_and(|p| !self.grid.inside(p)) {
             return false;
         }
-        let keep = keep_sp.then_some((a.sp, a.charges));
-        let cost = match payment {
-            RedeployCost::Free => 0.,
-            RedeployCost::BeforeDeploy => a.redeployment_cost(),
-            RedeployCost::AfterDeploy => a.base_deployment_cost().max(0.),
-            RedeployCost::DiscountedAfterDeploy(discount) => {
-                (a.base_deployment_cost() - discount(self, i)).max(0.)
-            }
-        };
-        let available = self.available_dp(i);
-        if available + 1e-9 < cost {
-            return false;
-        }
-        let before = matches!(payment, RedeployCost::BeforeDeploy);
-        if before && !self.spend_dp(i, cost, 1e-9) {
-            return false;
-        }
-        if !self.deploy_at(i, false, tile, keep) {
-            if before {
-                self.add_dp(i, available.min(cost));
-            }
-            return false;
-        }
-        if matches!(
-            payment,
-            RedeployCost::AfterDeploy | RedeployCost::DiscountedAfterDeploy(_)
-        ) {
-            self.add_dp(i, -cost);
-        }
-        true
+        let cost = self.redeploy_charge(i, payment);
+        self.deploy_at(
+            i,
+            false,
+            tile,
+            rebuild_sp,
+            DeployTerms {
+                cost,
+                dir: None,
+                force_reduce,
+            },
+        )
     }
 
-    /// A removed token may reserve its tile again while content schedules its return.
+    /// Keep a board summon available after its current actor has been recycled.
     pub fn keep_token_tile(&mut self, i: usize) {
-        if let Some(token) = &mut self.actors[i].token {
+        let a = &mut self.actors[i];
+        if !a.removed
+            && let Some(token) = &mut a.token
+        {
             token.removed = false;
         }
     }
 
     pub fn dock_skill_token(&mut self, i: usize) {
-        let Some(u) = self.actors[i]
-            .unit_content()
-            .filter(|_| self.actors[i].is_summon())
-        else {
-            return;
-        };
-        let ready_at = self.time() + u.stats.respawn_time.max(0.);
         self.keep_token_tile(i);
-        self.actors[i]
-            .fields
-            .content
-            .get_or_default::<Dock>()
-            .ready_at = ready_at;
-        self.deploy_docked(i);
-    }
-
-    fn deploy_docked(&mut self, i: usize) -> bool {
-        let a = &self.actors[i];
-        let Some(owner) = self.waiting_summon_owner(i, None) else {
-            return false;
-        };
-        let stock = self.actors[owner]
-            .content
-            .get::<SkillSummonStock>()
-            .and_then(|s| s.0.get(a.key()))
-            .copied()
-            .unwrap_or(0);
-        if stock == 0 || !self.actors[owner].alive || a.removed {
-            return false;
-        }
-        let wait = a
-            .content
-            .get::<Dock>()
-            .map_or(0., |d| d.ready_at - self.time());
-        if wait <= 1e-9 && self.redeploy_home(i, RedeployCost::Free) {
-            let key = self.actors[i].key.clone();
-            if let Some(stock) = self.actors[owner]
-                .fields
-                .content
-                .get_mut::<SkillSummonStock>()
-                .and_then(|stock| stock.0.get_mut(&key))
-            {
-                *stock = stock.saturating_sub(1);
+        if let Some(index) = self.actors[i].summon_card {
+            let stock = &mut self.summon_cards[index].stock;
+            if stock.is_infinite() {
+                *stock = 0.;
             }
-            return true;
         }
-        let d = self.actors[i].fields.content.get_or_default::<Dock>();
-        if !d.retry {
-            d.retry = true;
-            self.retry_summon(
-                i,
-                None,
-                ReturnClock::After(wait.max(0.5)),
-                move |b, owner| {
-                    b.actors[i].fields.content.get_or_default::<Dock>().retry = false;
-                    owner?;
-                    b.deploy_docked(i);
-                    None
-                },
-            );
-        }
-        false
     }
 
+    // An explicit skill draw can use the card before the next ordinary deployment poll.
     pub fn release_skill_summon(&mut self, owner: usize, key: &str, cap: usize) -> Option<usize> {
-        let pieces: Vec<_> = (0..self.n_ops)
-            .filter(|&i| {
-                let a = &self.actors[i];
-                a.token
-                    .is_some_and(|t| t.kind == TokenKind::Hand && t.owner == owner)
-                    && a.key() == key
-            })
-            .collect();
-        if pieces.is_empty() {
-            return None;
+        let card = self.actors[..self.n_ops].iter().find_map(|a| {
+            (a.summon_owner() == Some(owner) && a.key() == key)
+                .then_some(a.summon_card)
+                .flatten()
+        })?;
+        let now = self.time();
+        self.summon_cards[card].capacity = cap.max(1) as f64;
+        if self.summon_cards[card].stock.is_infinite() {
+            self.summon_cards[card].stock = 0.;
         }
-        let stock = self.actors[owner]
-            .fields
-            .content
-            .get_or_default::<SkillSummonStock>()
-            .0
-            .entry(key.to_owned())
-            .or_default();
-        *stock = (*stock + 1).min(cap.max(1));
-        pieces.into_iter().find(|&i| self.deploy_docked(i))
+        self.summon_cards[card].recharge(now, 1., false);
+        for i in 0..self.n_ops {
+            let a = &self.actors[i];
+            if a.summon_card == Some(card)
+                && !a.alive
+                && self.actors[owner].alive
+                && self.summon_cards[card].can_draw(now, !a.summon_no_occupy)
+                && self.redeploy_at(i, RedeployCost::Free, None, None, true)
+            {
+                return Some(i);
+            }
+        }
+        None
     }
 
     pub fn clear_skill_summon_stock(&mut self, owner: usize, key: &str) {
-        if let Some(s) = self.actors[owner]
-            .fields
-            .content
-            .get_mut::<SkillSummonStock>()
-        {
-            s.0.remove(key);
+        for a in &self.actors[..self.n_ops] {
+            if a.summon_owner() == Some(owner)
+                && a.key() == key
+                && let Some(index) = a.summon_card
+            {
+                self.summon_cards[index].stock = 0.;
+            }
         }
     }
 
     pub fn ready_hand_token(&mut self, i: usize) {
-        let now = self.time();
-        if let Some(due) = self.actors[i].fields.content.get_mut::<HandTokenDue>() {
-            due.0 = now;
-        }
+        self.adjust_summon_cooldown(i, f64::NEG_INFINITY);
     }
 
-    pub fn respawn_hand_token_after(&mut self, i: usize, delay: f64, retry: f64) {
-        self.respawn_hand_token_when(i, delay, retry, |_, _| 1.);
-    }
-
-    pub fn respawn_hand_token_when(
-        &mut self,
-        i: usize,
-        delay: f64,
-        retry: f64,
-        multiplier: fn(&Battle, usize) -> f64,
-    ) {
-        if self.actors[i].token.is_none() {
-            return;
-        }
+    pub fn respawn_hand_token_after(&mut self, i: usize, period: f64) {
         self.keep_token_tile(i);
-        let left = self.time();
-        self.actors[i]
-            .fields
-            .content
-            .insert(HandTokenDue(left + delay.max(0.)));
-        let clock = ReturnClock::Periodic(retry);
-        self.retry_summon(i, None, clock, move |b, owner| {
-            let owner = owner?;
-            let due = b.actors[i].content.get::<HandTokenDue>()?.0;
-            let due = if due > left {
-                left + (due - left) * multiplier(b, owner)
-            } else {
-                due
-            };
-            if b.time() + 1e-9 < due || !b.actors[owner].alive {
-                return Some(clock);
-            }
-            (!b.redeploy_home(i, RedeployCost::BeforeDeploy)).then_some(clock)
-        });
+        self.set_summon_redeploy_period(i, period);
     }
 
     pub fn wait_for_summon_deck(&mut self, i: usize, max_deployed: usize) {
-        if self.actors[i].token.is_none() {
-            return;
-        }
-        let Some(u) = self.actors[i].unit_content() else {
-            return;
-        };
-        let ready_at = self.time() + u.stats.respawn_time.max(0.);
-        let deployment = self.actors[i].seq;
         self.keep_token_tile(i);
-        let clock = ReturnClock::Periodic(0.25);
-        self.retry_summon(i, Some(deployment), clock, move |b, owner| {
-            let owner = owner?;
-            if b.time() + 1e-9 < ready_at
-                || !b.actors[owner].alive
-                || !b.actors[owner]
-                    .content
-                    .get::<DeviceStock>()
-                    .is_some_and(|s| s.available >= 1.)
-            {
-                return Some(clock);
-            }
-            let on_field = b.actors[..b.n_ops]
-                .iter()
-                .filter(|a| a.alive && a.summon_owner() == Some(owner))
-                .count();
-            if on_field >= max_deployed || !b.redeploy_home(i, RedeployCost::BeforeDeploy) {
-                return Some(clock);
-            }
-            if let Some(stock) = b.actors[owner].fields.content.get_mut::<DeviceStock>() {
-                stock.available -= 1.;
-            }
-            None
-        });
+        if let Some(index) = self.actors[i].summon_card {
+            self.summon_cards[index].limit = max_deployed;
+        }
     }
 
     pub fn start_token_countdown(&mut self, i: usize, lifetime: f64) {
@@ -1184,7 +1134,7 @@ impl Battle {
             }
         };
         actor.token = Some(Token {
-            owner: owner.unwrap_or(index),
+            owner: Some(owner.unwrap_or(index)),
             kind,
             removed: false,
         });
@@ -1197,18 +1147,22 @@ impl Battle {
         if self.deploy(index, false) {
             Some(index)
         } else {
+            // When a downed operator blocks the deployment, the created token stays in the roster as removed.
             self.actors[index].removed = true;
             self.remove_actor_handlers(index);
             None
         }
     }
 
+    /// The living ally occupying the tile, including devices.
     pub fn ally_occupying_tile(&self, tile: Tile) -> Option<usize> {
-        self.actors
-            .iter()
-            .position(|a| a.alive && !a.is_enemy() && !a.mobile_summon() && a.rest_tile() == tile)
+        self.allies().find_map(|(i, a)| {
+            (a.alive && !a.mobile_summon() && a.rest_tile() == tile).then_some(i)
+        })
     }
 
+    /// Whether a living ally or a downed operator holds the tile. Automatic placement also protects
+    /// waiting pieces. During an explicit deployment or move, skip the actor taking the tile.
     pub fn reserved(&self, tile: Tile, deploying: Option<usize>) -> bool {
         self.tile_reserved(tile, deploying, deploying.is_none())
     }
@@ -1222,8 +1176,21 @@ impl Battle {
         }
     }
 
+    /// A living ally or a knocked-out operator holds the tile; a piece waiting to return does not count.
     pub fn occupied_or_down(&self, tile: Tile) -> bool {
         self.tile_reserved(tile, None, false)
+    }
+
+    /// One immutable enumeration can ask about many tiles. Never keep this
+    /// past the query: a summon or retreat may change it within the same tick.
+    fn automatic_reservations(&self) -> targeting::RangeMask {
+        let mut reserved = targeting::RangeMask::default();
+        for (_, a) in self.allies() {
+            if let Some(tile) = a.reservation(true, false) {
+                reserved.insert_tile(tile);
+            }
+        }
+        reserved
     }
 
     fn tile_reserved(&self, tile: Tile, except: Option<usize>, include_waiting: bool) -> bool {
@@ -1232,20 +1199,9 @@ impl Battle {
         }
         let can_overlap = except
             .and_then(|i| self.actors.get(i))
-            .is_some_and(|a| a.op.is_some() && !a.is_summon() && !a.is_device());
-        self.actors.iter().enumerate().any(|(i, a)| {
-            if Some(i) == except || a.is_enemy() || a.mobile_summon() {
-                return false;
-            }
-            if a.alive {
-                return a.rest_tile() == tile
-                    && !(can_overlap && a.is_summon() && a.flag(Flag::DeployOverlap));
-            }
-            if a.removed || a.op.is_none() || a.token.is_some_and(|t| t.removed) {
-                return false;
-            }
-            let down = a.is_waiting_operator() && a.seq != 0 && a.respawn.is_finite();
-            (down || include_waiting) && a.rest_tile() == tile
+            .is_some_and(Actor::can_deploy_over_summon);
+        self.allies().any(|(i, a)| {
+            Some(i) != except && a.reservation(include_waiting, can_overlap) == Some(tile)
         })
     }
 
@@ -1271,6 +1227,7 @@ impl Battle {
         on_path
     }
 
+    /// Accepts the preferred tile (a placed token's) only if it is walkable.
     pub fn tactical_point_with_preference(
         &self,
         owner: usize,
@@ -1289,6 +1246,7 @@ impl Battle {
         let actor = &self.actors[owner];
         let home = actor.tile();
         let on_path = self.ground_path_tiles();
+        let reserved = self.automatic_reservations();
         actor
             .op
             .as_ref()?
@@ -1298,16 +1256,18 @@ impl Battle {
                 let [row, col] = local;
                 let (r, c) = rotate_offset((row, col), &actor.dir);
                 let p = (home.0 + r, home.1 + c);
-                (self.grid.ground_passable(p) && self.grid.can_stand(p) && !self.reserved(p, None))
-                    .then_some((
-                        (
-                            !on_path.contains(&p),
-                            r.abs().max(c.abs()),
-                            local[0].abs(),
-                            local,
-                        ),
-                        p,
-                    ))
+                (self.grid.ground_passable(p)
+                    && self.grid.can_stand(p)
+                    && !reserved.contains_tile(p))
+                .then_some((
+                    (
+                        !on_path.contains(&p),
+                        r.abs().max(c.abs()),
+                        local[0].abs(),
+                        local,
+                    ),
+                    p,
+                ))
             })
             .min_by_key(|&(k, _)| k)
             .map(|(_, p)| p)
@@ -1329,6 +1289,7 @@ impl Battle {
     }
 
     pub(super) fn retire_token(&mut self, index: usize) {
+        self.recycle_summon_card(index);
         let actor = &mut self.actors[index];
         let Some(token) = actor.token.as_mut() else {
             return;
@@ -1338,7 +1299,8 @@ impl Battle {
         }
         actor.fields.alive = false;
         actor.fields.active = false;
-        token.removed = true;
+        // Board pieces retain their card and slot across a normal recycle.
+        token.removed = actor.summon_card.is_none() || actor.removed;
         actor.fields.buffs.retain(|b| b.persist);
         actor.recalc();
         self.release(index);
@@ -1357,11 +1319,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reservations_follow_rest_tile_mobility_and_overlap() {
+        let mut a = Actor::new("token".into(), (3, 4), Stats::default());
+        a.fields.alive = true;
+        a.hover_to(8., 9.);
+        assert_eq!(a.reservation(true, false), Some((3, 4)));
+        a.clear_fallen_tile();
+        assert_eq!(a.reservation(true, false), Some((9, 8)));
+        a.token = Some(Token {
+            owner: None,
+            kind: TokenKind::Mobile,
+            removed: false,
+        });
+        assert_eq!(a.reservation(true, false), None);
+        a.token.as_mut().unwrap().kind = TokenKind::Summoned;
+        a.persistent_token_flags("overlap", json!({"deployOverlap": true}));
+        assert_eq!(a.reservation(false, false), Some((9, 8)));
+        assert_eq!(a.reservation(false, true), None);
+        a.fields.alive = false;
+        a.removed = true;
+        assert_eq!(a.reservation(true, false), None);
+    }
+
+    #[test]
     fn enemy_selectors_exclude_item_tokens_without_granting_damage_immunity() {
         for (id, selectable) in [
             ("token_10024_ebnhlz_rcube", false),
             ("token_10009_weedy_cannon", false),
             ("token_10019_nearl2_sword", true),
+            // an ordinary selectable token, and a rally point, which the category table leaves out
+            ("token_10012_rosmon_shield", true),
+            ("token_10028_vigil_wolf", true),
         ] {
             let mut token = Actor::new(id.into(), (0, 0), Stats::default());
             token.fields.alive = true;

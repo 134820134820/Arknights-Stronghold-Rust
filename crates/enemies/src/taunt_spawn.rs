@@ -1,9 +1,12 @@
+// Enemies that spawn with a taunt level, one of them behind a shield. Only a marked source could wear
+// that shield down, and no unit of this mode carries the mark, so the shield never breaks and its
+// breaking is not modelled.
 use super::helpers::taunt;
 use super::*;
 #[derive(Debug)]
 pub(super) struct Params {
     taunt: f64,
-    shield: Option<(f64, f64, f64)>,
+    shield: Option<(f64, f64)>,
 }
 pub(super) fn read(a: AbilityInput<'_>) -> Params {
     if a.key == "enemy_10127_rkmbst_2" {
@@ -12,7 +15,6 @@ pub(super) fn read(a: AbilityInput<'_>) -> Params {
             shield: Some((
                 1. - a.talent_or("M0Shield.damage_resistance", 0.),
                 a.talent_or("M0Shield.attack_speed", 0.),
-                a.talent_or("M0Shield.init_shield_hp_ratio", 0.),
             )),
         }
     } else {
@@ -27,17 +29,11 @@ pub(super) const HOOKS: Hooks = Hooks {
         let e = battle.actor_mut(i);
         let p = a.config::<Params>().unwrap();
         taunt(e, p.taunt);
-        if let Some((mul, aspd, ratio)) = p.shield {
-            let mut f = Buff::new("ab:m0", json!({"dmgTakenMul":mul,"aspd":aspd}));
+        if let Some((mul, aspd)) = p.shield {
+            // The shield reduces physical and arts damage; true damage passes in full.
+            let mut f = Buff::new("ab:m0", json!({"physTakenMul":mul,"artsTakenMul":mul,"aspd":aspd}));
             f.persist = true;
             e.put(f);
-            let hp = e.effective_max_hp() * ratio;
-            if hp > 0. {
-                let mut f = Buff::new("ab:m0barrier", Value::Null);
-                f.persist = true;
-                f.set_absorption(hp);
-                e.put(f);
-            }
         }
     }),
     ..Hooks::EMPTY

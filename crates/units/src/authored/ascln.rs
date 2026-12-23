@@ -10,7 +10,7 @@ const S1: &str = "skchr_ascln_1";
 const S2: &str = "skchr_ascln_2";
 const S3: &str = "skchr_ascln_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
-const AURA_IV: f64 = 0.25;
+const AURA_IV: f64 = 0.25; // aura refresh interval, in seconds
 const AURA_DUR: f64 = 0.4;
 const DREAD: &str = "ascln:dread";
 const SHADOW: &str = "talent:ascln:shadow";
@@ -65,11 +65,14 @@ pub(super) fn configure(
         if let Talent::Permanent { key, mods } = talent
             && key == "trait:stalker"
         {
+            // Her taunt is already part of her stats.
             mods.retain(|(attr, _)| attr != "taunt");
         }
     }
     let interval = n(t0, "interval", 1.);
     if n(t1, "attack_speed", 0.) != 0. || n(t1, "attack_speed_add", 0.) != 0. {
+        // 噬光残影 comes before the bonds' buffs. Its value needs the stage, so this holds its place and the
+        // roster setup fills it in (shadow, at_install).
         u.talents.push(Talent::Permanent {
             key: SHADOW.into(),
             mods: Vec::new(),
@@ -104,6 +107,7 @@ pub(super) fn configure(
 }
 
 fn shadow(b: &mut Battle, i: usize, (r, c): (i32, i32), cfg: Ascalon, at_install: bool) {
+    // A neighbouring high tile outside the playable field counts too.
     let count = [(r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1)]
         .into_iter()
         .filter(|&tile| b.battlefield().terrain_high(tile))
@@ -127,7 +131,7 @@ fn shadow(b: &mut Battle, i: usize, (r, c): (i32, i32), cfg: Ascalon, at_install
         }
         b.actor_mut(i).put(buff);
     } else if at_install && held.is_some() {
-        b.actor_mut(i).remove(SHADOW); // JS adds none at install
+        b.actor_mut(i).remove(SHADOW); // no buff at install
     }
 }
 
@@ -216,6 +220,7 @@ struct MissRoll {
 #[derive(Debug, Default)]
 struct MissOwners(Vec<usize>);
 
+// One miss roll for a whole volley, after the priority-300 cuts.
 fn miss_hit(battle: &mut Battle, target: usize, event: &mut DamageEvent) {
     let Some(MissOwners(owners)) = battle.content().get::<MissOwners>() else {
         return;
@@ -352,6 +357,7 @@ pub(super) fn install(h: &mut Hooks) {
             };
             let key = format!("{DREAD}#{}", i + 1);
             if j == i {
+                // Only enemies still in the enemy list; a fallen one already dropped from it keeps its debuff.
                 for k in b.operator_count()..b.actors().len() {
                     if b.in_enemy_list(k) {
                         b.actor_mut(k).remove(&key);
@@ -375,7 +381,8 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_damage_hit.on(290, false, miss_hit);
+    h.on_damage_hit.on(290, false, miss_hit); // after the priority-300 cuts
+    // The S3 dodge heal triggers only on damage from an enemy.
     h.on_dodge.on(0, false, |b, target, event, _| {
         let unit = &b.actors()[target];
         if let Some(config) = unit.unit_config::<Ascalon>()

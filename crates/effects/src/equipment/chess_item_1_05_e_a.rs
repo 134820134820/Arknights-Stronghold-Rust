@@ -1,3 +1,4 @@
+// 源石溶剂: periodic damage.
 use super::*;
 use simcore_engine::engine::{Battle, Buff, BuffTicker, DamageEvent};
 
@@ -28,6 +29,7 @@ pub(super) fn apply(bearer: usize, tag: &str, _: &str, p: &Value, effects: &mut 
     }
 }
 
+// Install the buffs in equipment order, before the first stat snapshot.
 pub(super) fn install(hooks: &mut Hooks) {
     hooks.on_roster_setup.on(0, false, |battle| {
         let drains: Vec<_> = battle
@@ -66,6 +68,7 @@ fn drain_buff(key: &str, amount: f64) -> Buff {
     buff
 }
 
+// Hurt the bearer, then the allied units that use enemy records.
 fn periodic_damage(battle: &mut Battle, bearer: usize, buff: &Buff) {
     let Some(ticker) = buff.ticker else { return };
     battle.deal_damage(bearer, DamageEvent::periodic(ticker.data, Some(bearer)));
@@ -78,7 +81,7 @@ fn periodic_damage(battle: &mut Battle, bearer: usize, buff: &Buff) {
             || ally.is_device()
             || !ally.key().starts_with("enemy_")
             || ally.content().get::<SolventAt>().is_some_and(|last| {
-                now - last.0 < 1. - 1e-6
+                now - last.0 < 1. - 1e-6 // At most one hit per second on each unit.
             })
         {
             continue;

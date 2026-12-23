@@ -1,0 +1,15 @@
+[package]
+name = "simcore-live"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+simcore-match.workspace = true
+simcore-season.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

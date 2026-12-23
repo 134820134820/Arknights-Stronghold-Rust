@@ -26,7 +26,7 @@ fn death(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: Option<u
     let params = ability.config::<Params>().unwrap();
     let (x, y) = origin.position();
     let amount = origin.attack() * params.heal_scale;
-    // enemiesInRadius takes a snapshot in spawn order before any heal listener runs.
+    // Targets are fixed in spawn order before any heal listener runs.
     let targets: Vec<_> = battle
         .actors()
         .iter()
@@ -36,7 +36,7 @@ fn death(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: Option<u
                 && actor.is_enemy()
                 && actor.is_alive()
                 && !actor.is_hidden()
-                && actor.body_near(x, y, params.radius)
+                && actor.overlaps_circle(x, y, params.radius)
         })
         .map(|(i, _)| i)
         .collect();

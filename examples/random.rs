@@ -1,21 +1,27 @@
-use simcore_match::random;
-
-use simcore_match::session::load;
+//! Play one match with a random policy:
+//! `cargo run --release --example random -- ./data mode_multi_normal 4`
+use simcore_session::{
+    Action, Season, Session,
+    random::{self, Rng},
+};
 use std::{env, path::Path};
+
 fn main() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let data = args
-        .first()
-        .ok_or("random DATA SEATS [SEED [GAMES [TIER]]]")?;
-    let number = |i: usize, default| {
-        args.get(i)
-            .map_or(Ok(default), |s| s.parse::<u32>().map_err(|e| e.to_string()))
+    let [data, mode, seats] = args.as_slice() else {
+        return Err("usage: random DATA MODE SEATS".into());
     };
-    let (seats, seed, games, tier) = (number(1, 1)?, number(2, 1)?, number(3, 1)?, number(4, 2)?);
-    if args.len() > 5 {
-        return Err("invalid arguments".into());
+    let seats = seats.parse().map_err(|_| "SEATS must be 1..4")?;
+    let season = Season::open(Path::new(data))?;
+    let mut game = Session::reset(&season, mode, 1, seats, &[])?;
+
+    let mut rng = Rng::new(1);
+    while let Some(decision) = game.decision() {
+        // `legal` leaves out board moves. `choose` reads the deployments from `observation.self.moves`.
+        let action = random::choose(decision, &mut rng)?;
+        println!("round {} seat {}: {action}", game.round(), decision.seat);
+        game.step(decision.id, Action::Menu(action))?;
     }
-    let season = load(Path::new(data))?;
-    println!("{}", random::run(&season, seats, seed, games, tier)?);
+    println!("{}", game.result().unwrap());
     Ok(())
 }

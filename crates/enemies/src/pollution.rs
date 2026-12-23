@@ -20,21 +20,20 @@ pub(super) struct Zone {
     pub high: f64,
 }
 
+// Collected before any damage is dealt, so an ally revived by a damage callback is not hit by the same
+// pulse.
 pub(super) fn targets(battle: &Battle, x: f64, y: f64, radius: f64) -> Vec<usize> {
-    let limit = radius * radius + 1e-9;
     battle
         .actors()
         .iter()
         .enumerate()
         .filter_map(|(i, a)| {
-            let (ax, ay) = a.position();
-            let (dx, dy) = (ax - x, ay - y);
             (a.is_alive()
                 && !a.is_enemy()
                 && !a.is_hidden()
                 && !a.is_device()
-                && dx * dx + dy * dy <= limit)
-                .then_some(i)
+                && a.overlaps_circle(x, y, radius))
+            .then_some(i)
         })
         .collect()
 }

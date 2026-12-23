@@ -1,13 +1,13 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag, SpGainOptions, SpSource};
+use simcore_engine::engine::{AuraClock, Battle, Buff, DamageEvent, Flag, SpGainOptions, SpSource};
 use std::rc::Rc;
 
 const S1: &str = "skchr_blemsh_1";
 const S2: &str = "skchr_blemsh_2";
 const S3: &str = "skchr_blemsh_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
-const REGEN_IV: f64 = 0.25;
+const REGEN: &str = "blemsh:s2-regen";
 
 #[derive(Debug)]
 struct Blemsh {
@@ -20,9 +20,6 @@ struct Blemsh {
     module_heal: f64,
     module_threshold: f64,
 }
-
-#[derive(Debug, Default)]
-struct RegenClock(f64);
 
 pub(super) fn configure(
     u: &mut UnitContent,
@@ -50,7 +47,7 @@ pub(super) fn configure(
         }
         S3 => {
             sk.kind = SkillKind::Duration;
-            // the kit's DEFAULT (§35.91) only over a data rule that is not the official list (autocast)
+            // the default trigger, unless the data has its own auto-cast rule
             if sk.rule != SkillTrigger::Official {
                 sk.rule = SkillTrigger::Default;
             }
@@ -96,35 +93,43 @@ fn regen_key(i: usize) -> String {
     format!("blemsh:regen:{}", i + 1)
 }
 
-fn refresh_regen(b: &mut Battle, i: usize) {
-    let Some(c) = b.actors()[i]
-        .unit_config::<Blemsh>()
-        .filter(|c| c.regen > 0.)
-    else {
+/// S2 regeneration for the allies in her grid. The rate is set from her ATK at the start and every 1 s after.
+/// Held each frame from the moment the cast fires; gone the frame an ally leaves or the skill ends.
+fn regen(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    let Some(c) = a.unit_config::<Blemsh>().filter(|c| c.regen > 0.) else {
         return;
     };
-    let value = b.actors()[i].attack() * c.regen;
-    let targets = b
-        .actors()
-        .iter()
-        .enumerate()
-        .filter_map(|(j, a)| {
-            (!a.is_enemy()
-                && a.alive
-                && !a.hidden
-                && !a.device
-                && (j == i || !a.flag(Flag::Isolated))
-                && b.inside_range(i, j, &c.grid))
-            .then_some(j)
-        })
-        .collect::<Vec<_>>();
+    let grid = c.grid.clone();
+    let on = a.alive
+        && !a.hidden
+        && a.active
+        && !a.spell_pending()
+        && a.skill_definition().is_some_and(|k| k.id == S2);
+    let value = a.attack() * c.regen;
+    let wants = |b: &Battle, j: usize| {
+        let a = &b.actors()[j];
+        on && a.alive && !a.hidden && !a.device && (j == i || !a.flag(Flag::Isolated)) && b.inside_range(i, j, &grid)
+    };
+    let allies: Vec<usize> = b.ally_indices().collect();
+    let inside: Option<Vec<(usize, usize)>> =
+        on.then(|| allies.iter().copied().filter(|&j| wants(b, j)).map(|j| (i, j)).collect());
+    let now = b.time();
     let key = regen_key(i);
-    for j in targets {
+    let due = b.pulse_aura(i, REGEN, now, inside.as_deref(), |_| AuraClock { first: 0., interval: 1. });
+    let make = || {
         let mut buff = Buff::new(&key, json!({"hpRegen": value}));
-        buff.left = REGEN_IV * 2.;
         buff.source = Some(i);
-        b.actor_mut(j).put(buff);
+        buff
+    };
+    for (_, j) in due {
+        if let Some(seq) = b.actors()[j].buffs().iter().find(|x| x.key == key && x.source == Some(i)).map(|x| x.seq) {
+            let mut buff = make();
+            buff.seq = seq;
+            b.actor_mut(j).put(buff);
+        }
     }
+    b.lease_aura(allies, &key, None, Some(i), wants, make);
 }
 
 fn refresh_sleep_range(b: &mut Battle, i: usize) {
@@ -165,7 +170,9 @@ fn heal_in_grid(b: &mut Battle, i: usize, skip_self: bool) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_skill_open.on(0, false, |b, i, sk| {
+    // S2 picks its targets and puts them to sleep when the cast fires, and its healing mode starts then too.
+    // Only the attack lock holds from the start of the cast.
+    h.on_skill_spell.on(0, false, |b, i, sk| {
         if sk.id != S2 || b.actors()[i].unit_config::<Blemsh>().is_none() {
             return;
         }
@@ -187,21 +194,13 @@ pub(super) fn install(h: &mut Hooks) {
         for j in targets {
             b.status(i, j, Status::Sleep, duration);
         }
-        b.actor_mut(i).content_mut().insert(RegenClock::default());
         refresh_sleep_range(b, i);
-        refresh_regen(b, i);
     });
     h.on_skill_tick.on_kit::<Blemsh>(|b, i, sk| {
-        if sk.id != S2 || b.actors()[i].unit_config::<Blemsh>().is_none() {
+        if sk.id != S2 || b.actors()[i].unit_config::<Blemsh>().is_none() || b.actors()[i].spell_pending() {
             return;
         }
         refresh_sleep_range(b, i);
-        let clock = b.actor_mut(i).content_mut().get_or_default::<RegenClock>();
-        clock.0 += DT;
-        if clock.0 >= REGEN_IV - 1e-9 {
-            clock.0 = 0.;
-            refresh_regen(b, i);
-        }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {
         let a = &b.actors()[i];
@@ -210,12 +209,6 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         b.set_extra_range(i, Vec::new());
-        let key = regen_key(i);
-        for j in 0..b.actors().len() {
-            if !b.actors()[j].is_enemy() {
-                b.actor_mut(j).remove(&key);
-            }
-        }
     });
     h.on_main_attack_hit.on(0, false, |b, i, j, hit| {
         let a = &b.actors()[i];
@@ -245,6 +238,7 @@ pub(super) fn install(h: &mut Hooks) {
 }
 
 fn install_talents(b: &mut Battle, unit: usize) {
+    b.hooks_mut().on_tick.on_owned(unit, 0, false, |b, _| regen(b, b.hook_owner().unwrap()));
     b.hooks_mut()
         .on_attack
         .on_owned(unit, 0, false, |b, i, _, _, _| {
@@ -261,7 +255,7 @@ fn install_talents(b: &mut Battle, unit: usize) {
             {
                 return;
             }
-            // tier3.js isLeader: only the first living holder at this seat grants SP.
+            // Only the first living holder on this field grants SP.
             if b.actors()[..o].iter().any(|u| {
                 u.alive
                     && !u.hidden
@@ -303,6 +297,7 @@ fn install_talents(b: &mut Battle, unit: usize) {
                 && b.actors()[j].flag(Flag::Sleep)
                 && let Some(c) = b.actors()[i].unit_config::<Blemsh>()
             {
+                // Increase attack strength against sleeping targets before defence.
                 hit.amount *= c.mercy;
             }
         });

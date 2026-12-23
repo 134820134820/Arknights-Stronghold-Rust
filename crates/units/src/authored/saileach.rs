@@ -10,6 +10,7 @@ const S2: &str = "skchr_sleach_2";
 const S3: &str = "skchr_sleach_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const CAMOUFLAGE: &str = "sleach:camou";
+// Aura refresh period, aura buff life and the flag's flight time, in seconds.
 const INTERVAL: f64 = 0.2;
 const AURA_DURATION: f64 = 0.35;
 const FLAG_FLIGHT: f64 = 1.;
@@ -116,6 +117,7 @@ pub(super) fn configure(
         });
     skill.kind = SkillKind::Duration;
     skill.attack.no_attack = true;
+    // S1 follows the official auto-cast rule if the data has it, and otherwise casts at full SP.
     if skill.id == S1 && skill.rule != SkillTrigger::Official {
         skill.rule = SkillTrigger::SpFull;
     }
@@ -282,6 +284,7 @@ fn skill_tile(b: &Battle, i: usize, kind: &str, range: &[[i32; 2]]) -> Tile {
                     && a.is_operator()
                     && a.alive
                     && !a.hidden
+                    // An ally under 孤立 cannot be selected.
                     && !a.is_isolated()
                     && b.inside_range(i, j, range)
             })
@@ -328,6 +331,7 @@ fn skill_tile(b: &Battle, i: usize, kind: &str, range: &[[i32; 2]]) -> Tile {
 
 fn front(b: &mut Battle, i: usize, amount: f64) {
     let tile = b.actors()[i].front_tile();
+    // The operator in front must be able to act (not stunned, frozen or asleep).
     let Some(j) = b.ally_occupying_tile(tile).filter(|&j| {
         let a = &b.actors()[j];
         a.is_operator() && a.can_act()
@@ -347,6 +351,7 @@ fn front(b: &mut Battle, i: usize, amount: f64) {
     }
 }
 
+// BEA-X: gives once when the skill starts, then every 0.2 s until it ends.
 fn give_front(b: &mut Battle, i: usize, amount: f64) {
     let cast = b.actors()[i].content().get::<State>().map_or(0, |s| s.cast);
     front(b, i, amount);
@@ -465,6 +470,8 @@ pub(super) fn install(h: &mut Hooks) {
             });
         }
         setup_discount(b, i, discount, bonus);
+        // Apply the bearer trait before the kit's
+        // own skill-start and skill-end effects.
         let h = b.hooks_mut();
         if front_amount > 0. {
             h.on_skill_start.on_owned(i, 0, false, |b, i, _| {

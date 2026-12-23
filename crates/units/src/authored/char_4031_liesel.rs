@@ -1,26 +1,33 @@
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, DamageEvent};
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use simcore_engine::engine::{AttackPath, Battle, Buff, BuffTicker, DT, DamageEvent};
+use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_liesel_1", "skchr_liesel_2"];
 const SPLASH: f64 = 1.7;
-const LAND: [f64; 3] = [1.2, 1.6, 2.0];
+/// Shots per S2 cast.
+const SHOTS: usize = 3;
+/// Flight time of each S2 shot in seconds; it hits when it stops.
+const LIFE: [f64; SHOTS] = [1.2, 1.6, 2.0];
+/// Seconds for which a target just hit is excluded.
+const EXCLUDE: f64 = 1.5;
+/// Seconds between damage pulses. The first pulse waits this long too.
+const DOT_INTERVAL: f64 = 1.;
 
 #[derive(Clone, Copy, Debug)]
 struct Liesel {
     boost: Option<f64>,
     min_targets: f64,
     cast_scale: f64,
-    cast_targets: usize,
     dot_scale: f64,
-    dot_ticks: usize,
+    dot_duration: f64,
 }
 
 #[derive(Debug, Default)]
 struct AttackBoost(bool);
 
-#[derive(Debug)]
-struct CastLock(f64);
+/// S2's exclusion mark on a target: (Liesel, until).
+#[derive(Debug, Default)]
+struct CastLocks(Vec<(usize, f64)>);
 
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -42,72 +49,106 @@ pub(super) fn configure(
         boost: num(&talent["damage_scale"]),
         min_targets: n(talent, "min_target_cnt", 3.),
         cast_scale: n(bb, "atk_scale", 1.),
-        cast_targets: n(bb, "max_target_cnt", 1.).max(1.) as usize,
         dot_scale: n(bb, "liesel_s_2[dot].atk_scale", 0.),
-        dot_ticks: n(bb, "liesel_s_2[dot].duration", 0.).round() as usize,
+        dot_duration: n(bb, "liesel_s_2[dot].duration", 0.),
     }));
     Ok(())
 }
 
+// S2 fires its three shots one frame apart. Each picks its single target when fired and skips enemies this
+// Liesel has targeted within the last 1.5 s. A shot without a target is lost.
 fn cast(b: &mut Battle, i: usize, cfg: Liesel) {
-    let now = b.time();
-    let targets: Vec<_> = b
-        .current_range_targets(i, true, false, None, 0)
-        .into_iter()
-        .filter(|&j| {
-            !b.actors()[j]
-                .content
-                .get::<CastLock>()
-                .is_some_and(|lock| lock.0 > now + 1e-9)
-        })
-        .take(cfg.cast_targets)
-        .collect();
-    let cached_dot = b.actors()[i].s.atk * cfg.dot_scale;
-    let dotted = Rc::new(RefCell::new(HashSet::new()));
-    for (index, primary) in targets.into_iter().enumerate() {
-        b.actor_mut(primary)
-            .content_mut()
-            .insert(CastLock(now + 1.5));
-        let dotted = Rc::clone(&dotted);
-        b.after_effect(LAND[index.min(LAND.len() - 1)], false, move |b| {
-            let targets = b.centre_foes_in_radius(b.actors()[primary].position(), SPLASH);
-            let boost = cfg
-                .boost
-                .filter(|_| targets.len() as f64 >= cfg.min_targets)
-                .unwrap_or(1.);
-            let amount = b.actors()[i].s.atk * cfg.cast_scale * boost;
-            for j in std::iter::once(primary).chain(targets.into_iter().filter(|&j| j != primary)) {
-                if !b.actors()[j].alive {
-                    continue;
-                }
-                let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
-                hit.tags = vec!["liesel:cast"];
-                if j != primary {
-                    hit.attack_type = AttackType::Splash;
-                }
-                b.deal_damage(j, hit);
-                // The three strikes share one DoT per target, with ATK cached at cast.
-                if cfg.dot_ticks > 0
-                    && cfg.dot_scale > 0.
-                    && b.actors()[j].alive
-                    && dotted.borrow_mut().insert(j)
-                {
-                    let mut remaining = cfg.dot_ticks;
-                    b.every_owned_effect(j, 1., false, move |b| {
-                        if remaining == 0 || !b.actors()[j].alive {
-                            return false;
-                        }
-                        let mut dot = DamageEvent::new(None, DamageType::Arts, cached_dot);
-                        dot.credit = Some(i);
-                        dot.tags = vec!["liesel:dot", "dot"];
-                        b.deal_damage(j, dot);
-                        remaining -= 1;
-                        true
-                    });
-                }
+    fire(b, i, cfg, 0);
+    for shot in 1..SHOTS {
+        b.after_effect(shot as f64 * DT, false, move |b| {
+            if b.actors()[i].alive {
+                fire(b, i, cfg, shot);
             }
         });
     }
+}
+
+fn fire(b: &mut Battle, i: usize, cfg: Liesel, shot: usize) {
+    let now = b.time();
+    let Some(primary) = b
+        .current_range_targets(i, true, false, None, 0)
+        .into_iter()
+        .find(|&j| {
+            !b.actors()[j]
+                .content
+                .get::<CastLocks>()
+                .is_some_and(|locks| locks.0.iter().any(|&(source, until)| source == i && until > now + 1e-9))
+        })
+    else {
+        return;
+    };
+    let locks = &mut b.actor_mut(primary).content_mut().get_or_default::<CastLocks>().0;
+    locks.retain(|&(source, until)| source != i && until > now + 1e-9);
+    locks.push((i, now + EXCLUDE));
+    // The shot follows its target and hits only at the end of its flight time.
+    // Nothing lands once Liesel is gone.
+    b.after_effect(LIFE[shot], false, move |b| {
+        if !b.actors()[i].alive {
+            return;
+        }
+        let targets = b.foes_overlapping_circle(b.actors()[primary].position(), SPLASH);
+        let boost = cfg
+            .boost
+            .filter(|_| targets.len() as f64 >= cfg.min_targets)
+            .unwrap_or(1.);
+        let atk = b.actors()[i].s.atk;
+        let amount = atk * cfg.cast_scale * boost;
+        for j in std::iter::once(primary).chain(targets.into_iter().filter(|&j| j != primary)) {
+            if !b.actors()[j].alive {
+                continue;
+            }
+            // A normal ranged hit on every target in the circle.
+            let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
+            hit.tags = vec!["liesel:cast"];
+            hit.path = Some(AttackPath::Ranged);
+            if j != primary {
+                hit.off_target = true;
+            }
+            b.deal_damage(j, hit);
+            if cfg.dot_duration > 0. && cfg.dot_scale > 0. && b.actors()[j].alive {
+                dot(b, i, j, atk * cfg.dot_scale, cfg.dot_duration);
+            }
+        }
+    });
+}
+
+/// Damage over time, one per Liesel on a target. A new hit while it runs raises the time left to at
+/// least `duration`, keeps the pulse's phase and takes the ATK snapshot again.
+fn dot(b: &mut Battle, i: usize, j: usize, amount: f64, duration: f64) {
+    let key = format!("liesel:dot:{}", i + 1);
+    let target = b.actor_mut(j);
+    if let Some(mut buff) = target.buffs().iter().find(|buff| buff.key == key).cloned() {
+        buff.left = buff.left.max(duration);
+        if let Some(ticker) = buff.ticker.as_mut() {
+            ticker.data = amount;
+        }
+        target.put(buff);
+    } else {
+        let mut buff = Buff::new(&key, Value::Null);
+        buff.left = duration;
+        buff.source = Some(i);
+        buff.ticker = Some(BuffTicker {
+            interval: DOT_INTERVAL,
+            acc: 0.,
+            data: amount,
+            tick: dot_tick,
+        });
+        target.put(buff);
+    }
+}
+
+/// Arts damage, fixed when the effect was applied.
+fn dot_tick(b: &mut Battle, j: usize, buff: &Buff) {
+    let Some(amount) = buff.ticker.as_ref().map(|t| t.data) else { return };
+    let mut dot = DamageEvent::new(None, DamageType::Arts, amount);
+    dot.credit = buff.source;
+    dot.tags = vec!["liesel:dot", "dot"];
+    b.deal_damage(j, dot);
 }
 
 fn install_talent(b: &mut Battle, i: usize) {
@@ -129,7 +170,7 @@ fn install_talent(b: &mut Battle, i: usize) {
                     .unwrap_or(1.1)
             };
             let boost = targets.first().is_some_and(|&j| {
-                b.centre_foes_in_radius(b.actors()[j].position(), radius)
+                b.foes_overlapping_circle(b.actors()[j].position(), radius)
                     .len() as f64
                     >= cfg.min_targets
             });
@@ -161,7 +202,7 @@ fn install_talent(b: &mut Battle, i: usize) {
 }
 
 pub(super) fn install(h: &mut simcore_engine::engine::hooks::Hooks) {
-    h.on_skill_open.on(0, false, |b, i, skill| {
+    h.on_skill_spell.on(0, false, |b, i, skill| {
         if skill.id == SKILLS[1]
             && let Some(cfg) = b.actors()[i].unit_config::<Liesel>().copied()
         {

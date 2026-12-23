@@ -100,10 +100,7 @@ pub(super) fn install(h: &mut Hooks) {
         if skill.id == SKILLS[0] {
             b.release_held(i);
         } else {
-            let loss = a.hp() * c.loss;
-            if loss > 0. && a.hp() - loss >= 1. {
-                b.lose_hp(i, loss, Some(i), &[]);
-            }
+            b.pay_nonlethal_hp_cost(i, a.hp() * c.loss);
         }
     });
     h.on_damage_hit.on(0, false, |b, j, hit| {

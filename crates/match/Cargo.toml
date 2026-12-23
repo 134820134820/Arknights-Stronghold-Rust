@@ -3,18 +3,14 @@ name = "simcore-match"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 simcore-season.workspace = true
 serde_json.workspace = true
-serde = { version = "1", features = ["derive", "rc"] }
+serde.workspace = true
 simcore-model.workspace = true
 simcore.workspace = true
 
-[[bin]]
-name = "simcore"
-path = "src/main.rs"
-
-[[example]]
-name = "random"
-path = "../../examples/random.rs"
+[lints]
+workspace = true

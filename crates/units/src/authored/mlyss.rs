@@ -1,7 +1,8 @@
 use super::*;
 use serde_json::json;
+use simcore_model::combat::TriggerCondition;
 use simcore_engine::engine::{
-    Actor, Battle, Buff, DT, DamageEvent, DeathReason, RedeployCost, SkillActivation,
+    Actor, Battle, Buff, DT, DamageEvent, DeathReason, RedeployCost,
 };
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use std::{collections::BTreeSet, rc::Rc};
@@ -82,7 +83,7 @@ fn field(b: &mut Battle, o: usize) -> &mut Field {
 fn state(b: &mut Battle, t: usize) -> &mut CopyState {
     b.actor_mut(t).content_mut().get_or_default::<CopyState>()
 }
-// tier6.js bv
+// Reads `key`, or a key that ends with it after a `.` or `]` prefix.
 fn board(bb: &Value, key: &str, def: f64) -> f64 {
     bb[key]
         .as_f64()
@@ -158,7 +159,8 @@ pub(super) fn configure(
 fn copy_skill(raw: &Value) -> Result<SkillContent, String> {
     let mut k = skill_definition(&raw["skill"])?;
     k.kind = SkillKind::Toggle;
-    k.rule = SkillTrigger::Never;
+    k.rule = SkillTrigger::Official;
+    k.trigger_conditions = vec![TriggerCondition::Always];
     k.sp_type = SpType::Time;
     Ok(k)
 }
@@ -217,6 +219,7 @@ fn spawn(b: &mut Battle, o: usize, p: (i32, i32), copy: Option<usize>) -> Option
         |u, raw| manifold(u, raw, copy, skill),
     )
 }
+// Operators counted as 莱茵生命.
 fn rhine(a: &Actor) -> bool {
     matches!(
         a.character_id(),
@@ -255,26 +258,38 @@ fn copied(b: &Battle, o: usize) -> Vec<usize> {
         })
         .collect()
 }
-fn nearest(b: &Battle, t: usize, o: usize) -> Option<usize> {
-    let (r, c) = b.actors()[t].tile();
-    let seat = b.actors()[o].field_seat();
-    (0..b.operator_count())
-        .filter(|&j| {
-            let a = &b.actors()[j];
-            j != o && a.alive && !a.hidden && a.is_operator() && a.field_seat() == seat
-        })
-        .min_by(|&j, &k| {
-            let key = |v: usize| {
-                let a = &b.actors()[v];
-                let (y, x) = a.tile();
-                (
-                    (y - r).abs().max((x - c).abs()),
-                    a.unit_content().unwrap().stats.atk,
-                )
-            };
-            let (a, at) = key(j);
-            let (b, bt) = key(k);
-            a.cmp(&b).then_with(|| bt.total_cmp(&at)).then(j.cmp(&k))
+// The operator copied on each tile, kept per summoner for the whole battle: a token deployed again on the
+// same tile copies the same operator.
+#[derive(Default, Debug)]
+struct CopyTargets(std::collections::BTreeMap<(i32, i32), usize>);
+
+fn copy_target(b: &mut Battle, t: usize, o: usize) -> Option<usize> {
+    let tile = b.actors()[t].tile();
+    if let Some(&src) = b.actors()[o].content().get::<CopyTargets>().and_then(|cards| cards.0.get(&tile)) {
+        return Some(src);
+    }
+    let src = choose_card(b, tile, o)?;
+    b.actor_mut(o).content_mut().get_or_default::<CopyTargets>().0.insert(tile, src);
+    Some(src)
+}
+
+// Chooses the operator to copy by its row and column offset from the token's tile: the smallest offset wins,
+// and rows or columns before the token's wrap around to rank last.
+fn choose_card(b: &Battle, (r, c): (i32, i32), o: usize) -> Option<usize> {
+    const HEIGHT: i32 = 36;
+    const WIDTH: i32 = 55;
+    let seat = b.actors()[o].field_seat()?;
+    // An operator waiting to redeploy still counts, and its home tile is used rather than its current position.
+    // Operators in hand do not count.
+    b.board_operators(seat)
+        .min_by_key(|&j| {
+            let (y, x) = b.actors()[j].home_tile();
+            // Positive differences use the candidate's absolute arena coordinate.
+            // A column origin only adds the same constant to all wrapped columns,
+            // which already rank after every unwrapped column on a 21-wide field.
+            let row = if r > y { b.arena_row(seat, y) + HEIGHT } else { y - r };
+            let col = if c > x { x + WIDTH } else { x - c };
+            row + col * HEIGHT
         })
 }
 fn copy_into(b: &mut Battle, t: usize, src: usize, scale: f64, ranged: bool) {
@@ -339,6 +354,7 @@ fn reinforcement(b: &mut Battle, o: usize) {
         b.set_reinforcement(o, t);
     }
 }
+// Brings the token back after a defeat.
 fn restore(b: &mut Battle, o: usize, id: u32) {
     let Some(mut p) = field(b, o).pending.take() else {
         return;
@@ -365,7 +381,7 @@ fn restore(b: &mut Battle, o: usize, id: u32) {
         b.after_effect(1., false, move |b| restore(b, o, id));
     }
 }
-// tier6.js bestTile on N4, preserving the first tie.
+// The best free neighbouring tile that can hold a ranged unit; the first one wins ties.
 fn split_tile(b: &Battle, t: usize) -> Option<(i32, i32)> {
     let (r, c) = b.actors()[t].tile();
     let mut best = None;
@@ -387,6 +403,7 @@ fn split_tile(b: &Battle, t: usize) -> Option<(i32, i32)> {
     }
     best
 }
+// Upkeep of S2 and of the blocking token's module aura.
 fn eco_tick(b: &mut Battle, o: usize, c: Owner) {
     let active = b.actors()[o].alive && b.actors()[o].active;
     for t in 0..b.actors().len() {
@@ -432,6 +449,7 @@ fn eco_tick(b: &mut Battle, o: usize, c: Owner) {
         }
     }
 }
+// The pulse of every melee copy when S3 starts.
 fn pulse(b: &mut Battle, o: usize, c: Owner) {
     for t in copied(b, o) {
         if b.actors()[t].content.get::<CopyState>().unwrap().ranged {
@@ -488,6 +506,7 @@ fn owner_cast(b: &mut Battle, o: usize, c: Owner) {
         });
     }
 }
+// On attack, a melee copy steals stats and a ranged copy splits.
 fn on_attack(b: &mut Battle, t: usize, targets: &[usize], c: Manifold) {
     let Some(m) = b.actors()[t]
         .content
@@ -502,7 +521,7 @@ fn on_attack(b: &mut Battle, t: usize, targets: &[usize], c: Manifold) {
         }
         let m = state(b, t);
         m.attacks += 1;
-        if m.attacks % c.every != 0 {
+        if !m.attacks.is_multiple_of(c.every) {
             return;
         }
         let Some(o) = b.actors()[t].summon_owner() else {
@@ -546,6 +565,7 @@ fn on_attack(b: &mut Battle, t: usize, targets: &[usize], c: Manifold) {
         ));
     }
 }
+// Talent effects when a token is deployed.
 fn deployed(b: &mut Battle, t: usize, o: usize, token: Manifold, c: Owner) {
     if let Some(src) = token.clone_of {
         copy_into(b, t, src, 1., true);
@@ -593,6 +613,7 @@ pub(super) fn install(h: &mut Hooks) {
 }
 
 fn install_mlyss(b: &mut Battle, i: usize) {
+    withdraw_tokens_on_exit(b, i);
     let c = *b.actors()[i].unit_config::<Owner>().unwrap();
     b.hooks_mut().on_deploy.on_owned(i, 0, false, |b, t, _| {
         let o = b.hook_owner().unwrap();
@@ -616,7 +637,7 @@ fn install_mlyss(b: &mut Battle, i: usize) {
                 let Some((o, &owner)) = summon_owner_config::<Owner>(b, i) else {
                     return;
                 };
-                if let Some(src) = nearest(b, i, o) {
+                if let Some(src) = copy_target(b, i, o) {
                     let u = b.actors()[src].unit_content().unwrap();
                     let ranged = u
                         .deployment_position
@@ -624,6 +645,9 @@ fn install_mlyss(b: &mut Battle, i: usize) {
                             pos == DeploymentPosition::Ranged
                         });
                     copy_into(b, i, src, c.copy, ranged);
+                    if c.clone_of.is_none() {
+                        b.suppress_auto_deploy_next_poll(i);
+                    }
                     let sp = owner.sp;
                     if sp > 0. && rhine(&b.actors()[src]) {
                         b.gain_skill_points(o, sp, SpSource::Talent, SpGainOptions::default());
@@ -653,6 +677,10 @@ fn install_mlyss(b: &mut Battle, i: usize) {
             else {
                 return;
             };
+            if !b.actors()[t].uid().is_null() {
+                b.respawn_hand_token_after(t, c.respawn);
+                return;
+            }
             if mine(b, o).into_iter().any(|j| {
                 b.actors()[j]
                     .unit_config::<Manifold>()
@@ -881,16 +909,11 @@ fn install_manifold(b: &mut Battle, i: usize) {
         b.set_reinforcement(o, Some(t));
     });
     if c.clone_of.is_none() {
-        b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
-            let t = b.hook_owner().unwrap();
-            if b.actors()[t].active || !b.auto_skill_ready(t) {
-                return;
-            }
-            let Some(o) = b.actors()[t].summon_owner() else {
-                return;
-            };
-            if nearest(b, t, o).is_some() {
-                b.activate_ready_skill(t, SkillActivation::Explicit);
+        b.hooks_mut().on_before_skill_activate.on_owned(i, 0, false, |b, t, _, cancel| {
+            if b.hook_owner() == Some(t)
+                && b.actors()[t].summon_owner().is_none_or(|o| copy_target(b, t, o).is_none())
+            {
+                *cancel = true;
             }
         });
     }

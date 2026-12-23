@@ -38,11 +38,11 @@ fn death(battle: &mut Battle, enemy: usize, ability: &EnemyAbility, killer: Opti
         let ally = &battle.actors()[i];
         ally.is_alive() && !ally.is_enemy()
     }) {
-        // ProjectileSystem.add retains the emitter as source, even though the cloud has no source.
+        // The shot belongs to the enemy that fired it, even though the cloud it leaves has no source.
         battle.enemy_projectile(
             enemy,
             EnemyShotTarget::Homing(target),
-            8.,
+            8., // tiles per second
             true,
             move |battle, _, x, y| poison_cloud(battle, enemy, cloud, x, y, amount),
         );
@@ -51,6 +51,12 @@ fn death(battle: &mut Battle, enemy: usize, ability: &EnemyAbility, killer: Opti
     }
 }
 
+// The first cloud hit waits a full interval.
+// Each hit deals fixed damage credited to
+// the dead enemy, whose outgoing buffs have
+// expired. The simulation retains that source
+// throughout the cloud's lifetime. Area
+// selection is independent of the source.
 fn poison_cloud(battle: &mut Battle, source: usize, cloud: Cloud, x: f64, y: f64, amount: f64) {
     let mut left = cloud.duration;
     battle.every_effect(cloud.interval, false, move |battle| {

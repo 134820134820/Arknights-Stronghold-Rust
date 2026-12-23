@@ -1,3 +1,4 @@
+// Lent item copies: their stat buffs and live-layer supplements.
 use super::*;
 use simcore_engine::engine::{Battle, Buff};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
@@ -166,7 +167,7 @@ impl ShadowItem {
         if !enabled(&item["active"]) || tier.is_none_or(|tier| tier > 5.) {
             return Ok(None);
         }
-        // shortcut: leased effects need an expiry handler for every registered effect.
+        // Only the effects that can be taken back when the loan ends.
         if !matches!(
             s(&item["behavior"]),
             "" | "eff_acarm118"
@@ -215,6 +216,7 @@ impl ShadowItem {
                 | "eff_acarm119"
                 | "eff_acarm055"
                 | "eff_acarm051"
+                | "eff_acarm067"
                 | "eff_acarm068"
                 | "eff_acarm064"
                 | "eff_acarm061"

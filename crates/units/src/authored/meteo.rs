@@ -26,16 +26,15 @@ pub(super) fn configure(
     unit.kit_config = Some(Rc::new(BlastContent {
         probability: n(t, "prob", 0.0),
         bonus,
+        // The next-attack bonus adds to other percentage ATK
+        // bonuses.
         bonus_layer: crate::layers::passive_layer_mod(d, "天赋 1", "atk", Some(bonus))
             .map(|(key, _)| key),
         burst: burst.then(|| Burst {
             scale: val("atk_scale", 1.0),
             def: val("def", 0.0),
             duration: val("duration", 0.0),
-            // `unit.profile.splashRadius || 1.1`
-            radius: Some(unit.profile.splash_radius)
-                .filter(|r| *r > 0.0)
-                .unwrap_or(1.1),
+            radius: 1.2, // S2's blast radius
         }),
     }));
     let pierce = n(tb, "def_penetrate_fixed", 0.0);
@@ -65,21 +64,19 @@ struct Burst {
     radius: f64,
 }
 
-// S2 onStart: the best target in range, every foe within the splash radius of its centre,
-// one talent roll for the whole burst (the burst is not an attack), then the DEF cut.
+// S2: the best target in range is taken when the cast starts. When the spell fires, every enemy within the
+// splash radius of it is hit, with one talent roll for the whole burst (the burst is not an attack), then
+// DEF is cut. If the target is dead by then, there is no burst.
 fn burst(battle: &mut Battle, i: usize) {
     let Some(config) = battle.actors()[i].unit_config::<BlastContent>().copied() else {
         return;
     };
     let Some(b) = config.burst else { return };
-    let Some(&primary) = battle
-        .current_range_targets(i, true, false, None, 1)
-        .first()
-    else {
+    let Some(primary) = battle.spell_targets(i).first().copied().filter(|&j| battle.actors()[j].alive) else {
         return;
     };
     let (x, y) = (battle.actors()[primary].x, battle.actors()[primary].y);
-    let victims = battle.centre_foes_in_radius((x, y), b.radius);
+    let victims = battle.foes_overlapping_circle((x, y), b.radius);
     let proc = config.probability > 0.0 && battle.rng_draw() < config.probability;
     let amount = battle.actors()[i].s.atk
         * b.scale
@@ -175,6 +172,12 @@ fn install_owned(b: &mut Battle, i: usize) {
     }
     if c.burst.is_some() {
         hooks.on_skill_open.on_owned(i, 0, false, |b, i, k| {
+            if b.hook_owner() == Some(i) && k.id == S2 {
+                let primary = b.current_range_targets(i, true, false, None, 1);
+                b.set_spell_targets(i, primary);
+            }
+        });
+        hooks.on_skill_spell.on_owned(i, 0, false, |b, i, k| {
             if b.hook_owner() == Some(i) && k.id == S2 {
                 burst(b, i);
             }

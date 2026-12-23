@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{AttackType, DamageEvent};
+use simcore_engine::engine::{DamageEvent};
 use std::{cell::Cell, rc::Rc};
 #[derive(Debug)]
 pub(super) struct Params {
@@ -66,7 +66,7 @@ pub(super) const HOOKS: Hooks = Hooks {
                     .filter(|&j| {
                         Some(j) != primary
                             && b.enemy_area_selectable(i, j)
-                            && b.actors()[j].body_near(x, y, r)
+                            && b.actors()[j].overlaps_circle(x, y, r)
                     })
                     .collect();
                 for j in area {
@@ -86,7 +86,7 @@ fn stone(b: &mut Battle, i: usize, j: usize, splash: bool) {
     let mut dmg = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack());
     dmg.is_attack = true;
     if splash {
-        dmg.attack_type = AttackType::Splash;
+        dmg.off_target = true;
     }
     dmg.tags.push("catapult:stone");
     b.deal_damage(j, dmg);

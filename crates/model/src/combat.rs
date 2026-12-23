@@ -10,7 +10,7 @@ pub enum DamageType {
 }
 
 impl DamageType {
-    /// Input tables normally contain the normalized form from the JS exporter.
+    /// Accepts the normalized names and their common aliases.
     pub fn from_data(raw: &str) -> Option<Self> {
         Some(match raw.to_ascii_lowercase().as_str() {
             value if value.starts_with("phys") => Self::Phys,
@@ -53,7 +53,7 @@ pub enum Projectile {
 }
 
 impl Projectile {
-    pub const BOOMERANG_SPEED: f64 = 15.;
+    pub const BOOMERANG_SPEED: f64 = 15.; // tiles per second
 
     pub fn from_data(raw: &str) -> Option<Self> {
         Some(match raw {
@@ -151,6 +151,8 @@ impl SkillTrigger {
     }
 }
 
+/// One condition that can trigger an
+/// operator's automatic skill activation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriggerCondition {
     Always,
@@ -185,6 +187,7 @@ impl TriggerCondition {
     }
 }
 
+/// Record the reason when a unit leaves the battlefield.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeathReason {
     Absorbed,
@@ -199,12 +202,15 @@ pub enum DeathReason {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusImmunity {
+    Attract,
     Levitate,
     Teleport,
     Stun,
     Silence,
     Freeze,
     Fear,
+    Tremble,
+    Groundbind,
     Sleep,
     Nightmare,
     Palsy,
@@ -213,10 +219,13 @@ pub enum StatusImmunity {
 impl StatusImmunity {
     pub fn from_data(raw: &str) -> Option<Self> {
         Some(match raw {
+            "attract" => Self::Attract,
             "stun" => Self::Stun,
             "silence" => Self::Silence,
             "frozen" => Self::Freeze,
             "feared" => Self::Fear,
+            "groundbound" | "groundBound" => Self::Groundbind,
+            "disarmedcombat" | "disarmedCombat" => Self::Tremble,
             "sleep" => Self::Sleep,
             "nightmare" | "NIGHTMARE" => Self::Nightmare,
             "palsy" => Self::Palsy,
@@ -292,16 +301,18 @@ impl Status {
         }
     }
 
+    /// Status resistance shortens eligible
+    /// effects. These include stun, freeze,
+    /// attraction, cold and fear. Sleep is
+    /// distinct from doze. Ordinary sleep,
+    /// levitation, bind, silence, both disarms and
+    /// movement slows do not automatically
+    /// qualify. An effect can explicitly allow
+    /// resistance, as the bond's ground bind does. Angelina's does not.
     pub const fn is_status_resistible(self) -> bool {
         matches!(
             self,
-            Self::Stun
-                | Self::Freeze
-                | Self::Cold
-                | Self::Fear
-                | Self::Attract
-                | Self::Tremble
-                | Self::Groundbind
+            Self::Stun | Self::Freeze | Self::Cold | Self::Fear | Self::Attract
         )
     }
 
@@ -321,7 +332,7 @@ impl Status {
         )
     }
 
-    /// Some statuses are emitted by legacy paths as standalone buffs.
+    /// Some statuses are emitted as standalone buffs.
     pub fn abnormal_buff_key(key: &str) -> bool {
         matches!(
             key,
@@ -336,6 +347,7 @@ impl Status {
                 | "bind"
                 | "levitate"
                 | "groundbind"
+                | "groundbind:resistible"
                 | "disarm"
                 | "palsy"
                 | "sluggish"
@@ -345,10 +357,13 @@ impl Status {
 
     pub const fn immunity(self) -> Option<StatusImmunity> {
         match self {
+            Self::Attract => Some(StatusImmunity::Attract),
             Self::Stun => Some(StatusImmunity::Stun),
             Self::Silence => Some(StatusImmunity::Silence),
             Self::Freeze => Some(StatusImmunity::Freeze),
-            Self::Fear | Self::Tremble => Some(StatusImmunity::Fear),
+            Self::Fear => Some(StatusImmunity::Fear),
+            Self::Tremble => Some(StatusImmunity::Tremble),
+            Self::Groundbind => Some(StatusImmunity::Groundbind),
             Self::Sleep => Some(StatusImmunity::Sleep),
             Self::Palsy => Some(StatusImmunity::Palsy),
             Self::Levitate => Some(StatusImmunity::Levitate),

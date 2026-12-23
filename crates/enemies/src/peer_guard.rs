@@ -15,39 +15,20 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
-pub(super) fn tick(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
-    let Some(&Params {
-        radius, defense, ..
-    }) = ability.config::<Params>()
-    else {
-        return;
-    };
-    let a = &mut battle.actors_mut()[i];
-    if !half_second_pulse(a) {
-        return;
-    }
-    let (x, y) = a.position();
-    let n = battle
-        .actors()
-        .iter()
-        .enumerate()
-        .filter(|(j, b)| {
-            *j != i
-                && matches!(b.key(), "enemy_1169_duphlx" | "enemy_1169_duphlx_2")
-                && b.is_alive()
-                && !b.is_hidden()
-                && b.body_near(x, y, radius)
-        })
-        .count();
-    if n > 0 {
-        let mut f = Buff::new("ab:phalanx", json!({"defFlat":defense*n as f64}));
-        f.left = 0.6;
-        battle.actors_mut()[i].put(f);
-    }
-}
-
 pub(super) const HOOKS: Hooks = Hooks {
-    tick: Some(tick),
+    spawn: Some(|b, i, a| {
+        let p = a.config::<Params>().unwrap();
+        enemy_stat_aura::Aura {
+            key: "ab:phalanx",
+            radius: p.radius,
+            targets: enemy_stat_aura::Targets::Phalanx,
+            shared: None,
+            mods: json!({"defFlat":p.defense}),
+        }
+        .install(b, i);
+    }),
+    tick_hidden: true,
+    tick: Some(enemy_stat_aura::tick),
     before_tick: Some(before_tick),
     ..Hooks::EMPTY
 };

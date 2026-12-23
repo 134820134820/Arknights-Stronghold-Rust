@@ -55,6 +55,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             battle.deal_damage(j, hit);
             if p.duration > 0. && p.aspd != 0. && battle.actors()[j].is_alive() {
                 let mut buff = Buff::new(&key, json!({"aspd": p.aspd}));
+                // Status resistance shortens the attack speed reduction.
+                buff.resistible = true;
                 buff.left = p.duration;
                 battle.actor_mut(j).put(buff);
             }

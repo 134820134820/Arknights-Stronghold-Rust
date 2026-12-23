@@ -22,7 +22,18 @@ struct Gauges {
     pending: bool,
 }
 
+impl Gauges {
+    fn largest(&self, burn: f64) -> f64 {
+        burn.max(self.neural)
+            .max(self.necrosis)
+            .max(self.apoptosis)
+            .max(self.erosion)
+            .max(self.rampage)
+    }
+}
+
 impl Actor {
+    // A summoned enemy keeps the enemy element rules on either side.
     fn is_enemy_entity(&self) -> bool {
         self.is_enemy() || self.key().starts_with("enemy_")
     }
@@ -40,21 +51,29 @@ impl Actor {
     }
 
     pub fn element_total(&self) -> f64 {
-        self.burn
-            + self.element_gauge("neural")
-            + self.element_gauge("necrosis")
-            + self.element_gauge("apoptosis")
-            + self.element_gauge("erosion")
-            + self.element_gauge("rampage")
+        let Some(g) = self.content.get::<Gauges>() else {
+            return self.burn;
+        };
+        self.burn + g.neural + g.necrosis + g.apoptosis + g.erosion + g.rampage
     }
 
     pub fn largest_gauge(&self) -> f64 {
-        self.burn
-            .max(self.element_gauge("neural"))
-            .max(self.element_gauge("necrosis"))
-            .max(self.element_gauge("apoptosis"))
-            .max(self.element_gauge("erosion"))
-            .max(self.element_gauge("rampage"))
+        self.content
+            .get::<Gauges>()
+            .map_or(self.burn.max(0.), |g| g.largest(self.burn))
+    }
+
+    /// The element injury a heal can treat: the largest single gauge, or none while the unit recovers from
+    /// a burst.
+    pub fn healable_element_injury(&self) -> f64 {
+        if self.flag(Flag::BurstLock) {
+            return 0.;
+        }
+        match self.content.get::<Gauges>() {
+            Some(g) if g.pending => 0.,
+            Some(g) => g.largest(self.burn),
+            None => self.burn.max(0.),
+        }
     }
 
     pub fn reset_element_gauges(&mut self) {
@@ -91,7 +110,7 @@ impl Battle {
             && !a.hidden
             && !a.device
             && !a.is_enemy()
-            && a.element_total() > 0.
+            && a.healable_element_injury() > 0.
             && (healer == target
                 || !((a.flag(Flag::NoHeal) && !a.heals_through(healer))
                     || a.op.as_ref().is_some_and(|c| c.profile.no_heal)))
@@ -140,17 +159,35 @@ impl Battle {
             json!({"burstLock":true,"noSp":true,"silence":true})
         };
         lock.left = 15.;
-        // JS captures kill credit separately from the source-less cooldown buff.
+        // The burst itself has no source, so kill credit is stored separately.
         self.actors[target]
             .fields
             .content
             .insert(BurstCredit(credit));
-        lock.ticker = Some(BuffTicker {
+        let mut ticker = BuffTicker {
             interval: 1.,
             acc: 0.,
             data: 0.,
             tick: Self::apoptosis_tick,
-        });
+        };
+        if enemy {
+            // A burst can precede this frame's buff pass. Arm only the original
+            // lock on the next frame, before that pass advances it by DT.
+            let seq = self.actors[target].assign_buff_seq(&mut lock);
+            ticker.acc = 1. - DT;
+            self.after_effect(DT, false, move |b| {
+                if let Some(lock) = b.actors[target]
+                    .fields
+                    .buffs
+                    .iter_mut()
+                    .find(|f| f.seq == seq)
+                {
+                    lock.ticker = Some(ticker);
+                }
+            });
+        } else {
+            lock.ticker = Some(ticker);
+        }
         self.actors[target].put(lock);
     }
 
@@ -158,7 +195,7 @@ impl Battle {
         let a = &mut self.actors[target];
         let (kind, amount) = if a.is_enemy_entity() {
             if let Some(mut current) = a.buffs.iter().find(|b| b.seq == buff.seq).cloned() {
-                current.mods = json!({"atkMul":1. - 0.5 * buff.left.max(0.) / 15.});
+                current.mods = json!({"atkMul":1. - 0.5 * buff.left.max(0.) / 15.}).into();
                 a.put(current);
             }
             (DamageType::Elemental, 800.)
@@ -186,13 +223,14 @@ impl Battle {
     }
 
     fn necrosis_burst(&mut self, target: usize, credit: Option<usize>) {
+        // Necrosis burst: ATK -20% and 100 damage per second for 12 s, with the gauge locked meanwhile.
         let mut lock = Buff::new("necrosisBurst", json!({"atkMul": 0.8}));
         lock.flags = json!({"burstLock": true});
         lock.left = 12.;
         lock.ticker = Some(BuffTicker {
             interval: 1.,
             acc: 0.,
-            data: 100.,
+            data: 100., // Damage per second.
             tick: Self::necrosis_tick,
         });
         self.actors[target]
@@ -214,7 +252,7 @@ impl Battle {
         self.deal_damage(target, damage);
     }
 
-    // Rampage elemental burst lock buff for ally and enemy targets.
+    // The rampage burst: attack speed up and true damage every second for 15 s, during which the gauge is locked.
     fn rampage_burst(&mut self, target: usize, credit: Option<usize>) {
         let enemy = self.actors[target].is_enemy_entity();
         let mut lock = Buff::new(RAMPAGE_BURST, json!({"aspd": if enemy {20} else {50}}));
@@ -233,7 +271,7 @@ impl Battle {
             credit,
         });
         actor.put(lock);
-        // shortcut: use supported attack volleys and active casts as ability events until per-ability palsy metadata is available.
+        // Attack volleys and active casts count as the ability events.
         if install {
             self.hooks_mut()
                 .on_attack
@@ -268,17 +306,22 @@ impl Battle {
         if enemy {
             state.damage += 130.;
         }
-        let kind = if enemy {
-            DamageType::Elemental
+        // On an enemy the rampage burst is elemental damage over time and gives no SP. On an operator it is
+        // plain true damage: it charges 受击 SP and does not count as damage over time.
+        let mut damage = if enemy {
+            let mut damage = DamageEvent::new(None, DamageType::Elemental, state.damage);
+            damage.element = Some("rampage");
+            damage.attack_type = AttackType::Buff;
+            damage.tags = vec!["burst", "rampage", "dot"];
+            damage.no_sp = true;
+            damage
         } else {
-            DamageType::True
+            let mut damage = DamageEvent::new(None, DamageType::True, state.damage);
+            damage.attack_type = AttackType::Normal;
+            damage.tags = vec!["burst", "rampage"];
+            damage
         };
-        let mut damage = DamageEvent::new(None, kind, state.damage);
         damage.credit = state.credit;
-        damage.element = Some("rampage");
-        damage.attack_type = AttackType::Buff;
-        damage.tags = vec!["burst", "rampage", "dot"];
-        damage.no_sp = true;
         self.deal_damage(target, damage);
     }
 
@@ -306,6 +349,7 @@ impl Battle {
             b.left = event.duration;
             b.catalogue_status = true;
             b.source = source;
+            b.ticker = Some(Self::palsy_ticker());
             a.put(b);
         }
     }
@@ -445,4 +489,26 @@ impl Battle {
             .get_or_default::<Gauges>()
             .pending = false;
     }
+}
+
+#[test]
+fn element_priority_uses_the_largest_healable_gauge() {
+    let mut a = Actor {
+        burn: 2.,
+        ..Default::default()
+    };
+    assert_eq!(a.healable_element_injury(), 2.);
+    let g = a.fields.content.get_or_default::<Gauges>();
+    g.neural = 3.;
+    g.erosion = 4.;
+    g.necrosis = 5.;
+    g.apoptosis = 6.;
+    g.rampage = 7.;
+    assert_eq!(a.element_total(), 27.);
+    assert_eq!(a.healable_element_injury(), 7.);
+    a.fields.content.get_or_default::<Gauges>().pending = true;
+    assert_eq!(a.largest_gauge(), 7.);
+    assert_eq!(a.healable_element_injury(), 0.);
+    a.reset_element_gauges();
+    assert_eq!(a.element_total(), 0.);
 }

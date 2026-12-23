@@ -5,8 +5,13 @@ use simcore_model::math::hypot;
 
 type Tile = (i32, i32);
 
-const GROW_TICK: f64 = 0.25;
+// Skill timings, target counts and radii.
 const ROCKFALL_DELAY: f64 = 1.;
+// The rockfall clip follows the attack interval.
+const ROCKFALL_CAST: Cast = Cast::AttackSpeed {
+    clip: 3.,
+    max_scale: Some(1.),
+};
 const ROCKFALL_TARGETS: [usize; 3] = [2, 4, 8];
 const TENTACLE_RADIUS: f64 = 1.;
 const TENTACLE_GROW: f64 = 14.;
@@ -27,12 +32,12 @@ impl Kind {
         matches!(self, Self::Tentacle | Self::Doom)
     }
 
-    fn clip(self) -> f64 {
+    fn clip(self, actor: &Actor) -> f64 {
         match self {
-            Self::Tide => 1.667,
-            Self::Rockfall => 3.,
+            Self::Tide => actor.interval().clamp(1.666667 * 0.1, 1.666667),
+            Self::Rockfall => ROCKFALL_CAST.seconds(actor),
             Self::Tentacle => 2.,
-            Self::Doom => 4.467,
+            Self::Doom => 134. / 30.,
         }
     }
 }
@@ -47,6 +52,8 @@ struct Skill {
     scale: f64,
     element: f64,
     branch: String,
+    /// The season prefabKey.
+    name: String,
 }
 
 #[derive(Debug)]
@@ -96,6 +103,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
                     .as_str()
                     .unwrap_or("dslily_dstnta")
                     .into(),
+                name,
             });
         }
     }
@@ -121,10 +129,26 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 struct Quintus {
     stage: usize,
     stage_at: f64,
-    tick_acc: f64,
     left: Vec<f64>,
     tent: usize,
     devices: Vec<Vec<Vec<Tile>>>,
+}
+
+// Checks the current growth stage's HP threshold once per HP change.
+fn check_growth(b: &mut Battle, i: usize, ability: &EnemyAbility) {
+    let Some(p) = ability.config::<Params>() else {
+        return;
+    };
+    let now = b.time();
+    let a = b.actor_mut(i);
+    let hp = a.effective_hp_ratio();
+    if hp > 0.
+        && let Some(q) = a.content().get::<Quintus>()
+        && q.stage < 2
+        && 1. - hp > p.thresholds[q.stage] + 1e-9
+    {
+        grow(a, p, now);
+    }
 }
 
 fn grow(actor: &mut Actor, p: &Params, now: f64) {
@@ -144,6 +168,7 @@ fn grow(actor: &mut Actor, p: &Params, now: f64) {
     actor.put(buff);
 }
 
+// Tidewater hits every ally on the map with arts damage and neural element.
 fn tidewater(b: &mut Battle, i: usize, skill: &Skill) {
     let targets: Vec<_> = (0..b.actors().len())
         .filter(|&j| b.enemy_area_selectable(i, j))
@@ -159,25 +184,42 @@ fn rockfall(b: &mut Battle, i: usize, skill: &Skill) {
     let candidates = (0..b.actors().len())
         .filter(|&j| b.enemy_can_target(i, j, true))
         .collect();
-    let scale = skill.scale;
-    for target in by_defense(b, i, candidates)
+    // Targets are locked as the cast begins. The one-second delay only starts at the
+    // attack event, so an interruption after that point cannot cancel the rocks.
+    let targets: Vec<_> = by_defense(b, i, candidates)
         .into_iter()
         .take(ROCKFALL_TARGETS[skill.stage])
-    {
-        b.after_effect(ROCKFALL_DELAY, false, move |b| {
-            if b.actors()[i].is_alive() && b.actors()[target].is_alive() {
-                hurt(
-                    b,
-                    Some(i),
-                    target,
-                    b.actors()[i].attack() * scale,
-                    DamageType::Phys,
-                );
+        .map(|j| (j, b.actors()[j].deployment()))
+        .collect();
+    let scale = skill.scale;
+    let started = b.time();
+    let wind = ROCKFALL_CAST.at(&b.actors()[i], 28. / 30.);
+    b.after_effect(wind, false, move |b| {
+        if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), started) {
+            return;
+        }
+        for (target, deployment) in targets {
+            let a = &b.actors()[target];
+            if !a.is_alive() || a.deployment() != deployment {
+                continue;
             }
-        });
-    }
+            b.after_effect(ROCKFALL_DELAY, false, move |b| {
+                let a = &b.actors()[target];
+                if b.actors()[i].is_alive() && a.is_alive() && a.deployment() == deployment {
+                    hurt(
+                        b,
+                        Some(i),
+                        target,
+                        b.actors()[i].attack() * scale,
+                        DamageType::Phys,
+                    );
+                }
+            });
+        }
+    });
 }
 
+// Without preset spots, a tentacle rises on the tile of a random targetable ally.
 fn summon_tentacle(b: &mut Battle, i: usize, mut spots: Vec<Tile>) {
     if spots.is_empty() {
         let options: Vec<_> = (0..b.actors().len())
@@ -239,6 +281,7 @@ fn doom(b: &mut Battle, i: usize, amount: f64) {
     });
 }
 
+// Casts the ready skill of highest priority; a random draw is consumed only to break a tie.
 fn attack_turn(b: &mut Battle, i: usize, p: &Params, own_only: bool) -> Option<f64> {
     let actor = &b.actors()[i];
     if !actor.can_cast_enemy_skill(b.time(), false) {
@@ -253,6 +296,7 @@ fn attack_turn(b: &mut Battle, i: usize, p: &Params, own_only: bool) -> Option<f
             || state.left[slot] > 1e-9
             || (own_only && !skill.kind.own())
             || (!phases.is_empty() && state.tent >= phases.len())
+            || !can_cast_skill(actor, b.time(), &skill.name)
         {
             continue;
         }
@@ -270,18 +314,14 @@ fn attack_turn(b: &mut Battle, i: usize, p: &Params, own_only: bool) -> Option<f
         ready.first()?
     };
     let skill = &p.skills[slot];
-    let clip = if matches!(skill.kind, Kind::Tide) {
-        b.actors()[i].interval().clamp(1.666667 * 0.1, 1.666667)
-    } else {
-        skill.kind.clip()
-    };
+    let clip = skill.kind.clip(&b.actors()[i]);
     let state = b.actor_mut(i).content_mut().get_mut::<Quintus>()?;
     state.left[slot] = (skill.cooldown + clip).max(DT);
     match skill.kind {
         Kind::Tide => {
             let skill = skill.clone();
             let started = b.time();
-            // Tidewater triggers at its attack event (1/5 into the clip) if the cast is not interrupted.
+            // The blow lands 0.333 s into the cast, unless the cast was interrupted before that.
             b.after_effect(clip / 5., false, move |b| {
                 if super::helpers::attack_event_pending(&b.actors()[i], b.time(), started) {
                     tidewater(b, i, &skill);
@@ -311,7 +351,6 @@ pub(super) const HOOKS: Hooks = Hooks {
         let state = Quintus {
             stage: 0,
             stage_at: now,
-            tick_acc: 0.,
             left: p.skills.iter().map(|s| s.initial).collect(),
             tent: 0,
             devices: p
@@ -329,6 +368,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let a = b.actor_mut(i);
         bound_leader(a);
         a.content_mut().insert(state);
+        install_modifier_check(b, i, ability, check_growth);
     }),
     attack_profile: Some(|_, _| EnemyAttackProfile {
         max_targets: Some(2),
@@ -357,18 +397,12 @@ pub(super) const HOOKS: Hooks = Hooks {
         let now = b.time();
         let a = b.actor_mut(i);
         super::helpers::observe_attack_state(a, now);
-        let lost = 1. - a.effective_hp_ratio();
-        let Some(q) = a.content_mut().get_mut::<Quintus>() else {
-            return;
-        };
-        q.tick_acc += DT;
-        if q.tick_acc >= GROW_TICK - 1e-9 {
-            q.tick_acc -= GROW_TICK;
-            let stage = q.stage;
-            if stage < 2 && (lost >= p.thresholds[stage] || now - q.stage_at >= p.intervals[stage])
-            {
-                grow(a, p, now);
-            }
+        // The growth countdown is independent of damage.
+        if let Some(q) = a.content().get::<Quintus>()
+            && q.stage < 2
+            && now - q.stage_at >= p.intervals[q.stage]
+        {
+            grow(a, p, now);
         }
         if let Some(q) = a.content_mut().get_mut::<Quintus>() {
             for left in &mut q.left {

@@ -31,18 +31,34 @@ struct VeiledUntil(f64);
 pub(super) const HOOKS: Hooks = Hooks {
     requires_child: true,
     tick_hidden: true,
+    // InvisibleShield needs no target.
+    attack_turn: Some(|battle, source, ability, _| {
+        let veil = ability.config::<Veil>().unwrap();
+        let actor = &battle.actors()[source];
+        if !veil.has_skill
+            || !skill_turn::ready(actor, "InvisibleShield", veil.initial)
+            || !can_cast_skill(actor, battle.time(), "InvisibleShield")
+        {
+            return None;
+        }
+        // The cast lasts 1.4 s and the veil rises 0.7 s in.
+        let cast = Cast::Clip(1.4);
+        let actor = battle.actor_mut(source);
+        let seconds = cast.seconds(actor);
+        begin_skill(actor, "InvisibleShield", veil.cooldown, seconds);
+        let (at, duration) = (cast.at(actor, 0.7), veil.duration);
+        on_skill_event(battle, source, "InvisibleShield", at, move |b| {
+            let until = b.time() + duration;
+            b.actor_mut(source).content_mut().insert(VeiledUntil(until));
+        });
+        Some(seconds)
+    }),
     tick: Some(|battle, source, ability| {
         let veil = ability.config::<Veil>().unwrap();
         let now = battle.time();
         let actor = battle.actor_mut(source);
-        if veil.has_skill
-            && tick_cooldown(actor, veil.initial)
-            && actor.can_cast_enemy_skill(now, false)
-        {
-            actor
-                .content_mut()
-                .insert(SkillCooldown(veil.cooldown.max(DT)));
-            actor.content_mut().insert(VeiledUntil(now + veil.duration));
+        if veil.has_skill {
+            tick_skill(actor, "InvisibleShield", veil.initial);
         }
         if actor.is_hidden()
             || !actor
@@ -58,7 +74,7 @@ pub(super) const HOOKS: Hooks = Hooks {
                 || !actor.is_enemy()
                 || !actor.is_alive()
                 || actor.is_hidden()
-                || !actor.body_near(x, y, veil.radius)
+                || !actor.overlaps_circle(x, y, veil.radius)
             {
                 continue;
             }

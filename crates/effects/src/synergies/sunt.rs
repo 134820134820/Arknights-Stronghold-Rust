@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Actor, SkillCostRounding};
+use simcore_engine::engine::Actor;
 
 #[derive(Clone, Copy, Debug)]
 struct SuntCost {
@@ -25,18 +25,21 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
     Ok(())
 }
 
+// Applied once per actor; the changed cost survives redeployment.
 fn apply_cost(actor: &mut Actor, ratio: f64) {
-    if actor.skill_definition().is_none() || actor.content().get::<SuntApplied>().is_some() {
+    let Some(cost) = actor.current_sp_cost() else {
+        return;
+    };
+    if actor.content().get::<SuntApplied>().is_some() {
         return;
     }
     actor.content_mut().insert(SuntApplied);
-    actor.set_sp_cost_multiplier(
-        actor.sp_cost_multiplier() * ratio,
-        Some(SkillCostRounding::Ceil),
-    );
+    // The product is taken in single precision, which can change the rounded-up cost.
+    actor.set_sp_cost((cost as f32 * ratio as f32).ceil() as f64);
 }
 
 pub(super) fn install_hooks(hooks: &mut Hooks) {
+    // The SP costs change once, at battle start.
     hooks.on_roster_setup.on(1, true, |battle| {
         let costs: Vec<_> = battle
             .player_effect_rosters()
@@ -49,8 +52,12 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
                     .map(move |config| (roster.start + config.owner, config.ratio))
             })
             .collect();
-        for (unit, ratio) in costs {
-            apply_cost(battle.actor_mut(unit), ratio);
+        if !costs.is_empty() {
+            battle.at_auto_chess_mode_change(move |battle| {
+                for (unit, ratio) in costs {
+                    apply_cost(battle.actor_mut(unit), ratio);
+                }
+            });
         }
     });
     hooks.on_deploy.on(0, false, |battle, unit, _| {
@@ -71,6 +78,8 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
         else {
             return;
         };
-        apply_cost(battle.actor_mut(unit), config.ratio);
+        battle.at_auto_chess_mode_change(move |battle| {
+            apply_cost(battle.actor_mut(unit), config.ratio);
+        });
     });
 }

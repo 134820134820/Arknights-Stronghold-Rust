@@ -31,8 +31,7 @@ pub(super) fn configure(
     unit.stats.cost = (original_cost + n(t, "cost", 0.)).max(0.);
     unit.profile.hits = 2;
     let duration = n(bb, "duration", 10.);
-    // 鼠群 keeps its timed shield also when it is not the season default (V3_1 defaults to S1; upstream
-    // dev af85676c keys the same spec under skills[skchr_gravel_2]); the generic passive reading is gone.
+    // 鼠群's shield is timed from deployment.
     skill.timed_at_deployment(duration);
     unit.install_owned_hooks = Some(install_gravel);
     unit.kit_config = Some(Rc::new(Gravel {
@@ -58,6 +57,7 @@ fn decay(b: &mut Battle, i: usize, ticked: &Buff) {
     let elapsed = ticker.data;
     let next = (duration - elapsed - 1.).max(0.);
     ticker.data += 1.;
+    // The bonus fades every second. A damaged shield fades in proportion to what is left of it.
     let mods = if ticked.key == SHADOW {
         json!({"defPct":config.def * next / duration})
     } else {
@@ -82,7 +82,7 @@ fn replace_ticked_buff(actor: &mut Actor, ticked: &Buff, mods: Value, ticker: Bu
 
 fn install_gravel(b: &mut Battle, i: usize) {
     let h = b.hooks_mut();
-    // Rust represents the JS profile's hitDmgMul and second-hit SP rule with attack hooks.
+    // The two hits of an attack differ in damage and SP gain, so track which hit this is.
     h.on_attack_begin.on_owned(i, 0, false, |b, i| {
         if b.hook_owner() == Some(i) {
             b.actor_mut(i).content_mut().get_or_default::<SecondHit>().0 = false;

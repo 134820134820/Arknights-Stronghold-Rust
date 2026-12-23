@@ -83,7 +83,28 @@ pub(super) fn configure(
     Ok(())
 }
 
-fn red_pine(b: &mut Battle, i: usize, c: &RedPine) {
+// S2: each strike picks its targets at the moment it lands.
+fn red_pine_strike(b: &mut Battle, i: usize, c: &RedPine) {
+    // Two strikes 0.2 s apart; both count towards the stun.
+    let a = &b.actors()[i];
+    let (cast, deployment) = (a.skill_casts(), a.deployment());
+    red_pine_hit(b, i, c);
+    let c = c.clone();
+    b.after_effect(0.2, false, move |b| {
+        let a = &b.actors()[i];
+        if a.alive
+            && !a.hidden
+            && a.active
+            && a.skill_casts() == cast
+            && a.deployment() == deployment
+        {
+            red_pine_hit(b, i, &c);
+        }
+    });
+}
+
+fn red_pine_hit(b: &mut Battle, i: usize, c: &RedPine) {
+    // Targets are chosen anew for each of the two strikes.
     let mut foes = b.side_units_in_grid(i, Some(&c.area), Some(true), 0, false);
     foes.retain(|&j| {
         let a = &b.actors()[j];
@@ -91,20 +112,21 @@ fn red_pine(b: &mut Battle, i: usize, c: &RedPine) {
     });
     b.sort_enemy_targets(i, &mut foes, None);
     for j in foes.into_iter().take(c.limit) {
-        for _ in 0..2 {
-            if !b.actors()[j].is_alive() {
-                break;
-            }
-            let mut d =
-                DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack() * c.scale);
-            d.is_skill = true;
-            d.tags = vec!["skill", "redPine"];
-            b.deal_damage(j, d);
+        if !b.actors()[j].is_alive() {
+            continue;
         }
+        let mut d = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack() * c.scale);
+        d.is_skill = true;
+        d.tags = vec!["skill", "redPine"];
+        b.deal_damage(j, d);
         if b.actors()[j].is_alive() {
             b.status(i, j, Status::Stun, c.stun);
         }
     }
+}
+
+// S2's dodge for allies in the area. Both the cost (SkillStart::Dp) and the dodge come at the cast's start.
+fn red_pine_dodge(b: &mut Battle, i: usize, c: &RedPine) {
     for j in b.side_units_in_grid(i, Some(&c.area), Some(false), 0, false) {
         let a = &b.actors()[j];
         if a.is_device() || (i != j && a.flag(Flag::Isolated)) {
@@ -137,7 +159,6 @@ fn install_flametail(b: &mut Battle, i: usize) {
             true
         });
     }
-    // tier4.js AURA and AURA_DUR.
     b.every_owned_effect(i, 0.2, false, move |b| {
         if b.actors()[i].is_alive() {
             let seat = b.actors()[i].field_seat();
@@ -232,6 +253,7 @@ fn install_flametail(b: &mut Battle, i: usize) {
         }
         let c = b.actors()[i].unit_config::<Flametail>().unwrap();
         if skill.id == S1 {
+            // S1: dodges one physical attack from an enemy, without a roll.
             let mut buff = Buff::new("flamtl:evade", Value::Null);
             buff.injury.dodge = Some(InjuryDodge {
                 matches: |b, _, hit| {
@@ -244,11 +266,19 @@ fn install_flametail(b: &mut Battle, i: usize) {
             });
             b.actor_mut(i).put(buff);
         } else if let Some(red) = c.red_pine.clone() {
-            red_pine(b, i, &red);
+            red_pine_dodge(b, i, &red);
         } else {
             let f = b.actor_mut(i).content_mut().get_or_default::<Flame>();
             f.elapsed = 0.;
             f.given = 0;
+        }
+    });
+    h.on_skill_spell.on_owned(i, 0, false, |b, i, skill| {
+        if b.hook_owner() != Some(i) || skill.id != S2 {
+            return;
+        }
+        if let Some(red) = b.actors()[i].unit_config::<Flametail>().unwrap().red_pine.clone() {
+            red_pine_strike(b, i, &red);
         }
     });
     h.on_skill_tick.on_owned(i, 0, false, |b, i, s| {
@@ -265,6 +295,7 @@ fn install_flametail(b: &mut Battle, i: usize) {
         let f = b.actor_mut(i).content_mut().get_or_default::<Flame>();
         f.elapsed += DT;
         let mut grants = 0;
+        // At most 8 grants per tick. The interval is one second.
         while f.elapsed + 1e-9 >= step && f.given < total && grants < 8 {
             f.elapsed -= step;
             f.given += 1;

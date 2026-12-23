@@ -1,3 +1,4 @@
+// garrison_23_a/b.
 use super::*;
 
 /// Each kill grants extra temporary Ursus layers according to the current tier.
@@ -10,7 +11,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::json;
     use simcore_model::effect_content::BleedSynergy;
 
     fn temp_per_kill(count: u32, garrisons: &[&str]) -> f64 {
@@ -30,10 +31,11 @@ mod tests {
             }
         });
         let effects =
-            crate::prepare_player(&player, &data, &[json!({})], &Value::Null, true).unwrap();
+            crate::prepare_player(&player, &data, &[json!({})], true).unwrap();
         effects.state.get::<BleedSynergy>().unwrap().temp_per_kill
     }
 
+    // 击倒时获得 4 临时层，6 名时获得 6 层。强化版分别为 6 层和 8 层。
     #[test]
     fn ursus_garrison_raises_kill_layers() {
         assert_eq!(temp_per_kill(3, &[]), 2.);

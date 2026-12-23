@@ -16,6 +16,8 @@ pub(super) fn configure(
     push_mod(&mut skill.mods, "hpPct", val("max_hp", 0.0));
     if skill.id == "skchr_yak_2" {
         push_mod(&mut skill.mods, "defPct", val("def", 0.0));
+        // With layer data, add the skill's resistance bonus to other
+        // percentage bonuses. Without it, apply a final multiplier.
         let res = val("magic_resistance", 0.0);
         match crate::layers::layer_mod(&d["skill"], "magic_resistance", Some(res)) {
             Some((key, value)) => crate::layers::merge_mod(&mut skill.mods, key, value),

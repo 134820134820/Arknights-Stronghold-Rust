@@ -1,3 +1,4 @@
+// Terrain entry and blocking determine whether the grass conceals the unit.
 use super::*;
 
 const KEY: &str = "terrain:duelGrass";

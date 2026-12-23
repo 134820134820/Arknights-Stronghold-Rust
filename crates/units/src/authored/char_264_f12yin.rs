@@ -41,6 +41,7 @@ pub(super) fn configure(
             skill.max_targets = Some(v("max_target", 2.).max(1.) as usize);
         }
         S2 => {
+            // 横扫架势: a toggle that changes his stats and range; his attacks hit every enemy he blocks.
             *skill = generic_skill(d)?.ok_or("Mountain S2 definition missing")?;
             skill.ally_targets = Some(false);
             skill.attack.hit_all_blocked = Some(true);
@@ -147,14 +148,16 @@ fn install_mountain(b: &mut Battle, owner: usize) {
             }
         });
     if speed != 0. {
-        b.every_owned_effect(owner, 0.2, false, move |b| {
-            let a = &b.actors()[owner];
-            if a.alive && !a.hidden && a.hp_ratio() > 0.5 {
-                let mut buff = Buff::new("f12yin:module", json!({"aspd":speed}));
-                buff.left = 0.3;
-                b.actor_mut(owner).put(buff);
+        // The module bonus follows HP: on at 50% or above, off below. It is not a timed buff.
+        h.on_hp_tick(owner, move |b, i, ratio| {
+            const KEY: &str = "f12yin:module";
+            let held = b.actors()[i].buffs().iter().any(|buff| buff.key == KEY);
+            let active = ratio + 1e-9 >= 0.5;
+            if active && !held {
+                b.actor_mut(i).put(Buff::new(KEY, json!({"aspd":speed})));
+            } else if !active && held {
+                b.actor_mut(i).remove(KEY);
             }
-            true
         });
     }
 }

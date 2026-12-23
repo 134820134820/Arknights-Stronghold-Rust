@@ -9,13 +9,13 @@ mod cannon;
 pub(super) const SKILLS: &[&str] = &["skchr_weedy_1", "skchr_weedy_2", "skchr_weedy_3"];
 const S1: &str = "skchr_weedy_1";
 const S2: &str = "skchr_weedy_2";
-/// PRTS S2 备注 "溅射范围为0.9半径".
+/// S2 splash radius.
 const WATER_SPLASH: f64 = 0.9;
 const S3: &str = "skchr_weedy_3";
-/// PRTS S3 备注 "液氮炮溅射范围半径1.2".
+/// S3 cannon splash radius.
 const NITRO_SPLASH: f64 = 1.2;
 const RUPTURE_KEY: &str = "weedy:rupture";
-/// PRTS 移动创伤: an update whose distance difference is above this deals nothing.
+/// A displacement longer than this in one update deals no movement damage.
 const RUPTURE_MAX_STEP: f64 = 4.0;
 
 pub(super) fn configure(
@@ -26,6 +26,7 @@ pub(super) fn configure(
     let bb = &d["skill"]["bb"];
     let tb = &d["traitBb"];
     unit.board_token = Some(cannon::configure);
+    unit.install_owned_hooks = Some(withdraw_tokens_on_exit);
     skill.kind = SkillKind::Instant;
     if skill.id == S2 {
         // 水炮模式: an endless SP_FULL toggle; one ranged shot with a 0.9 splash.
@@ -90,7 +91,7 @@ struct Weedy {
     block_force: f64,
     refund: f64,
     cost: f64,
-    /// weedy_s_3[call_token_skill] (trigger_token_skill_within_range): the cannons within this Manhattan distance (bb dist)
+    /// S3 also triggers the cannons within this Manhattan distance.
     token_dist: f64,
 }
 
@@ -106,7 +107,7 @@ struct Rupture {
     acc: f64,
 }
 
-/// PUS-Y: blocked enemies counted at beforeAttack.
+/// PUS-Y: blocked enemies counted right before the attack.
 #[derive(Debug, Default)]
 struct Blocked(Option<usize>);
 
@@ -126,20 +127,27 @@ fn bonus(c: &Weedy, blocked: usize) -> f64 {
 
 fn step(battle: &mut Battle, e: usize) {
     let (x, y) = (battle.actors()[e].x, battle.actors()[e].y);
-    let r = battle.actor_mut(e).content_mut().get_or_default::<Rupture>();
+    let r = battle
+        .actor_mut(e)
+        .content_mut()
+        .get_or_default::<Rupture>();
     r.moved += simcore_engine::math::hypot(x - r.x, y - r.y);
     r.x = x;
     r.y = y;
 }
 
 fn flush(battle: &mut Battle, e: usize) {
-    let r = battle.actor_mut(e).content_mut().get_or_default::<Rupture>();
+    let r = battle
+        .actor_mut(e)
+        .content_mut()
+        .get_or_default::<Rupture>();
     let m = std::mem::take(&mut r.moved);
     let (src, per) = (r.source, r.per_tile);
     if !(m > 1e-9) || m > RUPTURE_MAX_STEP || !battle.actors()[e].alive {
         return;
     }
-    let mut damage = DamageEvent::legacy(
+    // This damage over time from the skill is not a normal damage instance.
+    let mut damage = DamageEvent::from_tags(
         Some(src),
         DamageType::True,
         m * per,
@@ -153,7 +161,10 @@ fn flush(battle: &mut Battle, e: usize) {
 
 fn rupture_tick(battle: &mut Battle, e: usize, _: &Buff) {
     step(battle, e);
-    let r = battle.actor_mut(e).content_mut().get_or_default::<Rupture>();
+    let r = battle
+        .actor_mut(e)
+        .content_mut()
+        .get_or_default::<Rupture>();
     r.acc += DT;
     if r.acc + 1e-9 >= r.interval {
         r.acc -= r.interval;
@@ -192,8 +203,9 @@ fn rupture(battle: &mut Battle, src: usize, e: usize, duration: f64, mut r: Rupt
     a.put(b);
 }
 
-// S3 液氮大炮: the enemy of the 4-1 with the shortest remaining path, then every foe within 1.2.
-fn nitrogen(battle: &mut Battle, shooter: usize, i: usize, c: &Weedy, force: f64) {
+// S3 液氮大炮: the enemy of the 4-1 with the shortest remaining path (the cannon: the nearest), then every foe within
+// 1.2 of where the shell lands.
+fn nitrogen_target(battle: &Battle, shooter: usize, i: usize, c: &Weedy) -> Option<usize> {
     let cands = battle.grid_targets(shooter, &c.grid, false);
     let mut target = None;
     let mut best = f64::INFINITY;
@@ -210,11 +222,35 @@ fn nitrogen(battle: &mut Battle, shooter: usize, i: usize, c: &Weedy, force: f64
             target = Some(e);
         }
     }
-    let Some(t) = target else { return };
-    let (x, y) = (battle.actors()[t].x, battle.actors()[t].y);
+    target
+}
+
+/// Tiles per second.
+const SHELL_SPEED: f64 = 8.;
+
+// S3 shell, fired by 温蒂 and by her cannons. It chases the target, or flies to the last place it stood if
+// it dies, and hits a circle of radius 1.2 only on arrival.
+fn nitrogen_shell(battle: &mut Battle, shooter: usize, i: usize, c: &Weedy, force: f64, t: usize) {
+    let from = battle.actors()[shooter].position();
+    let c = c.clone();
+    let shot = battle.projectile_from(shooter, from, t, SHELL_SPEED, true, move |b, _, x, y| {
+        nitrogen_burst(b, shooter, i, &c, force, (x, y))
+    });
+    // The cast lasts until the shell is gone.
+    battle.cast_waits_for_shot(shooter, shot);
+}
+
+fn nitrogen_burst(
+    battle: &mut Battle,
+    shooter: usize,
+    i: usize,
+    c: &Weedy,
+    force: f64,
+    (x, y): (f64, f64),
+) {
     let amount = battle.actors()[i].s.atk * c.atk_scale;
 
-    let victims = battle.centre_foes_in_radius((x, y), NITRO_SPLASH);
+    let victims = battle.foes_overlapping_circle((x, y), NITRO_SPLASH);
     for e in victims {
         if !battle.actors()[e].alive {
             continue;
@@ -266,7 +302,7 @@ fn s2_hit(battle: &mut Battle, i: usize, j: usize, impact: UnitImpact) {
     let mut hit = vec![j];
     hit.extend(
         battle
-            .centre_foes_in_radius((x, y), WATER_SPLASH)
+            .foes_overlapping_circle((x, y), WATER_SPLASH)
             .into_iter()
             .filter(|&e| e != j),
     );
@@ -294,18 +330,31 @@ pub(super) fn install(hooks: &mut Hooks) {
             }
         });
     hooks.on_skill_open.on(0, false, |b, i, k| {
+        // S3 chooses its target and calls the cannons at the start of the cast.
         if k.id == S3 {
             if let Some(c) = config(b, i) {
-                nitrogen(
-                    b,
-                    i,
-                    i,
-                    &c,
-                    c.force + bonus(&c, b.actors()[i].blocked_count()),
-                );
+                let target = nitrogen_target(b, i, i, &c);
+                b.set_spell_targets(i, target.into_iter().collect());
                 cannon::trigger_within(b, i, c.token_dist);
             }
         }
+    });
+    // The shell leaves on the spell if the target still lives.
+    hooks.on_skill_spell.on(0, false, |b, i, k| {
+        if k.id != S3 {
+            return;
+        }
+        let Some(c) = config(b, i) else { return };
+        let Some(t) = b
+            .spell_targets(i)
+            .first()
+            .copied()
+            .filter(|&t| b.actors()[t].alive)
+        else {
+            return;
+        };
+        let force = c.force + bonus(&c, b.actors()[i].blocked_count());
+        nitrogen_shell(b, i, i, &c, force, t);
     });
     hooks.on_attack_hit.on(0, false, s1_hit);
     hooks.on_before_attack.on(100, false, |b, i, _, _, _| {

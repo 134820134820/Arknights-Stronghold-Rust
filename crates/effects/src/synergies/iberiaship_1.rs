@@ -24,13 +24,21 @@ struct Iberia {
 
 #[derive(Debug, Default)]
 struct Stacks {
-    cooldown: HashMap<usize, f64>,
-    dot: usize,
-    until: f64,
-    attack: f64,
-    power: bool,
+    dots: HashMap<usize, Dot>,
     slow: f64,
-    timer: bool,
+}
+
+#[derive(Debug)]
+struct Dot {
+    ready: f64,
+    count: usize,
+    until: f64,
+    cached_attack: f64,
+    started: f64,
+}
+
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<Iberia>()?.members)
 }
 
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
@@ -72,6 +80,13 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
 pub(super) fn install_hooks(hooks: &mut Hooks) {
     // Core regulation bonds register after unit kits and before the addon bonds.
     hooks.on_effect_setup.on(0, true, |b| {
+        if !installed::<Iberia>(b) {
+            return;
+        }
+        // Resolve the splash after dodge and block
+        // but before the original hit changes HP.
+        // Even a lethal original hit leaves its
+        // target available during splash selection.
         b.hooks_mut()
             .on_damage_landing
             .on(0, false, |b, target, damage, _| damaged(b, target, damage));
@@ -80,7 +95,7 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
 
 /// Splash hits can apply the damage-over-time stack
 /// and slow, but cannot trigger another splash roll.
-const SPLASH_KEY: &str = "iberia_p_damage";
+const SPLASH_KEY: &str = "iberia:splash";
 
 fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
     let Some(source) = damage.source else { return };
@@ -96,11 +111,11 @@ fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
     {
         return;
     }
-    // A living attacker uses its own bonds and cooldown against this enemy.
-    // A living summon has no bonds. For a missing or dead attacker,
-    // the simulation tries the original source, treating a summon's
-    // owner as its original source. A dead member's own delayed hit
-    // has no living fallback. Credit goes to the selected source.
+    // Use the living attacker's bonds, cooldown and
+    // kill credit. A living summon has no bonds of
+    // its own. If the source is dead, fall back
+    // to the original source. The simulation assumes
+    // a summon's original source is its owner.
     let owner = if battle.actors()[source].alive {
         source
     } else {
@@ -132,24 +147,35 @@ fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
     let (radius, amount) = (cfg.radius, cfg.splash_scale * attack);
     let enemy = battle.actor_mut(target);
     let stacks = enemy.content_mut().get_or_default::<Stacks>();
-    if stacks
-        .cooldown
-        .get(&owner)
-        .is_some_and(|until| now < *until)
-    {
+    // The cooldown, cap and clock belong to each attacker. Only the speed penalty is shared across
+    // attackers.
+    let dot = stacks.dots.entry(owner).or_insert(Dot {
+        ready: now,
+        count: 0,
+        until: now,
+        cached_attack: 0.,
+        started: now,
+    });
+    if now + 1e-9 < dot.ready {
         return;
     }
-    stacks.cooldown.insert(owner, now + 0.2); // installIberia per-attacker, per-target cooldown in seconds
-    stacks.dot = (stacks.dot + 1).min(10); // Maximum number of damage-over-time stacks on one target.
-    stacks.until = now + duration;
-    stacks.attack = attack;
-    stacks.power = power;
+    let start = dot.count == 0 || now > dot.until + 1e-9;
+    if start {
+        dot.count = 0;
+        dot.cached_attack = 0.;
+        dot.started = now;
+    }
+    dot.ready = now + 0.2;
+    dot.count = (dot.count + 1).min(10);
+    dot.until = now + duration;
     let riders = riders(power, !is_splash, probability, &mut || battle.rng_draw());
     if riders.slow {
-        let stacks = battle
-            .actor_mut(target)
-            .content_mut()
-            .get_or_default::<Stacks>();
+        let (buffs, state) = battle.actor_mut(target).buffs_and_content_mut();
+        let stacks = state.get_or_default::<Stacks>();
+        // The shared STACK buff clears every layer on expiry or removal.
+        if !buffs.iter().any(|buff| buff.key == "bond:iberia:slow") {
+            stacks.slow = 0.;
+        }
         stacks.slow = (stacks.slow + 1.).min(slow_cap);
         let mut slow = Buff::new(
             "bond:iberia:slow",
@@ -167,26 +193,24 @@ fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
             .filter(|&(_, other)| {
                 let dx = other.x - center.x;
                 let dy = other.y - center.y;
+                // The splash compares map positions, without body radii.
                 crate::foe_aoe_candidate(other) && dx * dx + dy * dy <= radius * radius + 1e-9
             })
             .map(|(i, _)| i)
             .collect();
-        if let Some(i) = pick_splash_target(&candidates, target, &mut || battle.rng_draw()) {
+        if let Some(i) = pick_splash_target(&candidates, target) {
             // The splash deals Arts damage and cannot trigger another splash roll.
             let mut splash = DamageEvent::new(Some(owner), DamageType::Arts, amount);
             splash.attack_type = AttackType::Splash;
+            splash.off_target = true;
             splash.tags.extend([TAG, SPLASH_KEY]);
             battle.deal_damage(i, splash);
         }
     }
-    let stacks = battle
-        .actor_mut(target)
-        .content_mut()
-        .get_or_default::<Stacks>();
-    if !stacks.timer {
-        stacks.timer = true;
-        // The first source keeps credit. Expiry clears stacks, leaving this clock running.
-        battle.every_owned_effect(target, 1., false, move |battle| dot_tick(battle, target, owner));
+    if start {
+        battle.every_owned_effect(target, 1., false, move |battle| {
+            dot_tick(battle, target, owner, now)
+        });
     }
 }
 
@@ -201,7 +225,12 @@ struct Riders {
 /// and rolls for splash, even if no other enemy
 /// is nearby. Splash hits themselves still add
 /// the stack and slow, but consume no random draw.
-fn riders(power: bool, may_splash: bool, probability: f64, draw: &mut impl FnMut() -> f64) -> Riders {
+fn riders(
+    power: bool,
+    may_splash: bool,
+    probability: f64,
+    draw: &mut impl FnMut() -> f64,
+) -> Riders {
     if !power {
         return Riders {
             slow: false,
@@ -214,43 +243,13 @@ fn riders(power: bool, may_splash: bool, probability: f64, draw: &mut impl FnMut
     }
 }
 
-fn pick_splash_target(candidates: &[usize], center: usize, draw: &mut impl FnMut() -> f64) -> Option<usize> {
-    pick_with(RANDOM_PICK, candidates, center, draw)
+/// The splash goes to the earliest spawned eligible enemy in the radius, the enemy at the centre
+/// included. The centre is excluded only after selection: if it was picked, the splash hits nobody.
+fn pick_splash_target(candidates: &[usize], center: usize) -> Option<usize> {
+    candidates.first().copied().filter(|&picked| picked != center)
 }
 
-fn pick_with(
-    mode: RandomPick,
-    candidates: &[usize],
-    center: usize,
-    draw: &mut impl FnMut() -> f64,
-) -> Option<usize> {
-    let picked = match mode {
-        RandomPick::Weighted => {
-            // Draw one weight per candidate, even for a single candidate. Lowest
-            // weight wins, with actor order breaking ties within each 0.001 bucket.
-            let mut best: Option<(f64, usize)> = None;
-            for &c in candidates {
-                let bucket = (draw() / 0.001).floor();
-                if best.is_none_or(|(b, _)| bucket < b) {
-                    best = Some((bucket, c));
-                }
-            }
-            best?.1
-        }
-        RandomPick::Earliest => *candidates.first()?,
-    };
-    (picked != center).then_some(picked)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)]
-enum RandomPick {
-    Weighted,
-    Earliest,
-}
-const RANDOM_PICK: RandomPick = RandomPick::Earliest;
-
-fn dot_tick(battle: &mut Battle, target: usize, owner: usize) -> bool {
+fn dot_tick(battle: &mut Battle, target: usize, owner: usize, started: f64) -> bool {
     if !battle.actors()[target].alive {
         return false;
     }
@@ -260,25 +259,53 @@ fn dot_tick(battle: &mut Battle, target: usize, owner: usize) -> bool {
     let Some(cfg) = effects.seat_state.get::<Iberia>() else {
         return false;
     };
+    let power = cfg.power;
     let per_stack = cfg.dot_base + cfg.dot_per_layer * effects.layers.live(BOND);
     let now = battle.time();
+    let source = &battle.actors()[owner];
+    let live_attack = source.alive.then(|| source.attack());
     let stacks = battle
         .actor_mut(target)
         .content_mut()
         .get_or_default::<Stacks>();
-    if stacks.dot == 0 || now > stacks.until + 1e-9 {
-        stacks.dot = 0;
-        return true;
+    let Some(dot) = stacks.dots.get_mut(&owner) else {
+        return false;
+    };
+    // A new application after expiry owns a new clock.
+    if dot.started != started {
+        return false;
     }
-    let mut scale = per_stack * stacks.dot as f64;
-    if stacks.power {
+    if now > dot.until + 1e-9 {
+        stacks.dots.remove(&owner);
+        return false;
+    }
+    let mut scale = per_stack * dot.count as f64;
+    if power {
         scale += scale;
     }
     if scale > 0. {
-        let mut dot = DamageEvent::new(Some(owner), DamageType::Arts, scale * stacks.attack);
-        dot.attack_type = AttackType::Buff;
-        dot.tags.extend([TAG, "dot", "periodic"]);
-        battle.deal_damage(target, dot);
+        // The ATK is saved on each pulse while the source is alive, never on application.
+        // After the source leaves, a pulse needs a saved positive ATK to deal damage.
+        if let Some(attack) = live_attack {
+            dot.cached_attack = attack;
+        } else if dot.cached_attack <= 0. {
+            return true;
+        }
+        let mut hit = DamageEvent::new(
+            live_attack.map(|_| owner),
+            DamageType::Arts,
+            scale * dot.cached_attack,
+        );
+        hit.credit = Some(owner);
+        hit.no_sp = true;
+        hit.attack_type = AttackType::Buff;
+        hit.tags.extend([TAG, "dot", "periodic"]);
+        if live_attack.is_some() {
+            battle.deal_skipped_damage(target, hit);
+        } else {
+            // A pulse without a source still triggers damage modifiers.
+            battle.deal_damage(target, hit);
+        }
     }
     true
 }
@@ -287,6 +314,7 @@ fn dot_tick(battle: &mut Battle, target: usize, owner: usize) -> bool {
 mod tests {
     use super::*;
 
+    // below 6 distinct members the hit only stacks [dot]: no slow and no splash roll (no rng draw).
     #[test]
     fn slow_and_splash_need_the_power_tier() {
         let mut draws = 0;
@@ -322,26 +350,9 @@ mod tests {
 
     #[test]
     fn splash_keeps_the_earliest_candidate() {
-        // Default (null context source): the earliest-born candidate, no draw. Centre 7.
-        let mut no_draw = || -> f64 { panic!("the earliest pick draws nothing") };
-        assert_eq!(pick_splash_target(&[4, 7, 9], 7, &mut no_draw), Some(4));
-        assert_eq!(pick_splash_target(&[7, 9], 7, &mut no_draw), None, "the hit enemy is the earliest");
-        assert_eq!(pick_splash_target(&[7], 7, &mut no_draw), None);
-        assert_eq!(pick_splash_target(&[], 7, &mut no_draw), None);
-    }
-
-    #[test]
-    fn weighted_pick_draws_once_per_candidate() {
-        let mut draws = 0;
-        let mut draw = || {
-            draws += 1;
-            0.5
-        };
-        assert_eq!(pick_with(RandomPick::Weighted, &[4, 7, 9], 7, &mut draw), Some(4));
-        assert_eq!(draws, 3);
-        let mut weights = [0.6, 0.1, 0.4].into_iter();
-        assert_eq!(pick_with(RandomPick::Weighted, &[4, 7, 9], 7, &mut || weights.next().unwrap()), None);
-        let mut weights = [0.6, 0.5, 0.4].into_iter();
-        assert_eq!(pick_with(RandomPick::Weighted, &[4, 7, 9], 7, &mut || weights.next().unwrap()), Some(9));
+        assert_eq!(pick_splash_target(&[4, 7, 9], 7), Some(4));
+        assert_eq!(pick_splash_target(&[7, 9], 7), None, "the hit enemy is the earliest");
+        assert_eq!(pick_splash_target(&[7], 7), None);
+        assert_eq!(pick_splash_target(&[], 7), None);
     }
 }

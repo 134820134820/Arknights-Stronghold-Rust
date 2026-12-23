@@ -1,0 +1,150 @@
+{
+ "strategies": {
+  "kjeragShip": {
+   "original": "bondeffect_kjerag",
+   "updated": "bondeffect_kjerag_2",
+   "baseBuffs": [
+    {
+     "key": "env_gbuff_new",
+     "bbKey": "act1autochess_bond_eff_kjerag",
+     "p": {
+      "key": "act1autochess_bond_eff_kjerag",
+      "base_damage_scale": 1.25,
+      "base_ex_damage_scale": 1.35,
+      "ex_damage_scale_per_stack": 0.01,
+      "power_bond_char_cnt": 6,
+      "bond_eff_kjerag[storm].interval": 25,
+      "bond_eff_kjerag[storm].base_time": 20,
+      "bond_eff_kjerag[storm].time_per_stack": 0.1
+     }
+    },
+    {
+     "key": "bond_layer_added_reward_equip",
+     "bbKey": "bond_layer_added_reward_equip",
+     "p": {
+      "layer": 100,
+      "count": 1,
+      "pool": "pool_equip_kjeragbond2"
+     }
+    }
+   ],
+   "replacedBuffs": [
+    {
+     "key": "env_gbuff_new",
+     "bbKey": "act3autochess_bond_eff_kjerag",
+     "p": {
+      "key": "act3autochess_bond_eff_kjerag",
+      "base_damage_scale": 1.25,
+      "base_ex_damage_scale": 1.35,
+      "ex_damage_scale_per_stack": 0.01,
+      "power_bond_char_cnt": 6
+     }
+    },
+    {
+     "key": "env_gbuff_new",
+     "bbKey": "act3autochess_bond_eff_kjerag_power",
+     "p": {
+      "key": "act3autochess_bond_eff_kjerag_power",
+      "power_bond_char_cnt": 6
+     }
+    }
+   ],
+   "member": "chess_char_3_07_a"
+  },
+  "siracusaShip": {
+   "original": "bondeffect_siracusa",
+   "updated": "bondeffect_siracusa_2",
+   "baseBuffs": [
+    {
+     "key": "env_gbuff_new",
+     "bbKey": "act2autochess_bond_eff_siracusa",
+     "p": {
+      "key": "act2autochess_bond_eff_siracusa",
+      "base_duration": 32,
+      "duration_per_stack": 0.4,
+      "base_attack_speed": 25,
+      "attack_speed_per_stack": 0.8,
+      "power_bond_char_cnt": 6,
+      "ex_bond_char_cnt": 6,
+      "end_duration": 10,
+      "prob": 0.03,
+      "base_damage": 5000,
+      "damage_per_stack": 50,
+      "fear": 3
+     }
+    }
+   ],
+   "replacedBuffs": [
+    {
+     "key": "env_gbuff_new",
+     "bbKey": "act3autochess_bond_eff_siracusa",
+     "p": {
+      "key": "act3autochess_bond_eff_siracusa",
+      "base_duration": 32,
+      "duration_per_stack": 0.4,
+      "base_attack_speed": 25,
+      "attack_speed_per_stack": 0.8,
+      "power_bond_char_cnt": 6,
+      "prob": 0.65,
+      "ab_buff_duration_per_stack": 0.003,
+      "ab_buff_duration_base": 1.5,
+      "ab_buff_duration_max": 100,
+      "abnormal_buff_count_limit": 2,
+      "damage_value_per_stack": 12,
+      "damage_value_base": 1400
+     }
+    }
+   ],
+   "member": "chess_char_2_07_a"
+  }
+ },
+ "giant": {
+  "stats": {
+   "atk": 1500,
+   "maxHp": 33000
+  },
+  "talents": {
+   "bb": {
+    "BlockEnemy.block_cnt": 5,
+    "BlockEnemy.attack@ability_range_radius": 1.5,
+    "SwitchMode.interval": 5,
+    "FrozenBreak.atk_scale": 3.5,
+    "BondBuff.stackStep": 1,
+    "BondBuff.base_max_hp": 0,
+    "BondBuff.max_hp_per_stack": 0.02,
+    "BondBuff.base_atk": 0.5,
+    "BondBuff.attack_per_stack": 0.01
+   }
+  },
+  "skills": [
+   {
+    "prefabKey": "Attract",
+    "spCost": 14
+   }
+  ]
+ },
+ "lethaniaSummons": {
+  "enemy_9025_aclts": {
+   "stats": {
+    "maxHp": 2350
+   },
+   "talents": {
+    "bb": {
+     "Bleeding.hp_ratio": 0.15,
+     "Bleeding.interval": 1
+    }
+   }
+  },
+  "enemy_9026_acltm": {
+   "stats": {
+    "maxHp": 8500
+   },
+   "talents": {
+    "bb": {
+     "Bleeding.hp_ratio": 0.15,
+     "Bleeding.interval": 1
+    }
+   }
+  }
+ }
+}

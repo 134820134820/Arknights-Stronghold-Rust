@@ -1,3 +1,4 @@
+// 汲取者之心.
 use super::*;
 use simcore_engine::engine::Buff;
 
@@ -42,7 +43,6 @@ pub(super) fn install(hooks: &mut Hooks) {
             let can_double = d.can_double;
             let ratio = d.ratio;
             let core = format!("{}:core", d.tag);
-            let noheal = format!("{}:noheal", d.tag);
             b.every_owned_effect(unit, 0.5, true, move |b| {
                 let a = b.actor_mut(unit);
                 let doubled = can_double && a.active;
@@ -56,23 +56,14 @@ pub(super) fn install(hooks: &mut Hooks) {
                     buff.persist = true;
                     a.put(buff);
                 }
-                if doubled {
-                    let mut buff = Buff::new(&noheal, Value::Null);
-                    buff.flags = json!({"noHeal": true});
-                    buff.left = 0.6;
-                    a.put(buff);
-                } else {
-                    a.remove(&noheal);
-                }
                 true
             });
             if ratio > 0. {
                 b.every_owned_effect(unit, 1., false, move |b| {
                     let a = &b.actors()[unit];
-                    if a.alive && a.hp() > 1. {
+                    if a.alive {
                         let mul = if can_double && a.active { 2. } else { 1. };
-                        let loss = (a.max_hp() * ratio * mul).min(a.hp() - 1.);
-                        b.lose_hp(unit, loss, None, &[]);
+                        b.pay_nonlethal_hp_cost(unit, a.max_hp() * ratio * mul);
                     }
                     true
                 });

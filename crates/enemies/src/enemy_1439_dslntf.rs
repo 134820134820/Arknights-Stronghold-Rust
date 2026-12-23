@@ -11,7 +11,7 @@ pub(super) struct Params {
 
 pub(super) fn read(input: AbilityInput<'_>) -> Params {
     Params {
-        // dslntf_tr_1[take_damage]: MOVE_SPEED MULTIPLIER (movePct).
+        // a multiplier on move speed
         speed: input.talent_or("0.move_speed", 0.),
         radius: input.talent_or("1.range_radius", 0.),
         ratio: input.talent_or("1.ep_damage_ratio", 0.),
@@ -29,10 +29,12 @@ struct Nucleus {
 struct ToxinAt(f64);
 
 pub(super) const HOOKS: Hooks = Hooks {
+    // A dormant nucleus cannot attack.
     attack_profile: Some(|actor, _| EnemyAttackProfile {
         suppress: !actor.content().get::<Nucleus>().is_some_and(|n| n.active),
         ..Default::default()
     }),
+    // The first damage it takes wakes it and ends its current wait on the route.
     taken: Some(|battle, source, ability, _, _| {
         let Some(p) = ability.config::<Params>() else {
             return;
@@ -50,6 +52,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         actor.skip_route_wait();
     }),
     tick_hidden: true,
+    // Each target takes at most one aura pulse per interval, however many nuclei are in range.
     tick: Some(|battle, source, ability| {
         let Some(p) = ability.config::<Params>() else {
             return;
@@ -61,6 +64,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             if state.elapsed < p.interval - 1e-9 {
                 return;
             }
+            // Catch up on at most four intervals per tick.
             for _ in 0..4 {
                 if state.elapsed < p.interval - 1e-9 {
                     break;

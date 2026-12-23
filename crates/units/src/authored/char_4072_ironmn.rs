@@ -1,3 +1,4 @@
+// 白铁 and his devices.
 use super::*;
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use serde_json::json;
@@ -203,6 +204,7 @@ fn ops_on(b: &Battle, d: usize, crab: bool) -> Vec<usize> {
         })
         .collect()
 }
+// Keeps the buff on the wanted units and off all others.
 pub(super) fn device_aura(b: &mut Battle, d: usize, key: &str, wanted: &[usize], mods: Value) {
     for j in 0..b.actors().len() {
         let held = b.actors()[j].buffs().iter().find(|v| v.key == key);
@@ -217,6 +219,8 @@ pub(super) fn device_aura(b: &mut Battle, d: usize, key: &str, wanted: &[usize],
         }
     }
 }
+// Supply device: serves each target on its own timer and loses HP every second. The timers restart when the
+// mode changes.
 fn supply(b: &mut Battle, d: usize, targets: &[usize], mode: bool, period: f64, drain: f64) {
     let now = b.time();
     let m = b.actor_mut(d).content_mut().get_or_default::<Supply>();
@@ -242,9 +246,10 @@ fn supply(b: &mut Battle, d: usize, targets: &[usize], mode: bool, period: f64, 
         b.gain_skill_points(j, 1., SpSource::Device, SpGainOptions::default());
     }
     if bleed && drain > 0. {
-        b.lose_hp(d, b.actors()[d].max_hp() * drain, Some(d), &["device"]);
+        b.apply_skipped_loss(d, b.actors()[d].max_hp() * drain, Some(d), &["device"]);
     }
 }
+// The crab's shot when the skill starts.
 fn fire_crab(b: &mut Battle, d: usize, c: &Device) {
     let DeviceKind::Crab {
         scale,
@@ -264,7 +269,7 @@ fn fire_crab(b: &mut Battle, d: usize, c: &Device) {
     let mut targets = b.grid_targets(d, &c.shot_grid, false);
     b.sort_enemy_targets(d, &mut targets, None);
     if drain > 0. {
-        b.lose_hp(d, b.actors()[d].max_hp() * drain, Some(d), &["device"]);
+        b.apply_skipped_loss(d, b.actors()[d].max_hp() * drain, Some(d), &["device"]);
     }
     if let Some(&j) = targets.first().filter(|_| atk > 0.) {
         b.projectile_from(
@@ -285,7 +290,7 @@ fn fire_crab(b: &mut Battle, d: usize, c: &Device) {
                 }
                 let (x, y) = t.map_or((x, y), |t| b.actors()[t].position());
                 if splash > 0. {
-                    for e in b.centre_foes_in_radius((x, y), 1.1).into_iter().filter(|&e| e != j) {
+                    for e in b.foes_overlapping_circle((x, y), 1.1).into_iter().filter(|&e| e != j) {
                         hit(b, e, splash);
                     }
                 }
@@ -293,6 +298,7 @@ fn fire_crab(b: &mut Battle, d: usize, c: &Device) {
         );
     }
 }
+// Each device's aura and talent, run every tick.
 fn device_tick(b: &mut Battle, d: usize, c: Device) {
     let Some((o, c_owner)) = summon_owner_config::<Engineer>(b, d) else { return };
     let mode = c_owner.mode;
@@ -348,6 +354,7 @@ fn device_tick(b: &mut Battle, d: usize, c: Device) {
         }
     }
 }
+// Module talent, run every tick.
 fn recovery(b: &mut Battle, o: usize) {
     let c = b.actors()[o].unit_config::<Engineer>().unwrap();
     let rate = b.actors().iter().find_map(|a| {
@@ -375,7 +382,7 @@ fn recovery(b: &mut Battle, o: usize) {
 pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
         if let Some(c) = b.actors()[i].unit_config::<Engineer>() {
-            b.set_device_stock(i, c.cap, 0., true);
+            b.set_device_stock(i, c.cap, 0.);
         }
     });
     h.on_deploy.on(0, false, |b, i, _| {
@@ -447,7 +454,7 @@ pub(super) fn install(h: &mut Hooks) {
                 b.recharge_devices(o, g);
             }
         }
-        b.return_stocked_device(d, delay, None, RedeployCost::AfterDeploy);
+        b.return_stocked_device(d, delay, RedeployCost::Base);
     });
     h.on_damage_hit.on(100, false, |b, d, hit| {
         if let Some(DeviceKind::Crab { repair, .. }) =
@@ -512,8 +519,8 @@ pub(super) fn install(h: &mut Hooks) {
     });
     let has_kit =
         |a: &Actor| a.unit_config::<Engineer>().is_some() || a.unit_config::<Device>().is_some();
-    super::on_matching_kit_tick(h, has_kit, |b, _| {
-        for i in 0..b.actors().len() {
+    super::on_matching_kit_tick(h, has_kit, |b, _, slots| {
+        for &i in slots {
             let a = &b.actors()[i];
             if let Some(c) = a.unit_config::<Device>().filter(|_| a.alive).cloned() {
                 device_tick(b, i, c);

@@ -1,3 +1,4 @@
+//! Static thresholds and indexes of the bonds.
 use crate::{array, truthy};
 use foldhash::fast::RandomState;
 use serde_json::Value;

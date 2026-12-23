@@ -19,7 +19,7 @@ pub(super) fn configure(
     let val = |key, default| n(bb, key, default);
     attack_bonus(skill, bb);
     if skill.id == "skchr_frncat_1" {
-        // An attack-replacement passive: no skillStart or skillEnd is emitted.
+        // A passive that replaces the attack: no skill start or end event is emitted.
         skill.kind = SkillKind::Instant;
         skill.no_events = true;
         skill.attack.enabled = true;

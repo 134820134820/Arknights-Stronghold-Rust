@@ -106,27 +106,12 @@ impl LayerGrant {
         scaled + self.cap_add
     }
 
-    pub fn change_caps(
-        effects: &mut PlayerEffects,
-        unit: usize,
-        change: CapChange,
-        regulation_hotfix: bool,
-    ) {
+    pub fn change_caps(effects: &mut PlayerEffects, unit: usize, change: CapChange) {
         for grant in effects.seat_hooks_mut::<Self>() {
             if grant.unit == unit && grant.cap.is_finite() {
-                if regulation_hotfix {
-                    match change {
-                        CapChange::Add(amount) => grant.cap_add += amount,
-                        CapChange::Multiply(factor) => grant.cap_factor += (factor - 1.) as f32,
-                    }
-                } else {
-                    let cap = grant.effective_cap();
-                    // The frozen rules floor each multiplier in application order.
-                    grant.cap = match change {
-                        CapChange::Add(amount) => cap + amount,
-                        CapChange::Multiply(factor) => (cap * factor).floor(),
-                    };
-                    grant.cap_add = 0.;
+                match change {
+                    CapChange::Add(amount) => grant.cap_add += amount,
+                    CapChange::Multiply(factor) => grant.cap_factor += (factor - 1.) as f32,
                 }
             }
         }
@@ -221,22 +206,22 @@ mod tests {
         let a = LayerGrant::register(&mut effects, 0, "a", &params, -0.5);
         let b = LayerGrant::register(&mut effects, 1, "b", &params, 0.);
         let uncapped = LayerGrant::register(&mut effects, 0, "c", &Value::Null, 7.);
-        LayerGrant::change_caps(&mut effects, 0, CapChange::Multiply(1.5), false);
-        LayerGrant::change_caps(&mut effects, 0, CapChange::Add(0.75), false);
+        LayerGrant::change_caps(&mut effects, 0, CapChange::Multiply(1.5));
+        LayerGrant::change_caps(&mut effects, 0, CapChange::Add(0.75));
         let grants = effects.seat_hooks::<LayerGrant>();
-        assert_eq!(grants[a].effective_cap(), 5.75);
+        assert_eq!(grants[a].effective_cap(), 6.25);
         assert_eq!(grants[b].effective_cap(), 4.);
         assert_eq!(grants[uncapped].effective_cap(), f64::INFINITY);
     }
 
     #[test]
-    fn regulation_hotfix_adds_factors_before_rounding_and_flat_bonuses() {
+    fn cap_factors_add_up_before_rounding_and_flat_bonuses() {
         let mut effects = PlayerEffects::default();
         let params = json!({"max_add_count_per_battle":4,"bond_add_count":1});
         let grant = LayerGrant::register(&mut effects, 0, "a", &params, 7.);
-        LayerGrant::change_caps(&mut effects, 0, CapChange::Multiply(1.75), true);
-        LayerGrant::change_caps(&mut effects, 0, CapChange::Add(14.), true);
-        LayerGrant::change_caps(&mut effects, 0, CapChange::Multiply(1.3), true);
+        LayerGrant::change_caps(&mut effects, 0, CapChange::Multiply(1.75));
+        LayerGrant::change_caps(&mut effects, 0, CapChange::Add(14.));
+        LayerGrant::change_caps(&mut effects, 0, CapChange::Multiply(1.3));
         assert_eq!(
             effects.seat_hooks::<LayerGrant>()[grant].effective_cap(),
             30.

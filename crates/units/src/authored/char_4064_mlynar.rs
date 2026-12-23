@@ -9,6 +9,7 @@ const S1: &str = "skchr_mlynar_1";
 const S2: &str = "skchr_mlynar_2";
 const S3: &str = "skchr_mlynar_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
+// Radius of "周围" in tiles, then the refresh interval and buff lifetime of the 游侠 bonus.
 const AROUND_RADIUS: f64 = 1.5;
 const RANGER_INTERVAL: f64 = 0.2;
 const RANGER_DURATION: f64 = 0.3;
@@ -190,6 +191,7 @@ fn sync_reflections(battle: &mut Battle, unit: usize, target: Option<usize>) {
     }
 }
 
+// Remembers his own hits until the attack is settled, including hits dealt inside other damage.
 fn track_own_damage(b: &mut Battle, unit: usize, target: usize, hit: &DamageEvent) {
     if hit.credit != Some(unit) {
         return;

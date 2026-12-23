@@ -1,16 +1,28 @@
+// The wizard collects soul vortices within a quarter tile, up to three stacks. Holding a stack, it
+// aims first at its blocker, otherwise at the highest-priority ally in its row or column, flying units
+// included. The beam runs 15 tiles in one cardinal direction, is 0.65 tiles wide and hits each target
+// once per second. While it is active the wizard gains ATK every second, up to a cap set by the stacks
+// held as the cast starts.
+//
+// The cast takes the main attack's turn and lasts 8 s whatever the attack speed or slow; the wizard
+// stands still for it. A stun, freeze, levitation, sleep, push, pull or death interrupts it, and the
+// 15 s cooldown restarts when the cast ends either way.
+// - The beam appears after a 0.2 s pre-delay, which is also when the stacks are spent. A cast
+//   interrupted before that neither fires nor spends them.
+// - The beam and the ATK bonus both end with the cast, finished or interrupted.
+use super::channel::casting;
 use super::*;
 
-const SOUL: &str = "enemy_1428_lrsoul";
+const SOUL: &str = "enemy_1428_lrsoul"; // Soul vortex.
 const SOUL_CAP: u32 = 3; // Vortices can be collected until three stacks are held.
-const PICKUP: f64 = 0.25; // Maximum pickup distance in tiles.
-const BEAM_LIFE: f64 = 8.; // Time the beam remains active.
+const PICKUP: f64 = 0.25; // Soul pickup radius, before the vortex's own trigger radius is added.
+const CAST_SECONDS: f64 = 8.; // Fixed length of the cast.
 const PRE_DELAY: f64 = 0.2; // Delay before the beam appears.
 const BEAM_WIDTH: f64 = 0.65; // Width of the beam in tiles.
 const BEAM_LENGTH: f64 = 15.; // Distance the beam reaches.
 const REHIT: f64 = 1.; // Minimum time between hits on the same target.
 const BOOST_STEP: f64 = 1.; // Interval between attack bonus updates.
-const CAST: &str = "reg:lrwzrdLaser";
-const BOOST: &str = "enemy_lrwzrd[atk_boost]";
+const BOOST: &str = "lrwzrd:boost";
 
 #[derive(Debug)]
 pub(super) struct Params {
@@ -34,7 +46,11 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 
 #[derive(Debug)]
 struct Beam {
+    /// The Laser cast the beam belongs to.
+    serial: u64,
     elapsed: f64,
+    /// The beam is out, after the pre-delay.
+    shining: bool,
     cap: f64,
     origin: (f64, f64),
     dir: (f64, f64),
@@ -72,8 +88,7 @@ fn in_beam(battle: &Battle, enemy: usize, j: usize, beam: &Beam) -> bool {
     let (dx, dy) = beam.dir;
     let along = (ux - x) * dx + (uy - y) * dy;
     let off = ((ux - x) * dy - (uy - y) * dx).abs();
-    along >= 0.
-        && along <= BEAM_LENGTH
+    (0. ..=BEAM_LENGTH).contains(&along)
         && off <= BEAM_WIDTH / 2.
         && battle.enemy_area_selectable(enemy, j)
 }
@@ -85,21 +100,23 @@ fn beam_step(battle: &mut Battle, enemy: usize, p: &Params) {
     let Some(mut beam) = state.beam.take() else {
         return;
     };
-    beam.elapsed += DT;
-    if beam.elapsed >= BEAM_LIFE - 1e-9 {
-        // At the end of the eight-second cast, discard all held vortices and
-        // start the full 15 s cooldown. The cast includes 0.2 s of preparation.
-        state.stacks = 0;
-        actor
-            .content_mut()
-            .insert(SkillCooldown(p.cooldown.max(DT)));
-        actor.remove(CAST);
+    // The cast ended, run out or interrupted: the beam and the attack bonus go with it (the skill timer has already
+    // ended the cast this tick).
+    if !casting(actor, "Laser", beam.serial) {
         actor.remove(BOOST);
         return;
     }
+    beam.elapsed += DT;
+    // The beam appears 0.2 seconds into the cast. It cannot
+    // deal damage or grant its attack bonus before then.
     if beam.elapsed < PRE_DELAY - 1e-9 {
         actor.content_mut().get_or_default::<Souls>().beam = Some(beam);
         return;
+    }
+    if !beam.shining {
+        // As the beam comes out the held vortices are spent.
+        beam.shining = true;
+        actor.content_mut().get_or_default::<Souls>().stacks = 0;
     }
     let boost = beam
         .cap
@@ -136,10 +153,9 @@ fn tick(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
     let Some(p) = ability.config::<Params>() else {
         return;
     };
-    let now = battle.time();
-    let ready = tick_cooldown(battle.actor_mut(enemy), p.initial);
-    // Collect vortices within 0.25 tiles even during the cast.
-    // Vortices collected then expire with the other stacks at cast end.
+    tick_skill(battle.actor_mut(enemy), "Laser", p.initial);
+    // Collect vortices touching the aura even during the cast. Those collected
+    // after the beam comes out stay for the next cast.
     let (x, y) = battle.actors()[enemy].position();
     let hidden = battle.actors()[enemy].is_hidden();
     for j in 0..battle.actors().len() {
@@ -156,34 +172,35 @@ fn tick(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
             && other.key() == SOUL
             && other.is_alive()
             && !other.is_flying()
-            && other.body_near(x, y, PICKUP)
+            && other.overlaps_circle(x, y, PICKUP)
         {
             battle
                 .actor_mut(enemy)
                 .content_mut()
                 .get_or_default::<Souls>()
                 .stacks += 1;
+            // Collecting a vortex triggers its
+            // ordinary death effects without
+            // awarding a kill to an operator.
             battle.kill_wave_actor(j, None);
         }
     }
-    if battle.actors()[enemy]
-        .content()
-        .get::<Souls>()
-        .is_some_and(|s| s.beam.is_some())
+    beam_step(battle, enemy, p);
+}
+
+/// The laser replaces an attack. It needs a target in line and at least one soul held.
+fn attack_turn(battle: &mut Battle, enemy: usize, ability: &EnemyAbility, _own_only: bool) -> Option<f64> {
+    let p = ability.config::<Params>()?;
+    let actor = &battle.actors()[enemy];
+    let stacks = actor.content().get::<Souls>().map_or(0, |s| s.stacks);
+    if stacks == 0
+        || skill_timer(actor, "Laser").is_none_or(|left| left > 1e-9)
+        || !can_cast_skill(actor, battle.time(), "Laser")
     {
-        beam_step(battle, enemy, p);
-        return;
+        return None;
     }
-    let stacks = battle.actors()[enemy]
-        .content()
-        .get::<Souls>()
-        .map_or(0, |s| s.stacks);
-    if !ready || stacks == 0 || !battle.actors()[enemy].can_cast_enemy_skill(now, true) {
-        return;
-    }
-    let Some(target) = laser_target(battle, enemy) else {
-        return;
-    };
+    let target = laser_target(battle, enemy)?;
+    let (x, y) = battle.actors()[enemy].position();
     let (tx, ty) = battle.actors()[target].position();
     let (dx, dy) = (tx - x, ty - y);
     let dir = if dx.abs() >= dy.abs() {
@@ -192,24 +209,24 @@ fn tick(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
         (0., if dy < 0. { -1. } else { 1. })
     };
     let actor = battle.actor_mut(enemy);
-    // Pause the cooldown throughout the cast and restart it at beam end.
-    actor.content_mut().insert(SkillCooldown(f64::INFINITY));
-    let mut cast = Buff::new(CAST, Value::Null);
-    cast.persist = true;
-    cast.flags = json!({"noMove": true, "disarm": true});
-    actor.put(cast);
+    let cast = Cast::Specified(CAST_SECONDS).seconds(actor);
+    begin_skill(actor, "Laser", p.cooldown, cast);
+    let serial = cast_serial(actor, "Laser");
+    // The tick that follows this turn is the cast's first frame.
     actor.content_mut().get_or_default::<Souls>().beam = Some(Beam {
+        serial,
         elapsed: -DT,
+        shining: false,
         cap: (p.ladder * f64::from(stacks)).abs(),
         origin: (x, y),
         dir,
         hit: Vec::new(),
     });
-    // The laser appears after the 0.2 s pre-delay.
-    beam_step(battle, enemy, p);
+    Some(cast)
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
     tick: Some(tick),
+    attack_turn: Some(attack_turn),
     ..Hooks::EMPTY
 };

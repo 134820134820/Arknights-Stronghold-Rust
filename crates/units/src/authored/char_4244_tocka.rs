@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, AttackType, Attr, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, SkillActivation,
+    Actor, AttackType, Attr, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealFilter, SkillActivation,
     SpGainOptions, SpSource, StatusEvent,
 };
 use std::{
@@ -10,15 +10,18 @@ use std::{
 };
 
 const S1: &str = "skchr_tocka_1";
+const S2: &str = "skchr_tocka_2";
 const S3: &str = "skchr_tocka_3";
-pub(super) const SKILLS: &[&str] = &[S1, S3];
+pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const BARRIER: &str = "tocka:s1:barrier";
+// SHOT_MAX_AGE: seconds after which a shot that never landed is forgotten.
 const SNOW_READY: &str = "tocka:snow";
 const SHOT_MAX_AGE: f64 = 10.;
 
 #[derive(Clone, Copy, Debug)]
 struct Tocka {
     s1: Option<ShieldSkill>,
+    s2: Option<HeartSkill>,
     skill_scale: f64,
     stun: f64,
     bonus_atk: f64,
@@ -41,13 +44,24 @@ struct ShieldSkill {
     targets: usize,
 }
 
+/// S2 意欲呼啸之心.
+#[derive(Clone, Copy, Debug)]
+struct HeartSkill {
+    aspd: f64,
+    duration: f64,
+    targets: usize,
+}
+
 #[derive(Debug, Default)]
 struct AutoCastAt(Option<f64>);
 
 #[derive(Debug, Default)]
 struct State {
     elapsed: f64,
-    shots: HashMap<usize, VecDeque<(f64, bool)>>,
+    /// Per target, the shots in flight: launch time, whether armed, the attack at launch.
+    shots: HashMap<usize, VecDeque<(f64, bool, f64)>>,
+    /// Serial of the waiting snow DoT instances.
+    queued: u64,
 }
 
 pub(super) fn configure(
@@ -64,8 +78,14 @@ pub(super) fn configure(
         stun: n(bb, "stun", 0.),
         targets: n(bb, "max_target", 1.).floor().max(1.) as usize,
     });
+    let s2 = (skill.id == S2).then(|| HeartSkill {
+        aspd: n(bb, "attack_speed", 0.),
+        duration: n(bb, "buff_duration", 0.),
+        targets: n(bb, "max_target", 1.).floor().max(1.) as usize,
+    });
     let config = Tocka {
         s1,
+        s2,
         skill_scale: n(bb, "attack@atk_scale", 1.),
         stun: n(bb, "attack@stun", 0.),
         bonus_atk: n(bb, "bonus_init_atk", 0.),
@@ -77,9 +97,16 @@ pub(super) fn configure(
         snow_radius: n(snow, "attack@projectile_range", 0.),
         weaken: n(snow, "attack@t2_atk", 0.).abs(),
         snow_duration: n(snow, "attack@t2_buff_duration", 0.),
-        dot_scale: n(snow, "attack@t2_magic_atk_scale", 0.),
+        // the snow talent's DoT, required once the talent is there
+        dot_scale: if snow.is_object() { need(snow, "attack@t2_magic_atk_scale", &unit.id)? } else { 0. },
     };
-    if s1.is_some() {
+    if s2.is_some() {
+        skill.kind = SkillKind::Duration;
+        skill.duration = S2_CLIP;
+        skill.rule = SkillTrigger::Never;
+        skill.attack = Default::default();
+        skill.attack.no_attack = true;
+    } else if s1.is_some() {
         skill.kind = if skill.charges > 1 {
             SkillKind::Charges
         } else {
@@ -129,6 +156,108 @@ fn s1_picks(b: &Battle, i: usize) -> Vec<usize> {
             .then(k.cmp(&j))
     });
     picks
+}
+
+const S2_TRIGGER: &str = "tocka:s2:trigger";
+const S2_AUTO: &str = "tocka:s2:auto_skill";
+const S2_SHOT: &str = "tocka:s2:shot";
+// The S2 cast lasts 2.1667 s and fires at 0.8 s. During all of it she neither attacks nor gains SP.
+// The effect flies to the selected ally at S2_SPEED tiles per second from the moment the cast fires.
+const S2_CLIP: f64 = 2.166667;
+const S2_SPEED: f64 = 10.;
+
+/// S2 picks: allies anywhere on the field (no tokens) with a non-passive skill and neither S2 effect
+/// from any 冻河, the most recently deployed first; 冻河 herself only when no one else is.
+fn s2_picks(b: &Battle, i: usize) -> Vec<usize> {
+    let eligible = |j: usize, a: &Actor| {
+        a.is_operator()
+            && up(a)
+            && a.unit_content().and_then(|c| c.skill.as_ref()).is_some_and(|k| k.kind != SkillKind::Passive)
+            && !a.buffs().iter().any(|buff| buff.key == S2_TRIGGER || buff.key == S2_AUTO)
+            && (j == i || !a.flag(Flag::Isolated))
+    };
+    let order = |b: &Battle, picks: &mut Vec<usize>| {
+        picks.sort_by(|&j, &k| {
+            let (a, d) = (&b.actors()[j], &b.actors()[k]);
+            d.deployed_at().total_cmp(&a.deployed_at()).then(k.cmp(&j))
+        })
+    };
+    let mut picks: Vec<_> = b.actors().iter().enumerate().filter(|&(j, a)| j != i && eligible(j, a)).map(|(j, _)| j).collect();
+    if picks.is_empty() && eligible(i, &b.actors()[i]) {
+        picks.push(i);
+    }
+    order(b, &mut picks);
+    picks
+}
+
+/// S2 picks its allies when the cast fires, and a projectile flies to each.
+fn s2_release(b: &mut Battle, i: usize) {
+    let Some(s2) = b.actors()[i].unit_config::<Tocka>().and_then(|c| c.s2) else { return };
+    if !up(&b.actors()[i]) {
+        return;
+    }
+    let (x, y) = b.actors()[i].position();
+    let picks = s2_picks(b, i);
+    if picks.is_empty() {
+        // With no ally to pick, the cast fails and the SP is refunded.
+        b.spell_found_no_target(i);
+        return;
+    }
+    for holder in picks.into_iter().take(s2.targets) {
+        let (hx, hy) = b.actors()[holder].position();
+        let flight = (simcore_model::math::hypot(hx - x, hy - y) / S2_SPEED).max(DT);
+        let mut shot = Buff::new(&format!("{S2_SHOT}:{}", i + 1), Value::Null);
+        shot.source = Some(i);
+        shot.left = flight + DT;
+        shot.ticker = Some(BuffTicker { interval: flight, acc: 0., data: 0., tick: s2_land });
+        b.actor_mut(holder).put(shot);
+    }
+}
+
+/// The projectile lands: the trigger buff is applied, which arms 冻河's snow.
+fn s2_land(b: &mut Battle, holder: usize, shot: &Buff) {
+    b.actor_mut(holder).remove(&shot.key);
+    let Some(i) = shot.source else { return };
+    if !up(&b.actors()[holder]) || b.actors()[holder].buffs().iter().any(|buff| buff.key == S2_TRIGGER || buff.key == S2_AUTO) {
+        return;
+    }
+    let mut held = Buff::new(S2_TRIGGER, Value::Null);
+    held.source = Some(i);
+    held.ticker = Some(BuffTicker { interval: 0.2, acc: 0., data: 0., tick: s2_trigger_tick });
+    b.actor_mut(holder).put(held);
+    if up(&b.actors()[i]) {
+        b.actor_mut(i).put(Buff::new(SNOW_READY, Value::Null));
+    }
+}
+
+/// Every 0.2 s: once the holder's skill can be cast, the holder gets the auto-cast buff,
+/// 冻河's talent fires and the trigger ends.
+fn s2_trigger_tick(b: &mut Battle, holder: usize, buff: &Buff) {
+    if b.auto_skill_ready(holder) {
+        s2_fire(b, holder, buff);
+    }
+}
+
+/// The trigger's payoff, also given when the holder's own skill starts or is switched on.
+fn s2_fire(b: &mut Battle, holder: usize, buff: &Buff) {
+    let Some(i) = buff.source else { return };
+    let Some(c) = b.actors()[i].unit_config::<Tocka>().copied() else { return };
+    let Some(s2) = c.s2 else { return };
+    b.actor_mut(holder).remove(S2_TRIGGER);
+    let mut auto = Buff::new(S2_AUTO, json!({"aspd": s2.aspd}));
+    auto.source = Some(i);
+    auto.left = s2.duration;
+    auto.ticker = Some(BuffTicker { interval: 0.2, acc: 0., data: 0., tick: s2_auto_tick });
+    b.actor_mut(holder).put(auto);
+    night(b, i, c);
+}
+
+/// The auto-cast buff, every 0.2 s: a manual skill casts itself as soon as it can.
+fn s2_auto_tick(b: &mut Battle, holder: usize, _: &Buff) {
+    let manual = b.actors()[holder].unit_content().and_then(|c| c.skill.as_ref()).is_some_and(|k| k.manual);
+    if manual && b.actors()[holder].can_act() {
+        b.activate_ready_skill(holder, SkillActivation::Explicit);
+    }
 }
 
 fn decay_barrier(b: &mut Battle, holder: usize, buff: &Buff) {
@@ -268,17 +397,12 @@ fn night(b: &mut Battle, i: usize, c: Tocka) {
         return;
     }
     b.gain_skill_points(i, c.talent_sp, SpSource::Talent, SpGainOptions::default());
+    // Lowest HP ratio first; taunt does not affect the order.
     let target = b
         .injured_allies_in_range(i)
         .into_iter()
         .filter(|&j| b.actors()[j].is_operator() && (j == i || !b.actors()[j].flag(Flag::Isolated)))
-        .min_by(|&j, &k| {
-            let (a, d) = (&b.actors()[j], &b.actors()[k]);
-            a.hp_ratio()
-                .total_cmp(&d.hp_ratio())
-                .then(d.aggro_order().cmp(&a.aggro_order()))
-                .then(k.cmp(&j))
-        });
+        .min_by(|&j, &k| b.heal_order(HealFilter::HpRatio, j, k));
     if let Some(j) = target.filter(|_| c.talent_heal > 0.) {
         b.heal(i, j, b.actors()[i].attack() * c.talent_heal, false);
     }
@@ -300,15 +424,91 @@ fn snow_damage(b: &mut Battle, target: usize, buff: &Buff) {
     let (Some(i), Some(ticker)) = (buff.source, buff.ticker) else {
         return;
     };
-    let mut damage = DamageEvent::new(
-        Some(i),
-        DamageType::Arts,
-        b.actors()[i].attack() * ticker.data,
-    );
+    let mut damage = DamageEvent::new(Some(i), DamageType::Arts, ticker.data);
     damage.attack_type = AttackType::Buff;
     damage.can_dodge = false;
     damage.tags = vec!["talent", "dot", "tocka:snow"];
     b.deal_damage(target, damage);
+}
+
+fn dot_key(i: usize) -> String {
+    format!("tocka:snow:{}", i + 1)
+}
+
+/// Lays one instance of the second talent's periodic damage from `i` on `target`. Every application is its own
+/// instance, but only the oldest one acts and keeps its 1 s clock. Later ones wait while their time runs
+/// down, and the oldest of them takes over when it ends.
+/// All instances from one source use the largest value among them.
+fn lay_snow_dot(b: &mut Battle, i: usize, target: usize, value: f64, duration: f64) {
+    let key = dot_key(i);
+    let waiting = format!("{key}:q");
+    let held = b.actors()[target]
+        .buffs()
+        .iter()
+        .filter(|buff| buff.key == key || buff.key.starts_with(&waiting))
+        .filter_map(|buff| buff.ticker)
+        .fold(value, |max, ticker| max.max(ticker.data));
+    let laid: Vec<Buff> = b.actors()[target]
+        .buffs()
+        .iter()
+        .filter(|buff| buff.key == key || buff.key.starts_with(&waiting))
+        .cloned()
+        .collect();
+    let running = !laid.is_empty();
+    for mut buff in laid {
+        if let Some(ticker) = buff.ticker.as_mut() {
+            ticker.data = held;
+        }
+        b.actor_mut(target).put(buff);
+    }
+    let mut buff = Buff::new(&key, Value::Null);
+    buff.source = Some(i);
+    buff.left = duration;
+    buff.ticker = Some(BuffTicker { interval: 1., acc: 0., data: held, tick: snow_damage });
+    if running {
+        let serial = {
+            let state = b.actor_mut(i).content_mut().get_or_default::<State>();
+            state.queued += 1;
+            state.queued
+        };
+        buff.key = format!("{waiting}{serial:020}");
+        buff.ticker = Some(BuffTicker { interval: f64::INFINITY, acc: 0., data: held, tick: snow_damage });
+    }
+    b.actor_mut(target).put(buff);
+}
+
+/// The oldest waiting snow DoT takes over, with a fresh trigger clock, once the running one has ended.
+fn promote_snow_dots(b: &mut Battle) {
+    for j in 0..b.actors().len() {
+        let a = &b.actors()[j];
+        if !a.is_enemy() || !a.is_alive() {
+            continue;
+        }
+        let mut next: Vec<(String, String)> = Vec::new();
+        for buff in a.buffs() {
+            let Some(at) = buff.key.find(":q") else { continue };
+            let head = &buff.key[..at];
+            if !buff.key.starts_with("tocka:snow:") || a.buffs().iter().any(|other| other.key == head) {
+                continue;
+            }
+            match next.iter_mut().find(|(h, _)| h == head) {
+                Some(entry) if entry.1 <= buff.key => {}
+                Some(entry) => entry.1 = buff.key.clone(),
+                None => next.push((head.to_string(), buff.key.clone())),
+            }
+        }
+        for (head, waiting) in next {
+            let a = b.actor_mut(j);
+            let Some(mut buff) = a.buffs().iter().find(|buff| buff.key == waiting).cloned() else { continue };
+            a.remove(&waiting);
+            buff.key = head;
+            if let Some(ticker) = buff.ticker.as_mut() {
+                ticker.interval = 1.;
+                ticker.acc = 0.;
+            }
+            a.put(buff);
+        }
+    }
 }
 
 fn snow_burst(
@@ -317,6 +517,7 @@ fn snow_burst(
     main: usize,
     skill: bool,
     attack_id: Option<u32>,
+    atk: f64,
     c: Tocka,
 ) {
     let mut hit = Vec::new();
@@ -328,7 +529,7 @@ fn snow_burst(
         let scale = if skill { c.skill_scale } else { 1. } * source.mul(Attr::AtkScaleMul);
         let pos = b.actors()[main].position();
         for target in b
-            .centre_foes_in_radius(pos, c.snow_radius)
+            .foes_overlapping_circle(pos, c.snow_radius)
             .into_iter()
             .filter(|&j| j != main)
         {
@@ -337,7 +538,7 @@ fn snow_burst(
             }
             let amount = b.actors()[i].attack() * scale;
             let mut damage = DamageEvent::new(Some(i), DamageType::Phys, amount);
-            damage.attack_type = AttackType::Splash;
+            damage.off_target = true;
             damage.source_attack = attack_id;
             damage.is_attack = true;
             damage.is_skill = skill;
@@ -355,16 +556,7 @@ fn snow_burst(
             b.apply_status(Some(i), target, weaken);
         }
         if b.actors()[target].is_alive() && c.dot_scale > 0. && c.snow_duration > 0. {
-            let mut buff = Buff::new(&format!("tocka:snow:{}", i + 1), Value::Null);
-            buff.source = Some(i);
-            buff.left = c.snow_duration;
-            buff.ticker = Some(BuffTicker {
-                interval: 1.,
-                acc: 0.,
-                data: c.dot_scale,
-                tick: snow_damage,
-            });
-            b.actor_mut(target).put(buff);
+            lay_snow_dot(b, i, target, atk * c.dot_scale, c.snow_duration);
         }
         if skill && target != main && c.stun > 0. {
             b.status(i, target, Status::Stun, c.stun);
@@ -378,10 +570,12 @@ pub(super) fn install(h: &mut Hooks) {
             cast.0 = None;
         }
     });
-    on_kit_tick::<Tocka>(h, |b, now| {
-        for i in 0..b.actors().len() {
+    on_kit_tick::<Tocka>(h, |b, now, slots| {
+        promote_snow_dots(b);
+        for &i in slots {
             let a = &b.actors()[i];
-            if a.unit_config::<Tocka>().is_some_and(|c| c.s1.is_some())
+            let Some(c) = a.unit_config::<Tocka>() else { continue };
+            if (c.s1.is_some() || c.s2.is_some())
                 && a.can_act()
                 && b.auto_skill_ready(i)
                 && !a
@@ -389,11 +583,11 @@ pub(super) fn install(h: &mut Hooks) {
                     .get::<AutoCastAt>()
                     .and_then(|cast| cast.0)
                     .is_some_and(|at| now < at - 1e-9)
-                && !s1_picks(b, i).is_empty()
+                && !(if c.s1.is_some() { s1_picks(b, i) } else { s2_picks(b, i) }).is_empty()
                 && b.activate_ready_skill(i, SkillActivation::Explicit)
             {
                 let a = b.actor_mut(i);
-                let next = now + a.interval();
+                let next = now + a.attack_period();
                 a.content_mut().get_or_default::<AutoCastAt>().0 = Some(next);
             }
         }
@@ -402,10 +596,13 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = b.actors()[i].unit_config::<Tocka>().copied() else {
             return;
         };
+        // S1 picks its allies at the start of the cast and affects them when it fires.
         if let Some(s1) = c.s1 {
-            for holder in s1_picks(b, i).into_iter().take(s1.targets) {
-                place(b, i, holder, true, true);
-            }
+            let picks = s1_picks(b, i).into_iter().take(s1.targets).collect();
+            b.set_spell_targets(i, picks);
+            return;
+        }
+        if c.s2.is_some() {
             return;
         }
         if skill.id != S3 {
@@ -421,14 +618,32 @@ pub(super) fn install(h: &mut Hooks) {
             place(b, i, holder, true, false);
         }
     });
+    h.on_skill_spell.on(0, false, |b, i, _| {
+        let Some(c) = b.actors()[i].unit_config::<Tocka>().copied() else {
+            return;
+        };
+        if c.s1.is_some() {
+            for holder in b.spell_targets(i) {
+                if up(&b.actors()[holder]) {
+                    place(b, i, holder, true, true);
+                }
+            }
+        } else if c.s2.is_some() {
+            s2_release(b, i);
+        }
+    });
     h.install_unit.on(0, false, |b, i| {
-        // installShared registers once, at the first Tocka's position in kit order.
+        // Shared listeners register once, at the first Tocka's position in kit order.
         if b.actors()[i].unit_config::<Tocka>().is_some()
             && !b.actors()[..i]
                 .iter()
                 .any(|a| a.unit_config::<Tocka>().is_some())
         {
             b.hooks_mut().on_skill_start.on(1, false, |b, holder, _| {
+                let trigger = b.actors()[holder].buffs().iter().find(|buff| buff.key == S2_TRIGGER).cloned();
+                if let Some(buff) = trigger {
+                    s2_fire(b, holder, &buff);
+                }
                 // A transfer may affect a future start only.
                 let effects: Vec<_> = b.actors()[holder]
                     .buffs()
@@ -474,6 +689,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let now = b.time();
+        let atk = b.actors()[i].attack();
         let a = b.actor_mut(i);
         let armed = a.buffs().iter().any(|buff| buff.key == SNOW_READY);
         if armed {
@@ -481,7 +697,8 @@ pub(super) fn install(h: &mut Hooks) {
         }
         let shots = &mut a.content_mut().get_or_default::<State>().shots;
         for &target in targets {
-            shots.entry(target).or_default().push_back((now, armed));
+            // The shot keeps the ATK at launch.
+            shots.entry(target).or_default().push_back((now, armed, atk));
         }
     });
     h.on_main_attack_hit.on(0, false, |b, i, target, impact| {
@@ -499,16 +716,16 @@ pub(super) fn install(h: &mut Hooks) {
         };
         while queue
             .front()
-            .is_some_and(|(sent, _)| *sent < now - SHOT_MAX_AGE)
+            .is_some_and(|(sent, _, _)| *sent < now - SHOT_MAX_AGE)
         {
             queue.pop_front();
         }
-        let armed = queue.pop_front().is_some_and(|(_, armed)| armed);
+        let (armed, atk) = queue.pop_front().map_or((false, 0.), |(_, armed, atk)| (armed, atk));
         if queue.is_empty() {
             shots.remove(&target);
         }
         if armed {
-            snow_burst(b, i, target, skill, impact.source_attack(), c);
+            snow_burst(b, i, target, skill, impact.source_attack(), atk, c);
         }
     });
     h.on_death_context.on(0, false, |b, target, _, _, _| {

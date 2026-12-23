@@ -12,6 +12,7 @@ const THORNS: &str = "judge:thorns";
 const CHARGED: &str = "skill:judge:charged";
 const PROTECT: &str = "protect";
 const ALONE: &str = "trait:judge:alone";
+// The own tile and the eight around it.
 const X4: &[[i32; 2]] = &[
     [1, -1],
     [1, 0],
@@ -91,7 +92,7 @@ pub(super) fn configure(
         });
     }
     u.kit_config = Some(Rc::new(Judgment {
-        cap: n(defense, "max_hp_ratio", 3.),
+        cap: n(defense, "max_hp_ratio", 3.), // barrier cap as a multiple of max HP
         born: n(defense, "born_hp_ratio", 0.),
         kill: n(defense, "kill_hp_ratio", 0.),
         skill: n(bb, "hp_ratio", 0.),
@@ -110,6 +111,7 @@ pub(super) fn configure(
     Ok(())
 }
 
+// A top-up keeps the existing barrier instance, even an empty one.
 fn gain(battle: &mut Battle, unit: usize, ratio: f64, cap_ratio: f64) {
     let actor = &battle.actors()[unit];
     if !actor.alive || actor.hidden || ratio <= 0. {
@@ -132,11 +134,12 @@ fn gain(battle: &mut Battle, unit: usize, ratio: f64, cap_ratio: f64) {
         1.
     };
     buff.set_absorption(cap.min(have + actor.max_hp() * ratio * scale));
-    buff.injury.priority = -1000;
+    buff.injury.priority = -1000; // absorbs after ordinary listeners have run
     buff.injury.keep_empty_shield = true;
     battle.actor_mut(unit).put(buff);
 }
 
+// Thorns check the barrier before this hit can use it up.
 fn thorns(battle: &mut Battle, unit: usize, _: &Buff, damage: &DamageEvent, _: f64, _: bool) {
     let Some(source) = damage.source else { return };
     let victim = &battle.actors()[unit];
@@ -252,12 +255,13 @@ fn install_thorns(battle: &mut Battle, unit: usize) {
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
+    // The opening actors take the talent here, before their owned kit hooks are installed.
     hooks.on_roster_setup.on(0, false, |battle| {
         for unit in 0..battle.operator_count() {
             install_thorns(battle, unit);
         }
     });
-    // The kit's deploy listener precedes the bond listeners in installContent.
+    // The kit's deploy listener runs before the bond listeners.
     hooks.on_deploy.on(1, false, |battle, unit, _| {
         if let Some(c) = battle.actors()[unit].unit_config::<Judgment>() {
             gain(battle, unit, c.born, c.cap);
@@ -279,8 +283,8 @@ pub(super) fn install(hooks: &mut Hooks) {
             check_alone(battle, unit);
         }
     });
-    on_kit_tick::<Judgment>(hooks, |battle, _| {
-        for unit in 0..battle.actors().len() {
+    on_kit_tick::<Judgment>(hooks, |battle, _, slots| {
+        for &unit in slots {
             check_alone(battle, unit);
             let actor = battle.actor_mut(unit);
             if actor.unit_config::<Judgment>().is_some()
@@ -307,7 +311,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         match k.id.as_str() {
             S1 => {
                 let scale = c.charged_atk;
-                let charged = k.charges > 1 && actor.charges() >= k.charges;
+                let charged = k.charges > 1 && actor.charges() >= k.charges; // Check for maximum charges before the skill spends SP.
                 actor.clear_skill_points();
                 actor.content_mut().get_or_default::<State>().charged = charged;
                 if charged {
@@ -377,6 +381,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             _ => {}
         }
     });
+    // Module UNY-X: less damage from enemies the holder blocks.
     hooks.on_damage_hit.on(0, false, |battle, unit, damage| {
         if let Some(c) = battle.actors()[unit].unit_config::<Judgment>()
             && damage

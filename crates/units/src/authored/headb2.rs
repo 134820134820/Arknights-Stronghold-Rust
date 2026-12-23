@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/op-headb2.js
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{SpGainOptions, SpSource};
@@ -170,6 +169,7 @@ impl Round {
                 );
                 d.credit = Some(s.unit);
                 d.attack_type = AttackType::Splash;
+                d.off_target = true;
                 d.path = Some(AttackPath::Ranged);
                 d.can_dodge = false;
                 d.tags = vec!["headb2Highland"];
@@ -185,8 +185,7 @@ impl Round {
             }
             if depth > 0 {
                 for &next in &cross[1..] {
-                    if b.battlefield().inside(next)
-                        && b.battlefield().terrain_high(next)
+                    if b.battlefield().terrain_high(next)
                         && s.seen.borrow_mut().insert(next)
                     {
                         s.schedule(b, next, depth - 1, 0.125);
@@ -217,9 +216,8 @@ fn round(b: &mut Battle, i: usize, (x, y): (f64, f64), depth: usize, s3: bool) {
         for col in (x - 1.).floor() as i32..=(x + 1.).ceil() as i32 {
             let dx = ((col as f64 - x).abs() - 0.5).max(0.);
             let dy = ((row as f64 - y).abs() - 0.5).max(0.);
-            if dx * dx + dy * dy <= 1. + 1e-9
-                && b.battlefield().inside((row, col))
-                && b.battlefield().terrain_high((row, col))
+            // Tiles come from the whole map, so the highlands beside a field count too.
+            if dx * dx + dy * dy <= 1. + 1e-9 && b.battlefield().terrain_high((row, col))
             {
                 tiles.push((row, col));
             }
@@ -241,7 +239,7 @@ fn hammer(b: &mut Battle, i: usize, depth: usize, c: Headb2) {
     let (r, col) = a.tile();
     let (x, y) = (a.x + fc as f64, a.y + fr as f64);
     let atk = a.attack();
-    // op-headb2.js hammer: normal collider candidates, then the attacker's usual priority.
+    // Hammer: every enemy whose body touches the tile, in her usual target priority.
     let mut main_targets = b.enemies_on_tiles(&[(r + fr, col + fc)], TileCoverage::Collider, false);
     b.sort_enemy_targets(
         i,
@@ -251,7 +249,7 @@ fn hammer(b: &mut Battle, i: usize, depth: usize, c: Headb2) {
     );
     let main = main_targets.first().copied();
     let others: Vec<_> = b
-        .centre_foes_in_radius((x, y), 1.5)
+        .foes_overlapping_circle((x, y), 1.5)
         .into_iter()
         .filter(|&j| Some(j) != main && !b.actors()[j].is_flying())
         .collect();
@@ -267,11 +265,32 @@ fn hammer(b: &mut Battle, i: usize, depth: usize, c: Headb2) {
             d.amount *= c.share;
             d.multiplier = c.splash;
             d.attack_type = AttackType::Splash;
+            d.off_target = true;
         }
         b.deal_damage(j, d);
     }
     round(b, i, (x, y), depth, true);
 }
+fn s3_strike(b: &mut Battle, i: usize, seq: u32, n: usize, done: &Cell<usize>, c: Headb2) {
+    let a = &b.actors()[i];
+    if !a.alive
+        || a.hidden
+        || !a.active
+        || a.deployment() != seq
+        || a.content.get::<Casts>().is_none_or(|s| s.0 != n)
+        || a.flag(Flag::Stun)
+    {
+        return;
+    }
+    let depth = done.get();
+    hammer(b, i, depth, c);
+    done.set(depth + 1);
+    if c.step != 0. {
+        b.actor_mut(i)
+            .put(Buff::new(STEP, json!({"atkPct":c.step*(depth+1) as f64})));
+    }
+}
+
 pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
         let Some(c) = b.actors()[i].unit_config::<Headb2>().copied() else {
@@ -303,7 +322,6 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         let a = b.actor_mut(i);
-        let seq = a.deployment();
         let cast = a.content_mut().get_or_default::<Casts>();
         cast.0 += 1;
         let n = cast.0;
@@ -317,28 +335,23 @@ pub(super) fn install(h: &mut Hooks) {
                 a.set_skill_time_left(Some(k.duration));
             }
         }
+    });
+    // The first S3 strike is the spell, at frame 33 of the clip. The others follow at frames
+    // 84, 133, 182 and 233.
+    h.on_skill_spell.on(0, false, |b, i, k| {
+        let Some(c) = b.actors()[i].unit_config::<Headb2>().copied() else {
+            return;
+        };
         if k.id == SKILLS[2] {
+            let a = &b.actors()[i];
+            let seq = a.deployment();
+            let n = a.content.get::<Casts>().map_or(0, |s| s.0);
             let done = Rc::new(Cell::new(0));
-            for frame in [33, 84, 133, 182, 233] {
+            s3_strike(b, i, seq, n, &done, c);
+            for frame in [84, 133, 182, 233] {
                 let done = done.clone();
-                b.after_effect(frame as f64 / 30., false, move |b| {
-                    let a = &b.actors()[i];
-                    if !a.alive
-                        || a.hidden
-                        || !a.active
-                        || a.deployment() != seq
-                        || a.content.get::<Casts>().is_none_or(|s| s.0 != n)
-                        || a.flag(Flag::Stun)
-                    {
-                        return;
-                    }
-                    let depth = done.get();
-                    hammer(b, i, depth, c);
-                    done.set(depth + 1);
-                    if c.step != 0. {
-                        b.actor_mut(i)
-                            .put(Buff::new(STEP, json!({"atkPct":c.step*(depth+1) as f64})));
-                    }
+                b.after_effect((frame - 33) as f64 / 30., false, move |b| {
+                    s3_strike(b, i, seq, n, &done, c);
                 });
             }
         }
@@ -389,7 +402,7 @@ pub(super) fn install(h: &mut Hooks) {
                 // One melee attack shares the primary target's count across every splash hit.
                 let (x, y) = b.actors()[j].position();
                 let count = b
-                    .centre_foes_in_radius((x, y), 1.)
+                    .foes_overlapping_circle((x, y), 1.)
                     .into_iter()
                     .filter(|&t| t != j && !b.actors()[t].is_flying())
                     .count();

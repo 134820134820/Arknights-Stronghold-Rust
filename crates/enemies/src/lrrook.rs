@@ -18,6 +18,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Chalice {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
+    // The low priority shares damage only after the other HP guards have run.
     spawn: Some(|battle, owner, _| {
         battle
             .hooks_mut()
@@ -54,7 +55,7 @@ fn chalice_share(battle: &mut Battle, target: usize, damage: &DamageEvent, hp: &
     }
     let source = damage.source;
     let credit = source.or(damage.credit);
-    // chaliceShare reserves only once per event and retains attribution for source-less damage.
+    // The share is reserved only once per event and keeps attribution for source-less damage.
     hp.reserve(1. - config.keep, SHARE_TAG, move |battle, amount, tags| {
         let mut shared = DamageEvent::new(source, DamageType::True, amount);
         shared.credit = credit;

@@ -1,45 +1,46 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = ["crates/match"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.1"
 edition = "2024"
-rust-version = "1.88"
 license = "GPL-3.0-or-later"
+rust-version = "1.88"
 
 [workspace.dependencies]
 simcore-season = { path = "crates/season" }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
-simcore = { path = "." }
+simcore = { path = "crates/battle" }
+simcore-match = { path = "crates/match" }
+serde = { version = "1", features = ["derive", "rc"] }
 simcore-engine = { path = "crates/engine" }
 simcore-model = { path = "crates/model" }
 simcore-units = { path = "crates/units" }
 simcore-effects = { path = "crates/effects" }
 simcore-enemies = { path = "crates/enemies" }
 simcore-stages = { path = "crates/stages" }
+simcore-live = { path = "crates/live" }
 
-[package]
-autoexamples = false
-name = "simcore"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-simcore-season.workspace = true
-simcore-engine.workspace = true
-simcore-model.workspace = true
-simcore-units.workspace = true
-simcore-effects.workspace = true
-simcore-enemies.workspace = true
-simcore-stages.workspace = true
-serde_json.workspace = true
-
+[profile.release]
+lto = "thin"
+codegen-units = 1
 
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.test]
 debug = "line-tables-only"
+
+[workspace.lints.clippy]
+# Style only: these forms are used on purpose throughout the rules code.
+collapsible_if = "allow"
+collapsible_match = "allow"
+double_ended_iterator_last = "allow"
+items_after_test_module = "allow"
+large_enum_variant = "allow"
+needless_range_loop = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+result_large_err = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"

@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/standin-sharp2.js — char_617_sharp2.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff};
@@ -52,8 +51,7 @@ fn check_speed(b: &mut Battle) {
         return;
     };
     let key = "sharp2:t2";
-    let want =
-        u.is_alive() && !u.is_hidden() && b.range_targets_in_index_order(i, false).len() >= c.count;
+    let want = u.is_alive() && !u.is_hidden() && b.range_has(i, false, c.count);
     let has = u.buffs().iter().any(|buff| buff.key == key);
     if want && !has {
         let speed = c.speed;
@@ -95,6 +93,9 @@ fn install_sharp(b: &mut Battle, i: usize) {
                     && e.hp() > 0.
                     && !hit.tags.contains(&"hpLoss")
                 {
+                    // Deal additional arts damage after applying the
+                    // target's resistance. Deduct it directly from HP
+                    // without triggering another round of damage effects.
                     b.lose_hp_credited(
                         j,
                         u.s.atk * c.loss_scale,

@@ -1,8 +1,5 @@
 use super::*;
 
-#[derive(Debug)]
-struct AttackAction(fn(&mut Battle, usize) -> bool);
-
 #[derive(Debug, Default)]
 struct DeploymentDiscount(f64);
 
@@ -36,10 +33,10 @@ impl CardDeploymentCost {
         card_found
     }
 
-    fn on_spawn(&mut self, deployment: u32, card_found: bool, retry: bool) {
+    fn on_spawn(&mut self, deployment: u32, card_found: bool) {
         if std::mem::take(&mut self.pending_spawn) {
             let cleared = self.cleanup(card_found);
-            self.retry_on_finish = (retry && !cleared).then_some(deployment);
+            self.retry_on_finish = (!cleared).then_some(deployment);
         }
     }
 
@@ -56,23 +53,22 @@ mod card_deployment_cost_tests {
     use super::CardDeploymentCost;
 
     #[test]
-    fn retry_only_on_the_failed_card_holders_finish_in_the_hotfix() {
-        for (retry, found_on_spawn, found_on_finish, expected) in [
-            (true, true, true, None),
-            (true, false, true, None),
-            (true, false, false, Some(22.)),
-            (false, false, true, Some(22.)),
+    fn retry_only_on_the_failed_card_holders_finish() {
+        for (found_on_spawn, found_on_finish, expected) in [
+            (true, true, None),
+            (false, true, None),
+            (false, false, Some(22.)),
         ] {
             let mut a = CardDeploymentCost::new(10.);
             let mut b = CardDeploymentCost::new(22.);
             a.set_override(22.);
             b.set_override(10.);
-            a.on_spawn(1, found_on_spawn, retry);
-            assert_eq!(a.retry_on_finish, (retry && !found_on_spawn).then_some(1));
+            a.on_spawn(1, found_on_spawn);
+            assert_eq!(a.retry_on_finish, (!found_on_spawn).then_some(1));
             a.on_finish(2, true);
             assert_eq!(a.override_cost, (!found_on_spawn).then_some(22.));
             a.on_finish(1, found_on_finish);
-            a.on_spawn(3, true, retry);
+            a.on_spawn(3, true);
             assert_eq!(a.override_cost, expected);
             assert_eq!(b.override_cost, Some(10.));
         }
@@ -156,18 +152,11 @@ pub(super) struct SpiritPulse {
     remaining: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub enum SkillCostRounding {
-    #[default]
-    Floor,
-    Ceil,
-}
-
 impl Actor {
     pub fn base_sp_cost(&self) -> Option<f64> {
         Some(self.op.as_ref()?.skill.as_ref()?.cost)
     }
-    /// SkillRuntime.spCost after active modifiers and rounding.
+    /// SP cost after active modifiers and rounding.
     pub fn current_sp_cost(&self) -> Option<f64> {
         self.skill_definition().map(|skill| self.sp_cost(skill))
     }
@@ -176,36 +165,29 @@ impl Actor {
         self.base.aspd
     }
 
-    pub fn sp_cost_multiplier(&self) -> f64 {
-        self.skill_cost_multiplier.unwrap_or(1.)
-    }
-
-    pub fn set_sp_cost_multiplier(&mut self, multiplier: f64, rounding: Option<SkillCostRounding>) {
-        if let Some(rounding) = rounding {
-            self.skill_cost_rounding = rounding;
+    /// The new cost is stored as an integer at once. A later effect reads that cost,
+    /// including any active flat adjustment, before it rounds again.
+    pub fn set_sp_cost(&mut self, cost: f64) {
+        let Some(c) = self.op.clone() else { return };
+        let Some(k) = &c.skill else { return };
+        let total = self.total_skill_points(k);
+        self.skill_cost_override = Some(cost - self.skill_cost_flat);
+        if k.kind == SkillKind::Passive {
+            return;
         }
-        self.skill_cost_multiplier = Some(if multiplier.is_finite() && multiplier >= 0. {
-            multiplier
-        } else {
-            1.
-        });
-        if let Some(c) = self.op.clone()
-            && let Some(k) = &c.skill
-        {
-            self.normalize_sp(k);
+        // A cost change alters the maximum SP, not the SP held. Stored charges are split again at the new
+        // price. Any excess stays on the last bar until the next SP reduction.
+        self.charges = 0;
+        self.sp = total;
+        self.normalize_sp(k);
+        let cost = self.sp_cost(k);
+        if cost > 0. {
+            self.sp += (total - k.charges as f64 * cost).max(0.);
         }
     }
 
     pub(super) fn sp_cost(&self, k: &SkillContent) -> f64 {
-        let raw = k.cost * self.sp_cost_multiplier() + self.skill_cost_flat;
-        let cost = match self.skill_cost_rounding {
-            SkillCostRounding::Floor => raw.floor(),
-            SkillCostRounding::Ceil => {
-                let minimum = f64::from(k.cost > 0.);
-                let rounded = (raw - 1e-9).ceil();
-                if rounded < minimum { minimum } else { rounded }
-            }
-        };
+        let cost = (self.skill_cost_override.unwrap_or(k.cost) + self.skill_cost_flat).floor();
         if cost.is_finite() {
             cost.max(0.)
         } else {
@@ -265,6 +247,12 @@ impl Actor {
                 .and_then(|u| u.skill.as_ref())
                 .is_some_and(|k| k.kind == SkillKind::Ammo)
         {
+            if count > 0
+                && self.ammo == 0
+                && self.skill_definition().is_some_and(|k| k.finish_ammo_cycle)
+            {
+                self.set_skill_time_left(None);
+            }
             self.ammo = self.ammo.saturating_add(count);
         }
     }
@@ -282,6 +270,7 @@ impl Actor {
             .funnel_target = target;
     }
 
+    /// The drone damage ramp uses the holder's current limit at impact.
     pub fn funnel_profile(&self) -> Option<Funnel> {
         let mut profile = self.op.as_ref()?.profile.funnel.clone()?;
         if let Some(maximum) = self
@@ -340,6 +329,7 @@ impl Actor {
         }
     }
 
+    /// Time of the last damaging hit, recorded before the damage-taken handlers run.
     pub fn last_hit_time(&self) -> f64 {
         self.last_hit_at
     }
@@ -377,16 +367,28 @@ impl Actor {
             .set_override(cost);
     }
 
-    /// Raw card cost after an override, before the card's ordinary cost modifiers.
-    pub fn card_base_deployment_cost(&self) -> f64 {
-        self.content.get::<CardDeploymentCost>().map_or_else(
-            || self.base_deployment_cost(),
-            |card| card.override_cost.unwrap_or(card.raw),
-        )
-    }
     pub fn is_waiting_operator(&self) -> bool {
         self.op.is_some() && self.token.is_none() && !self.alive && !self.removed
     }
+    /// While respawning is disabled the redeployment timer never runs out.
+    pub fn disable_card_respawn(&mut self) -> bool {
+        if !self.is_waiting_operator() || !self.respawn.is_finite() {
+            return false;
+        }
+        self.respawn = f64::INFINITY;
+        true
+    }
+
+    pub fn enable_card_respawn(&mut self, now: f64, wait_first_period: bool) {
+        if self.is_waiting_operator() && self.respawn == f64::INFINITY {
+            self.respawn = now;
+            if wait_first_period && !self.has_reborn_card() {
+                self.respawn +=
+                    self.op.as_ref().unwrap().stats.respawn_time * self.mul(Attr::RedeployMul);
+            }
+        }
+    }
+
     pub fn scale_redeployment_delay(&mut self, now: f64, factor: f64) {
         if self.respawn.is_finite() {
             self.respawn = now + (self.respawn - now).max(0.) * factor;
@@ -399,7 +401,11 @@ impl Actor {
             .get::<CardDeploymentCost>()
             .and_then(|card| card.override_cost.map(|cost| cost - card.raw))
             .unwrap_or(0.);
-        (self.base_deployment_cost() + override_delta - discount).max(0.) * self.mul(Attr::CostMul)
+        // A revive card scales the cost by its cost_scale 0.
+        let card = if self.has_reborn_card() { 0. } else { 1. };
+        (self.base_deployment_cost() + override_delta - discount).max(0.)
+            * self.mul(Attr::CostMul)
+            * card
     }
 
     /// Store one unit of attack energy when below the cap; true when stored.
@@ -430,12 +436,13 @@ impl Battle {
                 .field_owner
                 .is_some_and(|seat| self.field.players.get(seat).is_some());
         if spawn {
-            cost.on_spawn(actor.seq, card_found, self.regulation_hotfix);
+            cost.on_spawn(actor.seq, card_found);
         } else {
             cost.on_finish(actor.seq, card_found);
         }
     }
 
+    // Only undeployed guards of the deploying unit's player get the discount.
     pub(super) fn discount_undeployed_guards(&mut self, source: usize, cut: f64, cap: f64) {
         let owner = self.actors[source].field_owner;
         for actor in &mut self.actors[..self.operator_end] {
@@ -449,37 +456,6 @@ impl Battle {
             {
                 let discount = actor.fields.content.get_or_default::<DeploymentDiscount>();
                 discount.0 = (discount.0 + cut).min(cap).min(unit.stats.cost);
-            }
-        }
-    }
-
-    pub(super) fn tick_unit_ground_aspd(&mut self) {
-        if self.tick == 0 || self.tick % 3 != 0 {
-            return;
-        }
-        for i in 0..self.n_ops {
-            let actor = &self.actors[i];
-            let Some(aspd) = actor.op.as_ref().and_then(|unit| {
-                unit.talents.iter().find_map(|t| match t {
-                    Talent::GroundRangeAttackSpeed { aspd } => Some(*aspd),
-                    _ => None,
-                })
-            }) else {
-                continue;
-            };
-            let range = self.unit_range(i);
-            let active = actor.alive
-                && self.actors.iter().enumerate().any(|(j, target)| {
-                    target.is_area_target()
-                        && (target.is_enemy() && !target.is_flying())
-                        && self.indexed_range(i, j, &range)
-                });
-            let key = "swllow:ground";
-            let has = actor.buffs.iter().any(|buff| buff.key == key);
-            if active && !has {
-                self.actors[i].put(Buff::new(key, json!({"aspd": aspd})));
-            } else if !active && has {
-                self.actors[i].remove(key);
             }
         }
     }
@@ -509,7 +485,7 @@ impl Battle {
         if !actor.alive || !actor.active {
             return None;
         }
-        for j in self.foes_in_radius(pulse.anchor, pulse.skill.radius) {
+        for j in self.foes_overlapping_circle(pulse.anchor, pulse.skill.radius) {
             if !self.actors[j].alive {
                 continue;
             }
@@ -541,18 +517,18 @@ impl Battle {
 
     fn unit_attacks_allies(&self, i: usize) -> bool {
         let actor = &self.actors[i];
-        actor.active
-            && actor
-                .op
-                .as_ref()
-                .and_then(|unit| unit.skill.as_ref())
-                .is_some_and(|skill| skill.attack_allies_and_ignore_abnormal)
+        actor.active && actor.attacks_allies()
     }
 
     pub(super) fn unit_refuses_status(&self, i: usize, status: Status) -> bool {
         self.unit_attacks_allies(i) && status.is_abnormal()
     }
 
+    // Select at least one target, up to block count.
+    // Prefer the operator's own blocked enemies, then
+    // other units in range by taunt. At equal taunt
+    // allies precede unblocked enemies. The simulation
+    // breaks ally ties by most recent deployment.
     fn friendly_attack_cap(&self, i: usize) -> usize {
         (self.actors[i].s.block.max(0.0) as usize).max(1)
     }
@@ -560,9 +536,7 @@ impl Battle {
     fn friendly_attack_targets(&self, i: usize) -> Vec<usize> {
         let range = self.unit_range(i);
         let mut out: Vec<usize> = self
-            .actors
-            .iter()
-            .enumerate()
+            .allies()
             .filter_map(|(j, target)| {
                 (i != j
                     && target.alive
@@ -624,8 +598,8 @@ impl Battle {
         }
         let targets = self.friendly_attack_targets(i);
         if !targets.is_empty() {
-            // 2c G1: her attack at the allies is the attack ability's cast (begin_attack: the wind-up with a model-2
-            // record; else at once and the interval restarted, as before)
+            // her attack at the allies is the attack ability's cast (begin_attack: with a wind-up when
+            // its timing is known, else at once)
             self.begin_attack(i, &targets);
         }
     }
@@ -645,13 +619,12 @@ impl Battle {
             else {
                 continue;
             };
-            let limit = radius * radius;
-            let caught: Vec<usize> = (0..self.actors.len())
-                .filter(|&j| {
-                    let a = &self.actors[j];
-                    let (dx, dy) = (a.x - x, a.y - y);
-                    a.enemy.is_some() && a.alive && !a.hidden && dx * dx + dy * dy <= limit
-                })
+            // The talent hits every enemy present in
+            // the circle, including invisible, sleeping
+            // and otherwise untargetable enemies.
+            let caught: Vec<usize> = self
+                .field_foes()
+                .filter_map(|(j, a)| (!a.hidden && a.overlaps_circle(x, y, radius)).then_some(j))
                 .collect();
             for j in caught {
                 self.damage_non_attack(i, j, DamageType::Arts, atk * scale);
@@ -686,8 +659,9 @@ impl Battle {
         }
     }
 
+    /// A trait may spend its ready attack on another action, such as a reload.
     pub fn set_attack_action(&mut self, i: usize, act: fn(&mut Battle, usize) -> bool) {
-        self.actors[i].fields.content.insert(AttackAction(act));
+        self.actors[i].attack_action = Some(act);
     }
 
     pub fn had_attack_target(&self, i: usize) -> Option<bool> {
@@ -695,10 +669,7 @@ impl Battle {
     }
 
     pub(super) fn unit_can_attack(&mut self, i: usize) -> bool {
-        if let Some(act) = self.actors[i]
-            .content
-            .get::<AttackAction>()
-            .map(|action| action.0)
+        if let Some(act) = self.actors[i].attack_action
             && !act(self, i)
         {
             return false;
@@ -714,8 +685,8 @@ impl Battle {
         if unit.profile.binding_attack.is_none() {
             return true;
         }
-        // The binding trait's canAttack counts enemies and blocked enemies. Registered ally targets
-        // are added later by normal target acquisition, after this gate has passed.
+        // The binding trait allows an attack only with an enemy in range or blocked. Registered ally
+        // targets are added later by normal target acquisition, after this gate has passed.
         self.targets_filtered(i, true, false, false)
             .into_iter()
             .any(|j| self.actors[j].is_enemy())
@@ -747,7 +718,7 @@ impl Battle {
             actor.recalc();
         }
         let release = skill.release_funnel.as_ref().map(|_| FunnelRelease {
-            cooldown: actor.interval(),
+            cooldown: actor.attack_period(),
             target: None,
             scale: None,
         });
@@ -794,7 +765,7 @@ impl Battle {
                 if !self.actors[j].flag(Flag::Bind) {
                     continue;
                 }
-                let mut event = DamageEvent::legacy(
+                let mut event = DamageEvent::from_tags(
                     Some(i),
                     DamageType::Arts,
                     self.actors[i].s.atk * periodic.scale,
@@ -816,6 +787,9 @@ impl Battle {
         else {
             return;
         };
+        // The drone follows the body's attack target. When
+        // that target disappears, recall the drone and send
+        // it again on the body's next attack during the skill.
         {
             state.cooldown -= DT;
             if state.target.is_some_and(|j| !self.actors[j].alive) {
@@ -823,7 +797,7 @@ impl Battle {
             } else {
                 if let Some(j) = state.target.filter(|_| state.cooldown <= 1e-9) {
                     let actor = &self.actors[i];
-                    state.cooldown = actor.interval();
+                    state.cooldown = actor.attack_period();
                     let Some(f) = actor.funnel_profile() else {
                         self.fault
                             .get_or_insert_with(|| "missing funnel profile".into());
@@ -854,7 +828,7 @@ impl Battle {
         if !self.actors[i].fields.active {
             return;
         }
-        let interval = self.actors[i].interval();
+        let interval = self.actors[i].attack_period();
         if let Some(state) = self.actors[i]
             .fields
             .content
@@ -873,7 +847,7 @@ impl Battle {
         let Some(c) = &actor.op else {
             return UnitImpact::default();
         };
-        let skill = c.skill.as_ref().filter(|_| actor.active);
+        let skill = c.skill.as_ref().filter(|k| actor.uses_skill_attack(k));
         UnitImpact {
             source_attack: None,
             attack_scale: 1.,
@@ -1071,6 +1045,8 @@ impl Battle {
 
 pub(super) fn install(h: &mut hooks::Hooks) {
     hooks::attack_events::install(h);
+    // Heal multipliers apply at ordinary priority. The barrier handler runs at -100, so the overflow it
+    // converts already includes them.
     h.on_heal.on(0, false, Battle::scale_skill_heal);
     h.on_heal.on(-100, false, Battle::pour_heal_barrier);
     h.on_ally_death.on(0, false, Battle::unit_death);

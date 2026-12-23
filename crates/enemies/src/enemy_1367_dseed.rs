@@ -31,7 +31,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         if *elapsed >= 1. - 1e-9 {
             *elapsed -= 1.;
             let loss = actor.effective_max_hp() * ratio;
-            battle.lose_hp(i, loss, None, &[]);
+            battle.apply_skipped_loss(i, loss, None, &[]);
         }
     }),
     ..Hooks::EMPTY

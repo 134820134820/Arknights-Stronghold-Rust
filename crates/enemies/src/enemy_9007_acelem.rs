@@ -5,8 +5,8 @@ use simcore_model::math::hypot;
 
 const PARASITE: &str = "ab:parasite";
 const ATTACHED: &str = "ab:parasiteAttached";
-const INTERVAL: f64 = 0.2;
-const SPREAD: f64 = 1000.;
+const INTERVAL: f64 = 0.2; // seconds between attachment checks
+const SPREAD: f64 = 1000.; // element injury spread to each neighbour
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Params {
@@ -45,6 +45,7 @@ fn infection(actor: &Actor) -> Option<Infection> {
         .flatten()
 }
 
+// The attached parasite periodically damages its host.
 fn pulse(battle: &mut Battle, target: usize, _: &Buff) {
     let Some(mark) = infection(&battle.actors()[target]) else {
         return;
@@ -63,6 +64,7 @@ fn pulse(battle: &mut Battle, target: usize, _: &Buff) {
     }
 }
 
+// When an element bursts on the host, it spreads to the allies on the four adjacent tiles.
 fn spread(battle: &mut Battle, target: usize, element: &str) {
     let Some(mark) = infection(&battle.actors()[target]) else {
         return;
@@ -94,6 +96,7 @@ fn spread(battle: &mut Battle, target: usize, element: &str) {
     }
 }
 
+// Installed once per battle; the hooks look up the host's current parasite buff.
 fn install(battle: &mut Battle) {
     if battle.content().get::<ParasiteHooks>().is_some() {
         return;
@@ -125,6 +128,7 @@ fn detach(battle: &mut Battle, source: usize) {
     }
 }
 
+// The parasite moves to its blocker's centre and stays attached until the block ends.
 fn attach(battle: &mut Battle, source: usize, target: usize, params: Params) {
     install(battle);
     let (r, c) = battle.actors()[target].tile();
@@ -141,7 +145,7 @@ fn attach(battle: &mut Battle, source: usize, target: usize, params: Params) {
     host.content_mut().insert(Infection { source, params });
     let mut buff = Buff::new(PARASITE, Value::Null);
     buff.ticker = Some(BuffTicker {
-        interval: 1.,
+        interval: 1., // seconds between hits on the host
         acc: 0.,
         data: 0.,
         tick: pulse,
@@ -150,6 +154,7 @@ fn attach(battle: &mut Battle, source: usize, target: usize, params: Params) {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
+    // The parasite is a low-priority target and releases its host when it dies.
     spawn: Some(|battle, source, _| {
         taunt(battle.actor_mut(source), -1.);
         battle
@@ -162,6 +167,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             });
     }),
     tick_hidden: true,
+    // It checks for a living blocker every 0.2 s.
     tick: Some(|battle, source, ability| {
         let Some(&params) = ability.config::<Params>() else {
             return;

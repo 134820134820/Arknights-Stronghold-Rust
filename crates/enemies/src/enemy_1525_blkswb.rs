@@ -2,7 +2,7 @@ use super::*;
 use simcore_engine::engine::StatusEvent;
 use simcore_model::{math::hypot, unit_content::SkillKind};
 
-const CIRCLE_CLIP: f64 = 2.067;
+const CIRCLE_CLIP: f64 = 62. / 30.;
 
 #[derive(Debug)]
 pub(super) struct Params {
@@ -68,6 +68,7 @@ impl Mace {
     }
 }
 
+// DEF penetration applies only against the operator blocking it.
 fn penetration(battle: &Battle, source: usize, target: usize, p: &Params) -> f64 {
     let actor = &battle.actors()[source];
     if actor.blocker() != Some(target) {
@@ -80,6 +81,7 @@ fn penetration(battle: &Battle, source: usize, target: usize, p: &Params) -> f64
     p.penetration[usize::from(second_form)]
 }
 
+// Distance from point p to the segment ab.
 fn segment_distance((px, py): (f64, f64), (ax, ay): (f64, f64), (bx, by): (f64, f64)) -> f64 {
     let (dx, dy) = (bx - ax, by - ay);
     let length_sq = dx * dx + dy * dy;
@@ -91,6 +93,7 @@ fn segment_distance((px, py): (f64, f64), (ax, ay): (f64, f64), (bx, by): (f64, 
     hypot(px - (ax + projection * dx), py - (ay + projection * dy))
 }
 
+// Blinks forward past its blocker, striking the operators along the path.
 fn blink(battle: &mut Battle, source: usize, blocker: usize, skill: &Value) {
     let bb = &skill["bb"];
     let Some(from) = battle.blink_enemy_forward(source, num(bb, "dist", 1.5)) else {
@@ -121,7 +124,8 @@ fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
     let now = battle.time();
     let actor = battle.actor_mut(source);
     let blocker = actor.blocker();
-    let allowed = actor.can_cast_enemy_skill(now, false);
+    let second = actor.content().get::<Mace>().is_some_and(|state| state.form == Form::Second);
+    let allowed = can_cast_skill(actor, now, if second { "Blink2" } else { "Blink" });
     let Some(state) = actor.content_mut().get_mut::<Mace>() else {
         return;
     };
@@ -151,7 +155,7 @@ fn circle(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bool) -
     let radius = num(bb, "range_radius", 0.);
     if skill.is_null()
         || state.circle[form] > 1e-9
-        || !actor.can_cast_enemy_skill(battle.time(), false)
+        || !can_cast_skill(actor, battle.time(), if form == 1 { "CircleAttack2" } else { "CircleAttack" })
         || battle.enemy_skill_targets(source, radius).is_empty()
     {
         return None;
@@ -170,6 +174,7 @@ fn circle(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bool) -
     Some(CIRCLE_CLIP)
 }
 
+// Each HP threshold crossed sends out a separate wave.
 fn clear_skill_points(
     battle: &mut Battle,
     source: usize,
@@ -183,6 +188,7 @@ fn clear_skill_points(
     if p.clear_step <= 0. {
         return;
     }
+    // One hit can cross several thresholds; the bound only guards the loop.
     for _ in 0..64 {
         let actor = battle.actor_mut(source);
         if !actor.is_alive() {
@@ -220,6 +226,7 @@ fn clear_skill_points(
     }
 }
 
+// The second form starts with stealth and full HP.
 fn finish(actor: &mut Actor, p: &Params) {
     actor.content_mut().insert(Mace::new(p, Form::Second));
     let mut stealth = Buff::new("ab:stealth", Value::Null);

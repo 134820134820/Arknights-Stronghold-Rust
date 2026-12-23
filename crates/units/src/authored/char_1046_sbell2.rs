@@ -1,7 +1,5 @@
-// server/sim/content/kits/ops/chess_char_6_02-sbell2.js
 use super::*;
-use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, PushDirection, StatusEvent};
+use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, Flag, PushDirection, StatusEvent};
 use simcore_model::{grid::Tile, math::hypot};
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -118,6 +116,7 @@ fn ice(b: &Battle, i: usize) -> Option<usize> {
         .position(|a| a.alive && a.key() == ICE && a.summon_owner() == Some(i))
 }
 
+// Freeze a goal tile by placing an inert ice summon on it, one at a time.
 fn freeze_tile(b: &mut Battle, i: usize, p: Tile) -> bool {
     if !b.battlefield().is_goal(p) || ice(b, i).is_some() || b.reserved(p, None) {
         return false;
@@ -131,7 +130,6 @@ fn freeze_tile(b: &mut Battle, i: usize, p: Tile) -> bool {
     true
 }
 
-// sbell2.addSnow
 fn add_snow(b: &mut Battle, i: usize, p: Tile, c: Config) -> bool {
     if !b.battlefield().ground_terrain(p) || ice(b, i).is_some_and(|j| b.actors()[j].tile() == p) {
         return false;
@@ -232,9 +230,9 @@ fn snow_tick(b: &mut Battle, i: usize, c: Config) {
         }
         if let Some(&layers) = snow(b, i).tiles.get(&p) {
             if b.actors()[j].alive && c.slow != 0. {
-                let mut v = Buff::new(
+                let mut v = Buff::stats(
                     "sbell2:snow",
-                    json!({"moveMul":(1.+c.slow*f64::from(layers)).max(0.)}),
+                    [(Attr::MoveMul, (1. + c.slow * f64::from(layers)).max(0.))],
                 );
                 v.left = 0.2;
                 v.source = Some(i);
@@ -271,7 +269,6 @@ fn snow_tick(b: &mut Battle, i: usize, c: Config) {
     }
 }
 
-// sbell2.lureGoal
 fn lure_goal(b: &mut Battle, i: usize, j: usize) -> Option<Tile> {
     let (r, c) = b.actors()[i].tile();
     let (x, y) = b.actors()[j].position();
@@ -298,14 +295,9 @@ fn lure_goal(b: &mut Battle, i: usize, j: usize) -> Option<Tile> {
     }
 }
 
-// sbell2 S1 onStart
+// S1 takes its targets, strikes and pushes when the spell lands; the snow ahead of her is there from
+// the cast's start.
 fn frost_nova(b: &mut Battle, i: usize, c: Config) {
-    let (fr, fc) = match b.actors()[i].dir.as_str() {
-        "UP" => (1, 0),
-        "DOWN" => (-1, 0),
-        "LEFT" => (0, -1),
-        _ => (0, 1),
-    };
     for j in b.range_targets_in_index_order(i, false) {
         damage(b, i, j, c.scale, true, &["skill"]);
         if b.actors()[j].alive {
@@ -317,6 +309,15 @@ fn frost_nova(b: &mut Battle, i: usize, c: Config) {
             }
         }
     }
+}
+
+fn snow_forward(b: &mut Battle, i: usize, c: Config) {
+    let (fr, fc) = match b.actors()[i].dir.as_str() {
+        "UP" => (1, 0),
+        "DOWN" => (-1, 0),
+        "LEFT" => (0, -1),
+        _ => (0, 1),
+    };
     let (r, col) = b.actors()[i].tile();
     for d in 1..=c.forward {
         let p = (r + d * fr, col + d * fc);
@@ -327,7 +328,7 @@ fn frost_nova(b: &mut Battle, i: usize, c: Config) {
     }
 }
 
-// sbell2 S3 onStart
+// S3 start: lure every enemy in range except fliers and bosses.
 fn lure(b: &mut Battle, i: usize, c: Config) {
     for j in b.range_targets_in_index_order(i, false) {
         if b.actors()[j].is_flying() || b.actors()[j].is_boss() {
@@ -375,10 +376,15 @@ fn install_sbell(b: &mut Battle, unit: usize) {
         }
         let c = *b.actors()[i].unit_config::<Config>().unwrap();
         if d.kind != DamageType::Element && c.cold > 0. {
-            if let Some(j) = d
-                .source
-                .filter(|&j| b.actors()[j].is_enemy() && b.actors()[j].alive)
-            {
+            // An untargetable, invulnerable or invisible attacker is not chilled.
+            if let Some(j) = d.source.filter(|&j| {
+                let e = &b.actors()[j];
+                e.is_enemy()
+                    && e.alive
+                    && !e.flag(Flag::Untargetable)
+                    && !e.flag(Flag::Invulnerable)
+                    && !e.stealthed()
+            }) {
                 b.apply_status(Some(i), j, StatusEvent::new(Status::Cold, c.cold));
             }
         }
@@ -411,10 +417,18 @@ fn install_sbell(b: &mut Battle, unit: usize) {
         if b.hook_owner() == Some(i) {
             let c = *b.actors()[i].unit_config::<Config>().unwrap();
             match c.kind {
-                1 => frost_nova(b, i, c),
-                2 => snow(b, i).spread = Some(c.spread), // sbell2 S2 onStart
+                1 => snow_forward(b, i, c),
+                2 => snow(b, i).spread = Some(c.spread), // S2 start
                 3 if c.lure > 0. => lure(b, i, c),
                 _ => {}
+            }
+        }
+    });
+    h.on_skill_spell.on_owned(unit, 0, false, |b, i, _| {
+        if b.hook_owner() == Some(i) {
+            let c = *b.actors()[i].unit_config::<Config>().unwrap();
+            if c.kind == 1 {
+                frost_nova(b, i, c);
             }
         }
     });
@@ -434,7 +448,7 @@ fn install_sbell(b: &mut Battle, unit: usize) {
             if b.actors()[i].alive && !b.actors()[i].hidden {
                 let n = (b.range_targets_in_index_order(i, false).len() as f64).min(c.module_cap);
                 if n > 0. {
-                    let mut v = Buff::new("sbell2:heart", json!({"dmgDealtMul":1.+c.module*n}));
+                    let mut v = Buff::stats("sbell2:heart", [(Attr::DmgDealtMul, 1. + c.module * n)]);
                     v.left = 0.4;
                     b.actor_mut(i).put(v);
                 }

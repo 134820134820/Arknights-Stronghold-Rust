@@ -1,5 +1,6 @@
 use super::helpers::{area_allies_in_cross, hurt};
 use super::*;
+use simcore_engine::engine::EnemyShotTarget;
 #[derive(Debug)]
 pub(super) struct Params {
     skill: Value,
@@ -20,6 +21,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
         rage: json!({"atkPct":input.talent_or("triggerrage.atk",0.),"aspd":input.talent_or("triggerrage.attack_speed",0.),"movePct":input.talent_or("triggerrage.move_speed",0.)}),
     }
 }
+// ChargeAttack aims at the blocker's tile and fails if the knight is stunned at resolution.
 fn cast_charge(battle: &mut Battle, source: usize, skill: &Value) -> Option<f64> {
     let target = battle.actors()[source].blocker()?;
     if !battle.actors()[target].is_alive() {
@@ -30,18 +32,17 @@ fn cast_charge(battle: &mut Battle, source: usize, skill: &Value) -> Option<f64>
     let duration = num(bb, "duration", 0.);
     let scale = num(bb, "dekght[aoe].atk_scale", num(bb, "atk_scale", 1.));
     let actor = battle.actor_mut(source);
-    actor
-        .content_mut()
-        .insert(SkillCooldown(num(skill, "cooldown", 0.).max(DT)));
+    // The charge lasts `duration` (4 s).
+    begin_skill(actor, "ChargeAttack", num(skill, "cooldown", 0.), Cast::Specified(duration).seconds(actor));
+    // The main attack's cooldown restarts when the charge ends.
+    reset_main_attack_at_cast_end(actor, "ChargeAttack", true);
     let mut buff = Buff::new("ab:charging", Value::Null);
     buff.flags = json!({"disarm": true});
     buff.left = duration;
     actor.put(buff);
-    battle.after_effect(duration, false, move |b| {
-        let actor = &b.actors()[source];
-        if !actor.is_alive() || actor.flag(Flag::Stun) {
-            return;
-        }
+    // The charge ends with a 2.133 s closing animation that strikes 1.1 s in: 4 - 2.133 + 1.1 = 2.967 s
+    // into the cast.
+    on_skill_event(battle, source, "ChargeAttack", duration - 64. / 30. + 33. / 30., move |b| {
         let targets: Vec<_> = area_allies_in_cross(b, source, center).collect();
         for target in targets {
             let amount = b.actors()[source].attack() * scale;
@@ -49,6 +50,11 @@ fn cast_charge(battle: &mut Battle, source: usize, skill: &Value) -> Option<f64>
         }
     });
     Some(0.)
+}
+
+/// The knight's one skill: a charge (dekght) or a triple strike (dekght_2).
+fn skill_key(p: &Params) -> &'static str {
+    if p.charge { "ChargeAttack" } else { "TripleAttack" }
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -69,6 +75,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         max_targets: ability.config::<Params>().filter(|p| !p.charge).map(|_| 2),
         ..Default::default()
     }),
+    // The melee knight adds the cross area around its target to each ordinary hit.
     prepare_strike: Some(|battle, source, ability, targets, _| {
         if let Some(&target) = targets.first()
             && ability.config::<Params>().is_some_and(|p| p.charge)
@@ -82,19 +89,20 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     tick_hidden: true,
     tick: Some(|b, i, a| {
-        let skill = &a.config::<Params>().unwrap().skill;
-        tick_cooldown(b.actor_mut(i), num(skill, "initCooldown", 0.));
+        let p = a.config::<Params>().unwrap();
+        tick_skill(b.actor_mut(i), skill_key(p), num(&p.skill, "initCooldown", 0.));
     }),
     attack_turn: Some(|b, i, a, own_only| {
-        const CLIP: f64 = 1.667;
+        const CLIP: f64 = 50. / 30.;
+        const ON_ATTACK: f64 = 1.; // seconds into the cast
+        const SHELL_SPEED: f64 = 10.;
         let p = a.config::<Params>()?;
         let skill = &p.skill;
         let e = &b.actors()[i];
-        let left = e
-            .content()
-            .get::<SkillCooldown>()
-            .map_or(num(skill, "initCooldown", 0.), |c| c.0);
-        if skill.is_null() || left > 1e-9 || !e.can_cast_enemy_skill(b.time(), false) {
+        if skill.is_null()
+            || !skill_timer_out(e, skill_key(p), num(skill, "initCooldown", 0.))
+            || !can_cast_skill(e, b.time(), skill_key(p))
+        {
             return None;
         }
         if p.charge {
@@ -105,28 +113,40 @@ pub(super) const HOOKS: Hooks = Hooks {
         if targets.is_empty() {
             return None;
         }
-        b.actor_mut(i)
-            .content_mut()
-            .insert(SkillCooldown((num(skill, "cooldown", 0.) + CLIP).max(DT)));
+        // TripleAttack: 1 s into the 1.667 s clip, which speeds up with attack speed but never slows below normal, the
+        // knight throws a shell at each of up to three targets. A hit unit takes `atk_scale` Arts damage `interval`
+        // seconds later, along with the allies in the cross around it, if the knight still lives and the unit has not
+        // left the field.
+        let e = b.actor_mut(i);
+        let cast = Cast::AttackSpeed { clip: CLIP, max_scale: Some(1.) };
+        let seconds = cast.seconds(e);
+        begin_skill(e, "TripleAttack", num(skill, "cooldown", 0.), seconds);
         let delay = num(&skill["bb"], "dekght_2[aoe].interval", 0.);
         let scale = num(&skill["bb"], "dekght_2[aoe].atk_scale", 1.);
-        for target in targets.into_iter().take(3) {
-            let (r, c) = b.actors()[target].tile();
-            b.after_effect(delay, false, move |b| {
-                if !b.actors()[i].is_alive() {
-                    return;
-                }
-                let area: Vec<_> = area_allies_in_cross(b, i, (r, c))
-                    .filter(|&j| j != target)
-                    .collect();
-                for j in std::iter::once(target).chain(area) {
-                    if b.actors()[j].is_alive() {
-                        hurt(b, Some(i), j, b.actors()[i].attack() * scale, DamageType::Arts);
-                    }
-                }
-            });
-        }
-        Some(CLIP)
+        let targets: Vec<_> = targets.into_iter().take(3).collect();
+        on_skill_event(b, i, "TripleAttack", cast.at(&b.actors()[i], ON_ATTACK), move |b| {
+            for &target in &targets {
+                b.enemy_projectile(i, EnemyShotTarget::Homing(target), SHELL_SPEED, false, move |b, hit, _, _| {
+                    let Some(target) = hit.filter(|&j| b.actors()[j].is_alive()) else {
+                        return;
+                    };
+                    let deployment = b.actors()[target].deployment();
+                    b.after_effect(delay, false, move |b| {
+                        let t = &b.actors()[target];
+                        if !b.actors()[i].is_alive() || !t.is_alive() || t.deployment() != deployment {
+                            return;
+                        }
+                        let area: Vec<_> = area_allies_in_cross(b, i, t.tile()).filter(|&j| j != target).collect();
+                        for j in std::iter::once(target).chain(area) {
+                            if b.actors()[j].is_alive() {
+                                hurt(b, Some(i), j, b.actors()[i].attack() * scale, DamageType::Arts);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        Some(seconds)
     }),
     ..Hooks::EMPTY
 };

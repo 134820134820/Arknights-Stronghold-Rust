@@ -1,17 +1,20 @@
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, Flag};
+use simcore_engine::engine::{AttackType, Attr, Battle, Buff, DamageEvent, Flag};
 use simcore_model::combat::{DamageType, Status};
 
 const BOND: &str = "arcaneShip";
 
 #[derive(Debug)]
 struct ArcaneUpgrade {
+    members: Vec<usize>,
+    /// Extra Arts damage per hit, as a share of the member's attack: base + per layer.
+    rider: (f64, f64),
     reveal: bool,
     harmony: bool,
-    shred: Option<ResistanceShred>,
+    shred: ResistanceShred,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct ResistanceShred {
     /// This player's own count reaches power_bond_char_cnt (area power = any player's).
     own_power: bool,
@@ -21,9 +24,28 @@ struct ResistanceShred {
     minimum: f64,
 }
 
-/// Each arcane player's [enemy] buff on this enemy keeps its own magic_resistance (by seat).
+/// One running value per Arcane player, in the fixed order of the field's rules.
 #[derive(Debug, Default)]
-struct ArcaneRes(std::collections::BTreeMap<usize, f64>);
+struct ArcaneRes(Vec<f64>);
+
+impl ArcaneRes {
+    fn apply_hit(&mut self, rules: &[(usize, ResistanceShred)], layers: f64) -> f64 {
+        self.0.resize(rules.len(), 0.);
+        let mut total = 0.;
+        for (value, (_, rule)) in self.0.iter_mut().zip(rules) {
+            let floor = rule.minimum.max(rule.floor + rule.floor_per_layer * layers);
+            if *value > floor {
+                *value = floor.max(*value + rule.per_hit);
+            }
+            total += *value;
+        }
+        total
+    }
+}
+
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<ArcaneUpgrade>()?.members)
+}
 
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
     let enemy = params(ctx.buffs, "act3autochess_bond_eff_arcane_power[enemy]")
@@ -33,92 +55,74 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
         return Err(unsupported("synergy upgrade", BOND));
     }
     let reveal = meets_count(ctx.bond, ctx.def, n(&p["power_bond_char_cnt"]));
-    let shred = Some(ResistanceShred {
-            own_power: meets_count(ctx.bond, ctx.def, n(&enemy["power_bond_char_cnt"])),
-            per_hit: number(&enemy["magic_res_add"]).unwrap_or(-1.),
-            floor: number(&enemy["magic_res_max_base"]).unwrap_or(-30.),
-            floor_per_layer: n(&enemy["magic_res_max_per_stack"]),
-            minimum: number(&enemy["magic_res_max_min"]).unwrap_or(-100.),
-        });
-    let rider = AdditionalArts {
-        base: n(&p["atk_base"]),
-        per_layer: n(&p["atk_per_stack"]),
-        bond: BOND,
-        tag: "bond:arcane",
+    let shred = ResistanceShred {
+        own_power: meets_count(ctx.bond, ctx.def, n(&enemy["power_bond_char_cnt"])),
+        per_hit: number(&enemy["magic_res_add"]).unwrap_or(-1.),
+        floor: number(&enemy["magic_res_max_base"]).unwrap_or(-30.),
+        floor_per_layer: n(&enemy["magic_res_max_per_stack"]),
+        minimum: number(&enemy["magic_res_max_min"]).unwrap_or(-100.),
     };
-    for (i, unit) in ctx.definitions.iter().enumerate() {
-        if ctx.member(unit) {
-            effects.hit_modifiers_mut(i).additional_arts = Some(rider);
-        }
-    }
-    if shred.is_some() || reveal {
-        let harmony = enabled(&ctx.def["core"]) && effects.layers.is_active("maniShip");
-        effects.seat_state.insert(ArcaneUpgrade {
-            reveal,
-            harmony,
-            shred,
-        });
-    }
+    let members = ctx
+        .definitions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, unit)| ctx.member(unit).then_some(i))
+        .collect();
+    let harmony = enabled(&ctx.def["core"]) && effects.layers.is_active("maniShip");
+    effects.seat_state.insert(ArcaneUpgrade {
+        members,
+        rider: (n(&p["atk_base"]), n(&p["atk_per_stack"])),
+        reveal,
+        harmony,
+        shred,
+    });
     Ok(())
 }
 
-/// Each qualifying Arcane player can reduce an enemy's
-/// resistance once the highest Arcane member count on the
-/// field reaches power_bond_char_cnt. Any uncancelled physical,
-/// Arts or true damage qualifies, even without an attacker.
-/// Use the highest Arcane layer count on the field to compute the
-/// resistance floor. Each hit applies magic_res_add up to that floor.
-/// The simulation treats direct HP loss as a separate event.
-fn shred(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64) {
+/// Each qualifying Arcane player can reduce an enemy's resistance once the highest Arcane member count on the
+/// field reaches power_bond_char_cnt. Any uncancelled physical, Arts or true damage qualifies, even without an
+/// attacker; direct HP loss does not. Each hit applies magic_res_add, up to a floor computed from the highest
+/// Arcane layer count on the field.
+fn shred(b: &mut Battle, target: usize, hit: &DamageEvent, rules: &[(usize, ResistanceShred)]) {
     let enemy = &b.actors()[target];
     if !enemy.is_enemy()
         || !enemy.alive
-        || !matches!(hit.kind, DamageType::Phys | DamageType::Arts | DamageType::True)
-        || hit.tags.contains(&"hpLoss")
-        || hit.tags.contains(&simcore_engine::engine::CANCELLED)
+        || !matches!(
+            hit.kind,
+            DamageType::Phys | DamageType::Arts | DamageType::True
+        )
+        || hit
+            .tags
+            .iter()
+            .any(|tag| matches!(*tag, "hpLoss" | simcore_engine::engine::CANCELLED))
     {
         return;
     }
-    let mut seats = Vec::new();
-    let (mut area_power, mut area_layers) = (false, 0_f64);
-    for (seat, (effects, _)) in b.player_effect_rosters().enumerate() {
-        if let Some(config) = effects.seat_state.get::<ArcaneUpgrade>().and_then(|s| s.shred.as_ref()) {
-            area_power |= config.own_power;
-            area_layers = area_layers.max(effects.layers.live(BOND));
-            seats.push((seat, config.per_hit, config.floor, config.floor_per_layer, config.minimum));
-        }
-    }
-    if !area_power {
-        return;
-    }
+    let area_layers = rules
+        .iter()
+        .map(|&(seat, _)| b.field_effects(seat).layers.live(BOND))
+        .fold(0., f64::max);
     let actor = b.actor_mut(target);
     let res = actor.content_mut().get_or_default::<ArcaneRes>();
-    for &(seat, per_hit, floor, floor_per_layer, minimum) in &seats {
-        let floor = minimum.max(floor + floor_per_layer * area_layers);
-        let value = res.0.entry(seat).or_insert(0.);
-        if *value > floor {
-            *value = floor.max(*value + per_hit);
-        }
-    }
-    let acc: f64 = res.0.values().sum();
-    let effective = actor.base_defenses().1 + acc;
-    let official = (100. - effective) / 100.;
-    let engine = (100. - effective.clamp(0., 100.)) / 100.;
-    let mut mods = json!({"resFlat": acc});
-    if engine > 0. && (official - engine).abs() > 1e-9 {
-        mods["artsTakenMul"] = json!(official / engine);
-    }
-    let mut buff = Buff::new("bond:arcane:res", mods);
+    let acc = res.apply_hit(rules, area_layers);
+    // The buff may accumulate more reduction than the enemy's starting resistance;
+    // the damage calculation floors resistance at zero.
+    let mut buff = Buff::stats("bond:arcane:res", [(Attr::ResFlat, acc)]);
     buff.persist = true;
     actor.put(buff);
 }
 
-fn additional_arts(b: &mut Battle, target: usize, event: &DamageEvent, _: f64) {
+fn additional_arts(b: &mut Battle, target: usize, event: &DamageEvent) {
     let Some(source) = event.source else { return };
     let Some((effects, local)) = b.owner_effects(source) else {
         return;
     };
-    let Some(config) = effects.hit_modifiers(local).additional_arts else {
+    let Some((base, per_layer)) = effects
+        .seat_state
+        .get::<ArcaneUpgrade>()
+        .filter(|cfg| cfg.members.contains(&local))
+        .map(|cfg| cfg.rider)
+    else {
         return;
     };
     // Elemental damage and damage over time can also trigger the Arcane effect.
@@ -128,12 +132,12 @@ fn additional_arts(b: &mut Battle, target: usize, event: &DamageEvent, _: f64) {
     {
         return;
     }
-    let layers = effects.layers.live(config.bond);
-    let amount = (config.base + config.per_layer * layers).abs() * b.actors()[source].attack();
+    let layers = effects.layers.live(BOND);
+    let amount = (base + per_layer * layers).abs() * b.actors()[source].attack();
     if amount > 0. {
         let mut rider = DamageEvent::new(Some(source), DamageType::Arts, amount);
         rider.attack_type = AttackType::Addition;
-        rider.tags = vec!["addition", config.tag];
+        rider.tags = vec!["addition", "bond:arcane"];
         b.deal_damage(target, rider);
     }
 }
@@ -157,6 +161,9 @@ fn reveal(b: &mut Battle, target: usize) {
                                 .any(|bond| bond == BOND || (cfg.harmony && bond == "maniShip"))
                     })
             })
+            // Reveal covers the member's base attack
+            // tiles. The simulation ignores skill-specific
+            // grids and later attack range extensions.
             && b.inside_range(i, target, b.unextended_attack_grid(i))
     }) {
         let mut buff = Buff::new("bond:arcane:reveal", Value::Null);
@@ -168,23 +175,27 @@ fn reveal(b: &mut Battle, target: usize) {
 
 pub(super) fn install_hooks(h: &mut Hooks) {
     h.on_effect_setup.on(0, true, |b| {
-        // installArcaneExtra follows the initial kits' damaged listeners.
-        if b.player_effect_rosters().any(|(effects, _)| {
-            effects
-                .seat_state
-                .get::<ArcaneUpgrade>()
-                .is_some_and(|cfg| cfg.shred.as_ref().is_some_and(|s| s.own_power))
-        }) {
-            b.hooks_mut().on_damage_taken.on(0, false, shred);
+        if !installed::<ArcaneUpgrade>(b) {
+            return;
         }
-        // The addon installs its rider after core bond effects and before item effects.
-        b.hooks_mut().on_damage_taken.on(0, false, additional_arts);
-        if b.player_effect_rosters().any(|(effects, _)| {
-            effects
-                .seat_state
-                .get::<ArcaneUpgrade>()
-                .is_some_and(|cfg| cfg.reveal)
-        }) {
+        let mut rules = Vec::new();
+        let mut can_reveal = false;
+        for (seat, (effects, _)) in b.player_effect_rosters().enumerate() {
+            if let Some(cfg) = effects.seat_state.get::<ArcaneUpgrade>() {
+                can_reveal |= cfg.reveal;
+                rules.push((seat, cfg.shred));
+            }
+        }
+        // Shred runs before the rider, including on the nested Arts hit.
+        // Keep live layer counts and attack values inside the callbacks.
+        let damage = &mut b.hooks_mut().on_damage_taken;
+        if rules.iter().any(|(_, rule)| rule.own_power) {
+            damage.on(0, false, move |b, target, hit, _| {
+                shred(b, target, hit, &rules)
+            });
+        }
+        damage.on(0, false, |b, target, hit, _| additional_arts(b, target, hit));
+        if can_reveal {
             b.hooks_mut()
                 .on_status_applied
                 .on(0, false, |b, _, target, event, _| {
@@ -193,11 +204,62 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                     }
                 });
             b.every_effect(0.1, false, |b| {
-                for i in 0..b.actors().len() {
+                let hidden: Vec<_> = b
+                    .field_foes()
+                    .filter_map(|(i, enemy)| enemy.flag(Flag::Stealth).then_some(i))
+                    .collect();
+                for i in hidden {
                     reveal(b, i);
                 }
                 true
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_shred_keeps_each_seats_progress_as_layers_change() {
+        let first = ResistanceShred {
+            own_power: true,
+            per_hit: -2.,
+            floor: -2.,
+            floor_per_layer: -1.,
+            minimum: -5.,
+        };
+        let second = ResistanceShred {
+            own_power: false,
+            per_hit: -1.,
+            floor: -4.,
+            floor_per_layer: 0.,
+            minimum: -10.,
+        };
+        let seats = [(1, first), (3, second)];
+        let mut target = ArcaneRes::default();
+        assert_eq!(target.apply_hit(&seats, 0.), -3.);
+        assert_eq!(target.apply_hit(&seats, 0.), -4.);
+        assert_eq!(target.apply_hit(&seats, 3.), -7.);
+        // Losing temporary layers does not undo resistance already lost.
+        assert_eq!(target.apply_hit(&seats, 0.), -8.);
+        assert_eq!(target.apply_hit(&seats, 100.), -9.);
+    }
+
+    #[test]
+    fn a_nested_rider_cannot_create_another_rider() {
+        let mut hit = DamageEvent::new(Some(0), DamageType::Arts, 10.);
+        assert!(crate::non_addition_damage(&hit));
+        hit.attack_type = AttackType::Addition;
+        assert!(!crate::non_addition_damage(&hit));
+        hit.attack_type = AttackType::Normal;
+        for tag in ["addition", "hpLoss", simcore_engine::engine::CANCELLED] {
+            hit.tags = vec!["other", tag];
+            assert!(!crate::non_addition_damage(&hit));
+        }
+        hit.tags.clear();
+        hit.kind = DamageType::Element;
+        assert!(!crate::non_addition_damage(&hit));
+    }
 }

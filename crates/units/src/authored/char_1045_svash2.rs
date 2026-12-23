@@ -1,3 +1,4 @@
+// 凛御银灰 and his three eagle summons.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Attr, Battle, Buff, DamageEvent, Flag, StatusEvent};
@@ -52,6 +53,7 @@ pub(super) fn configure(
 ) -> Result<(), String> {
     let bb = &d["skill"]["bb"];
     let g = grid(&d["skill"]["rangeGrid"]).unwrap_or_else(|| vec![[0, 0], [0, 1]]);
+    // 御敌的锋锐 keeps its own behaviour when a skill change selects it.
     let default_slash = sk.id == S2;
     let eye = match sk.id.as_str() {
         S1 => {
@@ -259,22 +261,11 @@ fn bird_targets(b: &Battle, center: usize, grid: &[[i32; 2]], ally: bool) -> Vec
 }
 
 fn strike(b: &mut Battle, i: usize, unit: usize, c: &Kit) -> bool {
-    let updated = b.uses_regulation_hotfix();
-    let list = if updated {
-        bird_targets(b, unit, &c.grid, true)
-    } else {
-        b.revealed_grid_targets(unit, &c.grid)
-    };
-    let main = if updated { list.first() } else { list.iter().min() };
-    let Some(&main) = main else {
+    let list = bird_targets(b, unit, &c.grid, true);
+    if list.is_empty() {
         return false;
-    };
-    let tile = b.actors()[main].tile();
-    let dir = b.actors()[unit].dir.clone();
+    }
     for j in list {
-        if !updated && j != main && !b.actors()[j].body_on_attack_line(tile, &dir) {
-            continue;
-        }
         let a = &b.actors()[i];
         let mut e = DamageEvent::new(
             Some(i),
@@ -392,22 +383,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
                     return;
                 }
                 let Some(c) = b.actors()[i].unit_config::<Kit>().filter(|c| c.eye == EYES[2]) else { return };
-                if b.uses_regulation_hotfix() {
-                    *targets = bird_targets(b, i, &c.grid, false);
-                    return;
-                }
-                let Some(&main) = targets.first() else { return };
-                let p = b.actors()[main].tile();
-                let dir = &b.actors()[i].dir;
-                let line = b
-                    .range_targets_in_index_order(i, false)
-                    .into_iter()
-                    .filter(|&j| j != main && b.actors()[j].body_on_attack_line(p, dir))
-                    .collect::<Vec<_>>();
-                if !line.is_empty() {
-                    targets.truncate(1);
-                    targets.extend(line);
-                }
+                *targets = bird_targets(b, i, &c.grid, false);
             });
         h.on_deploy.on_owned(owner, 0, false, |b, j, initial| {
             if !b.actors()[j].is_operator() {
@@ -514,15 +490,30 @@ fn install_owner(b: &mut Battle, owner: usize) {
             }
             return;
         }
-        if s.id == S2 && !c.default_slash {
+        // S2's deck effect comes at the cast's start; S1's comes when its spell lands.
+        if s.id == S2 && c.default_slash {
+            deck(b, i, s, &c, &list);
+        }
+    });
+    // Both skills act when the spell lands. S1 then starts its periodic DP gain and the
+    // ice deck; S2 slashes the targets it takes at that moment.
+    h.on_skill_spell.on_owned(owner, 0, false, |b, i, s| {
+        if b.hook_owner() != Some(i) {
             return;
         }
+        let Some(c) = b.actors()[i].unit_config::<Kit>().cloned() else {
+            return;
+        };
         if s.id == S1 {
             b.add_dp(i, n(&c.bb, "cost", 0.));
-        } else {
+            let list = waiting(b, i);
+            deck(b, i, s, &c, &list);
+        } else if s.id == S2 && c.default_slash {
             slash(b, i, &c);
         }
-        let (nearest, left) = pick(b, &list, eye_cost(&b.actors()[i], &c));
+    });
+    fn deck(b: &mut Battle, i: usize, s: &SkillContent, c: &Kit, list: &[usize]) {
+        let (nearest, left) = pick(b, list, eye_cost(&b.actors()[i], c));
         if let Some(j) = nearest {
             cut(
                 b,
@@ -551,7 +542,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 w.casts = (w.casts + 1).min(n(&c.bb, "max_stack_cnt", 2.).max(1.) as usize);
             }
         }
-    });
+    }
     h.on_attack_hit
         .on_owned(owner, 0, false, |b, i, j, impact| {
             if b.hook_owner() != Some(i) {
@@ -596,11 +587,11 @@ fn install_owner(b: &mut Battle, owner: usize) {
             }
             let mut holder = co(b, i);
             if let Some(h) = &mut holder && b.time() + 1e-9 >= h.next_check {
-                // summon_bird checks after each Buff trigger, starting at its own one-second threshold.
+                // The bird check follows each buff trigger, starting at its own one-second threshold.
                 h.next_check += BIRD_CHECK_INTERVAL;
                 h.cd = (h.cd - BIRD_CHECK_INTERVAL).max(0.);
                 if h.cd <= 1e-9 && strike(b, i, h.unit, &c) {
-                    h.cd = b.actors()[i].interval();
+                    h.cd = b.actors()[i].attack_period();
                 }
             }
             b.actor_mut(i).content_mut().get_or_default::<Active>().co = holder;

@@ -1,7 +1,6 @@
-use super::tier3::{aura, aura_clear};
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, StatusEvent, hooks::Hooks};
+use simcore_engine::engine::{Battle, Buff, StatusEvent, hooks::Hooks};
 use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_slbell_1", "skchr_slbell_2"];
@@ -17,6 +16,8 @@ pub(super) fn configure(
     let bb = &d["skill"]["bb"];
     let t0 = &d["namedTalents"][0]["bb"];
     let t1 = &d["namedTalents"][1]["bb"];
+    // Both skills hit directly instead of firing the normal bolt.
+    skill.attack.projectile = Some(Projectile::None);
     // S2 自然震慑: DEF / RES cut on every enemy in range; S1 传音回响: 2 targets, enemy ASPD cut.
     let skill_mods = if skill.id == S1 {
         skill.max_targets = Some(
@@ -69,14 +70,32 @@ struct Slbell {
     weaken: Option<(f64, f64)>,
 }
 
+/// Enemies her aura affects: body in her current range, visible, targetable and not devices.
+fn covered(battle: &Battle, i: usize, j: usize) -> bool {
+    let x = &battle.actors()[j];
+    x.is_enemy() && x.alive && !x.hidden && !x.device && !x.is_target_free() && battle.in_current_range(i, j)
+}
+
+/// One frame of the skill aura, held while she is up and the skill runs. Each 初雪 applies her own
+/// instance, and all of them count.
 fn skill_aura(battle: &mut Battle, i: usize) {
     let Some(c) = battle.actors()[i].unit_config::<Slbell>() else {
         return;
     };
     let (key, m) = (c.key, c.skill_mods.clone());
-    aura(battle, i, key, 0.0, &|_, _| Some(m.clone()));
+    let a = &battle.actors()[i];
+    let on = a.alive && !a.hidden && a.active;
+    let enemies: Vec<usize> = (0..battle.actors().len()).filter(|&j| battle.actors()[j].is_enemy()).collect();
+    battle.lease_aura(enemies, key, None, Some(i), |b, j| on && covered(b, i, j), || {
+        let mut buff = Buff::new(key, m.clone());
+        buff.source = Some(i);
+        buff
+    });
 }
 
+/// One frame of the talent aura: Fragile on each enemy in range below the `hp_ratio` threshold. It is held
+/// from the frame the enemy qualifies to the frame it no longer does, leaves, or she goes.
+/// With several sources only the strongest Fragile counts.
 fn fragile_aura(battle: &mut Battle, i: usize) {
     let Some(c) = battle.actors()[i].unit_config::<Slbell>() else {
         return;
@@ -85,55 +104,13 @@ fn fragile_aura(battle: &mut Battle, i: usize) {
     if value <= 0.0 {
         return;
     }
-    // Withdraw fragile when the target recovers or
-    // leaves the aura, or when the caster leaves.
-    // The strongest remaining fragile effect then applies.
-    let held = std::mem::take(
-        &mut battle
-            .actor_mut(i)
-            .content_mut()
-            .get_or_default::<FragileHeld>()
-            .0,
-    );
     let holder = &battle.actors()[i];
-    if !holder.alive || holder.hidden {
-        for j in held {
-            battle.withdraw_strongest(j, Status::Fragile.key(), i);
-        }
-        return;
-    }
-    let keys = holder.range_keys().to_vec();
-    let targets: Vec<_> = (0..battle.actors().len())
-        .filter(|&j| {
-            let x = &battle.actors()[j];
-            x.is_enemy()
-                && x.alive
-                && !x.hidden
-                && !x.device
-                && battle.body_in_keys(j, &keys)
-                && x.hp_ratio() < thr
-        })
-        .collect();
-    for &j in &held {
-        if !targets.contains(&j) {
-            battle.withdraw_strongest(j, Status::Fragile.key(), i);
-        }
-    }
-    for &j in &targets {
-        // Refreshed every 0.1 s with a 0.25 s life while the condition holds.
-        let mut event = StatusEvent::new(Status::Fragile, 0.25);
-        event.value = Some(value);
-        battle.apply_status(Some(i), j, event);
-    }
-    battle
-        .actor_mut(i)
-        .content_mut()
-        .get_or_default::<FragileHeld>()
-        .0 = targets;
+    let on = holder.alive && !holder.hidden;
+    let enemies: Vec<usize> = (0..battle.actors().len()).filter(|&j| battle.actors()[j].is_enemy()).collect();
+    battle.lease_status(enemies, Status::Fragile, i, value, |b, j| {
+        on && covered(b, i, j) && b.actors()[j].hp_ratio() < thr
+    });
 }
-
-#[derive(Debug, Default)]
-struct FragileHeld(Vec<usize>);
 
 pub(super) fn install(hooks: &mut Hooks) {
     hooks.on_main_attack_hit.on(0, false, |b, unit, target, _| {
@@ -146,20 +123,11 @@ pub(super) fn install(hooks: &mut Hooks) {
             b.apply_status(Some(unit), target, event);
         }
     });
-    hooks.on_skill_open.on(0, false, |b, i, _| skill_aura(b, i));
-    hooks
-        .on_skill_tick
-        .on_kit::<Slbell>(|b, i, _| skill_aura(b, i));
-    hooks.on_skill_end.on(0, false, |b, i, _| {
-        if let Some(key) = b.actors()[i].unit_config::<Slbell>().map(|c| c.key) {
-            aura_clear(b, i, key);
-        }
-    });
 }
 
 fn install_fragile(b: &mut Battle, i: usize) {
-    b.every_owned_effect(i, 0.1, true, move |b| {
+    b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
         fragile_aura(b, i);
-        true
+        skill_aura(b, i);
     });
 }

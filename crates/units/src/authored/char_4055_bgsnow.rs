@@ -1,3 +1,4 @@
+// 鸿雪 and her typewriters.
 use super::*;
 use simcore_engine::engine::{Battle, DamageEvent, StatusEvent, hooks::Hooks};
 use std::rc::Rc;
@@ -91,6 +92,8 @@ fn board_token(owner: &UnitContent, token: &mut UnitContent, d: &Value) -> Resul
     let mut sk = skill_definition(&d["skill"])?;
     configure_gun(token, d, &mut sk, true)?;
     if sk.id == "sktok_bgsnow_2" {
+        // The typewriter waits for its owner's second skill. The simulation
+        // keeps the ordinary trigger for its other skill variants.
         sk.rule = SkillTrigger::Never;
     }
     token.skill = Some(sk);
@@ -135,6 +138,7 @@ pub(super) fn configure(
     sk: &mut SkillContent,
 ) -> Result<(), String> {
     unit.board_token = Some(board_token);
+    unit.install_owned_hooks = Some(withdraw_tokens_on_exit);
     configure_gun(unit, d, sk, false)
 }
 fn gun(b: &Battle, i: usize) -> Option<Gun> {
@@ -152,12 +156,15 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_death.on(-10, false, |b, i| {
         if let Some((_, t)) = b.actors()[i].unit_config::<(Gun, Typewriter)>() {
-            b.respawn_hand_token_after(i, t.delay, 0.25);
+            b.respawn_hand_token_after(i, t.delay);
         }
     });
     h.on_skill_open.on(0, false, |b, i, k| {
         if k.id == S2 {
             b.actor_mut(i).reset_attack_cooldown();
+            // Activating the owner's second skill asks each
+            // available typewriter to cast. The simulation
+            // applies the owner's opening actions first.
             for t in 0..b.operator_count() {
                 if b.actors()[t].alive
                     && b.actors()[t].summon_owner() == Some(i)
@@ -175,7 +182,7 @@ pub(super) fn install(h: &mut Hooks) {
                 if !b.actors()[j].alive {
                     break;
                 }
-                let mut d = DamageEvent::legacy(
+                let mut d = DamageEvent::from_tags(
                     Some(i),
                     DamageType::Phys,
                     b.actors()[i].s.atk * g.scale,

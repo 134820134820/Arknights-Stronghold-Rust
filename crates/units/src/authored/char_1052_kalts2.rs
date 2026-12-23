@@ -1,4 +1,4 @@
-// server/sim/content/kits/ops/op-kalts2.js — char_1052_kalts2 and anchorKit.
+// The operator's kit and that of her anchor summon.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, Flag, HealOptions};
@@ -11,7 +11,7 @@ const T1: &str = "talent:kalts2:t1";
 const SHIELD: &str = "talent:kalts2:shield";
 const REGEN: &str = "talent:kalts2:regen";
 const AURA: &str = "skill:kalts2:blockRadius";
-// op-kalts2.js S1_AURA_IV and S2_RADIUS.
+// S1 aura refresh interval in seconds, and S2 burst radius in tiles.
 const AURA_INTERVAL: f64 = 0.3;
 const BURST_RADIUS: f64 = 1.5;
 
@@ -62,9 +62,9 @@ pub(super) fn configure(
         0 => push_mod(&mut s.mods, "aspd", n(bb, "attack_speed", 0.)),
         1 => {
             s.kind = SkillKind::Ammo;
+            s.finish_ammo_cycle = true;
             s.range = grid(&d["skill"]["rangeGrid"]);
-            // op-kalts2.js: the owner's ACTIVE_RANGE unless the data has the official list (her charId row
-            // SKILL_RANGE_ENEMY + SKILL_RANGE_ALLY on this rangeGrid)
+            // Without an official trigger rule in the data, the skill triggers on its own active range.
             if s.rule != SkillTrigger::Official {
                 s.rule = SkillTrigger::ActiveRange;
                 s.trigger_range = s.range.clone();
@@ -193,7 +193,7 @@ fn s2_can_attack(b: &mut Battle, i: usize) -> bool {
     if !b.actors()[i].active || !b.attack_range_candidates(i).is_empty() {
         return true;
     }
-    // the attack fired at the ally: a cast (wind-up) with a model-2 record, else at once (2c G1, Battle::begin_attack)
+    // the attack fired at the ally: with a wind-up when its timing is known, else at once (Battle::begin_attack)
     if let Some(j) = b.lowest_hp_ally_in_range(i) {
         b.begin_attack(i, &[j]);
     }
@@ -208,8 +208,8 @@ fn s2_burst(b: &mut Battle, i: usize, j: usize, attack: Option<u32>) {
     let on_enemy = b.actors()[j].is_enemy();
     let atk = b.actors()[i].attack();
     let (damage, heal, sluggish) = (atk * c.damage, atk * c.heal, c.sluggish);
-    let hurt = |b: &mut Battle| {
-        for j in b.centre_foes_in_radius(point, BURST_RADIUS) {
+    let hurt = move |b: &mut Battle| {
+        for j in b.foes_overlapping_circle(point, BURST_RADIUS) {
             if !b.actors()[j].alive {
                 continue;
             }
@@ -224,23 +224,21 @@ fn s2_burst(b: &mut Battle, i: usize, j: usize, attack: Option<u32>) {
             }
         }
     };
-    let mend = |b: &mut Battle| {
+    let mend = move |b: &mut Battle| {
         let opts = HealOptions {
             ignore_heal_free: true,
             self_heal: false,
             ..HealOptions::SELF
         };
-        // alliesInRadius, then allySelectable: reading another ally's `.s.flags.isolated` syncs its HP.
-        let limit = BURST_RADIUS * BURST_RADIUS + 1e-9;
+        // Allies whose body overlaps the burst circle.
         let allies: Vec<usize> = (0..b.actors().len())
             .filter(|&j| {
                 let a = &b.actors()[j];
-                let (dx, dy) = (a.x - point.0, a.y - point.1);
                 a.alive
                     && !a.hidden
                     && !a.is_enemy()
                     && !a.is_device()
-                    && dx * dx + dy * dy <= limit
+                    && a.overlaps_circle(point.0, point.1, BURST_RADIUS)
                     && (j == i || !a.is_isolated())
             })
             .collect();
@@ -248,13 +246,27 @@ fn s2_burst(b: &mut Battle, i: usize, j: usize, attack: Option<u32>) {
             b.heal_with_options(i, j, heal, opts);
         }
     };
+    // The second effect follows the first at the same impact point, even on the final shot.
+    let gap = 13. * simcore_engine::engine::DT;
+    let deployment = b.actors()[i].deployment();
     if on_enemy {
         hurt(b);
-        mend(b);
     } else {
         mend(b);
-        hurt(b);
     }
+    // Both sub-projectiles stop when their source becomes invalid. Ending
+    // the skill alone does not invalidate the original deployment.
+    b.after_effect(gap, !on_enemy, move |b| {
+        let a = &b.actors()[i];
+        if !a.alive || a.deployment() != deployment {
+            return;
+        }
+        if on_enemy {
+            mend(b);
+        } else {
+            hurt(b);
+        }
+    });
 }
 
 fn t1_flags(b: &mut Battle, i: usize) {
@@ -276,7 +288,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let (mode, aura, entries) = (c.mode, c.aura, c.regen_time > 0.);
         t1_flags(b, i);
-        // 医者丰碑's `battle.on('tick', …, { owner: unit })`, installed with her talents (none without buff_duration).
+        // 医者丰碑 checks her range every tick (not without a `buff_duration`).
         if entries {
             b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
                 if let Some(i) = b.hook_owner() {

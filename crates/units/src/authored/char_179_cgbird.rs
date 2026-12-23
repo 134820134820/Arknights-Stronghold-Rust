@@ -1,3 +1,4 @@
+// 夜莺 and her 幻影.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, BuffTicker, Flag, RedeployCost};
@@ -85,43 +86,32 @@ pub(super) fn configure(
     });
     Ok(())
 }
-fn aura(b: &mut Battle, i: usize, key: &'static str, score: f64, mods: Value) {
+/// One frame of an aura of hers on allies: each ally in range holds the buff and loses it the frame it
+/// leaves, or when the aura goes (`on` is false: she is down, or the skill ended).
+/// Two of her each apply their own buff, and the two add up.
+fn aura(b: &mut Battle, i: usize, key: &'static str, on: bool, mods: Value) {
     let keys = b.actors()[i].range_keys().to_vec();
-    for j in 0..b.actors().len() {
-        let a = &b.actors()[j];
-        let (r, c) = a.tile();
-        if a.is_enemy()
-            || !a.alive
-            || a.hidden
-            || a.device
-            || j != i && a.flag(Flag::Isolated)
-            || !keys.contains(&((r * 21 + c) as u16))
-        {
-            continue;
-        }
-        if a.buffs.iter().find(|v| v.key == key).is_some_and(|v| {
-            v.left > 0.05
-                && v.source.is_some_and(|o| {
-                    o != i
-                        && b.actors()[o].alive
-                        && b.actors()[o]
-                            .unit_config::<Nightingale>()
-                            .is_some_and(|cfg| {
-                                (if key == "talent:cgbird:res" {
-                                    cfg.res + (cfg.heal - 1.) * 100.
-                                } else {
-                                    cfg.sanctuary
-                                }) > score
-                            })
-                })
-        }) {
-            continue;
-        }
-        let mut v = Buff::new(key, mods.clone());
-        v.left = 0.25;
-        v.source = Some(i);
-        b.actor_mut(j).put(v);
-    }
+    let allies: Vec<usize> = b.ally_indices().collect();
+    b.lease_aura(
+        allies,
+        key,
+        None,
+        Some(i),
+        |b, j| {
+            let a = &b.actors()[j];
+            let (r, c) = a.tile();
+            on && a.alive
+                && !a.hidden
+                && !a.device
+                && (j == i || !a.flag(Flag::Isolated))
+                && keys.contains(&((r * 21 + c) as u16))
+        },
+        || {
+            let mut v = Buff::new(key, mods.clone());
+            v.source = Some(i);
+            v
+        },
+    );
 }
 fn sync(b: &mut Battle, j: usize, _: &Buff) {
     if !b.actors()[j].buffs.iter().any(|v| v.key == BARRIER) {
@@ -131,7 +121,7 @@ fn sync(b: &mut Battle, j: usize, _: &Buff) {
 fn install_nightingale(b: &mut Battle, owner: usize) {
     let i = owner;
     let c = b.actors()[i].unit_config::<Nightingale>().unwrap().clone();
-    b.set_device_stock(i, 3., 0., false);
+    b.set_device_stock(i, 3., 0.);
     if c.res > 0. || c.heal != 1. {
         let mut mods = json!({});
         if c.res != 0. {
@@ -140,12 +130,9 @@ fn install_nightingale(b: &mut Battle, owner: usize) {
         if c.heal != 1. {
             mods["healingTakenMul"] = json!(c.heal);
         }
-        let score = c.res + (c.heal - 1.) * 100.;
-        b.every_owned_effect(owner, 0.2, true, move |b| {
-            if b.actors()[i].alive {
-                aura(b, i, "talent:cgbird:res", score, mods.clone());
-            }
-            true
+        b.hooks_mut().on_tick.on_owned(owner, 0, false, move |b, _| {
+            let on = b.actors()[i].alive && !b.actors()[i].hidden;
+            aura(b, i, "talent:cgbird:res", on, mods.clone());
         });
     }
     if c.stock > 0. {
@@ -172,7 +159,7 @@ fn install_nightingale(b: &mut Battle, owner: usize) {
                         data: c.hp,
                         tick: |b, j, v| {
                             let n = b.actors()[j].max_hp() * v.ticker.unwrap().data;
-                            b.lose_hp(j, n, None, &["cgbird:phantom"]);
+                            b.apply_skipped_loss(j, n, None, &["cgbird:phantom"]);
                         },
                     });
                     b.actor_mut(i).put(v);
@@ -185,22 +172,16 @@ fn install_nightingale(b: &mut Battle, owner: usize) {
                 && a.hp() <= 0.
                 && let Some(c) = a.unit_config::<Phantom>()
             {
-                b.return_stocked_device(i, c.delay, Some(0.25), RedeployCost::BeforeDeploy);
+                b.return_stocked_device(i, c.delay, RedeployCost::Effective);
             }
         });
     }
     if c.mode == 3 && (c.sanctuary > 0. || c.dodge > 0.) {
-        b.every_owned_effect(owner, 0.2, true, move |b| {
-            if b.actors()[i].alive && b.actors()[i].active {
-                aura(
-                    b,
-                    i,
-                    "skill:cgbird:sanctuary",
-                    c.sanctuary,
-                    json!({"resMul":1.+c.sanctuary,"dodgeArts":c.dodge}),
-                );
-            }
-            true
+        let mods = json!({"resMul":1.+c.sanctuary,"dodgeArts":c.dodge});
+        b.hooks_mut().on_tick.on_owned(owner, 0, false, move |b, _| {
+            let a = &b.actors()[i];
+            let on = a.alive && !a.hidden && a.active;
+            aura(b, i, "skill:cgbird:sanctuary", on, mods.clone());
         });
     }
     if c.mode != 2 {
@@ -232,9 +213,11 @@ fn install_nightingale(b: &mut Battle, owner: usize) {
             v.on_injury_remove = Some(sync);
             v.on_expire = Some(sync);
             let a = b.actor_mut(j);
+            // Barriers run on independent timers, at most 99 at once.
             v.independent_limit = Some(99);
             a.put(v);
             let mut stat = Buff::new(RES, json!({"resFlat":res}));
+            // A refreshed RES buff keeps its first source and the longer time.
             let held = a.buffs.iter().find(|v| v.key == RES);
             stat.left = held.map_or(duration, |v| duration.max(v.left));
             stat.source = held.map_or(Some(i), |v| v.source);

@@ -169,8 +169,8 @@ fn s2_can_attack(b: &mut Battle, i: usize) -> bool {
     if b.lowest_hp_ally_in_range(i).is_some() {
         return true;
     }
-    // 2c G1: the heal at the reconstruct is the attack ability's cast (begin_attack: the wind-up when the state has a
-    // model-2 record, else at once with the interval restarted)
+    // the heal at the reconstruct is the attack ability's cast (begin_attack: with a wind-up when
+    // its timing is known, else at once)
     b.begin_attack(i, &[j]);
     false
 }
@@ -203,7 +203,7 @@ fn atk_aura(b: &mut Battle, j: usize, value: f64) {
         }) {
             continue;
         }
-        let mut v = Buff::new(key, json!({"atkPct":value}));
+        let mut v = Buff::stats(key, [(Attr::AtkPct, value)]);
         v.left = 0.2;
         v.source = Some(j);
         b.actor_mut(t).put(v);
@@ -219,11 +219,12 @@ fn start_bleeding(b: &mut Battle, j: usize, c: Prosthesis) {
             if !b.actors()[j].alive || b.actors()[j].deployment() != seq {
                 return false;
             }
-            b.lose_hp(j, c.dps * 0.1, Some(j), &["monstr:prostsBleed"]);
+            b.apply_skipped_loss(j, c.dps * 0.1, Some(j), &["monstr:prostsBleed"]);
             true
         });
     });
 }
+// S3 start: she takes the place of her standing token and remembers her own tile and facing.
 fn move_out(b: &mut Battle, i: usize) {
     let home = (b.actors()[i].tile(), b.actors()[i].dir.clone());
     if let Some(j) = standing(b, i, false) {
@@ -237,6 +238,7 @@ fn move_out(b: &mut Battle, i: usize) {
     b.end_skill(i);
     b.add_skill_charge(i);
 }
+// S3 end: she returns to the remembered tile and facing.
 fn return_home(b: &mut Battle, i: usize) {
     let s = state(b, i);
     s.fatal = false;
@@ -290,7 +292,7 @@ pub(super) fn install(h: &mut Hooks) {
                             .get::<Return>()
                             .is_some_and(|s| s.home.is_some() && !s.fatal)
                     {
-                        b.lose_hp(i, c.bleed * 0.1, Some(i), &["monstr:meltdownBleed"]);
+                        b.apply_skipped_loss(i, c.bleed * 0.1, Some(i), &["monstr:meltdownBleed"]);
                     }
                     true
                 });
@@ -300,19 +302,11 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_deploy.on(0, false, |b, i, _| {
         if let Some(c) = b.actors()[i].unit_config::<Prosthesis>().copied() {
             start_bleeding(b, i, c);
-        } else if b.actors()[i].unit_config::<Medic>().is_some()
-            && !b.actors()[i].is_move_deployment()
-        {
-            for j in 0..b.operator_count() {
-                if mine(b, i, j) && !b.actors()[j].alive {
-                    b.ready_hand_token(j);
-                }
-            }
         }
     });
     h.on_death.on(-10, false, |b, i| {
         if let Some(c) = b.actors()[i].unit_config::<Prosthesis>().copied() {
-            b.respawn_hand_token_after(i, c.respawn, 0.1);
+            b.respawn_hand_token_after(i, c.respawn);
         }
     });
     h.on_death.on(0, false, |b, i| {

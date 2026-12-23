@@ -2,7 +2,7 @@ use crate::{
     array, entries,
     gamedata::GameData,
     int,
-    match_state::{Match, MatchEvent, Phase},
+    match_state::{Match, Phase},
     number, pick,
     player::{
         acquire::ItemGain,
@@ -21,6 +21,7 @@ pub fn is_multi_round_bounty(c: &Value) -> bool {
 }
 
 pub fn bounty_battles(c: &Value) -> i32 {
+    // A bounty lasts the card's number of battles, one when unspecified.
     let n = number(&c["rounds"]);
     (if n.is_finite() && n.fract() == 0. {
         n as i32
@@ -49,13 +50,6 @@ pub fn tactic_card(c: &Value) -> Value {
 fn item_card(gd: &GameData, id: &str) -> Value {
     let r = gd.item(id).unwrap_or(&Value::Null);
     json!({"kind":"item","id":id,"name":r["name"].as_str().unwrap_or(id),"desc":r["desc"].as_str().unwrap_or_default(),"tier":int(&r["tier"]).unwrap_or(1),"price":0})
-}
-
-pub fn reinforcement_bond<'a>(gd: &'a GameData, effect_id: &str) -> Option<&'a str> {
-    array(&gd.effect(effect_id)?["buffs"])
-        .iter()
-        .find(|b| b["key"] == "single_special_choice_gain_bond_chess")?["bbStr"]["bond"]
-        .as_str()
 }
 
 pub fn card_target_bonds<'a>(gd: &'a GameData, effect_id: &str) -> Option<Vec<&'a str>> {
@@ -338,6 +332,7 @@ fn bounty_draft_cards(
             .as_str()
             .is_some_and(|id| gd.enemy(id).is_some())
     };
+    // This is the in-game name for the perfect-defense bounty pool.
     if kind == "training" {
         let pool: Vec<_> = all
             .iter()
@@ -402,7 +397,7 @@ pub fn shop_draft_cards(
     let coin = spec["coin"].as_str().filter(|id| gd.item(id).is_some());
     let mut out = vec![];
     for slot in slots {
-        // JS Object.entries enumerates integer keys first even when coin occurs earlier in the source file.
+        // Item tiers come first in ascending order and coins last, so a seed always draws the same result.
         let mut kinds: Vec<_> = entries(slot)
             .filter(|(k, _)| k.parse::<i32>().is_ok() || k.as_str() == "coin" && coin.is_some())
             .map(|(k, w)| (k.as_str(), number(w)))
@@ -601,6 +596,18 @@ impl Match {
         shop_level: i32,
         exclude: &[String],
     ) -> Option<String> {
+        self.draw_meta(|m, rng| m.select_item(rng, pool, tier, max_tier, shop_level, exclude))
+    }
+
+    pub(crate) fn select_item(
+        &self,
+        rng: &mut Rng,
+        pool: Option<&str>,
+        tier: Option<i32>,
+        max_tier: i32,
+        shop_level: i32,
+        exclude: &[String],
+    ) -> Option<String> {
         let gd = &self.gd;
         let row = pool
             .map(|id| &gd.choices()["pools"][id])
@@ -671,7 +678,7 @@ impl Match {
             .collect();
         let weights = (equip && !array(&row["weighted"]).is_empty()).then_some(&weights);
         self.item_pool
-            .pick(&mut self.rng.meta, &ids, weights, &owned)
+            .pick(rng, &ids, weights, &owned)
             .map(str::to_owned)
     }
 
@@ -695,45 +702,6 @@ impl Match {
                 "coin":coin.trunc().max(0.),"payout":payout,"rounds":rounds,"multiRound":is_multi_round_bounty(card),
                 "enemyKey":enemy,"count":int(&card["count"]).unwrap_or(1).clamp(1,20)}}));
         true
-    }
-
-    pub fn offer_bounty_choice(
-        &mut self,
-        seat: usize,
-        cards: &[Value],
-        source: &str,
-    ) -> MoveResult {
-        self.gate(seat)?;
-        if cards.is_empty() || !self.players[seat].personal_choice.is_null() {
-            return Err(BAD_TARGET);
-        }
-        let mut cards = cards.to_vec();
-        shuffle(&mut self.rng.meta, &mut cards);
-        cards.truncate(3);
-        let uid = self.state.next_uid();
-        self.players[seat].personal_choice = json!({"id":format!("{}.choice.{}",self.state.battle_prefix,uid),"round":self.state.round,"sourceItemId":source,"cards":cards});
-        Ok(())
-    }
-
-    pub fn pick_personal_choice(&mut self, seat: usize, idx: usize, id: &str) -> MoveResult {
-        self.apply_pick_personal_choice(seat, idx, id)
-    }
-
-    fn apply_pick_personal_choice(&mut self, seat: usize, idx: usize, id: &str) -> MoveResult {
-        self.gate(seat)?;
-        let pending = &self.players[seat].personal_choice;
-        if pending["id"] != id || pending["round"] != self.state.round {
-            return Err(BAD_TARGET);
-        }
-        let card = array(&pending["cards"])
-            .get(idx)
-            .cloned()
-            .ok_or(BAD_TARGET)?;
-        if !self.add_bounty(seat, &card) {
-            return Err(BAD_TARGET);
-        }
-        self.players[seat].personal_choice = Value::Null;
-        Ok(())
     }
 
     pub fn sp_card_available(&self, card: &Value) -> bool {
@@ -790,34 +758,10 @@ impl Match {
                 })
             })
             .unwrap_or(order.len());
-        let exhausted = next == order.len();
         self.state.sp["idx"] = json!(next);
-        if exhausted
-            || !array(&self.state.sp["cards"])
-                .iter()
-                .any(|c| self.sp_card_available(c))
-        {
-            self.set_deadline(None, false);
-            self.later(0., MatchEvent::FinishSpDraft);
-            return;
-        }
-        if truthy(&self.state.sp["untimed"]) {
-            self.set_deadline(None, false);
-        } else {
-            let seconds = if self.state.is_solo
-                && truthy(&self.gd.config()["version"]["rules"]["soloTimed"])
-            {
-                150.
-            } else {
-                self.gd.timer(if next == 0 { "spFirst" } else { "spTurn" })
-            };
-            self.set_deadline(Some(seconds), false);
-            self.state.sp["turnDeadline"] = json!(self.state.deadline);
-        }
     }
 
     pub fn apply_card(&mut self, seat: usize, card: &Value) {
-        let picker = self.players[seat].player_id.clone();
         let mut targets = vec![seat];
         if card["kind"] == "tactic" && truthy(&card["team"]) {
             targets.extend(
@@ -828,143 +772,39 @@ impl Match {
                     .map(|(i, _)| i),
             );
         }
-        let key = format!("choice:{}", card["id"].as_str().unwrap_or_default());
         for target in targets {
-            let mut ev = json!({"card":card,"family":card["family"],"picker":picker,"forTeammate":target!=seat});
-            if !self.run_choice(target, card, &mut ev) {
-                self.apply_default_card(target, card);
-            }
-            self.dispatch_effect(target, "onChoicePick", None, None, ev, Some(&key));
-            self.recompute_player(target);
+            self.receive_card(target, card, target != seat);
         }
     }
 
-    fn apply_default_card(&mut self, seat: usize, card: &Value) {
-        let Some(id) = card["id"].as_str() else {
-            return;
-        };
-        match card["kind"].as_str() {
-            Some("bounty") => {
-                let src = array(&self.gd.choices()["cards"]["bounty"])
-                    .iter()
-                    .find(|c| c["effectId"] == id)
-                    .unwrap_or(card)
-                    .clone();
-                self.add_bounty(seat, &src);
-                return;
-            }
-            Some("item") => {
-                self.acquire_item(
-                    seat,
-                    id,
-                    ItemGain {
-                        source: "choice",
-                        ..Default::default()
-                    },
-                );
-                return;
-            }
-            Some("tactic") => {}
-            _ => return,
-        }
-        let gd = self.gd.clone();
-        let eff = gd.effect(id).unwrap_or(&Value::Null);
-        let mut handled = false;
-        let mut battle = false;
-        for b in array(&eff["buffs"]) {
-            let bb = &b["bb"];
-            let bs = &b["bbStr"];
-            let count = int(&bb["count"]).unwrap_or(1);
-            match b["key"].as_str() {
-                Some("global_special_choice_gain_equip") => {
-                    for _ in 0..count.min(32) {
-                        if let Some(id) = self.roll_item_id(bs["pool"].as_str(), None, 6, 6, &[]) {
-                            self.acquire_item(
-                                seat,
-                                &id,
-                                ItemGain {
-                                    source: "choice",
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                    }
-                }
-                Some("global_special_choice_bond_addlayer") => {
-                    for id in bond_list(&bs["bond_list"]) {
-                        self.add_layers(seat, id, f64::from(count), false, "choice");
-                    }
-                }
-                Some("global_special_choice_gain_coin") => {
-                    self.players[seat].add_funds(f64::from(count));
-                }
-                Some("global_special_choice_refresh_free") => {
-                    self.players[seat].shop.free_refreshes += count
-                }
-                Some("single_special_choice_gloden_equip_chess") => self.add_choice_ref(
-                    seat,
-                    card,
-                    eff,
-                    "effect:builtin_next_buy_golden_item",
-                    Some(count),
-                    false,
-                ),
-                Some("single_special_choice_gloden_char_chess") => self.add_choice_ref(
-                    seat,
-                    card,
-                    eff,
-                    "effect:builtin_next_buy_elite",
-                    Some(count),
-                    false,
-                ),
-                Some("single_special_choice_gain_bond_chess") => {
-                    let level = self.players[seat].shop.level.max(1);
-                    for _ in 0..count.min(32) {
-                        if let Some(id) = self
-                            .roll_meta_chess(seat, level, None, bs["bond"].as_str(), None)
-                            .or_else(|| {
-                                self.roll_meta_chess(seat, 6, None, bs["bond"].as_str(), None)
-                            })
-                        {
-                            self.acquire_chess(seat, &id, true, false, "choice", false);
-                        }
-                    }
-                }
-                Some("auto_chess_change_map") => {
-                    for (alias, v) in entries(bb).filter(|(k, _)| k.contains('#')) {
-                        self.players[seat].device_overrides[alias] = json!(number(v) != 0.);
-                    }
-                    self.players[seat].invalidate_deploy_map();
-                    battle = true;
-                    continue;
-                }
-                Some("global_special_choice_all_activated") => continue,
-                _ => {
-                    battle = true;
-                    continue;
-                }
-            }
-            handled = true;
-        }
-        if battle || !handled {
-            self.add_choice_ref(seat, card, eff, &format!("choice:{id}"), None, true);
+    /// Apply a card a teammate took, when only this seat is tracked: the team part of a tactic, nothing else.
+    pub fn receive_team_card(&mut self, target: usize, card: &Value) {
+        if card["kind"] == "tactic" && truthy(&card["team"]) {
+            self.receive_card(target, card, true);
         }
     }
 
-    fn add_choice_ref(
-        &mut self,
-        seat: usize,
-        card: &Value,
-        eff: &Value,
-        key: &str,
-        counter: Option<i32>,
-        battle: bool,
-    ) {
-        let id = card["id"].as_str().unwrap_or_default();
-        let uid = self.state.next_uid();
-        self.players[seat].effects.push(json!({"id":format!("{id}#{uid}"),"key":key,"name":card["name"],"desc":card["desc"],
-            "iconKind":if truthy(&card["team"]){"team"}else{"choice"},"iconId":eff["decoIconId"].as_str().filter(|s| !s.is_empty()).unwrap_or(id),
-            "counter":counter,"battle":battle,"params":eff.get("params").cloned().unwrap_or(json!({})),"data":{"effectId":id,"tacticKind":card["tacticKind"]}}));
+    fn receive_card(&mut self, target: usize, card: &Value, for_teammate: bool) {
+        self.run_choice(target, card, for_teammate);
+        self.recompute_player(target);
+    }
+
+    /// Take one card of the personal page and close it.
+    pub fn pick_personal_choice(&mut self, seat: usize, idx: usize, id: &str) -> MoveResult {
+        self.gate(seat)?;
+        let pending = &self.players[seat].personal_choice;
+        if pending["id"] != id || pending["round"] != self.state.round {
+            return Err(BAD_TARGET);
+        }
+        let card = array(&pending["cards"])
+            .get(idx)
+            .cloned()
+            .ok_or(BAD_TARGET)?;
+        if !self.add_bounty(seat, &card) {
+            return Err(BAD_TARGET);
+        }
+        self.players[seat].personal_choice = Value::Null;
+        Ok(())
     }
 }
 
@@ -1030,6 +870,7 @@ impl Match {
     }
 }
 
+// Buffs that make a choice card a bounty.
 const BOUNTY_KEYS: [&str; 3] = [
     "add_enemy_kill_gain_coin",
     "add_enemy_selfbattle_win_gain_coin",
@@ -1068,6 +909,11 @@ fn numeric_or(value: &Value, fallback: f64) -> f64 {
     if n.is_finite() { n } else { fallback }
 }
 
+/// Unequipped gear on the equipment bar is not counted as a unit; the game's ruling on this is unconfirmed.
+fn bench_units(ps: &crate::player_state::PlayerState) -> usize {
+    ps.hand.iter().flatten().count()
+}
+
 fn bench_gate(effect: &Value, n: usize) -> Option<bool> {
     for b in array(&effect["buffs"]) {
         let p = Value::Object(crate::band_commands::params_of(b));
@@ -1083,26 +929,17 @@ fn bench_gate(effect: &Value, n: usize) -> Option<bool> {
 }
 
 impl Match {
-    fn run_choice(&mut self, seat: usize, card: &Value, ev: &mut Value) -> bool {
+    fn run_choice(&mut self, seat: usize, card: &Value, for_teammate: bool) {
         let Some(id) = card["id"].as_str() else {
-            return false;
+            return;
         };
-        if self.run_effect_key(
-            seat,
-            &format!("choice:{id}"),
-            "onChoicePick",
-            crate::effects_meta::EffectSource::Choice(card),
-            ev,
-        ) {
-            return true;
-        }
         let gd = self.gd.clone();
         let effect = gd.effect(id).unwrap_or(&Value::Null);
         let cards = &gd.choices()["cards"];
         let bounty = array(&cards["bounty"]).iter().find(|c| c["effectId"] == id);
         let tactic = array(&cards["tactic"]).iter().find(|c| c["effectId"] == id);
         if effect["effectType"] == "ENEMY_GAIN" || bounty.is_some() {
-            if !truthy(&ev["forTeammate"]) {
+            if !for_teammate {
                 if let Some(bounty) =
                     bounty_of(effect, bounty.unwrap_or(&Value::Null)).or_else(|| bounty.cloned())
                 {
@@ -1112,7 +949,7 @@ impl Match {
         } else if effect["effectType"] == "BUFF_GAIN" || tactic.is_some() {
             self.apply_tactic(seat, card, effect, tactic);
         } else if card["kind"] == "item" && gd.item(id).is_some() {
-            if !truthy(&ev["forTeammate"]) {
+            if !for_teammate {
                 self.acquire_item(
                     seat,
                     id,
@@ -1122,10 +959,7 @@ impl Match {
                     },
                 );
             }
-        } else {
-            return false;
         }
-        true
     }
 
     fn apply_tactic(
@@ -1260,7 +1094,7 @@ impl Match {
             ps.invalidate_deploy_map();
         }
         if battle || !aliases.is_empty() {
-            if let Some(ok) = bench_gate(effect, ps.hand.iter().chain(&ps.temp).flatten().count()) {
+            if let Some(ok) = bench_gate(effect, bench_units(ps)) {
                 aliases.insert("prepOk".into(), json!(ok));
             }
             add_ref(
@@ -1282,7 +1116,7 @@ impl Match {
             return false;
         };
         let ps = &mut self.players[seat];
-        let n = ps.hand.iter().chain(&ps.temp).flatten().count();
+        let n = bench_units(ps);
         let Some(ok) = bench_gate(effect, n) else {
             return false;
         };

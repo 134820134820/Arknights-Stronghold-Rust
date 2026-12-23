@@ -1,3 +1,4 @@
+// Touch, the medic who comes with the map or as a 补位 stand-in.
 use super::*;
 use simcore_engine::engine::Flag;
 use simcore_engine::engine::{Battle, SpGainOptions, SpSource};
@@ -24,6 +25,7 @@ pub(super) fn configure(
     attack_bonus(s, bb);
     s.range = grid(&d["skill"]["rangeGrid"]);
     s.trigger_range = s.range.clone();
+    // Without the official auto-cast rule in the data, the skill casts when a target is in its range.
     if s.rule != SkillTrigger::Official {
         s.rule = SkillTrigger::ActiveRange;
     }
@@ -94,6 +96,7 @@ fn install_touch(b: &mut Battle, unit: usize) {
                 }
             });
     }
+    // PHY-X applies to the recipient of each heal, except regeneration.
     if c.module_threshold > 0. && c.module_boost != 1. {
         h.on_heal
             .on_owned(unit, 10, false, |b, source, j, amount, opts| {
@@ -135,6 +138,7 @@ fn install_touch(b: &mut Battle, unit: usize) {
             let mut best = j;
             for (k, a) in b.actors().iter().enumerate() {
                 let (dx, dy) = (a.x - primary.x, a.y - primary.y);
+                // The other allies within radius 1 of the healed target.
                 if a.is_enemy()
                     || !a.alive
                     || a.hidden

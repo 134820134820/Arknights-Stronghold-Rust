@@ -213,25 +213,33 @@ fn slash(b: &mut Battle, i: usize, target: usize, amount: f64) {
     b.deal_damage(target, hit);
 }
 
-fn slashes(b: &mut Battle, i: usize, c: &Zuole) {
+// Frames of the seven S3 blows in a fixed two-second clip; the skill's spell is the first.
+// Only the blows themselves convert healing to barrier, never unrelated attacks in between.
+const S3_FRAMES: [u32; 7] = [6, 15, 18, 21, 24, 27, 36];
+
+fn slash_round(b: &mut Battle, i: usize, last: bool) {
+    let Some(config) = b.actors()[i]
+        .unit_content()
+        .and_then(|u| u.kit_config.clone())
+    else {
+        return;
+    };
+    let Some(c) = config.downcast_ref::<Zuole>() else {
+        return;
+    };
     b.actor_mut(i)
         .content_mut()
         .get_or_default::<State>()
         .slashing = true;
-    for round in 1..=c.times {
-        if !b.actors()[i].is_alive() || b.actors()[i].is_hidden() {
-            break;
-        }
-        let last = round == c.times;
-        let mut foes = b.grid_targets_unsorted(i, &c.grid, false);
-        b.sort_enemy_targets(i, &mut foes, None);
-        let amount = b.actors()[i].attack() * c.atk_scale * if last { c.last_bonus } else { 1. };
-        for target in foes.into_iter().take(3) {
-            if b.actors()[target].is_alive() {
-                slash(b, i, target, amount);
-                if last && c.stun > 0. && b.actors()[target].is_alive() {
-                    b.status(i, target, Status::Stun, c.stun);
-                }
+    // At most three enemies, in target priority order.
+    let mut foes = b.grid_targets_unsorted(i, &c.grid, false);
+    b.sort_enemy_targets(i, &mut foes, None);
+    let amount = b.actors()[i].attack() * c.atk_scale * if last { c.last_bonus } else { 1. };
+    for target in foes.into_iter().take(3) {
+        if b.actors()[target].is_alive() {
+            slash(b, i, target, amount);
+            if last && c.stun > 0. && b.actors()[target].is_alive() {
+                b.status(i, target, Status::Stun, c.stun);
             }
         }
     }
@@ -252,6 +260,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
         b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
             let i = b.hook_owner().unwrap();
+            // Both HP-based bonuses update periodically, so they also follow silent HP costs.
             berserk(b, i);
             protect(b, i);
         });
@@ -265,8 +274,8 @@ pub(super) fn install(h: &mut Hooks) {
             berserk(b, i);
         }
     });
-    h.on_damage_taken.on(0, false, |b, i, _, _| berserk(b, i));
-    h.on_damage_hit.on(0, false, |b, i, _| protect(b, i));
+    h.on_damage_hit
+        .on(0, false, |b, i, _| protect(b, i));
     h.on_skill_open.on(0, false, |b, i, skill| {
         let Some(c) = b.actors()[i]
             .unit_content()
@@ -286,12 +295,9 @@ pub(super) fn install(h: &mut Hooks) {
                     .attack_hp = Some(hp);
             }
             S2 => {
-                // `unit.hp`: the plain HP, read before any stat read syncs it.
+                // The cost is a share of the current HP.
                 let hp = b.actors()[i].current_hp();
-                let loss = (hp * c.loss).min(hp - 1.);
-                if loss > 0. {
-                    b.lose_hp(i, loss, Some(i), &[]);
-                }
+                b.pay_nonlethal_hp_cost(i, hp * c.loss);
                 barrier(
                     b,
                     i,
@@ -314,8 +320,33 @@ pub(super) fn install(h: &mut Hooks) {
                     actor.remove(PROTECT);
                 }
             }
-            S3 => slashes(b, i, c),
             _ => {}
+        }
+    });
+    // S3's slashes begin at the spell point; its buff holds from the start of the cast.
+    h.on_skill_spell.on(0, false, |b, i, skill| {
+        if skill.id != S3 {
+            return;
+        }
+        let a = &b.actors()[i];
+        let Some(count) = a.unit_config::<Zuole>().map(|c| c.times) else {
+            return;
+        };
+        let (cast, deployment) = (a.skill_casts(), a.deployment());
+        slash_round(b, i, count == 1);
+        for (index, frame) in S3_FRAMES.into_iter().take(count).enumerate().skip(1) {
+            let delay = f64::from(frame - S3_FRAMES[0]) * simcore_engine::engine::DT;
+            b.after_effect(delay, false, move |b| {
+                let a = &b.actors()[i];
+                if a.alive
+                    && !a.hidden
+                    && a.active
+                    && a.skill_casts() == cast
+                    && a.deployment() == deployment
+                {
+                    slash_round(b, i, index + 1 == count);
+                }
+            });
         }
     });
     h.on_attack_hit.on(0, false, |b, i, target, hit| {
@@ -336,11 +367,34 @@ pub(super) fn install(h: &mut Hooks) {
                 .filter(|&&limit| hp < limit)
                 .count();
             let scale = config.atk_scale;
-            for _ in 0..extra {
-                if b.actors()[target].is_alive() {
-                    slash(b, i, target, b.actors()[i].attack() * scale);
-                }
+            if extra == 0 {
+                return;
             }
+            // The extra S1 slashes keep the original target and come 0.1 s apart, whatever the animation speed.
+            let owner = &b.actors()[i];
+            let (deployment, swing) = (owner.deployment(), owner.attack_count());
+            let victim = b.actors()[target].deployment();
+            let mut frames = 0usize;
+            b.every_owned_effect(i, DT, false, move |b| {
+                let a = &b.actors()[i];
+                let e = &b.actors()[target];
+                if !a.is_alive()
+                    || a.is_hidden()
+                    || a.deployment() != deployment
+                    || a.attack_count() != swing
+                    || a.flag(Flag::Stun)
+                    || !e.is_alive()
+                    || e.is_hidden()
+                    || e.deployment() != victim
+                {
+                    return false;
+                }
+                frames += 1;
+                if frames.is_multiple_of(3) {
+                    slash(b, i, target, a.attack() * scale);
+                }
+                frames < extra * 3
+            });
         }
     });
     h.on_damage_calculate.on(0, false, |b, j, hit| {
@@ -359,6 +413,8 @@ pub(super) fn install(h: &mut Hooks) {
             hit.amount *= c.bonus;
         }
     });
+    // 守正自明 and the S3 barrier run before the 武者 trait heal (priority -10), so the roll uses the HP from
+    // before that heal.
     h.on_damage_output.on(0, false, |b, j, hit, amount| {
         let Some(i) = hit.source else { return };
         let Some(c) = b.actors()[i]
@@ -395,6 +451,7 @@ pub(super) fn install(h: &mut Hooks) {
             );
         }
     });
+    // Only the 武者 trait's self-heal is replaced during S3; other heals are unchanged.
     h.on_heal.on(0, false, |b, i, j, amount, opts| {
         let Some(i) = i else { return };
         if i == j

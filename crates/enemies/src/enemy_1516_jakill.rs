@@ -1,8 +1,27 @@
+// enemy_1516_jakill: the warden form's sandstorm and, reborn, the killer form's piercing strike.
+use super::helpers::projectile_hit;
+use super::skill_sp::{self, SpSkill};
 use super::*;
+use simcore_engine::engine::EnemyShotTarget;
+
+/// The sandstorm has a 2.066667 s animation that attack speed can shorten but never lengthen, and fires
+/// 1.466667 s in.
+const STORM_CLIP: f64 = 62. / 30.;
+const STORM_ON_ATTACK: f64 = 44. / 30.;
+/// Flight speed of the sandstorm, in tiles per second.
+const STORM_SPEED: f64 = 10.;
+/// The piercing strike has a 1.133333 s animation that attack speed can shorten or lengthen. It first strikes
+/// 0.366667 s in, then every 0.2 s; all of these scale with the animation.
+const PIERCE_CLIP: f64 = 34. / 30.;
+const PIERCE_ON_ATTACK: f64 = 11. / 30.;
+const PIERCE_DELTA: f64 = 0.2;
+/// The piercing strike hits at most two targets.
+const PIERCE_TARGETS: usize = 2;
 
 #[derive(Debug)]
 pub(super) struct Params {
-    skills: [Value; 2],
+    /// The sandstorm, then the piercing strike.
+    skills: [SpSkill; 2],
     rebirth: f64,
     res: f64,
     killer: Value,
@@ -10,7 +29,9 @@ pub(super) struct Params {
 
 pub(super) fn read(input: AbilityInput<'_>) -> Params {
     Params {
-        skills: ["ironsandstorm", "armorpiercing"].map(|key| input.skill(key).clone()),
+        // Each form's skill has its own timer, running from birth, and neither has a cooldown. The reborn form's skill
+        // is therefore ready at once; only the shared SP cost of 3 spaces the casts.
+        skills: ["ironsandstorm", "armorpiercing"].map(|key| SpSkill::read(&input, key)),
         rebirth: input.talent_or("reborn.duration", 0.),
         res: input.talent_or("enhance.magic_resistance", 0.),
         killer: json!({
@@ -26,14 +47,12 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 struct Warden {
     reborn: bool,
     killer: bool,
-    power: bool,
-    attacks: u32,
 }
 
 fn finish(actor: &mut Actor, p: &Params) {
-    let state = actor.content_mut().get_mut::<Warden>().unwrap();
-    state.killer = true;
-    state.attacks = 0;
+    actor.content_mut().get_mut::<Warden>().unwrap().killer = true;
+    // Rebirth empties SP and switches to the second form.
+    skill_sp::clear(actor);
     actor.set_enemy_attack_form(DamageType::Phys, true);
     actor.remove("ab:warden");
     let mut mods = p.killer.clone();
@@ -43,6 +62,55 @@ fn finish(actor: &mut Actor, p: &Params) {
     buff.persist = true;
     actor.put(buff);
     actor.finish_enemy_rebirth(1.);
+}
+
+/// The sandstorm fires a shot at each target, dealing Arts damage at 100% ATK and stunning for `stun` seconds
+/// on hit.
+fn cast_storm(b: &mut Battle, i: usize, skill: &SpSkill, targets: Vec<usize>) -> f64 {
+    let cast = Cast::AttackSpeed { clip: STORM_CLIP, max_scale: Some(1.) };
+    let seconds = skill.cast(b.actor_mut(i), cast);
+    let stun = simcore_model::json::number(&skill.bb()["stun"]).expect("the sandstorm has no value stun");
+    on_skill_event(b, i, skill.timer(), cast.at(&b.actors()[i], STORM_ON_ATTACK), move |b| {
+        for &target in &targets {
+            b.enemy_projectile(i, EnemyShotTarget::Homing(target), STORM_SPEED, false, move |b, hit, _, _| {
+                let Some(target) = hit.filter(|&j| b.actors()[j].is_alive()) else {
+                    return;
+                };
+                projectile_hit(b, i, target, b.actors()[i].attack(), DamageType::Arts);
+                if b.actors()[target].is_alive() {
+                    b.status(i, target, Status::Stun, stun);
+                }
+            });
+        }
+    });
+    seconds
+}
+
+/// The piercing strike hits its targets `times` times for physical damage at 100% ATK, ignoring `def_penetrate` of
+/// their DEF.
+fn cast_pierce(b: &mut Battle, i: usize, skill: &SpSkill, targets: Vec<usize>) -> f64 {
+    let cast = Cast::AttackSpeed { clip: PIERCE_CLIP, max_scale: None };
+    let seconds = skill.cast(b.actor_mut(i), cast);
+    let bb = skill.bb();
+    let times = simcore_model::json::number(&bb["times"]).expect("the piercing strike has no value times") as u32;
+    let penetrate = simcore_model::json::number(&bb["def_penetrate"]).expect("the piercing strike has no value def_penetrate");
+    for k in 0..times {
+        let at = cast.at(&b.actors()[i], PIERCE_ON_ATTACK + PIERCE_DELTA * f64::from(k));
+        let targets = targets.clone();
+        on_skill_event(b, i, skill.timer(), at, move |b| {
+            for &target in &targets {
+                if !b.actors()[target].is_alive() {
+                    continue;
+                }
+                let mut hit = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack());
+                hit.def_ignore_pct = penetrate;
+                hit.is_skill = true;
+                hit.tags = vec!["enemyAbility", "armorPiercing"];
+                b.deal_damage(target, hit);
+            }
+        });
+    }
+    seconds
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -57,67 +125,37 @@ pub(super) const HOOKS: Hooks = Hooks {
         buff.persist = true;
         actor.put(buff);
     }),
-    before_attack: Some(|battle, i, ability| {
-        let state = battle
-            .actor_mut(i)
-            .content_mut()
-            .get_mut::<Warden>()
-            .unwrap();
-        let skill = &ability.config::<Params>().unwrap().skills[usize::from(state.killer)];
-        let sp = num(skill, "spCost", 0.);
-        let n = if sp > 0. { sp + 1. } else { 3. };
-        state.power = !skill.is_null() && (state.attacks + 1) as f64 % n == 0.;
+    after_attack: Some(|b, i, _, targets| skill_sp::on_attack(b, i, targets)),
+    tick_hidden: true,
+    tick: Some(|b, i, a| {
+        let killer = b.actors()[i].content().get::<Warden>().unwrap().killer;
+        a.config::<Params>().unwrap().skills[usize::from(killer)].tick(b.actor_mut(i));
     }),
-    hit_out: Some(|battle, i, _, ability, event| {
-        let state = battle.actors()[i].content().get::<Warden>().unwrap();
-        if state.killer && state.power && event.is_attack {
-            let bb = &ability.config::<Params>().unwrap().skills[1]["bb"];
-            event.def_ignore_pct = (event.def_ignore_pct + num(bb, "def_penetrate", 0.)).min(1.);
+    // Both skills pick their own targets: ground allies within the current form's range, the blocker first.
+    // The sandstorm takes up to `max_target` of them, the piercing strike up to two.
+    attack_turn: Some(|b, i, a, _| {
+        let p = a.config::<Params>()?;
+        let killer = b.actors()[i].content().get::<Warden>()?.killer;
+        let skill = &p.skills[usize::from(killer)];
+        let e = &b.actors()[i];
+        if !skill.available(e, b.time()) {
+            return None;
         }
-    }),
-    dealt: Some(|battle, i, j, ability, _, _| {
-        let actor = &battle.actors()[i];
-        let state = actor.content().get::<Warden>().unwrap();
-        if !state.killer || !state.power {
-            return;
+        let count = if killer {
+            PIERCE_TARGETS
+        } else {
+            simcore_model::json::number(&skill.bb()["max_target"]).expect("the sandstorm has no value max_target") as usize
+        };
+        let targets: Vec<usize> = b
+            .enemy_skill_targets(i, skill.select_radius(e, 1., false))
+            .into_iter()
+            .filter(|&j| !b.actors()[j].is_flying())
+            .take(count)
+            .collect();
+        if targets.is_empty() {
+            return None;
         }
-        let bb = &ability.config::<Params>().unwrap().skills[1]["bb"];
-        let times = num(bb, "times", 1.).clamp(0., 12.).ceil() as usize;
-        for _ in 1..times {
-            if !battle.actors()[j].is_alive() {
-                break;
-            }
-            let mut hit = DamageEvent::new(Some(i), DamageType::Phys, battle.actors()[i].attack());
-            hit.def_ignore_pct = num(bb, "def_penetrate", 0.);
-            hit.is_skill = true;
-            hit.tags = vec!["enemyAbility", "armorPiercing"];
-            battle.deal_damage(j, hit);
-        }
-    }),
-    after_attack: Some(|battle, i, ability, locks| {
-        let state = battle
-            .actor_mut(i)
-            .content_mut()
-            .get_mut::<Warden>()
-            .unwrap();
-        state.attacks += 1;
-        if !state.power || state.killer {
-            return;
-        }
-        let radius = battle.actors()[i].enemy_definition().unwrap().range_radius;
-        let mut targets = battle.enemy_skill_targets(i, if radius > 0. { radius } else { 2. });
-        for &(j, _) in locks {
-            if !targets.contains(&j) {
-                targets.insert(0, j);
-            }
-        }
-        let bb = &ability.config::<Params>().unwrap().skills[0]["bb"];
-        let duration = num(bb, "stun", 0.);
-        for j in targets.into_iter().take(num(bb, "max_target", 1.) as usize) {
-            if duration > 0. && battle.actors()[j].is_alive() {
-                battle.status(i, j, Status::Stun, duration);
-            }
-        }
+        Some(if killer { cast_pierce(b, i, skill, targets) } else { cast_storm(b, i, skill, targets) })
     }),
     prevent_death: Some(|battle, i, ability| {
         let state = battle

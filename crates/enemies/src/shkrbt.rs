@@ -1,13 +1,8 @@
-// When damaged while unblocked, the
-// hunter can blink toward its attacker.
-// It starts ready and each blink starts a
-// 30 s cooldown. Silence prevents blinking.
-// A successful blink interrupts the current
-// action and clears palsy. The simulation
-// requires a living opponent and picks the
-// walkable tile closest to it, breaking ties
-// by row then column. Exclude the route end,
-// then resume the route from the landing tile.
+// When damaged while unblocked, the hunter can blink toward its attacker. It starts ready and each
+// blink starts a 30 s cooldown. Silence does not prevent the blink. It lands on the walkable tile
+// closest to a living attacker, ties broken by row then column, never on the route end, and resumes
+// its route from there. The blink interrupts the current action, clears palsy and makes the main
+// attack ready again.
 use super::*;
 
 const COOLDOWN: &str = "enemy_shkrbt_cooldown";
@@ -47,7 +42,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         if !me.is_alive()
             || me.blocker().is_some()
             || me.buffs().iter().any(|b| b.key == COOLDOWN)
-            || !me.can_cast_enemy_skill(now, true)
+            // Silence is not checked: it does not stop the blink.
+            || !me.can_cast_enemy_skill(now, false)
             || attacker.is_enemy()
             || !attacker.is_alive()
         {
@@ -60,11 +56,12 @@ pub(super) const HOOKS: Hooks = Hooks {
         let mut cd = Buff::new(COOLDOWN, Value::Null);
         cd.left = cooldown;
         actor.put(cd);
-        actor.remove("palsy");
-        // The hunter can attack immediately after blinking.
-        actor.reset_attack_cooldown();
-        actor.set_position(to);
-        actor.clear_route();
+        // Ends an active palsy only; accumulated palsy stacks stay.
+        actor.clear_palsying(now);
+        // The action under way ends first.
+        interrupt_casts(actor);
+        reset_main_attack_at_cast_end(actor, "Blink", false);
+        blink_state::blink(battle, i, to);
     }),
     ..Hooks::EMPTY
 };

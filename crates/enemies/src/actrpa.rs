@@ -1,13 +1,28 @@
+// The boss's three shield forms.
+use super::helpers::projectile_hit;
+use super::skill_sp::{self, SpSkill};
 use super::*;
-use simcore_engine::engine::{AttackType, Calculation, hooks::AppliedModifier};
+use simcore_engine::engine::{AttackType, Calculation, EnemyShotTarget, hooks::AppliedModifier};
 use simcore_model::math::{hypot, powi};
 
 const SHIELD: &str = "boss:springShield";
 const SHARE: &str = "boss:springShare";
 const DASH: &str = "boss:dash";
 const BOUNCE_RANGE: f64 = 1.7;
+/// Attack multiplier for each bounce.
 const BOUNCE_FALLOFF: f64 = 0.8;
-const COMBO_HITS: usize = 10;
+/// The bounce shot's 3 s clip scales with attack speed, in both directions; the shot leaves at 1.7 s.
+const BOUNCE_CLIP: f64 = 3.;
+const BOUNCE_ON_ATTACK: f64 = 1.7;
+/// Projectile speed to the first target, then between bounces.
+const BOUNCE_SPEED: [f64; 2] = [15., 6.];
+/// The volley's 6.966667 s clip scales with attack speed, in both directions. It fires ten shots,
+/// from 1.033333 s every 0.5 s.
+const VOLLEY_CLIP: f64 = 209. / 30.;
+const VOLLEY_SHOTS: usize = 10;
+const VOLLEY_FIRST: f64 = 31. / 30.;
+const VOLLEY_GAP: f64 = 0.5;
+const VOLLEY_SPEED: f64 = 10.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Form {
@@ -28,9 +43,10 @@ pub(super) struct Spring {
     special: Option<Special>,
 }
 
+/// A skill cast by SP, with its own attack.
 #[derive(Debug)]
 struct Special {
-    every: u32,
+    skill: SpSkill,
     times: usize,
     erosion: f64,
     scale: f64,
@@ -39,7 +55,6 @@ struct Special {
 #[derive(Debug, Default)]
 struct ShieldState {
     down_at: Option<f64>,
-    attacks: u32,
 }
 
 #[derive(Debug)]
@@ -60,7 +75,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Spring {
         _ => Form::Arts,
     };
     let skill = input.skill("1");
-    let sp = num(skill, "spCost", 0.);
     Spring {
         form,
         scale: input.talent_or("1.damage_scale", 1.),
@@ -70,11 +84,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Spring {
         counter_scale: input.talent_or("1.atk_scale", 0.),
         counter_erosion: input.talent_or("1.ep_damage_ratio", 0.),
         special: (!skill.is_null()).then(|| Special {
-            every: if sp > 0. {
-                (sp as u32).saturating_add(1)
-            } else {
-                3
-            },
+            skill: SpSkill::read(&input, "1"),
             times: num(&skill["bb"], "times", 1.).max(1.).ceil() as usize,
             erosion: num(&skill["bb"], "ep_damage_ratio", 0.),
             scale: num(&skill["bb"], "atk_scale", 0.),
@@ -94,6 +104,10 @@ fn raise(battle: &mut Battle, i: usize, config: &Spring) {
     let actor = battle.actor_mut(i);
     actor.remove(REGENERATING);
     actor.content_mut().insert(ShieldState::default());
+    // When regeneration ends, SP is emptied, then the shield comes back.
+    if config.special.is_some() {
+        skill_sp::clear(actor);
+    }
     let mut buff = Buff::new(SHIELD, Value::Null);
     buff.persist = true;
     buff.injury.keep_empty_shield = true;
@@ -171,6 +185,7 @@ fn observe_shield(battle: &mut Battle, i: usize, buff: &Buff, hit: &DamageEvent,
     battle.deal_damage(target, counter);
 }
 
+// Runs after the hit's HP loss has settled, including the target's death check.
 fn counter_erosion(battle: &mut Battle, target: usize, hit: &DamageEvent) {
     let Some(i) = hit.credit else { return };
     let actor = &battle.actors()[i];
@@ -186,6 +201,7 @@ fn counter_erosion(battle: &mut Battle, target: usize, hit: &DamageEvent) {
     battle.deal_damage(target, rider);
 }
 
+// The damage left after injury effects goes to the living gun with the highest attack priority.
 fn transfer(battle: &mut Battle, amount: f64, credit: Option<usize>, hit: Option<&DamageEvent>) {
     if amount <= 0.
         || hit.is_some_and(|d| d.tags.contains(&"hpLoss") || d.tags.contains(&"springShare"))
@@ -249,7 +265,7 @@ fn dash(b: &mut Battle, i: usize) {
             .min_by(|a, c| distance(from, *a).total_cmp(&distance(from, *c)))
     };
     if let Some(target) = target {
-        let speed = b.actors()[i].movement_speed() * dash.speed * 0.5 * DT; // MOVE_SCALE
+        let speed = b.actors()[i].movement_speed() * dash.speed * 0.5 * DT; // 0.5 tiles/s per point of movement speed
         b.actor_mut(i).step_toward(target, speed);
     }
     let amount = b.actors()[i].attack();
@@ -267,69 +283,70 @@ fn distance((x, y): (f64, f64), (tx, ty): (f64, f64)) -> f64 {
     hypot(x - tx, y - ty)
 }
 
-fn special_attack(
-    b: &mut Battle,
-    i: usize,
-    form: Form,
-    config: &Special,
-    targets: &[(usize, u32)],
-) {
-    // A silenced spring holds its charge at full. Its first
-    // attack after silence expires can spend that charge.
-    let silenced = b.actors()[i].flag(Flag::Silence);
-    let Some(state) = b.actor_mut(i).content_mut().get_mut::<ShieldState>() else {
-        return;
-    };
-    if state.down_at.is_some() {
-        return;
-    }
-    state.attacks = (state.attacks + 1).min(config.every);
-    if state.attacks < config.every || silenced {
-        return;
-    }
-    state.attacks = 0;
-    let Some((target, _)) = targets.iter().find(|&&(j, _)| b.actors()[j].alive) else {
-        return;
-    };
-    let mut target = *target;
-    if form == Form::Hits {
-        for _ in 0..COMBO_HITS {
-            let amount = b.actors()[i].attack() * config.scale;
-            super::helpers::hurt(b, Some(i), target, amount, DamageType::Phys);
-            if !b.actors()[target].alive {
-                break;
+/// The element form's skill: a projectile flies at the target and bounces from each target it reaches to the
+/// nearest other ally within BOUNCE_RANGE, `times` reaches in all. Each reach strikes for 1 x ATK physical, times
+/// BOUNCE_FALLOFF for each bounce before it, and adds elemental damage (`ep_damage_ratio`).
+fn cast_bounce(b: &mut Battle, i: usize, special: &Special, target: usize) -> f64 {
+    let cast = Cast::AttackSpeed { clip: BOUNCE_CLIP, max_scale: None };
+    let seconds = special.skill.cast(b.actor_mut(i), cast);
+    let (times, erosion) = (special.times, special.erosion);
+    on_skill_event(b, i, special.skill.timer(), cast.at(&b.actors()[i], BOUNCE_ON_ATTACK), move |b| {
+        b.enemy_projectile(i, EnemyShotTarget::Homing(target), BOUNCE_SPEED[0], false, move |b, hit, _, _| {
+            if let Some(target) = hit.filter(|&j| b.actors()[j].is_alive()) {
+                bounce(b, i, target, vec![target], times, erosion);
             }
-        }
+        });
+    });
+    seconds
+}
+
+/// The bouncing shot reaches `target`, the last of `hit`.
+fn bounce(b: &mut Battle, i: usize, target: usize, hit: Vec<usize>, times: usize, erosion: f64) {
+    let hop = hit.len() - 1;
+    let attack = b.actors()[i].attack();
+    projectile_hit(b, i, target, attack * powi(BOUNCE_FALLOFF, hop as i32), DamageType::Phys);
+    super::helpers::elem(b, i, target, attack * erosion, "erosion");
+    if hit.len() >= times {
         return;
     }
-    let mut hit = Vec::new();
-    for hop in 0..config.times {
-        hit.push(target);
-        if hop > 0 {
-            let attack = b.actors()[i].attack();
-            super::helpers::hurt(
-                b,
-                Some(i),
-                target,
-                attack * powi(BOUNCE_FALLOFF, hop as i32),
-                DamageType::Phys,
-            );
+    let pos @ (x, y) = b.actors()[target].position();
+    let next = super::helpers::area_allies(b, i, x, y, BOUNCE_RANGE)
+        .filter(|j| !hit.contains(j))
+        .min_by(|&a, &c| {
+            let (a, c) = (&b.actors()[a], &b.actors()[c]);
+            distance(pos, a.position())
+                .total_cmp(&distance(pos, c.position()))
+                .then_with(|| c.s.taunt.total_cmp(&a.s.taunt))
+                .then_with(|| c.aggro_order().cmp(&a.aggro_order()))
+        });
+    let Some(next) = next else { return };
+    b.enemy_projectile_from(i, pos, EnemyShotTarget::Homing(next), BOUNCE_SPEED[1], false, move |b, reached, _, _| {
+        if let Some(next) = reached.filter(|&j| b.actors()[j].is_alive()) {
+            let mut hit = hit.clone();
+            hit.push(next);
+            bounce(b, i, next, hit, times, erosion);
         }
-        let attack = b.actors()[i].attack();
-        super::helpers::elem(b, i, target, attack * config.erosion, "erosion");
-        let pos @ (x, y) = b.actors()[target].position();
-        let next = super::helpers::area_allies(b, i, x, y, BOUNCE_RANGE)
-            .filter(|j| !hit.contains(j))
-            .min_by(|&a, &c| {
-                let (a, c) = (&b.actors()[a], &b.actors()[c]);
-                distance(pos, a.position())
-                    .total_cmp(&distance(pos, c.position()))
-                    .then_with(|| c.s.taunt.total_cmp(&a.s.taunt))
-                    .then_with(|| c.aggro_order().cmp(&a.aggro_order()))
+    });
+}
+
+/// The hit form's skill: a volley of homing projectiles at the target, each dealing physical damage at
+/// `scale` x ATK.
+fn cast_volley(b: &mut Battle, i: usize, special: &Special, target: usize) -> f64 {
+    let cast = Cast::AttackSpeed { clip: VOLLEY_CLIP, max_scale: None };
+    let seconds = special.skill.cast(b.actor_mut(i), cast);
+    let scale = special.scale;
+    for k in 0..VOLLEY_SHOTS {
+        let at = cast.at(&b.actors()[i], VOLLEY_FIRST + VOLLEY_GAP * k as f64);
+        on_skill_event(b, i, special.skill.timer(), at, move |b| {
+            b.enemy_projectile(i, EnemyShotTarget::Homing(target), VOLLEY_SPEED, false, move |b, hit, _, _| {
+                if let Some(target) = hit.filter(|&j| b.actors()[j].is_alive()) {
+                    let amount = b.actors()[i].attack() * scale;
+                    projectile_hit(b, i, target, amount, DamageType::Phys);
+                }
             });
-        let Some(next) = next else { break };
-        target = next;
+        });
     }
+    seconds
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -387,13 +404,26 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     prepare_strike: Some(|b, i, _, targets, _| super::gun::aim(b, i, targets)),
     after_attack: Some(|b, i, ability, targets| {
-        if let Some((config, skill)) = ability
-            .config::<Spring>()
-            .and_then(|config| config.special.as_ref().map(|skill| (config, skill)))
-            .filter(|(config, _)| config.form != Form::Arts)
-        {
-            special_attack(b, i, config.form, skill, targets);
+        if ability.config::<Spring>().is_some_and(|config| config.special.is_some()) {
+            skill_sp::on_attack(b, i, targets);
         }
+    }),
+    // The skill (SP cost 4 / 2) picks one target of its own, in a circle scaled by the range radius,
+    // with the same priority as the attack.
+    attack_turn: Some(|b, i, ability, _| {
+        let config = ability.config::<Spring>()?;
+        let special = config.special.as_ref()?;
+        let e = &b.actors()[i];
+        if !special.skill.available(e, b.time()) {
+            return None;
+        }
+        let candidates = b.enemy_skill_targets(i, special.skill.select_radius(e, 1., true));
+        let target = *super::helpers::by_defense(b, i, candidates).first()?;
+        Some(match config.form {
+            Form::Element => cast_bounce(b, i, special, target),
+            Form::Hits => cast_volley(b, i, special, target),
+            Form::Arts => unreachable!("enemy_9018_actrpa has no first skill"),
+        })
     }),
     tick_hidden: true,
     tick: Some(|battle, i, ability| {
@@ -407,6 +437,9 @@ pub(super) const HOOKS: Hooks = Hooks {
             .is_some_and(|down| battle.time() - down >= config.regenerate_after)
         {
             raise(battle, i, config);
+        }
+        if let Some(special) = &config.special {
+            special.skill.tick(battle.actor_mut(i));
         }
         dash(battle, i);
     }),

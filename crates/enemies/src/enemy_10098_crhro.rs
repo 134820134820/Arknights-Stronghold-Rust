@@ -19,6 +19,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 #[derive(Debug)]
 struct RebirthUsed;
 
+// Rebirth restores full HP and starts a window of invincibility.
 fn finish(actor: &mut Actor, p: &Params) {
     actor.finish_enemy_rebirth(1.);
     if p.invincible > 0. {
@@ -30,12 +31,14 @@ fn finish(actor: &mut Actor, p: &Params) {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
+    // Every attack that lands also deals neural injury.
     dealt: Some(|battle, source, target, ability, _, _| {
         if let Some(p) = ability.config::<Params>() {
             let amount = battle.actors()[source].attack() * p.neural;
             elem(battle, source, target, amount, "neural");
         }
     }),
+    // The first knock-out triggers the rebirth instead.
     prevent_death: Some(|battle, source, ability| {
         let Some(p) = ability.config::<Params>() else {
             return false;
@@ -51,6 +54,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         true
     }),
+    // The rebirth completes when its buff expires.
     buff_expired: Some(|battle, source, ability, key| {
         let actor = battle.actor_mut(source);
         if key == "ab:reborn"

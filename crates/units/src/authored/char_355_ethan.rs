@@ -48,7 +48,7 @@ struct Ethan {
     skill_scale: f64,
 }
 
-// [ASSUMED] upstream: a 1 s arts tick of the blackboard damage, base calculation.
+// The poison ticks once per second.
 fn poison_tick(battle: &mut Battle, bearer: usize, buff: &Buff) {
     // Poison deals periodic Arts damage without an attributed attacker. It grants
     // no kill credit and cannot trigger bond effects that require an attacker.
@@ -98,7 +98,7 @@ fn poison(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
         return;
     };
     let c = *battle.actors()[i].unit_config::<Ethan>().unwrap();
-    let mut b = Buff::new(&format!("ethan:poison:{}", i + 1), Value::Null);
+    let mut b = Buff::new("ethan:poison", Value::Null);
     b.left = c.poison_for;
     b.source = Some(i);
     b.ticker = Some(BuffTicker {
@@ -107,7 +107,7 @@ fn poison(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
         data: c.poison,
         tick: poison_tick,
     });
-    battle.actor_mut(target).put(b);
+    battle.actor_mut(target).renew_periodic(b);
 }
 
 fn bind(battle: &mut Battle, target: usize, d: &mut DamageEvent) {

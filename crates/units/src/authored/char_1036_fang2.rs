@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/ver-fang2.js.
 use super::*;
 use simcore_engine::engine::{Battle, DeathReason};
 use std::rc::Rc;

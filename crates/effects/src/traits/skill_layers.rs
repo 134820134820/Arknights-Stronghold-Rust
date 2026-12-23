@@ -6,6 +6,7 @@ pub(super) struct SkillGrant {
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    // Runs in registration order, after the kit's own skill start.
     h.on_skill_start.on(-10, false, |b, unit, _| {
         let Some((effects, local)) = b.owner_effects(unit) else {
             return;
@@ -101,7 +102,6 @@ mod tests {
             id: "garrison_102_a",
             i: 0,
             layer_gains: true,
-            regulation_hotfix: true,
             late: false,
         };
         let mut effects = PlayerEffects {

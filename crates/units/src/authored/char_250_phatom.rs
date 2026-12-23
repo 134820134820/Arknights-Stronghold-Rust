@@ -1,3 +1,4 @@
+// Deployment skills of 傀影 and his placed twin.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, PushDirection, StatusEvent};
@@ -42,8 +43,6 @@ enum DeploySkill {
         durations: [f64; 3],
     },
 }
-#[derive(Debug, Clone, Copy)]
-struct Ready(f64);
 
 fn effect(d: &Value) -> Result<DeploySkill, String> {
     let skill = &d["skill"];
@@ -135,6 +134,7 @@ fn toggle(b: &mut Battle, i: usize, key: &str, bonus: f64) {
         a.put(Buff::new(key, json!({"atkPct":bonus})));
     }
 }
+// No operator stands beside this unit; summons and devices do not count.
 pub(super) fn no_operator_beside(b: &Battle, i: usize) -> bool {
     let (r, c) = b.actors()[i].tile();
     !b.actors().iter().any(|a| {
@@ -177,10 +177,10 @@ fn both_buff(b: &mut Battle, i: usize) {
     };
     toggle(b, i, "module:phatom:both", both);
 }
+// 傀影 and his twin apply the selected skill's deployment effect in the same way.
 fn deploy_effect(b: &mut Battle, i: usize, cfg: Phantom) {
     if cfg.twin {
-        let due = Ready(b.time() + cfg.redeploy);
-        b.actor_mut(i).content_mut().insert(due);
+        b.set_summon_redeploy_period(i, cfg.redeploy);
     }
     let key = key(cfg.twin);
     match cfg.effect {
@@ -201,6 +201,7 @@ fn deploy_effect(b: &mut Battle, i: usize, cfg: Phantom) {
         _ => {}
     }
 }
+// S1: physical evasion and a barrier.
 fn night_phantom(b: &mut Battle, i: usize, key: &str, duration: f64, prob: f64, barrier: f64) {
     if prob > 0. {
         let mut v = Buff::new(&format!("{key}:evade"), json!({"dodgePhys":prob}));
@@ -215,11 +216,13 @@ fn night_phantom(b: &mut Battle, i: usize, key: &str, duration: f64, prob: f64, 
         b.actor_mut(i).put(v);
     }
 }
+// S2: a stack of ATK bonuses.
 fn bloody_opus(b: &mut Battle, i: usize, key: &str, count: usize, attack: f64) {
     let mut v = Buff::new(key, json!({"atkPct":attack}));
     v.stacks = count;
     b.actor_mut(i).put(v);
 }
+// S3: damage and a push, plus one random effect.
 fn night_raid(
     b: &mut Battle,
     i: usize,
@@ -228,6 +231,7 @@ fn night_raid(
     force: f64,
     durations: [f64; 3],
 ) {
+    // Enemies are taken in field order, without target sorting. One draw picks the effect for all of them.
     let foes = b.grid_targets_unsorted(i, tiles, true);
     let draw = (b.rng_draw() * 3.).floor() as usize;
     for j in foes {
@@ -274,16 +278,6 @@ fn install_owned(b: &mut Battle, i: usize) {
                 }
             }
         });
-        b.hooks_mut().on_deploy.on_owned(i, 0, false, |b, i, _| {
-            if b.hook_owner() != Some(i) || b.actors()[i].is_move_deployment() {
-                return;
-            }
-            for j in twins(b, i) {
-                if !b.actors()[j].alive {
-                    b.ready_hand_token(j);
-                }
-            }
-        });
         install_both(b, i);
     }
     if opus {
@@ -310,6 +304,7 @@ fn install_owned(b: &mut Battle, i: usize) {
             });
     }
     b.hooks_mut().on_deploy.on_owned(i, -10, false, |b, i, _| {
+        // A 【移动】 does not trigger the deployment skill.
         if b.hook_owner() != Some(i) || b.actors()[i].is_move_deployment() {
             return;
         }
@@ -325,9 +320,7 @@ fn install_owned(b: &mut Battle, i: usize) {
             if b.hook_owner() != Some(i) {
                 return;
             }
-            if let Some(v) = b.actors()[i].content().get::<Ready>() {
-                b.respawn_hand_token_after(i, (v.0 - b.time()).max(0.), 0.25);
-            }
+            b.keep_token_tile(i);
         });
     } else if lonely != 0. {
         b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {

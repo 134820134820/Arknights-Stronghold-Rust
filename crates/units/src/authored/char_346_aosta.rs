@@ -43,15 +43,13 @@ pub(super) fn configure(
 fn pulse(battle: &mut Battle, target: usize, buff: &Buff) {
     let source = buff.source.unwrap();
     let actor = &battle.actors()[source];
-    let config = actor.unit_config::<Aosta>().unwrap();
     if !actor.alive || battle.actors()[target].blocker().is_some() {
         return;
     }
-    let scale = if actor.active { config.boost } else { 1.0 };
     let mut damage = DamageEvent::new(
         Some(source),
         DamageType::Arts,
-        actor.s.atk * config.bleed * scale,
+        buff.ticker.as_ref().unwrap().data,
     );
     damage.attack_type = AttackType::Buff;
     damage.is_skill = true;
@@ -69,22 +67,35 @@ pub(super) fn install(hooks: &mut Hooks) {
         if config.bleed > 0.0
             && config.duration > 0.0
             && damage.is_attack
-            && damage.attack_type != AttackType::Splash
+            && !damage.off_target
             && !damage.tags.contains(&"chain")
             && actor.is_enemy()
             && actor.alive
             && actor.blocker().is_none()
         {
-            let mut buff = Buff::new(&format!("aosta:bleed:{}", source + 1), Value::Null);
-            buff.source = Some(source);
+            // A refreshed bleed keeps its first source but takes the new values.
+            let mut buff = Buff::new("aosta:bleed", Value::Null);
+            let original = actor
+                .buffs()
+                .iter()
+                .find(|b| b.key == buff.key)
+                .and_then(|b| b.source)
+                .unwrap_or(source);
+            buff.source = Some(original);
             buff.left = config.duration;
+            let attacker = &battle.actors()[original];
+            let scale = if battle.actors()[source].active {
+                config.boost
+            } else {
+                1.0
+            };
             buff.ticker = Some(BuffTicker {
                 interval: 1.,
                 acc: 0.,
-                data: 0.,
+                data: attacker.s.atk * config.bleed * scale,
                 tick: pulse,
             });
-            battle.actor_mut(target).put(buff);
+            battle.actor_mut(target).extend_periodic(buff);
         }
     });
     hooks

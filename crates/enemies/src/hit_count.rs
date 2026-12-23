@@ -1,3 +1,4 @@
+// Enemies whose HP is a number of hits.
 use super::helpers::unblockable;
 use super::*;
 

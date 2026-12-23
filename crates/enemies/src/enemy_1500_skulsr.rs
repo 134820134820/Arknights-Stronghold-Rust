@@ -18,9 +18,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
-#[derive(Debug)]
-struct Enraged;
-
 fn reduce_defense(battle: &mut Battle, i: usize, j: usize, amount: f64) {
     if amount != 0. && battle.actors()[j].is_alive() {
         let mut event = StatusEvent::new(Status::DefDown, 5.);
@@ -56,7 +53,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             })
             .collect();
         for j in nearby {
-            // splashAttack re-reads ATK after any retaliation on the preceding target.
+            // ATK is read again for each target, after any retaliation by the preceding one.
             let damage = battle.actors()[i].attack() * GRENADE_SCALE;
             let mut event = DamageEvent::new(Some(i), hit.kind, damage);
             event.can_dodge = false;
@@ -80,15 +77,9 @@ pub(super) const HOOKS: Hooks = Hooks {
             );
         }
     }),
-    taken: Some(|battle, i, ability, _, _| {
+    spawn: Some(|battle, i, ability| {
         let p = ability.config::<Params>().unwrap();
-        let actor = battle.actor_mut(i);
-        if actor.content().get::<Enraged>().is_none() && actor.effective_hp_ratio() < p.ratio {
-            actor.content_mut().insert(Enraged);
-            let mut buff = Buff::new("ab:lowhp", json!({"atkPct": p.attack}));
-            buff.persist = true;
-            actor.put(buff);
-        }
+        helpers::low_hp_buff(battle, i, p.ratio, "atkPct", p.attack);
     }),
     ..Hooks::EMPTY
 };

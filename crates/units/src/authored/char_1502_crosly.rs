@@ -8,6 +8,8 @@ const S1: &str = "skchr_crosly_1";
 const S2: &str = "skchr_crosly_2";
 const S3: &str = "skchr_crosly_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
+// Runs after the miss rolls of Raidian (300) and Ascalon (290),
+// before the enemies' own on-hit effects (200).
 const MISS_PRIORITY: i32 = 280;
 const SMOKE: &[[i32; 2]] = &[
     [1, -1],
@@ -119,6 +121,7 @@ pub(super) fn configure(
     Ok(())
 }
 
+// Smoke: a miss chance and a damage cut. All hits of one enemy volley share a single miss roll.
 fn smoke_hit(b: &mut Battle, _: usize, d: &mut DamageEvent) {
     let Some(enemy) = d.source.filter(|_| {
         d.is_attack && !d.cancel && matches!(d.kind, DamageType::Phys | DamageType::Arts)
@@ -139,6 +142,7 @@ fn smoke_hit(b: &mut Battle, _: usize, d: &mut DamageEvent) {
     } else {
         let mut cut = 0.;
         if !e.flag(Flag::Untargetable) && !e.flag(Flag::Sleep) && !e.stealthed() {
+            // Every 弑君者 on the field counts, including one that joined in mid-battle.
             for i in 0..b.actors().len() {
                 let unit = &b.actors()[i];
                 let Some(c) = unit
@@ -179,6 +183,7 @@ fn smoke_hit(b: &mut Battle, _: usize, d: &mut DamageEvent) {
     }
 }
 
+// ATK bonus while no operator stands beside her.
 fn lonely(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
     let Some(c) = a
@@ -198,13 +203,14 @@ fn lonely(b: &mut Battle, i: usize) {
     }
 }
 
-// `unit.canAct && !unit.s.flags.disarm`: both read her stats, syncing her HP.
 fn can_strike(a: &simcore_engine::engine::Actor) -> bool {
     a.can_act() && !a.flag(Flag::Disarm)
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    // The smoke can affect any hit in the battle.
     h.on_damage_hit.on(MISS_PRIORITY, false, smoke_hit);
+    // A new deployment forgets which enemies have hurt her; a 【移动】 does not.
     h.on_deploy.on(10, false, |b, i, _| {
         if b.actors()[i].unit_config::<Crosly>().is_some() && !b.actors()[i].is_move_deployment() {
             b.actor_mut(i)
@@ -215,6 +221,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_deploy.on(0, false, |b, i, _| lonely(b, i));
+    // Whether an operator stands beside her is checked again every tick.
     h.install_unit.on(0, false, |b, i| {
         if b.actors()[i].unit_config::<Crosly>().is_some() {
             b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
@@ -229,6 +236,7 @@ pub(super) fn install(h: &mut Hooks) {
             lonely(b, i);
         }
     });
+    // Talent 2 works on ground enemies that have not hurt her since she was deployed.
     h.on_damage_hit.on(0, false, |b, target, hit| {
         let Some(i) = hit.source.filter(|_| {
             hit.kind == DamageType::Phys
@@ -264,6 +272,7 @@ pub(super) fn install(h: &mut Hooks) {
                 status.duration *= (1. + c.fresh_stun).abs();
             }
         });
+    // Record which enemies have hurt her, and the S3 marks.
     h.on_damage_taken.on(0, false, |b, target, hit, _| {
         let Some(i) = hit.source.filter(|_| hit.kind != DamageType::Element) else {
             return;
@@ -294,6 +303,7 @@ pub(super) fn install(h: &mut Hooks) {
                 .insert(target, end);
         }
     });
+    // S3 starts with no marks and a fresh strike clock. Its stealth comes from the skill's flags.
     h.on_skill_open.on(0, false, |b, i, skill| {
         if b.actors()[i].unit_config::<Crosly>().is_none() {
             return;
@@ -316,6 +326,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
+    // S3 picks its strike target first, then forces the attack on it.
     h.on_skill_tick.on_kit::<Crosly>(|b, i, skill| {
         let a = &b.actors()[i];
         let Some(c) = a
@@ -344,6 +355,7 @@ pub(super) fn install(h: &mut Hooks) {
                 .next_strike = next;
         }
     });
+    // S3 hits stun.
     h.on_main_attack_hit.on(0, false, |b, i, target, hit| {
         let a = &b.actors()[i];
         if let Some(c) = a
@@ -355,12 +367,13 @@ pub(super) fn install(h: &mut Hooks) {
             b.status(i, target, Status::Stun, c.stun);
         }
     });
+    // S2 ends with a blast only when it runs out its full duration.
     h.on_before_skill_cleanup.on(0, false, |b, i| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Crosly>() else {
             return;
         };
-        // reason === 'duration' first, then up / canAct / disarm (the stat reads sync her HP).
+        // Only when S2 ran out its full duration, and only if she can act and is not disarmed.
         if !a.skill_definition().is_some_and(|s| s.id == S2)
             || !a
                 .content()

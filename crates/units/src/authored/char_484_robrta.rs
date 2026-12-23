@@ -106,17 +106,7 @@ fn give(b: &mut Battle, i: usize, j: usize, c: Device) {
     let key = format!("robrta:shield:{}", i + 1);
     let pool = state.remaining;
     if c.def > 0. {
-        let held = b.actors()[j]
-            .buffs
-            .iter()
-            .find(|x| x.key == "robrta:def" && x.left > 0.);
-        let mut v = Buff::new(
-            "robrta:def",
-            json!({"defPct":c.def.max(held.map_or(0.,|b|n(b.mods(),"defPct",0.)))}),
-        );
-        v.left = left.max(held.map_or(0., |x| x.left));
-        v.source = Some(i);
-        b.actor_mut(j).put(v);
+        b.apply_strongest(j, "robrta:def", left, c.def, json!({"defPct":c.def}), Some(i));
     }
     if pool > 0 {
         let mut v = Buff::new(&key, Value::Null);
@@ -134,6 +124,7 @@ fn give(b: &mut Battle, i: usize, j: usize, c: Device) {
 
 fn track_shield(b: &mut Battle, patient: usize, buff: &Buff, _: &DamageEvent, _: f64, _: bool) {
     let device = buff.source.unwrap();
+    // The device remembers what is left of its last shield even after the bearer loses the buff.
     if let Some(charge) = b.actor_mut(device).content_mut().get_mut::<Charge>()
         && charge.patient == Some(patient)
     {
@@ -170,7 +161,7 @@ fn install_device(b: &mut Battle, unit: usize) {
 pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
         if let Some(c) = b.actors()[i].unit_config::<Owner>() {
-            b.set_device_stock(i, c.cap, c.cap, true);
+            b.set_device_stock(i, c.cap, c.cap);
         }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {
@@ -187,7 +178,17 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_death.on(-10, false, |b, i| {
         if let Some(c) = b.actors()[i].unit_config::<Device>() {
-            b.return_stocked_device(i, c.delay, None, RedeployCost::AfterDeploy)
+            let delay = c.delay;
+            // Both aura effects go with this device, even if its shields ran out.
+            let shield = format!("robrta:shield:{}", i + 1);
+            for j in 0..b.actors().len() {
+                if b.actors()[j].is_enemy() {
+                    continue;
+                }
+                b.actor_mut(j).remove(&shield);
+                b.withdraw_strongest(j, "robrta:def", i);
+            }
+            b.return_stocked_device(i, delay, RedeployCost::Base)
         }
     });
 }

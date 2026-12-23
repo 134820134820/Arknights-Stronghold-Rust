@@ -127,10 +127,12 @@ fn install_papyrs(b: &mut Battle, unit: usize) {
             let mut buff = Buff::new("papyrs:shield", Value::Null);
             buff.left = cfg.duration;
             buff.source = Some(i);
+            // S1's shield_scale_skill for a heal its attack sent, though the one-shot skill ended as the shot left
+            let skill = b.heal_shot_is_skill().unwrap_or(a.active);
             buff.set_absorption(
                 a.s.atk
                     * cfg.shield
-                    * if a.active && !a.content.get::<Lock>().is_some_and(|l| l.target.is_some()) {
+                    * if skill && !a.content.get::<Lock>().is_some_and(|l| l.target.is_some()) {
                         cfg.boost
                     } else {
                         1.0

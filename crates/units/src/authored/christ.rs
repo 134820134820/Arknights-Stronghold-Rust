@@ -27,7 +27,8 @@ pub(super) fn configure(
     } else {
         skill.attack.no_attack = true;
         let interval = val("interval", 1.0).max(1.0 / 30.0);
-        skill.start.push(SkillStart::Spirit(SpiritSkill {
+        // S2 launches when its cast fires; the skill state holds from the start of the cast.
+        skill.spell.push(SkillStart::Spirit(SpiritSkill {
             interval,
             count: (val("projectile_delay_time", skill.duration) / interval)
                 .round()
@@ -57,9 +58,10 @@ fn install_christine(b: &mut Battle, owner: usize) {
     let has_skill_rider = c.neural_ratio > 0.;
     let h = b.hooks_mut();
     if has_feast {
-        h.on_status_applied
-            .on_owned(owner, 0, false, |b, _, j, status, entered| {
-                if status.status != Status::Palsy || !entered || !b.actors()[j].is_enemy() {
+        // The talent damage fires the moment a palsy layer interrupts an attack, not when palsy is applied.
+        h.on_palsy_trigger
+            .on_owned(owner, 0, false, |b, j, _, _| {
+                if !b.actors()[j].is_enemy() {
                     return;
                 }
                 let i = b.hook_owner().unwrap();
@@ -87,6 +89,7 @@ fn install_christine(b: &mut Battle, owner: usize) {
                 && t.is_enemy()
                 && t.flag(Flag::BurstLock)
             {
+                // The module scales the damage remaining after defence.
                 dmg.multiplier *= b.actors()[i]
                     .unit_config::<Christine>()
                     .unwrap()

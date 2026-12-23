@@ -14,6 +14,8 @@ pub(super) fn configure(
 ) -> Result<(), String> {
     let raw = &d["skill"];
     let bb = &raw["bb"];
+    // The number of extra targets is read from the skill text ("额外攻击N个目标" / "额外攻击一个目标");
+    // `attack@times` is not a hit count.
     let desc = string(raw, "description", "");
     let extra = desc
         .split_once("额外攻击")
@@ -40,7 +42,7 @@ pub(super) fn configure(
     unit.kit_config = Some(Rc::new(Poison {
         duration: n(t, "duration", 0.0),
         damage: n(t, "poison_damage", 0.0),
-        // MAR-Y "范围内存在地面敌人时攻击速度+8" (moduleBb attack_speed)
+        // MAR-Y module: "范围内存在地面敌人时攻击速度+8"
         ground: n(&d["moduleTalents"], "attack_speed", 0.0),
     }));
     Ok(())
@@ -81,14 +83,7 @@ fn poison_hit(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
     if !(c.duration > 0.0 && c.damage > 0.0) || !t.is_enemy() || !t.alive {
         return;
     }
-    let key = format!("bluep:poison:{}", i + 1);
-    let a = battle.actor_mut(target);
-    if let Some(mut b) = a.buffs().iter().find(|b| b.key == key).cloned() {
-        b.left = b.left.max(c.duration);
-        a.put(b);
-        return;
-    }
-    let mut buff = Buff::new(&key, Value::Null);
+    let mut buff = Buff::new("bluep:poison", Value::Null);
     buff.left = c.duration;
     buff.source = Some(i);
     buff.ticker = Some(BuffTicker {
@@ -97,10 +92,10 @@ fn poison_hit(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
         data: c.damage,
         tick: poison_tick,
     });
-    a.put(buff);
+    battle.actor_mut(target).renew_periodic(buff);
 }
 
-// battle.every(0.1): the module's ATK speed while a ground enemy is in range.
+// Every 0.1 s: the module's attack speed while a ground enemy is in range.
 fn ground_tick(battle: &mut Battle, i: usize, ground: f64) {
     let a = &battle.actors()[i];
     let want = a.alive

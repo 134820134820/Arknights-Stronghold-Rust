@@ -71,12 +71,12 @@ pub(super) fn install(h: &mut Hooks) {
             ground(b, i);
         }
     });
-    on_kit_tick::<Flight>(h, |b, _| {
-        for i in 0..b.actors().len() {
+    on_kit_tick::<Flight>(h, |b, _, slots| {
+        for &i in slots {
             ground(b, i);
         }
     });
-    // toggleBuff runs on initial deploy before the addon bonds' deploy listeners.
+    // On initial deployment this runs before the addon bonds' deploy listeners.
     h.on_deploy.on(1, false, |b, i, _| ground(b, i));
     h.on_skill_open.on(0, false, |b, i, _| {
         if b.actors()[i].unit_config::<Flight>().is_some() {
@@ -100,6 +100,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_damage_hit.on(0, false, |b, _, hit| {
+        // While airborne, scale damage before defence, including damage outside ordinary attacks.
         if let Some(i) = hit.source {
             let a = &b.actors()[i];
             if let Some(c) = a

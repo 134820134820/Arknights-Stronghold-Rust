@@ -15,10 +15,16 @@ struct Ursus {
     max_cut: f64,
     periodic: Option<(f64, f64)>,
     power: bool,
-    /// temp_bond_stack_cnt (or [power]) before the garrison_23 extra.
+    /// Temporary layers per kill, before any bonus from traits.
     temp_per_kill: f64,
     /// The largest ex_bond_cnt of the matching tier among the seat's ursusexbondcnt carriers.
     extra_per_kill: f64,
+}
+
+/// Per-member state of the long-lived Ursus power buff.
+#[derive(Debug, Default)]
+struct UrsusPower {
+    damage_delta: f64,
 }
 
 impl Ursus {
@@ -34,6 +40,10 @@ impl Ursus {
             .min(self.max_cut)
             .max(0.)
     }
+}
+
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<Ursus>()?.members)
 }
 
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
@@ -127,13 +137,37 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                 return;
             };
             if !ursus.pending {
-                // The reference reapplies its buffs after the live layers settle.
+                // Reapply the buffs after the live layers settle.
                 ursus.pending = true;
                 b.after_effect(0., false, move |b| refresh(b, seat));
             }
         });
+    // The power buff runs after ordinary shields and dodge.
+    h.on_deploy.on(0, false, |b, unit, _| {
+        let Some((effects, local)) = b.owner_effects(unit) else {
+            return;
+        };
+        if effects
+            .seat_state
+            .get::<Ursus>()
+            .is_some_and(|u| u.power && u.members.contains(&local))
+        {
+            let mut buff = Buff::new("bond:ursus:power", Value::Null);
+            buff.injury.priority = -1000;
+            buff.injury.reaction = Some(simcore_engine::engine::InjuryReaction {
+                ready: |b, _, hit| {
+                    hit.kind != DamageType::True
+                        && !hit.tags.contains(&"bond:ursus")
+                        && hit.source.is_some_and(|s| b.actors()[s].alive)
+                },
+                apply: defer_damage,
+            });
+            let member = b.actor_mut(unit);
+            member.content_mut().insert(UrsusPower::default());
+            member.put(buff);
+        }
+    });
     h.on_effect_setup.on(0, true, |b| {
-        b.hooks_mut().on_damage_hit.on(0, false, defer_damage);
         let seats: Vec<_> = b
             .player_effect_rosters()
             .enumerate()
@@ -146,41 +180,37 @@ pub(super) fn install_hooks(h: &mut Hooks) {
             .map(|(seat, (_, roster))| (seat, roster.start))
             .collect();
         for (seat, start) in seats {
-            // installUrsus uses the first one-second tick, not an immediate pulse.
+            // The first strike comes after one second, not immediately.
             b.every_effect(1., false, move |b| strike_blocked(b, seat, start));
         }
     });
 }
 
-fn defer_damage(b: &mut Battle, target: usize, hit: &mut DamageEvent) {
-    // Only uncancelled, non-true damage from a living source
-    // can be split. Damage without a source stays intact.
-    let Some(source) = hit.source.filter(|&s| b.actors()[s].alive) else {
-        return;
-    };
-    if hit.kind == DamageType::True || hit.tags.contains(&"bond:ursus") {
-        return;
+fn defer_damage(
+    b: &mut Battle,
+    target: usize,
+    hit: &DamageEvent,
+    damage: &mut f64,
+) -> Option<simcore_engine::engine::InjurySettled> {
+    // Cancelled damage is not split. A late dodge can enter here with zero.
+    if *damage < 1e-5 {
+        return None;
     }
-    let Some((effects, local)) = b.owner_effects(target) else {
-        return;
-    };
-    let Some(ursus) = effects.seat_state.get::<Ursus>() else {
-        return;
-    };
-    if !ursus.members.contains(&local) {
-        return;
-    }
+    let source = hit.source?;
+    let (effects, _) = b.owner_effects(target)?;
+    let ursus = effects.seat_state.get::<Ursus>()?;
     let cut = ursus.cut(effects.layers.live("ursusShip"));
-    if cut <= 0. {
-        return;
+    // The bonus adds this post-mitigation change to the existing signed
+    // delta. Each bleed copies the value once, with its own source and timer.
+    let power = b.actor_mut(target).content_mut().get_mut::<UrsusPower>()?;
+    let before = *damage;
+    *damage *= 1. - cut;
+    power.damage_delta += *damage - before;
+    let pulse = -power.damage_delta / 10.;
+    if pulse > 0. {
+        b.schedule_deferred_bleed(source, target, pulse);
     }
-    // Record the split before later hit listeners change the multiplier.
-    let before = hit.multiplier;
-    hit.multiplier = before * (1. - cut);
-    let deferred = (hit.amount * before * cut).abs() / 10.;
-    if deferred > 0. {
-        b.schedule_deferred_bleed(source, target, deferred);
-    }
+    None
 }
 
 fn strike_blocked(b: &mut Battle, seat: usize, start: usize) -> bool {
@@ -231,9 +261,10 @@ mod tests {
                     "damage_one_minus_base":0.15,"damage_one_minus_per_stack":0.0005,"damage_one_minus_max":1}
             }]}}
         });
-        crate::prepare_player(&player, &data, &[json!({})], &Value::Null, true).unwrap()
+        crate::prepare_player(&player, &data, &[json!({})], true).unwrap()
     }
 
+    // 受伤转为生命流失 belongs to the power tier, so 3-5 members split nothing.
     #[test]
     fn damage_to_bleed_split_needs_the_power_tier() {
         let low = ursus(3);

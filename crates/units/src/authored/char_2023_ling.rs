@@ -1,3 +1,4 @@
+// 令 and her summons.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, DeathReason, SpGainOptions, SpSource};
@@ -266,6 +267,7 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = b.actors()[i].unit_config::<Ling>().copied() else {
             return;
         };
+        // Each summon has its own tick listener.
         let souls: Vec<usize> = (0..b.actors().len())
             .filter(|&j| {
                 let a = &b.actors()[j];
@@ -279,7 +281,9 @@ pub(super) fn install(h: &mut Hooks) {
                 }
             });
         }
-        b.set_device_stock(i, c.capacity, c.initial, true);
+        let limit = c.limit;
+        b.set_device_stock(i, c.capacity, c.initial);
+        b.set_summon_deploy_limit(i, limit);
         if c.mode == 2 {
             b.set_summon_trigger_areas(i, standing, false, Some(X5));
         }
@@ -398,6 +402,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
+    // Update the summons again after the skill has been cleaned up.
     h.on_skill_end.on(0, false, |b, i, _| {
         if let Some(c) = b.actors()[i].unit_config::<Ling>().copied() {
             for j in standing(b, i) {
@@ -415,6 +420,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
 }
 
+// S3 pulses at a fixed interval, counted from the moment it covers this summon.
 fn soul_tick(b: &mut Battle, j: usize, now: f64) {
     let a = &b.actors()[j];
     let Some(i) = a.summon_owner() else { return };
@@ -433,8 +439,8 @@ fn soul_tick(b: &mut Battle, j: usize, now: f64) {
         return;
     }
     *t += c.pulse;
-    // battle.enemiesInKeys lists the x-5 in tile order (no attack-priority sort), skips the fallen, and reads
-    // 令's ATK (owner.s.atk, an HP sync of hers) for each hit.
+    // The x-5 enemies are hit in tile order (no attack-priority sort), skipping the fallen; 令's ATK is
+    // read again for each hit.
     for e in b.grid_targets_unsorted(j, X5, true) {
         if !b.actors()[e].alive {
             continue;
@@ -442,6 +448,7 @@ fn soul_tick(b: &mut Battle, j: usize, now: f64) {
         let amount = b.actors()[i].attack() * c.scale;
         let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
         hit.attack_type = simcore_engine::engine::AttackType::Splash;
+        hit.off_target = true;
         hit.is_skill = true;
         hit.can_dodge = false;
         hit.tags.extend(["skill", "ling:s3"]);

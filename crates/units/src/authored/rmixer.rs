@@ -25,6 +25,7 @@ struct Mixer {
     shield_ratio: f64,
     shield_interval: f64,
     reveal: bool,
+    speed_floor: bool,
 }
 
 #[derive(Debug)]
@@ -114,6 +115,7 @@ pub(super) fn configure(
         max_stacks: n(t0, "max_stack_cnt", 3.).max(1.) as usize,
         shield_ratio: n(t1, "shield", 0.15),
         shield_interval: n(t1, "interval", 8.),
+        speed_floor: u.tier == 6 && d["loadout"]["moduleId"] == "uniequip_002_rmixer",
         reveal: d["moduleActive"] == true && d["loadout"]["moduleId"] == "uniequip_002_rmixer",
     }));
     u.install_owned_hooks = Some(install_mixer);
@@ -172,7 +174,7 @@ fn observe_counter(b: &mut Battle, i: usize, _: &Buff, hit: &DamageEvent, _: f64
     let next = now + b.actors()[i].interval() * c.counter_ratio;
     state(b, i).counter_ready = next;
     if targets.is_empty() {
-        // The reference spends a round and counts a volley without updating its last attack time.
+        // Without a target the volley still spends a round and counts, but leaves the last attack time as it was.
         let last = b.actors()[i].last_attack_time();
         b.actor_mut(i).record_attack(last);
         if let Some(unit) = b.actors()[i].unit_content().cloned()
@@ -304,6 +306,34 @@ fn install_mixer(b: &mut Battle, i: usize) {
                     b.end_skill(i);
                 }
             });
+    }
+    if c.speed_floor {
+        // A full mark enables a global Laterano aura. Clamp the
+        // final attribute so subsequent slows cannot undo the floor.
+        let key = format!("rmixer:floor:{i}");
+        b.every_owned_effect(i, 0.1, false, move |b| {
+            let source = &b.actors()[i];
+            let full = source.is_alive()
+                && !source.is_hidden()
+                && source.buffs().iter().any(|f| f.key == STACK && f.stacks >= c.max_stacks);
+            if full {
+                let seat = source.field_seat();
+                for ally in b.actors_mut() {
+                    if ally.is_alive()
+                        && !ally.is_hidden()
+                        && ally.is_operator()
+                        && ally.field_seat() == seat
+                        && ally.nation() == Some("laterano")
+                    {
+                        let mut floor = Buff::new(&key, Value::Null);
+                        floor.left = 0.15;
+                        floor.flags = json!({"baseAspdFloor": true});
+                        ally.put(floor);
+                    }
+                }
+            }
+            true
+        });
     }
     if c.reveal {
         // Refresh the module aura every simulation tick.

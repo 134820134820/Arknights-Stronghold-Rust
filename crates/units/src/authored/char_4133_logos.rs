@@ -1,9 +1,9 @@
 use super::*;
-use simcore_engine::engine::{SpGainOptions, SpSource};
 use serde_json::json;
 use simcore_engine::engine::{
     Actor, Battle, Buff, Calculation, DT, DamageCancellation, DamageEvent, Flag, StatusEvent,
 };
+use simcore_engine::engine::{SpGainOptions, SpSource};
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
@@ -13,7 +13,7 @@ const S1: &str = "skchr_logos_1";
 const S2: &str = "skchr_logos_2";
 const S3: &str = "skchr_logos_3";
 const REND: &str = "logos:soulRend";
-const LOCK_IDLE: f64 = 0.1;
+const LOCK_IDLE: f64 = 0.1; // seconds the beam may idle
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 #[derive(Clone, Copy, Debug)]
@@ -102,7 +102,7 @@ pub(super) fn configure(
             skill.attack.attack_scale = Some(base);
             push_mod(&mut skill.mods, "resFlat", n(bb, "magic_resistance", 0.));
             Mechanic::Lock {
-                cadence: n(bb, "attack@cooldown", 0.5),
+                cadence: n(bb, "attack@cooldown", 0.5), // seconds between beam hits
                 base,
                 delta: n(bb, "attack@atk_scale_delta", 0.),
                 max: n(bb, "attack@max_stack_cnt", 0.).max(0.) as usize,
@@ -135,6 +135,7 @@ pub(super) fn configure(
     Ok(())
 }
 
+// An empty candidate list uses no random draw.
 fn pick(battle: &mut Battle, candidates: &[usize]) -> Option<usize> {
     if candidates.is_empty() {
         return None;
@@ -143,10 +144,19 @@ fn pick(battle: &mut Battle, candidates: &[usize]) -> Option<usize> {
     candidates.get(index).copied()
 }
 
+/// Talent projectile speed, in tiles per second.
+const TALENT_SPEED: f64 = 8.;
+/// A talent projectile appears after a random delay between 0 and this many seconds.
+const TALENT_BORN_DELAY: f64 = 0.3;
+/// Speed of the S1 splash projectile, in tiles per second.
+const SPLASH_SPEED: f64 = 3.;
+
 fn lexicon(battle: &mut Battle, unit: usize, cfg: Logos) {
     if cfg.lex_chance <= 0. || cfg.lex_scale <= 0. {
         return;
     }
+    // Roll once when the cast chooses its target. Success
+    // fires the entire group of extra projectiles.
     if !battle.actors()[unit].is_alive() || battle.rng_draw() >= cfg.lex_chance {
         return;
     }
@@ -158,37 +168,67 @@ fn lexicon(battle: &mut Battle, unit: usize, cfg: Logos) {
         let Some(target) = pick(battle, &candidates) else {
             continue;
         };
-        let attack = battle.actors()[unit].attack();
-        let mut arts = DamageEvent::new(Some(unit), DamageType::Arts, attack * cfg.lex_scale);
-        arts.calculation = Calculation::Precomputed;
-        arts.tags = vec!["talent", "logosLexicon"];
-        battle.deal_damage(target, arts);
-        if battle.actors()[target].is_alive() && cfg.lex_slow > 0. {
-            battle.apply_status(
-                Some(unit),
+        // The first draw picks one of six launch points, whose offsets are not simulated. The second is the delay
+        // before the projectile appears. It starts from where Logos stands now.
+        battle.rng_draw();
+        let born = TALENT_BORN_DELAY * battle.rng_draw();
+        let source = &battle.actors()[unit];
+        let (from, deployment) = (source.position(), source.deployment());
+        // The ATK at launch, used if Logos is gone by the time of the hit.
+        let cached = source.attack();
+        battle.after_effect(born, false, move |b| {
+            if !b.actors()[target].is_alive() {
+                return;
+            }
+            b.projectile_from(
+                unit,
+                from,
                 target,
-                StatusEvent::new(Status::Sluggish, cfg.lex_slow),
+                TALENT_SPEED,
+                false,
+                move |b, hit, _, _| {
+                    if let Some(target) = hit {
+                        // The hit uses Logos's ATK at that moment; only if he is gone does it use the ATK at launch.
+                        let source = &b.actors()[unit];
+                        let attack = if source.is_alive() && source.deployment() == deployment {
+                            source.attack()
+                        } else {
+                            cached
+                        };
+                        lexicon_hit(b, unit, target, attack, cfg);
+                    }
+                },
             );
-        }
-        let enemy = &battle.actors()[target];
-        if cfg.lex_element > 0.
-            && enemy.is_alive()
-            && enemy.hp() > 0.
-            && enemy
-                .buffs()
-                .iter()
-                .any(|buff| buff.key == "apoptosisBurst")
-        {
-            let mut hit = DamageEvent::new(
-                Some(unit),
-                DamageType::Elemental,
-                battle.actors()[unit].attack() * cfg.lex_element,
-            );
-            hit.element = Some("apoptosis");
-            hit.calculation = Calculation::Precomputed;
-            hit.tags = vec!["talent", "logosLexicon"];
-            battle.deal_damage(target, hit);
-        }
+        });
+    }
+}
+
+fn lexicon_hit(battle: &mut Battle, unit: usize, target: usize, attack: f64, cfg: Logos) {
+    let mut arts = DamageEvent::new(Some(unit), DamageType::Arts, attack * cfg.lex_scale);
+    arts.calculation = Calculation::Precomputed;
+    arts.tags = vec!["talent", "logosLexicon"];
+    battle.deal_damage(target, arts);
+    if battle.actors()[target].is_alive() && cfg.lex_slow > 0. {
+        battle.apply_status(
+            Some(unit),
+            target,
+            StatusEvent::new(Status::Sluggish, cfg.lex_slow),
+        );
+    }
+    let enemy = &battle.actors()[target];
+    if cfg.lex_element > 0.
+        && enemy.is_alive()
+        && enemy.hp() > 0.
+        && enemy
+            .buffs()
+            .iter()
+            .any(|buff| buff.key == "apoptosisBurst")
+    {
+        let mut hit = DamageEvent::new(Some(unit), DamageType::Elemental, attack * cfg.lex_element);
+        hit.element = Some("apoptosis");
+        hit.calculation = Calculation::Precomputed;
+        hit.tags = vec!["talent", "logosLexicon"];
+        battle.deal_damage(target, hit);
     }
 }
 
@@ -205,6 +245,7 @@ fn execute(battle: &mut Battle, unit: usize, target: usize, damage: f64, cfg: Lo
     hit.ignore_select = true;
     hit.tags = vec!["skill", "execute"];
     battle.deal_damage(target, hit);
+    // Only a kill goes on to trigger the talent and then the splash.
     if battle.actors()[target].is_alive() {
         battle
             .actor_mut(unit)
@@ -212,16 +253,30 @@ fn execute(battle: &mut Battle, unit: usize, target: usize, damage: f64, cfg: Lo
             .get_or_default::<Executions>()
             .spared
             .insert(target);
-    } else {
-        lexicon(battle, unit, cfg);
+        return;
     }
+    lexicon(battle, unit, cfg);
     let mut candidates = battle.range_targets_in_index_order(unit, false);
     candidates.retain(|&enemy| enemy != target);
     if let Some(enemy) = pick(battle, &candidates) {
-        let mut hit = DamageEvent::new(Some(unit), DamageType::Arts, remaining);
-        hit.is_skill = true;
-        hit.tags = vec!["skill", "logosPerish"];
-        battle.deal_damage(enemy, hit);
+        // The splash flies from the executed enemy and carries the remaining HP as damage when it hits. Nothing
+        // happens if its target is gone.
+        let from = battle.actors()[target].position();
+        battle.projectile_from(
+            unit,
+            from,
+            enemy,
+            SPLASH_SPEED,
+            false,
+            move |b, hit, _, _| {
+                if let Some(enemy) = hit {
+                    let mut hit = DamageEvent::new(Some(unit), DamageType::Arts, remaining);
+                    hit.is_skill = true;
+                    hit.tags = vec!["skill", "logosPerish"];
+                    b.deal_damage(enemy, hit);
+                }
+            },
+        );
     }
 }
 
@@ -241,6 +296,7 @@ fn unlock(battle: &mut Battle, unit: usize) {
     }
 }
 
+// Overlapping zones all work from a shot's original speed.
 fn edit_shots(battle: &mut Battle, unit: usize, scale: Option<f64>, clear: bool) {
     let tiles: HashSet<_> = battle.range_tiles_of(unit).collect();
     let foes: Vec<_> = battle.actors().iter().map(Actor::is_enemy).collect();
@@ -263,7 +319,7 @@ fn edit_shots(battle: &mut Battle, unit: usize, scale: Option<f64>, clear: bool)
             });
             entry.holders.insert(unit);
             shot.speed = entry.original * scale;
-            shot.max_age = shot.max_age.max(shot.age + 1.);
+            shot.max_age = shot.max_age.max(shot.age + 1.); // at least 1 s more flight time
         } else if let Some(entry) = state.get_mut(&shot.id)
             && entry.holders.remove(&unit)
             && entry.holders.is_empty()
@@ -278,6 +334,7 @@ fn edit_shots(battle: &mut Battle, unit: usize, scale: Option<f64>, clear: bool)
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
+    // Reset the state of the execution or the beam.
     hooks
         .on_skill_open
         .on(0, false, |battle, unit, skill| match skill.id.as_str() {
@@ -296,6 +353,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             }
             _ => {}
         });
+    // S1 executes, S2 keeps the beam's rhythm, S3 slows enemy shots in flight.
     hooks.on_skill_tick.on_kit::<Logos>(|battle, unit, _| {
         let actor = &battle.actors()[unit];
         let Some(cfg) = actor.unit_config::<Logos>().copied() else {
@@ -357,6 +415,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             Mechanic::SlowShots { scale } => edit_shots(battle, unit, Some(scale), false),
         }
     });
+    // Runs while the skill's range is still in effect.
     hooks.on_before_skill_cleanup.on(0, false, |battle, unit| {
         let actor = &battle.actors()[unit];
         match actor.unit_config::<Logos>().map(|cfg| cfg.mechanic) {
@@ -368,6 +427,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             _ => {}
         }
     });
+    // The beam keeps its target while that target is still eligible.
     hooks
         .on_before_attack
         .on(0, false, |battle, unit, targets, _, _| {
@@ -405,6 +465,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                 targets.truncate(1);
             }
         });
+    // S2: the beam's current multiplier applies to the attack before mitigation.
     hooks.on_damage_hit.on(10, false, |battle, target, damage| {
         let Some(source) = damage
             .source
@@ -426,6 +487,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             damage.amount *= (base + delta * lock.hits as f64) / base;
         }
     });
+    // S2: each hit makes the next one stronger and refreshes the target's slow.
     hooks
         .on_main_attack_hit
         .on(0, false, |battle, unit, target, impact| {
@@ -450,10 +512,11 @@ pub(super) fn install(hooks: &mut Hooks) {
                     json!({"moveMul": (1. + slow * lock.hits as f64).max(0.)}),
                 );
                 buff.source = Some(unit);
-                buff.left = cadence + LOCK_IDLE + 0.2;
+                buff.left = cadence + LOCK_IDLE + 0.2; // lasts past the next beam hit
                 battle.actor_mut(target).put(buff);
             }
         });
+    // The talent roll comes before the beam records the time of this attack.
     hooks.on_attack.on(0, false, |battle, unit, targets, _, _| {
         let Some(cfg) = battle.actors()[unit].unit_config::<Logos>().copied() else {
             return;
@@ -470,6 +533,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                 .attacked_at = Some(now);
         }
     });
+    // Talent 2: the strongest RES reduction applies before this hit's RES is calculated.
     hooks
         .on_damage_calculate
         .on(10, false, |battle, target, damage| {
@@ -491,6 +555,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                 );
             }
         });
+    // CCR-Δ uses the damage dealt before it is capped at the target's remaining HP.
     hooks
         .on_damage_applied
         .on(0, false, |battle, target, damage, amount, _| {
@@ -509,6 +574,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                 battle.deal_damage(target, gauge);
             }
         });
+    // CCR-Y: the talent's extra damage counts too, even when the main hit was blocked.
     hooks
         .on_damage_taken
         .on(0, false, |battle, target, damage, _| {
@@ -522,7 +588,12 @@ pub(super) fn install(hooks: &mut Hooks) {
                 && (damage.is_attack || damage.tags.contains(&"logosLexicon"))
                 && battle.actors()[target].elite_or_boss()
             {
-                battle.gain_skill_points(source, cfg.elite_sp, SpSource::Trait, SpGainOptions::default());
+                battle.gain_skill_points(
+                    source,
+                    cfg.elite_sp,
+                    SpSource::Trait,
+                    SpGainOptions::default(),
+                );
             }
         });
 }

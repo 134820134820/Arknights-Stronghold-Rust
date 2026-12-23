@@ -15,7 +15,7 @@ const S3: &str = "skchr_titi_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const WARD: &str = "titi:ward";
 const ALLY_SLEEP: &str = "titi:allySleep";
-const RING1: f64 = 1.5; // kits/shared/tier5.js RING1 ("周围").
+const RING1: f64 = 1.5; // "周围", in tiles
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
@@ -41,15 +41,15 @@ struct Titi {
     vigor_aspd: f64,
 }
 
-/// S2 `unit.mem.titiWard` / `titiWardAcc`: the warded units with their ward instance, and the pulse clock.
+/// S2: the warded units with their ward instance, and the pulse clock.
 #[derive(Debug, Default)]
 struct Ward {
     targets: Vec<(usize, u64)>,
     acc: f64,
 }
 
-/// S3 `asleep` Map (kit install closure, kept across redeployments): enemy → time it fell asleep. Entries carry an
-/// insertion number so that the tick walk follows JS Map iteration while entries are deleted and added.
+/// S3: each sleeping enemy and the time it fell asleep, kept across redeployments. Entries are numbered so
+/// that they are walked in insertion order while some are removed and added.
 #[derive(Debug, Default)]
 struct Asleep {
     next: u64,
@@ -69,7 +69,7 @@ pub(super) fn configure(
         S2 => Mode::S2,
         _ => Mode::S3,
     };
-    // trait { hitSleep: true }: she targets and damages sleeping enemies.
+    // She targets and damages sleeping enemies.
     u.profile.hit_sleep = true;
     attack_bonus(s, bb);
     s.attack.enabled = true;
@@ -79,9 +79,8 @@ pub(super) fn configure(
     };
     match mode {
         Mode::S1 => {}
-        // skchr_titi_2: attack { noAttack: true }
+        // S2 stops her normal attacks.
         Mode::S2 => s.attack.no_attack = true,
-        // skchr_titi_3 (.skill): attack.maxTargets
         Mode::S3 => s.max_targets = Some(n(bb, "attack@max_target", 2.).max(1.) as usize),
     }
     u.install_owned_hooks = Some(install_titi);
@@ -107,7 +106,7 @@ fn config(b: &Battle, i: usize) -> Titi {
     *b.actors()[i].unit_config::<Titi>().unwrap()
 }
 
-/// tier5.js `on`: the holder is on the field.
+/// The unit is on the field.
 fn on(a: &Actor) -> bool {
     a.is_alive() && !a.is_hidden()
 }
@@ -155,7 +154,7 @@ fn dream(b: &mut Battle, i: usize, c: Titi) {
 fn vigor(b: &mut Battle, c: Titi) {
     for j in 0..b.actors().len() {
         let a = &b.actors()[j];
-        // battle.allies(): alive and deployed, a hidden one too
+        // Every living deployed ally, a hidden one too.
         if a.is_operator()
             && a.is_alive()
             && a.hp_ratio() > c.vigor_threshold
@@ -185,7 +184,7 @@ fn ward(b: &mut Battle, i: usize, a: usize) -> u64 {
     seq
 }
 
-// skchr_titi_2 onStart: 生命比例最低, then the latest deployed, then creation order; judged once at the cast.
+// S2 start: 生命比例最低, then the latest deployed, then creation order; judged once at the cast.
 fn start_ward(b: &mut Battle, i: usize) {
     let mut allies: Vec<usize> = b
         .allies_in_grid(i)
@@ -208,8 +207,8 @@ fn start_ward(b: &mut Battle, i: usize) {
     });
 }
 
-// skchr_titi_2 onTick: every AURA_IV the enemies around a ward sleep AURA_DUR; each pulse is a new entry (`reenter`)
-// once per enemy and pulse, unless a longer sleep from elsewhere holds it.
+// S2: every AURA_IV the enemies around a ward sleep AURA_DUR. Each pulse counts as falling asleep
+// anew, once per enemy and pulse, unless a longer sleep from elsewhere holds it.
 fn pulse_ward(b: &mut Battle, i: usize) {
     let Some(state) = b.actor_mut(i).content_mut().get_mut::<Ward>() else {
         return;
@@ -244,7 +243,7 @@ fn pulse_ward(b: &mut Battle, i: usize) {
     }
 }
 
-// skchr_titi_2 onEnd: lift the wards this cast placed.
+// S2 end: lift the wards this cast placed.
 fn end_ward(b: &mut Battle, i: usize) {
     let Some(state) = b.actor_mut(i).content_mut().get_mut::<Ward>() else {
         return;
@@ -257,7 +256,7 @@ fn end_ward(b: &mut Battle, i: usize) {
     }
 }
 
-// skchr_titi_3 onEnd: lift the 小睡 of every ally this unit saved. The owner rides in the ticker data (`data.src`).
+// S3 end: lift the 小睡 of every ally this unit saved.
 fn end_ally_sleep(b: &mut Battle, i: usize) {
     for j in 0..b.actors().len() {
         let a = &b.actors()[j];
@@ -280,7 +279,7 @@ fn sleep_source(buff: &Buff) -> Option<usize> {
     buff.ticker.map(|t| t.data as usize)
 }
 
-// `interval: 0.2` onTick: the 小睡 ends once healed to full.
+// Checked every 0.2 s: the 小睡 ends once healed to full.
 fn ally_sleep_tick(b: &mut Battle, j: usize, buff: &Buff) {
     let a = &b.actors()[j];
     if a.current_hp() >= a.max_hp() - 1e-6 {
@@ -288,7 +287,8 @@ fn ally_sleep_tick(b: &mut Battle, j: usize, buff: &Buff) {
     }
 }
 
-// S3 sleepOthers: "向1.5半径内除该单位外仇恨值最高的敌方单位施加沉睡" — highest taunt, then the nearest, then spawn order.
+// S3: "向1.5半径内除该单位外仇恨值最高的敌方单位施加沉睡" — highest taunt, then the nearest, then
+// spawn order.
 fn sleep_others(b: &mut Battle, i: usize, from: usize, c: Titi) {
     let (x, y) = b.actors()[from].position();
     let distance = |a: &Actor| hypot(a.x - x, a.y - y);
@@ -377,7 +377,7 @@ fn install_titi(b: &mut Battle, i: usize) {
             let a = &b.actors()[i];
             let e = &b.actors()[j];
             if damage.is_attack
-                && damage.attack_type != AttackType::Splash
+                && damage.attack_type == AttackType::Normal
                 && damage.kind != DamageType::Element
                 && e.is_enemy()
                 && e.is_alive()
@@ -439,7 +439,7 @@ fn install_ally_sleep_cleanup(b: &mut Battle, i: usize) {
         });
 }
 
-// The kit install of skchr_titi_3, in its listener order: statusApplied, tick, kill, fatal (priority 5).
+// S3 listeners, in order: status applied, tick, kill, fatal hit (priority 5).
 fn install_bloom(b: &mut Battle, i: usize) {
     let h = b.hooks_mut();
     // sleep applied by anyone counts
@@ -520,7 +520,7 @@ fn install_bloom(b: &mut Battle, i: usize) {
     });
 }
 
-// The skill attack's onHit: S1 rolls attack@prob, S3 always sleeps a target that is not asleep.
+// On a skill attack's hit: S1 rolls attack@prob, S3 always sleeps a target that is not asleep.
 pub(super) fn install(h: &mut Hooks) {
     h.on_attack_hit.on(0, false, |b, i, j, impact| {
         let e = &b.actors()[j];

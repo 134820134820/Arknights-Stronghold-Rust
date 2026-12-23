@@ -61,8 +61,7 @@ pub struct Shop {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PlayerState {
     pub player_id: String,
     pub seat: i32,
@@ -81,8 +80,6 @@ pub struct PlayerState {
     pub loadout: Map<String, Value>,
     pub ops: Map<String, Value>,
     pub stand_ins: Vec<String>,
-    #[serde(rename = "_standInSet")]
-    pub stand_in_set: Vec<String>,
     pub diy: Map<String, Value>,
     pub diy_stock: DiyStock,
     pub diy_banned: Vec<String>,
@@ -92,18 +89,17 @@ pub struct PlayerState {
     pub hand: Vec<Option<Piece>>,
     pub temp: Vec<Option<Piece>>,
     pub preps_ended: i32,
-    #[serde(rename = "_tempDue")]
     pub temp_due: Vec<(u64, i32)>,
     pub board: Vec<(String, Piece)>,
     pub layers: BTreeMap<String, f64>,
     pub bonds: BondStates,
     pub pending_layer_gains: Option<BTreeMap<String, f64>>,
     /// The temporary layers the player's own battle ended with, carried into its 联防 battle.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_temp_layers: Option<BTreeMap<String, f64>>,
     pub bond_count_bonus: BTreeMap<String, f64>,
     pub effects: Vec<Value>,
     pub bounties: Vec<Value>,
+    /// An open page of bounty cards for this seat alone: `{id, round, cards}`.
     pub personal_choice: Value,
     pub counters: Map<String, Value>,
     pub round: Map<String, Value>,
@@ -116,25 +112,22 @@ pub struct PlayerState {
     pub credited_kills: f64,
     pub lp_at_final: Option<f64>,
     pub last_result: Value,
-    #[serde(rename = "_legalityStale")]
     pub legality_stale: bool,
-    #[serde(
-        rename = "_deployField",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
     pub deploy_field: Option<String>,
+    /// The deployment side read from outside, when the pairing behind it is unknown.
     #[serde(skip)]
-    pub box_seed: u64,
+    pub(crate) observed_field: Option<&'static str>,
     #[serde(skip)]
     pub diy_records: std::sync::Arc<BTreeMap<String, Value>>,
-
-    #[serde(flatten)]
+    // Optional name and temporary effect counters.
     pub deferred: Map<String, Value>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Seat-local account and loadout. IDs in "ops" refer to operators, those in "loadout"
+/// to base chess pieces. Missing options use full potential/cultivation (6/3) and
+/// the season skill. Supplied values are checked during match creation.
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Seat {
     pub player_id: String,
     pub seat: i32,
@@ -150,13 +143,27 @@ pub struct Seat {
     pub diy: Value,
 }
 
+impl Seat {
+    /// The transport assigns seats. An account only describes this player's roster.
+    pub fn from_account(seat: usize, account: &Value) -> Result<Self, String> {
+        let mut fields = account
+            .as_object()
+            .ok_or("account must be an object")?
+            .clone();
+        if fields.contains_key("playerId") || fields.contains_key("seat") {
+            return Err("seat and playerId are assigned by the match".into());
+        }
+        if fields.values().any(Value::is_null) {
+            return Err("omit unspecified account fields instead of null".into());
+        }
+        fields.insert("seat".into(), json!(seat));
+        fields.insert("playerId".into(), json!(format!("p{seat}")));
+        serde_json::from_value(Value::Object(fields)).map_err(|e| e.to_string())
+    }
+}
+
 impl PlayerState {
-    pub fn new(
-        gd: &GameData,
-        seat: Seat,
-        rules: &Value,
-        kitted: Option<&std::collections::BTreeSet<String>>,
-    ) -> Result<Self, String> {
+    pub fn new(gd: &GameData, seat: Seat) -> Result<Self, String> {
         let mut ps = Self {
             player_id: seat.player_id,
             seat: seat.seat,
@@ -175,7 +182,6 @@ impl PlayerState {
             loadout: Map::new(),
             ops: Map::new(),
             stand_ins: vec![],
-            stand_in_set: vec![],
             diy: Map::new(),
             diy_stock: DiyStock::default(),
             diy_banned: vec![],
@@ -203,7 +209,7 @@ impl PlayerState {
             bounties: vec![],
             personal_choice: Value::Null,
             counters: Map::new(),
-            round: ["refreshes", "buys", "sells", "spent", "gainedChess", "arts"]
+            round: ["refreshes", "buys", "sells", "spent", "gainedChess"]
                 .into_iter()
                 .map(|k| (k.into(), json!(0)))
                 .collect(),
@@ -238,30 +244,34 @@ impl PlayerState {
             last_result: Value::Null,
             legality_stale: false,
             deploy_field: None,
-            box_seed: 0,
+            observed_field: None,
             diy_records: Default::default(),
             deferred: Map::new(),
         };
         if let Some(name) = seat.name {
             ps.deferred.insert("name".into(), json!(name));
         }
-        if !ps.set_loadout(gd, &seat.loadout, Some(&seat.ops), false) {
-            return Err(format!("invalid loadout for {}", ps.player_id));
+        if !ps.set_loadout(gd, &seat.loadout, &seat.ops) {
+            return Err(format!("invalid loadout or ops for seat {}", ps.seat));
         }
         if !seat.not_owned.is_null() && !ps.set_not_owned(gd, &seat.not_owned) {
-            return Err(format!("invalid notOwned for {}", ps.player_id));
+            return Err(format!("invalid notOwned for seat {}", ps.seat));
         }
-        if !seat.diy.is_null()
-            && (!ps.set_diy(gd, &seat.diy, kitted)
-                || seat.diy.as_object().is_none_or(|slots| {
-                    slots
-                        .iter()
-                        .any(|(id, pick)| !pick.is_null() && !ps.diy.contains_key(id))
-                }))
-        {
-            return Err(format!("invalid DIY roster for {}", ps.player_id));
+        if !seat.diy.is_null() && !ps.set_diy(gd, &seat.diy) {
+            return Err(format!("invalid DIY roster for seat {}", ps.seat));
         }
-        ps.bonds = compute_bonds(gd, &ps, rules);
+        ps.bonds = compute_bonds(gd, &ps);
         Ok(ps)
+    }
+
+    /// Fix the deployment side read from outside when the pairing behind it is unknown.
+    pub fn set_observed_field(&mut self, field: &str) -> Result<(), String> {
+        let field = crate::board::DEPLOY_FIELDS
+            .into_iter()
+            .find(|&name| name == field)
+            .ok_or("expected normal, bossL or bossR")?;
+        self.observed_field = Some(field);
+        self.invalidate_deploy_map();
+        Ok(())
     }
 }

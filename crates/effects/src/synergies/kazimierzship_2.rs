@@ -29,6 +29,10 @@ struct Legacy {
     pure: f64,
 }
 
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<Kazimierz>()?.members)
+}
+
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
     let legacy = ctx.effect_id == "bondeffect_kazimierz";
     if !matches!(
@@ -223,12 +227,17 @@ pub(super) fn install_timer(b: &mut Battle, seat: usize) {
 
 pub(super) fn install_hooks(h: &mut Hooks) {
     h.on_effect_setup.on(0, true, |b| {
+        if !installed::<Kazimierz>(b) {
+            return;
+        }
         b.hooks_mut()
             .on_death_context
             .on(0, false, |b, unit, reason, _, _| {
                 let actor = &b.actors()[unit];
+                // A knock-out a revive card already answered keeps its piece.
                 if reason != DeathReason::Killed
                     || !actor.is_waiting_operator()
+                    || actor.has_reborn_card()
                     || !actor.unit_content().is_some_and(|op| {
                         op.deployment_position
                             == Some(simcore_model::unit_content::DeploymentPosition::Melee)
@@ -255,6 +264,9 @@ pub(super) fn install_hooks(h: &mut Hooks) {
             });
     });
     h.on_effect_setup.on(0, true, |b| {
+        if !installed::<Kazimierz>(b) {
+            return;
+        }
         b.hooks_mut().on_deploy.on(0, false, |b, i, _| {
             let seat = b.field_slot(i);
             if b.actors()[i].is_operator()
@@ -264,6 +276,10 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                 refresh(b, seat);
             }
         });
+        // Open the bonus damage window
+        // before the skill's start actions
+        // so an immediately damaging skill
+        // benefits from its own activation.
         b.hooks_mut().on_skill_open.on(1000, false, |b, unit, skill| {
             if !crate::cast_succeeds(skill) {
                 return;
@@ -288,6 +304,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                 && let Some(k) = b.field_effects_mut(seat).seat_state.get_mut::<Kazimierz>()
                 && !k.pending
             {
+                // Refresh in the next timer phase, when the layer count has settled.
                 k.pending = true;
                 b.after_effect(0., false, move |b| {
                     if let Some(k) = b.field_effects_mut(seat).seat_state.get_mut::<Kazimierz>() {

@@ -1,4 +1,3 @@
-// server/sim/content/bonds/{core,regulation}.js — installSargon and installSargon2.
 use super::*;
 use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, StatusEvent};
 use simcore_model::{
@@ -10,7 +9,7 @@ use std::collections::BTreeMap;
 const BOND: &str = "sargonShip";
 const STACK: &str = "bond:sargon";
 const ATK: &str = "bond:sargon:atk";
-const CHECK: f64 = 0.3;
+const CHECK: f64 = 0.3; // Seconds between checks of who stands on the sand.
 const BOOSTED_INTERVAL: f64 = 1.;
 
 #[derive(Debug)]
@@ -45,6 +44,10 @@ struct SandTimers {
 #[derive(Debug, Default)]
 struct OnSand(BTreeMap<usize, SandTimers>);
 
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<Sargon>()?.members)
+}
+
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
     let legacy = ctx.effect_id == "bondeffect_sargon";
     let bb = match ctx.effect_id {
@@ -70,10 +73,6 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
             .map_or(0., |power| n(&power["power_bond_char_cnt"]))
     };
     let power = meets_count(ctx.bond, ctx.def, need);
-    // V3_1 has neither the lend blackboard on the season record nor on its effects.
-    if legacy && params(ctx.buffs, "act2autochess_bond_eff_sargon[share]").is_some() {
-        return Err(unsupported("Sargon shadow equipment", ctx.effect_id));
-    }
     let sand = if power && !legacy {
         let tile = params(
             ctx.buffs,
@@ -205,10 +204,12 @@ fn make_sand(b: &mut Battle, seat: usize, unit: usize) {
         return;
     }
     let (row, col) = actor.tile();
+    // The first walkable tile of the attack range without sand, in the range's listed order, at the least
+    // Manhattan distance from the caster's tile.
     let best = b
         .range_tiles_of(unit)
         .filter(|&p| !sand.tiles.contains(&p) && b.battlefield().walkable(p))
-        .min_by_key(|&(r, c)| ((r - row).pow(2) + (c - col).pow(2), r, c));
+        .min_by_key(|&(r, c)| (r - row).abs() + (c - col).abs());
     if let Some(best) = best
         && let Some(sand) = b
             .field_effects_mut(seat)
@@ -285,7 +286,7 @@ fn tick_seat(b: &mut Battle, time: f64, seat: usize, start: usize) {
             .content()
             .get::<OnSand>()
             .and_then(|s| s.0.get(&seat).copied());
-        // The JS checker reads flight flags on entry and at its scheduled checks.
+        // Flight is read on entry and at the scheduled checks only.
         let on_sand = timers.is_none_or(|timers| now >= timers.check)
             && !e.is_flying()
             && center_tile(e).is_some_and(|p| {
@@ -349,6 +350,7 @@ fn tick_seat(b: &mut Battle, time: f64, seat: usize, start: usize) {
 }
 
 pub(super) fn install_hooks(h: &mut Hooks) {
+    // Registered at effect setup so that the bond runs after the initial unit kits and devices.
     h.on_effect_setup.on(0, true, |b| {
         if b.player_effect_rosters()
             .any(|(effects, _)| effects.seat_state.get::<Sargon>().is_some())
@@ -363,4 +365,40 @@ pub(super) fn install_hooks(h: &mut Hooks) {
             });
         }
     });
+}
+
+#[cfg(test)]
+#[test]
+fn sand_appears_at_six_members_with_boosted_damage() {
+    let row: Value = serde_json::from_str(include_str!("sargon_effects_fixture.json")).unwrap();
+        let members = list(&row["members"]);
+        assert_eq!(members.len(), 6);
+        let units: Map<String, Value> = members.iter()
+            .map(|id| (s(id).into(), json!({"synergies":[BOND]})))
+            .collect();
+        let data = json!({
+            "family": "regulation",
+            "synergies": {BOND: {
+                "effect_id": row["effect_id"], "thresholds": row["thresholds"], "buffs": row["buffs"],
+            }},
+            "units": units,
+        });
+        for count in [5, 6] {
+            let player = json!({
+                "units": members[..count].iter().map(|id| json!({"chessId":id})).collect::<Vec<_>>(),
+                "bonds": {BOND: {"active":true, "count":count, "tier":count / 3, "layers":50}},
+            });
+            let resolved = vec![json!({}); count];
+            let effects = crate::prepare_player(&player, &data, &resolved, true).unwrap();
+            let sand = effects.seat_state.get::<Sargon>().unwrap().sand.as_ref();
+            if count == 5 {
+                assert!(sand.is_none());
+            } else {
+                let sand = sand.unwrap();
+                let layers = effects.layers.live(BOND);
+                assert_eq!(sand.boosted.value(layers), 1600.);
+                assert_eq!(sand.damage.value(layers), 6250.);
+                assert_eq!((sand.first_damage, sand.interval, sand.bind), (5., 5., 1.));
+            }
+        }
 }

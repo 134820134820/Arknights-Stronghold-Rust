@@ -1,3 +1,4 @@
+// 麦哲伦 and her drones.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DeathReason, Flag};
@@ -9,6 +10,7 @@ const DRONES: &[&str] = &[
     "token_10005_mgllan_drone2",
     "token_10005_mgllan_drone3",
 ];
+// Drone blast radius in tiles; larger with S3.
 const BLAST: f64 = 0.75;
 const BLAST_S3: f64 = 1.25;
 const HIDDEN: &str = "mgllan:eHidden";
@@ -175,7 +177,9 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = b.actors()[i].unit_config::<Magallan>().copied() else {
             return;
         };
-        b.set_device_stock(i, c.capacity, c.initial, true);
+        let limit = c.limit;
+        b.set_device_stock(i, c.capacity, c.initial);
+        b.set_summon_deploy_limit(i, limit);
         if c.mode == 0 {
             b.set_summon_trigger_areas(i, standing, true, None);
         }
@@ -265,6 +269,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
 }
 
+// Per-tick updates of 光学折射配件 and S1.
 fn install_magallan(b: &mut Battle, owner: usize) {
     b.hooks_mut().on_tick.on_owned(owner, 0, false, |b, now| {
         let i = b.hook_owner().unwrap();

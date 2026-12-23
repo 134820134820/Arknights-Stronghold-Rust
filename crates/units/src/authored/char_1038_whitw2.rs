@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/chess_char_6_18-whitw2.js — whitw2
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -12,7 +11,7 @@ const S2: &str = "skchr_whitw2_2";
 const S3: &str = "skchr_whitw2_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
-// WHITW2_SPREAD, WHITW2_CHASE, WHITW2_REAPPEAR_SIDE and WHITW2_ORBIT.
+// Flight curves of the wolves: spread, chase, side reappearance and orbit.
 const SPREAD: Flight = Flight {
     initial: 0.1,
     acceleration: 1.9,
@@ -26,7 +25,7 @@ const CHASE: Flight = Flight {
 const REAPPEAR_HALF_SIDE: f64 = 0.75;
 const ORBIT_RADIUS: f64 = 0.9;
 const ORBIT_SPEED: f64 = 1.;
-// whitw2 onTick and talents[0].
+// Pulse, slow and wolf timings, in seconds.
 const PULSE_INTERVAL: f64 = 1.;
 const SLOW_DURATION: f64 = 0.2;
 const WOLF_INTERVAL: f64 = 1.;
@@ -280,7 +279,7 @@ fn fly(b: &mut Battle, i: usize, c: Lappland, d: &mut Drone) {
         return;
     }
     let a = b.actor_mut(i);
-    d.cooldown = a.interval();
+    d.cooldown = a.attack_period();
     let Some(funnel) = a.funnel_profile() else {
         return;
     };
@@ -325,7 +324,7 @@ fn formation_tick(b: &mut Battle, i: usize, c: Lappland) {
     }
     let mut nearby = Vec::new();
     for d in &f.drones {
-        for j in b.foes_in_radius(d.position, c.radius) {
+        for j in b.foes_overlapping_circle(d.position, c.radius) {
             if selectable(&b.actors()[j]) && !nearby.contains(&j) {
                 nearby.push(j);
             }
@@ -349,7 +348,7 @@ fn formation_tick(b: &mut Battle, i: usize, c: Lappland) {
             return;
         }
         if b.actors()[j].is_alive() {
-            let mut damage = DamageEvent::legacy(
+            let mut damage = DamageEvent::from_tags(
                 Some(i),
                 DamageType::Arts,
                 b.actors()[i].attack() * c.scale,
@@ -361,7 +360,7 @@ fn formation_tick(b: &mut Battle, i: usize, c: Lappland) {
     }
 }
 
-// whitw2.install: S1 holds a stationary foe and falls back to the ordinary base range.
+// S1 holds a stationary foe and falls back to the ordinary base range.
 fn lazy_target(b: &mut Battle, i: usize, targets: &mut Vec<usize>) {
     let still = |a: &Actor| {
         selectable(a)
@@ -410,7 +409,7 @@ fn lazy_target(b: &mut Battle, i: usize, targets: &mut Vec<usize>) {
     }
 }
 
-// whitw2.install: preserve existing S2 locks and pick unused targets first.
+// Preserve existing S2 locks and pick unused targets first.
 fn hunt_targets(b: &mut Battle, i: usize, c: Lappland, targets: &mut Vec<usize>) {
     let candidates = b.attack_range_candidates(i);
     if candidates.is_empty() {

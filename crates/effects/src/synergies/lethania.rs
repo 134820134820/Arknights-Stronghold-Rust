@@ -1,6 +1,5 @@
-// server/sim/content/bonds/{regulation,lethania}.js — installLethania, lethaniaSummon and summonKit.
 use super::*;
-use simcore_engine::engine::{Battle, Buff, SummonPlacement};
+use simcore_engine::engine::{Attr, Battle, Buff, SummonPlacement};
 use simcore_model::combat::DeathReason;
 
 const BOND: &str = "lethaniaShip";
@@ -36,17 +35,17 @@ impl Bleeding {
 }
 
 impl Lethania {
-    fn mods(&self, layers: f64) -> Map<String, Value> {
-        modifiers(
-            n(&self.bb["atk_base"]) + n(&self.bb["atk_per_stack"]) * layers,
-            0.,
-            0.,
-        )
+    fn attack(&self, layers: f64) -> f64 {
+        n(&self.bb["atk_base"]) + n(&self.bb["atk_per_stack"]) * layers
     }
 }
 
 #[derive(Debug)]
 struct ChorusAttacks(u8);
+
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<Lethania>()?.members)
+}
 
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
     let members: Vec<_> = ctx
@@ -67,7 +66,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
         bb: bb.clone(),
         bleeding: [NOTE, CHORUS].map(|id| Bleeding::from_enemy(&ctx.def["summons"][id])),
     };
-    let mods = lethania.mods(ctx.layers);
+    let mods = modifiers(lethania.attack(ctx.layers), 0., 0.);
     for &i in &lethania.members {
         push(&mut effects.buffs[i], KEY.into(), mods.clone());
     }
@@ -101,28 +100,39 @@ fn summon_layers(b: &Battle) -> f64 {
         .fold(0., f64::max)
 }
 
+fn refresh_attack(b: &mut Battle, unit: usize, pct: f64) {
+    // modifiers() omits an exact zero. Retain the empty buff and its sequence.
+    let mut buff = if pct == 0. || !pct.is_finite() {
+        Buff::new(KEY, Value::Object(modifiers(pct, 0., 0.)))
+    } else {
+        Buff::stats(KEY, [(Attr::AtkPct, pct)])
+    };
+    buff.persist = true;
+    b.actor_mut(unit).put(buff);
+}
+
 fn refresh(b: &mut Battle, seat: usize) {
     let (effects, roster) = b.player_effect_roster(seat);
     let layer_count = effects.layers.live(BOND);
     let Some(lethania) = effects.seat_state.get::<Lethania>() else {
         return;
     };
-    let mods = Value::Object(lethania.mods(layer_count));
-    let summon_mods = Value::Object(lethania.mods(summon_layers(b)));
+    let member_attack = lethania.attack(layer_count);
+    let summon_attack = lethania.attack(summon_layers(b));
     let members = lethania.members.clone();
     for i in members {
-        passive(b, roster.start + i, KEY, mods.clone(), Value::Null);
+        refresh_attack(b, roster.start + i, member_attack);
     }
     for i in 0..b.actors().len() {
         if b.actors()[i].field_seat() == Some(seat)
             && matches!(summon_id(b, i), Some(NOTE | CHORUS))
         {
-            passive(b, i, KEY, summon_mods.clone(), Value::Null);
+            refresh_attack(b, i, summon_attack);
         }
     }
 }
 
-fn aura(b: &mut Battle, seat: usize, gone: Option<usize>) {
+pub(super) fn aura(b: &mut Battle, seat: usize, gone: Option<usize>) {
     let (effects, roster) = b.player_effect_roster(seat);
     let Some(lethania) = effects.seat_state.get::<Lethania>() else {
         return;
@@ -139,7 +149,7 @@ fn aura(b: &mut Battle, seat: usize, gone: Option<usize>) {
     for local in members {
         let i = roster.start + local;
         if count > 0 && b.actors()[i].bonds.iter().any(|bond| bond == BOND) {
-            // enemies.json, enemy_9026_acltm, Aura.base_attack_speed.
+            // +20 attack speed for each summon counted.
             passive(b, i, AURA, json!({"aspd":20 * count}), Value::Null);
         } else {
             b.actor_mut(i).remove(AURA);
@@ -184,7 +194,9 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
     }
     let chorus = power && b.rng_draw() < big;
     let bleeding = bleeding[usize::from(chorus)];
-    let def = summon_definition(chorus);
+    static DEFINITIONS: std::sync::LazyLock<[Value; 2]> =
+        std::sync::LazyLock::new(|| [false, true].map(summon_definition));
+    let def = &DEFINITIONS[usize::from(chorus)];
     if center_tile(&b.actors()[victim]).is_none() {
         return;
     }
@@ -209,7 +221,7 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
         x: f64::from(col),
         y: f64::from(row),
     };
-    let Some(i) = b.spawn_defined_token_for_seat(seat, &def, (row, col), placement, |unit, _| {
+    let Some(i) = b.spawn_defined_token_for_seat(seat, def, (row, col), placement, |unit, _| {
         if chorus {
             unit.install_owned_hooks = Some(install_chorus_combo);
         }
@@ -218,8 +230,8 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
     };
     let (radius, speed) = if chorus { (2.4, 0.5) } else { (0.5, 0.7) };
     let _ = b.start_pursuit(i, radius, speed, chorus, !chorus);
-    // Both summons walk to the tile of the enemy nearest its route's end
-    // (the leader in a leader fight), rather than stopping at attack range.
+    // Both summons walk to the tile of the enemy nearest its route's end (the leader in a leader fight),
+    // not merely into range.
     let _ = b.trace_front_enemy(i);
     passive(
         b,
@@ -237,7 +249,7 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
                 return false;
             }
             let amount = b.actor_mut(i).effective_max_hp() * bleeding.ratio;
-            b.lose_hp(i, amount, Some(i), &["bond:lethania:bleed"]);
+            b.apply_skipped_loss(i, amount, Some(i), &["bond:lethania:bleed"]);
             b.actors()[i].alive
         });
     }
@@ -245,7 +257,7 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
 }
 
 fn summon_definition(chorus: bool) -> Value {
-    // Season V3_1 enemies.json, normalized as allies by lethaniaSummon and normalizeToken.
+    // Stats of the summoned allies.
     let (id, name, profession, attack, hp, atk, def, res, block, mass) = if chorus {
         (
             CHORUS,
@@ -327,9 +339,11 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                 });
             }
         });
-    // installLethania follows the initial kits, including their death-triggered rolls.
+    // Registered after the initial unit kits, including their death-triggered rolls.
     h.on_effect_setup.on(0, true, |b| {
-        b.hooks_mut().on_death_context.on(0, false, on_death);
+        if installed::<Lethania>(b) {
+            b.hooks_mut().on_death_context.on(0, false, on_death);
+        }
     });
 }
 
@@ -357,4 +371,17 @@ fn install_chorus_combo(b: &mut Battle, unit: usize) {
                 }
             }
         });
+}
+
+#[cfg(test)]
+#[test]
+fn bleeding_uses_each_summons_max_hp_ratio() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("regulation_strategy_fixture.json")).unwrap();
+    for (id, expected) in [(NOTE, 352.5), (CHORUS, 1275.)] {
+        let enemy = &fixture["lethaniaSummons"][id];
+        let bleed = Bleeding::from_enemy(enemy);
+        assert_eq!(bleed.interval, 1.);
+        assert_eq!(bleed.ratio * n(&enemy["stats"]["maxHp"]), expected);
+    }
 }

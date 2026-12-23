@@ -46,6 +46,8 @@ pub(super) fn configure(
         resist: (-n(bb, "one_minus_status_resistance", 0.0)).clamp(0.0, 0.95),
         stun: n(bb, "stun", 0.0),
         cold: n(bb, "attack@cold", 0.0),
+        // Against a frozen target, multiply the attack after
+        // applying the skill's own ATK bonus and before defence.
         frozen_scale: n(bb, "atk_scale", 1.0),
     }));
     Ok(())

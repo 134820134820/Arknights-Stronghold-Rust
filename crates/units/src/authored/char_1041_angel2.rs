@@ -1,8 +1,8 @@
-// server/sim/content/kits/ops/chess_char_6_13-angel2.js — 新约能天使
+// 新约能天使
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, BuffTicker, DamageEvent, HealOptions, SpGainOptions, SpSource,
+    Battle, Buff, BuffTicker, DamageEvent, HealOptions, SpGainOptions, SpSource,
 };
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_model::unit_content::DeploymentPosition;
@@ -13,16 +13,17 @@ const S2: &str = "skchr_angel2_2";
 const S3: &str = "skchr_angel2_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const DELIVERY: &str = "token_10056_angel2_target";
-// chess_char_6_13-angel2.js AIRSTRIKE_RADIUS and perAttack.
+// Airstrike radius in tiles, and rounds per attack.
 const DELIVERY_RADIUS: f64 = 1.;
 const DELIVERY_ROUNDS: usize = 5;
 const BARRIER: &str = "angel2:barrier";
 const STEAL: &str = "angel2:steal";
 const STOLEN: &str = "angel2:stolen";
-// chess_char_6_13-angel2.js BOMB_RADIUS and BOMB_GAP.
+// Bomb radius in tiles, and seconds between bombs.
 const BOMB_RADIUS: f64 = 1.3;
 const BOMB_GAP: f64 = 0.1;
-// decayingShield and talents[1,2] in chess_char_6_13-angel2.js.
+// Seconds between steps of the barrier's decay, then the refresh period and duration of the buffs
+// from her second and third talents.
 const DECAY_INTERVAL: f64 = 0.5;
 const COVENANT_PERIOD: f64 = 0.5;
 const COVENANT_DURATION: f64 = 0.75;
@@ -156,10 +157,10 @@ fn bomb(b: &mut Battle, source: usize, round: &Round) {
     if target.is_alive() {
         round.position.set(target.position());
     }
-    for j in b.centre_foes_in_radius(round.position.get(), BOMB_RADIUS) {
+    for j in b.foes_overlapping_circle(round.position.get(), BOMB_RADIUS) {
         let mut damage = DamageEvent::new(Some(source), DamageType::Phys, round.amount);
         damage.is_skill = true;
-        damage.attack_type = AttackType::Splash;
+        damage.off_target = true;
         damage.tags = vec!["talent", "airstrike"];
         b.deal_damage(j, damage);
     }
@@ -221,7 +222,7 @@ fn ammo_used(b: &mut Battle, owner: usize, consumer: usize) {
     }
 }
 
-// skchr_angel2_1.onEnd: sample again after each shot and announce every spent round.
+// S1 end: sample again after each shot and announce every spent round.
 fn stopped_volley(b: &mut Battle, i: usize) {
     let a = b.actor_mut(i);
     let Some(skill) = a.skill_definition().filter(|skill| skill.id == S1).cloned() else {
@@ -290,7 +291,7 @@ fn splash(b: &mut Battle, unit: usize, targets: Vec<usize>, amount: f64, tags: &
         }
         let mut hit = DamageEvent::new(Some(unit), DamageType::Phys, amount);
         hit.is_skill = true;
-        hit.attack_type = AttackType::Splash;
+        hit.off_target = true;
         hit.tags = tags.to_vec();
         b.deal_damage(target, hit);
     }
@@ -338,7 +339,7 @@ fn deliver(b: &mut Battle, unit: usize, scale: f64, sp: f64) {
         .flatten();
     if let Some(waiting) = waiting {
         b.withdraw_token(marker);
-        if b.redeploy_operator(waiting, Some(tile), false) {
+        if b.redeploy_operator(waiting, Some(tile), None) {
             b.gain_skill_points(waiting, sp, SpSource::Skill, SpGainOptions::default());
         }
     }
@@ -385,7 +386,7 @@ fn install_angel(b: &mut Battle, i: usize) {
     if c.covenant != 0. {
         b.every_owned_effect(i, COVENANT_PERIOD, false, move |b| {
             if b.actors()[i].is_alive() && !b.actors()[i].is_hidden() {
-                // battle.allyUnits: operators fielded mid-battle are on it too.
+                // Operators fielded mid-battle count too.
                 for j in 0..b.actors().len() {
                     let a = &b.actors()[j];
                     if a.is_alive()
@@ -413,7 +414,7 @@ fn install_angel(b: &mut Battle, i: usize) {
     if let Some((threshold, sp)) = c.calm {
         b.every_owned_effect(i, CALM_PERIOD, false, move |b| {
             let a = b.actor_mut(i);
-            if a.is_alive() && !a.is_hidden() && a.effective_hp_ratio() > threshold {
+            if a.is_alive() && !a.is_hidden() && a.effective_hp_ratio() >= threshold {
                 let mut buff = Buff::new("angel2:calm", json!({"spRecoveryFlat":sp}));
                 buff.left = CALM_DURATION;
                 a.put(buff);
@@ -484,8 +485,7 @@ fn install_steal(b: &mut Battle, i: usize) {
             return;
         }
         let c = *b.actors()[i].unit_config::<Angel>().unwrap();
-        // battle.alliesInGrid walks every ally (mid-battle ones too); allySelectable reads the
-        // lazy stats of each other ally on her range, summons included, before the kit keeps operators.
+        // Candidates come from every ally in range, mid-battle ones too; only operators are kept.
         let victim = (c.steal > 0.)
             .then(|| {
                 (0..b.actors().len())
@@ -514,7 +514,15 @@ fn install_steal(b: &mut Battle, i: usize) {
             .content_mut()
             .get_or_default::<State>()
             .stolen_from = victim;
-        barrier(b, i, c.shield_ratio, c.shield_duration);
+        // The skill opens on frame 17. Its caster receives the barrier two frames later.
+        let cast = b.actors()[i].skill_casts();
+        let deployment = b.actors()[i].deployment();
+        b.after_effect(2. * simcore_engine::engine::DT, false, move |b| {
+            let a = &b.actors()[i];
+            if a.alive && a.active && a.deployment() == deployment && a.skill_casts() == cast {
+                barrier(b, i, c.shield_ratio, c.shield_duration);
+            }
+        });
         if let Some(j) = victim {
             let mut stolen = Buff::new(STOLEN, json!({"aspd":-c.steal}));
             stolen.source = Some(i);

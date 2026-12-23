@@ -1,4 +1,3 @@
-// server/sim/content/bonds/{core,regulation}.js — installVictoria and installVictoria2.
 use super::*;
 use crate::equipment::shadow::ShadowItem;
 use simcore_engine::engine::Buff;
@@ -98,6 +97,18 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
         effects.seat_state.insert(state);
     }
     Ok(())
+}
+
+/// A late carrier brings its own gear to share.
+pub(super) fn join(live: &mut PlayerEffects, arrival: &mut PlayerEffects, local: usize) {
+    if let Some(joining) = arrival.seat_state.get_mut::<Victoria>()
+        && let Some(state) = live.seat_state.get_mut::<Victoria>()
+    {
+        state.carriers.push(local);
+        if let (Some(share), Some(own)) = (&mut state.share, &mut joining.share) {
+            share.gear.extend(own.gear.drain(..).map(|(_, gear)| (local, gear)));
+        }
+    }
 }
 
 pub(super) fn install_hooks(hooks: &mut Hooks) {

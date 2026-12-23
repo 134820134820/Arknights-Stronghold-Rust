@@ -1,39 +1,57 @@
-use super::helpers::area_allies;
+// enemy_1362_dfat / _2: the stunning strike skill, and the zombie it leaves when it dies.
+use super::helpers::{area_allies, hurt};
+use super::skill_sp::{self, SpSkill};
 use super::*;
 use simcore_model::combat::Status;
-#[derive(Debug, Default)]
-struct Attacks(u32);
-pub(super) fn read(a: AbilityInput<'_>) -> (f64, f64) {
-    let s = a.skill("StunAttack");
-    let sp = num(s, "spCost", 0.);
-    (
-        if sp > 0. { sp + 1. } else { 3. },
-        num(&s["bb"], "stun", 4.),
-    )
+
+/// StunAttack's 1.6 s clip speeds up with attack speed but never slows below normal; it strikes at 0.566667 s.
+const CLIP: f64 = 1.6;
+const ON_ATTACK: f64 = 17. / 30.;
+/// StunAttack's target radius. The pack gives this enemy's range as 0, so the radius is fixed here.
+const RADIUS: f64 = 1.;
+
+pub(super) fn read(a: AbilityInput<'_>) -> SpSkill {
+    SpSkill::read(&a, "StunAttack")
 }
+
 pub(super) const HOOKS: Hooks = Hooks {
     requires_child: true,
-    after_attack: Some(|b, i, a, locks| {
-        if b.actors()[i].flag(Flag::Silence) {
-            return;
-        }
-        let (nth, duration) = *a.config::<(f64, f64)>().unwrap();
-        let n = &mut b.actor_mut(i).content_mut().get_or_default::<Attacks>().0;
-        *n += 1;
-        if *n as f64 % nth != 0. {
-            return;
-        }
+    after_attack: Some(|b, i, _, targets| skill_sp::on_attack(b, i, targets)),
+    tick_hidden: true,
+    tick: Some(|b, i, a| a.config::<SpSkill>().unwrap().tick(b.actor_mut(i))),
+    // StunAttack picks its own targets: the blocker and every ground ally within RADIUS, so the enemy also stops
+    // to cast it when nothing blocks it. It strikes them all for 1 x ATK physical and stuns each for `stun` seconds.
+    attack_turn: Some(|b, i, a, _| {
+        let skill = a.config::<SpSkill>()?;
         let e = &b.actors()[i];
+        if !skill.available(e, b.time()) {
+            return None;
+        }
         let (x, y) = e.position();
-        let targets: Vec<_> = area_allies(b, i, x, y, 1.).collect();
-        for j in targets {
-            if !locks.iter().any(|&(t, _)| t == j) {
-                helpers::hurt(b, Some(i), j, b.actors()[i].attack(), DamageType::Phys);
-            }
-            if duration > 0. && b.actors()[j].is_alive() {
-                b.status(i, j, Status::Stun, duration);
+        let mut targets: Vec<usize> = e.blocker().filter(|&j| b.actors()[j].is_alive()).into_iter().collect();
+        for j in area_allies(b, i, x, y, RADIUS) {
+            if !targets.contains(&j) && !b.actors()[j].is_flying() {
+                targets.push(j);
             }
         }
+        if targets.is_empty() {
+            return None;
+        }
+        let stun = simcore_model::json::number(&skill.bb()["stun"]).expect("StunAttack has no value stun");
+        let cast = Cast::AttackSpeed { clip: CLIP, max_scale: Some(1.) };
+        let seconds = skill.cast(b.actor_mut(i), cast);
+        on_skill_event(b, i, skill.timer(), cast.at(&b.actors()[i], ON_ATTACK), move |b| {
+            for &j in &targets {
+                if !b.actors()[j].is_alive() {
+                    continue;
+                }
+                hurt(b, Some(i), j, b.actors()[i].attack(), DamageType::Phys);
+                if b.actors()[j].is_alive() {
+                    b.status(i, j, Status::Stun, stun);
+                }
+            }
+        });
+        Some(seconds)
     }),
     death: Some(|b, i, _, _| {
         let (x, y) = b.actors()[i].position();

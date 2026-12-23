@@ -21,6 +21,7 @@ struct Facing {
     elapsed: f64,
 }
 
+// It faces its blocker, or the way it walks. A blocker in the same column keeps the previous facing.
 fn face(actor: &mut Actor, blocker_x: Option<f64>) {
     let (x, _) = actor.position();
     let Some(state) = actor.content_mut().get_mut::<Facing>() else {
@@ -36,6 +37,7 @@ fn face(actor: &mut Actor, blocker_x: Option<f64>) {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
+    // It starts facing left.
     spawn: Some(|battle, source, _| {
         let actor = battle.actor_mut(source);
         let (x, _) = actor.position();
@@ -46,6 +48,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         });
     }),
     tick_hidden: true,
+    // The neural pulse on the blocker, once per second, comes before the frame's facing update.
     tick: Some(|battle, source, ability| {
         let Some(p) = ability.config::<Params>() else {
             return;
@@ -69,6 +72,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             .map(|actor| actor.position().0);
         face(battle.actor_mut(source), blocker_x);
     }),
+    // Physical and Arts damage from the front is reduced.
     incoming: Some(|battle, source, ability, event| {
         if let (Some(p), Some(state)) = (
             ability.config::<Params>(),

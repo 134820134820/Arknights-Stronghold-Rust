@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/chess_char_5_13-ghost2.js: chess_char_5_13_a.
 use super::*;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, hooks::Hooks};
 use std::rc::Rc;
@@ -130,7 +129,8 @@ pub(super) fn install(h: &mut Hooks) {
             b.actor_mut(j).set_current_hp((hp * mine).clamp(1., hp));
         }
     });
-    // S3 onEachHit: the normal strike lands first, then the saved comparison decides the rider.
+    // S3, on each hit: the normal strike lands first, then the saved comparison decides the extra
+    // effect.
     h.on_main_attack_hit.on(0, false, |b, i, target, hit| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Doll>().and_then(|c| c.pressure) else {
@@ -153,7 +153,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         } else if a.alive {
             let loss = b.actor_mut(i).effective_max_hp() * c.hp_loss;
-            b.lose_hp(i, loss, Some(i), &[]);
+            b.apply_skipped_loss(i, loss, Some(i), &[]);
         }
     });
     h.install_unit.on(0, false, |b, i| {
@@ -253,7 +253,7 @@ fn install_specter(b: &mut Battle, owner: usize) {
             });
     }
     if pressure {
-        // chess_char_5_13-ghost2.js install: snapshot ratios after target selection, before any hit.
+        // HP ratios are taken after target selection and before any hit lands.
         h.on_before_attack
             .on_owned(owner, -100, false, |b, i, targets, is_skill, _| {
                 if !is_skill || b.hook_owner() != Some(i) {

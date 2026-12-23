@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use simcore_engine::engine::{
-    Actor, Buff,
+    Actor, Attr, Buff,
     stage::{COLS, ROWS, StageRules},
 };
 use simcore_model::{
@@ -229,11 +229,15 @@ impl StageRules for StageContent {
         self.refresh_live(actor, now);
     }
 
+    fn has_pulses(&self) -> bool {
+        !self.pulses.is_empty()
+    }
+
     fn has_buff_pulse(&self, key: &str) -> bool {
         self.pulses.iter().any(|effect| effect.key == key)
     }
 
-    /// Buffs that pulse run before their own expiration in the reference's buff phase.
+    /// A pulsing buff pulses before its own expiration is handled.
     fn pulse(&self, actor: &mut Actor, at: usize, dt: f64) -> Option<(f64, bool)> {
         let (buffs, content) = actor.buffs_and_content_mut();
         let buff = &buffs[at];

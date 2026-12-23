@@ -61,8 +61,8 @@ pub(super) fn install(h: &mut Hooks) {
             .collect::<Vec<_>>();
         list.sort_by(|&j, &k| {
             let (a, z) = (&b.actors()[j], &b.actors()[k]);
-            z.largest_gauge()
-                .total_cmp(&a.largest_gauge())
+            z.healable_element_injury()
+                .total_cmp(&a.healable_element_injury())
                 .then_with(|| a.hp_ratio().total_cmp(&z.hp_ratio()))
                 .then_with(|| a.deployment().cmp(&z.deployment()))
         });

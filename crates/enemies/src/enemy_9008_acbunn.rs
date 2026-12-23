@@ -14,7 +14,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             return;
         }
         let radius = actor.enemy_definition().unwrap().range_radius;
-        let mut current = battle.enemy_skill_targets(i, radius + 0.25);
+        let mut current = battle.enemy_skill_targets(i, radius);
         current.retain(|&j| !battle.actors()[j].is_flying());
         current.truncate(3);
         if !current.is_empty() {

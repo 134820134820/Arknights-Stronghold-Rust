@@ -1,3 +1,4 @@
+use super::skill_sp::ChargedStrike;
 use super::*;
 
 pub(super) fn read(input: AbilityInput<'_>) -> f64 {
@@ -6,32 +7,28 @@ pub(super) fn read(input: AbilityInput<'_>) -> f64 {
         None => Some(&input.record["skill"]),
     };
     let sp = skill.map_or(0., |s| num(s, "spCost", 0.));
-    if sp > 0. { sp + 1. } else { 3. }
+    if sp > 0. { sp } else { 2. }
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
+    attack_turn: Some(|b, i, a, own_only| {
+        if !own_only {
+            ChargedStrike::choose(b.actor_mut(i), *a.config::<f64>()?);
+        }
+        None
+    }),
     after_attack: Some(after_attack),
     ..Hooks::EMPTY
 };
 
-#[derive(Debug, Default)]
-struct Strikes(f64);
-
-fn after_attack(
-    battle: &mut Battle,
-    i: usize,
-    ability: &EnemyAbility,
-    targets: &[(usize, u32)],
-) {
+fn after_attack(battle: &mut Battle, i: usize, ability: &EnemyAbility, targets: &[(usize, u32)]) {
     // the hook now passes every locked target; this kit only ever used the main one
     let target = targets.first().copied();
-    let actor = battle.actor_mut(i);
-    if actor.flag(Flag::Silence) {
-        return;
-    }
-    let strikes = &mut actor.content_mut().get_or_default::<Strikes>().0;
-    *strikes += 1.;
-    if *strikes % ability.config::<f64>().unwrap() != 0. {
+    if !ChargedStrike::strike(
+        battle.actor_mut(i),
+        *ability.config::<f64>().unwrap(),
+        targets,
+    ) {
         return;
     }
     let Some((target, _)) = target else { return };
@@ -42,7 +39,7 @@ fn after_attack(
         .iter()
         .enumerate()
         .filter(|(j, actor)| {
-            actor.body_near(x, y, 1.5) && battle.enemy_area_selectable(i, *j) && *j != target
+            actor.overlaps_circle(x, y, 1.5) && battle.enemy_area_selectable(i, *j) && *j != target
         })
         .min_by(|(j, a), (k, b)| {
             let (taunt_a, aggro_a) = a.enemy_target_priority();

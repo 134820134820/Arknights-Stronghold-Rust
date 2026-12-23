@@ -5,7 +5,7 @@ use std::{collections::HashSet, rc::Rc};
 
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", "skchr_mostma_2", "skchr_mostma_3"];
 
-// tier4.js whileDeployed / pulse
+// Seconds between aura refreshes, and the lifetime of each refreshed buff.
 const AURA_PERIOD: f64 = 0.2;
 const AURA_DURATION: f64 = 0.25;
 const SP_AURA: &str = "aura:spRecovery";
@@ -13,7 +13,9 @@ const SP_AURA: &str = "aura:spRecovery";
 #[derive(Clone, Copy, Debug)]
 struct Mostima {
     sp_recovery: f64,
+    personal_sp: f64,
     slow: f64,
+    global_slow: f64,
     slow_scale: f64,
     time_lock_scale: f64,
     push_force: f64,
@@ -50,7 +52,9 @@ pub(super) fn configure(
     let talents = &d["talents"];
     u.install_owned_hooks = Some(install_mostima);
     u.kit_config = Some(Rc::new(Mostima {
+        personal_sp: n(&talents[0]["bb"], "mostma_003_t[self].sp_recovery_per_sec", 0.),
         sp_recovery: n(&talents[0]["bb"], "sp_recovery_per_sec", 0.4),
+        global_slow: n(&talents[1]["bb"], "mostma_e_t_2[global].move_speed", 0.),
         slow: n(&talents[1]["bb"], "move_speed", -0.15),
         slow_scale,
         time_lock_scale: n(bb, "atk_scale", 1.),
@@ -70,13 +74,13 @@ fn enemies_on_range(b: &Battle, i: usize) -> Vec<usize> {
         .collect()
 }
 
-fn sp_aura(b: &mut Battle, i: usize, value: f64) {
+fn sp_aura(b: &mut Battle, i: usize, c: Mostima) {
     let source = &b.actors()[i];
     if !source.is_alive() || source.is_hidden() {
         return;
     }
     let owner = source.field_seat();
-    // tier4.js spAura: battle.alliesFor(source, ownerId) reads every ally's stats (allySelectable), then the filter.
+    // Living allies of the same player, without devices or isolated allies.
     let allies: Vec<_> = (0..b.actors().len())
         .filter(|&j| {
             let a = &b.actors()[j];
@@ -92,6 +96,7 @@ fn sp_aura(b: &mut Battle, i: usize, value: f64) {
         if a.profession() != Some("CASTER") {
             continue;
         }
+        let value = if j == i { c.personal_sp.max(c.sp_recovery) } else { c.sp_recovery };
         if a.buffs().iter().any(|buff| {
             buff.key == SP_AURA
                 && buff
@@ -115,23 +120,37 @@ fn slow_aura(b: &mut Battle, i: usize, c: Mostima) {
     }
     let scale = if a.active { c.slow_scale } else { 1. };
     let key = format!("mostma:slow:{}", i + 1);
-    for j in enemies_on_range(b, i) {
-        let mut buff = Buff::new_status(&key, json!({"moveMul": (1. + c.slow * scale).max(0.)}));
+    // Local and global auras share the same override key. S3 only amplifies the local one.
+    for j in 0..b.actors().len() {
+        let e = &b.actors()[j];
+        if !e.is_enemy() || !e.is_alive() || e.is_hidden() {
+            continue;
+        }
+        let slow = if b.body_in_current_range(i, j) {
+            c.slow * scale
+        } else if c.global_slow != 0. {
+            c.global_slow
+        } else {
+            continue;
+        };
+        let mut buff = Buff::new_status(&key, json!({"moveMul": (1. + slow).max(0.)}));
         buff.left = AURA_DURATION;
         b.actor_mut(j).put(buff);
     }
 }
 
 fn time_lock_tick(b: &mut Battle, i: usize, scale: f64) {
-    let duration = b.actors()[i].time_left.max(0.01);
-    for j in enemies_on_range(b, i) {
-        if b.actor_mut(i)
-            .content_mut()
-            .get_or_default::<TimeLock>()
-            .locked
-            .insert(j)
-        {
-            b.status(i, j, Status::Stun, duration);
+    if !b.actors()[i].spell_pending() {
+        let duration = b.actors()[i].time_left.max(0.01);
+        for j in enemies_on_range(b, i) {
+            if b.actor_mut(i)
+                .content_mut()
+                .get_or_default::<TimeLock>()
+                .locked
+                .insert(j)
+            {
+                b.status(i, j, Status::Stun, duration);
+            }
         }
     }
     let clock = b.actor_mut(i).content_mut().get_or_default::<TimeLock>();
@@ -153,7 +172,7 @@ fn install_mostima(b: &mut Battle, i: usize) {
     let second = skill == "skchr_mostma_2";
     let third = skill == "skchr_mostma_3";
     b.every_owned_effect(i, AURA_PERIOD, false, move |b| {
-        sp_aura(b, i, c.sp_recovery);
+        sp_aura(b, i, c);
         true
     });
     b.every_owned_effect(i, AURA_PERIOD, false, move |b| {

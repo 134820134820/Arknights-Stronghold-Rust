@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, DamageEvent};
+use simcore_engine::engine::{Battle, DamageEvent};
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
@@ -134,7 +134,7 @@ fn install_stormeye(b: &mut Battle, unit: usize) {
                 let i = b.hook_owner().unwrap();
                 if d.source != Some(i)
                     || !d.is_attack
-                    || d.attack_type == AttackType::Splash
+                    || d.off_target
                     || !b.actors()[target].is_enemy()
                     || !b.actors()[i].active
                 {

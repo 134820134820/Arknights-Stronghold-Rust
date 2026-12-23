@@ -1,3 +1,4 @@
+// 提丰.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -11,6 +12,7 @@ const S1: &str = "skcom_quickattack[3]";
 const S2: &str = "skchr_typhon_2";
 const S3: &str = "skchr_typhon_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
+// S3: radius of the marked area, seconds between scans of it, and seconds between arrows.
 const MARK_RADIUS: f64 = 1.3;
 const MARK_SCAN: f64 = 0.2;
 const RAIN_GAP: f64 = 0.1;
@@ -43,6 +45,8 @@ struct State {
     double_casts: u32,
     cast: u64,
     mark: Option<Mark>,
+    // The last scanned area of an ended cast. Its remaining arrows still use it; the area stops changing when
+    // the skill ends.
     ended: Option<(u64, Vec<usize>)>,
     mud: HashMap<usize, usize>,
 }
@@ -95,6 +99,7 @@ pub(super) fn configure(
                 .content()
                 .get::<State>()
                 .and_then(|state| state.mark.as_ref())
+                // Checked at the moment of the attack: an enemy knocked out earlier in this tick no longer counts.
                 .is_none_or(|mark| mark.area.iter().any(|&j| eligible(b, i, j)))
         });
     } else {
@@ -145,8 +150,7 @@ fn scan(b: &Battle, i: usize, (x, y): (f64, f64)) -> Vec<usize> {
             if !eligible(b, i, j) {
                 return None;
             }
-            let radius = MARK_RADIUS + if a.enemy_shape().is_some() { 0. } else { 0.1 };
-            a.body_near(x, y, radius).then_some(j)
+            a.overlaps_circle(x, y, MARK_RADIUS).then_some(j)
         })
         .collect()
 }
@@ -305,6 +309,29 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
+    // The trait filters on target weight, including non-basic rain projectiles.
+    h.on_damage_calculate.on(0, false, |b, j, hit| {
+        if let Some(i) = hit.source
+            && let Some(c) = b.actors()[i].unit_config::<Typhon>()
+            && b.actors()[j].is_enemy()
+            && b.actors()[j].mass() >= c.heavy_at
+        {
+            hit.amount *= c.heavy_scale;
+        }
+    });
+    // The module runs on output, after mitigation, for all delivery paths.
+    h.on_damage_output.on(0, false, |b, j, hit, damage| {
+        let Some(i) = hit.source else { return };
+        let source = &b.actors()[i];
+        let Some(c) = source.unit_config::<Typhon>() else { return };
+        let target = &b.actors()[j];
+        if c.distance_bonus > 0. && target.is_enemy() {
+            let d = hypot(target.x - source.x, target.y - source.y);
+            *damage *= 1. + c.distance_bonus
+                * ((d - c.distance_min) / (c.distance_max - c.distance_min).max(1e-6))
+                    .clamp(0., 1.);
+        }
+    });
     h.on_damage_hit.on(0, false, |b, j, hit| {
         let Some(i) = hit.source else { return };
         let Some(c) = b.actors()[i].unit_config::<Typhon>().copied() else {
@@ -313,19 +340,6 @@ pub(super) fn install(h: &mut Hooks) {
         let a = &b.actors()[j];
         if !a.is_enemy() {
             return;
-        }
-        if hit.is_attack {
-            if a.mass() >= c.heavy_at {
-                hit.amount *= c.heavy_scale;
-            }
-            if c.distance_bonus > 0. {
-                let source = &b.actors()[i];
-                let d = hypot(a.x - source.x, a.y - source.y);
-                hit.multiplier *= 1.
-                    + c.distance_bonus
-                        * ((d - c.distance_min) / (c.distance_max - c.distance_min).max(1e-6))
-                            .clamp(0., 1.);
-            }
         }
         if b.actors()[i].active {
             let count = b
@@ -371,8 +385,8 @@ pub(super) fn install(h: &mut Hooks) {
             for k in 1..c.arrow_count {
                 let launch_area = area.clone();
                 b.after_effect(RAIN_GAP * k as f64, false, move |b| {
-                    // The reference closes over the mark, so later scans update the pool; after the
-                    // skill's end the pool is its last scan.
+                    // Each volley reads the current mark, so later scans update its area. After the skill
+                    // ends, the last scan stays in use.
                     let area = b.actors()[i].content().get::<State>().and_then(|state| {
                         if state.cast != cast {
                             return None;

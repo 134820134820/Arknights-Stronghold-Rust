@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn read(input: AbilityInput<'_>) -> i32 {
-    // JS consumes one charge for each hit while the remaining count is positive.
+    // Each hit uses one charge while the remaining count is positive, so a fractional count rounds up.
     input.talent_or("Shield.max_block_damage_cnt", 0.).ceil() as i32
 }
 
@@ -16,6 +16,7 @@ fn spawn(actor: &mut Actor, ability: &EnemyAbility) {
     }
 }
 
+// Granting the shield again refreshes only its hit count.
 pub(super) fn grant_hit_shield(actor: &mut Actor, count: i32) {
     if count <= 0 {
         return;

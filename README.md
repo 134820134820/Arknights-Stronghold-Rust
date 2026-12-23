@@ -4,15 +4,16 @@
 
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B_(Edition_2024)-b7410e?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
-[![Season](https://img.shields.io/badge/Season-act3autochess%40V3__1__1_(2.8.01)-0f766e?style=flat-square)](#环境与数据准备)
-[![Release](https://img.shields.io/badge/Release-v0.2.2-4f46e5?style=flat-square)](../../releases/tag/v0.2.2)
+[![Season](https://img.shields.io/badge/Season-act3autochess%40V3__1__1_(2.8.01)-0f766e?style=flat-square)](#数据与运行)
+[![Release](https://img.shields.io/badge/Release-v0.3.1-4f46e5?style=flat-square)](../../releases/tag/v0.3.1)
 
 <p>
   <a href="#背景">背景</a> ·
-  <a href="#v022-更新">v0.2.2 更新</a> ·
-  <a href="#性能实测">性能</a> ·
-  <a href="#环境与数据准备">数据与运行</a> ·
-  <a href="#整局对接协议json-lines">接口</a> ·
+  <a href="#v031-更新">v0.3.1 更新</a> ·
+  <a href="#性能">性能</a> ·
+  <a href="#数据与运行">数据与运行</a> ·
+  <a href="#整局接口json-lines">接口</a> ·
+  <a href="#外部对局接口">外部对局接口</a> ·
   <a href="#仓库结构">结构</a>
 </p>
 
@@ -29,201 +30,231 @@
 
 项目最初期从 [sganggs/Stronghold-Protocol](https://github.com/sganggs/Stronghold-Protocol) 获得了很大启发与起步参考——上游能把如此庞杂的卫戍协议玩法完整复刻出来本身非常厉害。不过在后续面向 AI 训练与实机对齐的过程中，我们结合实机对局表现对机制与边界做了大量独立核对和修正，整体口径更偏向实机，因此在部分细节和结算上会与原版 JS 模拟器存在刻意差异，属于正常现象。
 
-## v0.2.2 更新
+## v0.3.1 更新
 
-在 `v0.2.1` 基础上大幅提升战斗引擎与首领战实机保真度（继续直接沿用 [`v0.2.0`](../../releases/tag/v0.2.0) 公开数据包，无需重下数据）：
+引擎和对局层整体重写，并新增外部对局接口。需配 [`v0.3.1` 附带的新数据包](../../releases/tag/v0.3.1)。
 
-- **开局预刷怪窗口与敌人出生延迟**：新增 `leadIn` 开局前置窗口（实机时钟下按 `2.0 + 0.1 × round + 0.5` 秒推算），窗口内错峰部署开局干员，费用回复于波次启动前 `0.5s` 解锁，开局模式切换效果与波次按窗口对齐启动；新增敌人出生延迟（`bornDelay`）机制与可选外置叠加表 `season/bornDelay.json`（与 `attackTiming` / `skillBegin` / `skillLayers` 同口径，缺失时默认 `0`），敌人在出生延迟期间不移动、不攻击（登场技除外）但可被阻挡、选中与受击。
-- **首领技能时序与召唤物保真**：
-  - **鳗鱼**：放电改为替代普攻施法（含施法事件与慢速倍率缩放，眩晕/沉默下继续推进空闲冷却），修正目标碰撞半径与强化攻击间隔重置。
-  - **量变之械**：小队召唤改为替代普攻施法、普攻弹道速度对齐 `4 格/秒`、召唤零件继承回合血量倍率并优先前往目标干员格、板甲在出生延迟期间保持等待。
-  - **鹿 / 狮 / 管风琴 / 昆图斯 / 舵手 / 茧**：技能命中对齐实际攻击事件落点（被打断时取消未结算事件）、鹿/狮自毁扣血移至施法结束结算、舵手炮弹按飞行速度结算并取消被计数的命中、所有首领召唤物与子代敌人完整继承回合倍率。
-- **寻路平滑、追击与仇恨修复**：寻路直线平滑补齐拐角与窄矩形清空校验；莱塔尼亚召唤物改为按最高仇恨追击目标格（到达后重置追踪）；敌方仇恨排序确保干员与装置优先于友方敌人类召唤物；禁止敌方选中不可攻击的道具/装置类召唤物。
-- **伤害类型与结算修正**：骨刃（`acarm133`）伤害标记为 `Addition` 类型、保留赛季协同的 `Buff` / `Splash` / `Addition` 伤害类型；被计数盾取消或拒绝的命中不再触发命中后回调；补齐 `boss_template` 悬空校验与单人旧表缺项保护。工作区单元测试增至 **136 项**。
+- **新特性**
+  - 外部对局接口：对局由外部进行时，传入一席可见的局面，返回合法动作、动作后的预期局面和步数最少的摆位步骤。见[外部对局接口](#外部对局接口)。
+  - 整阵摆位：摆位支持一次提交整个阵型，按最少步数拆解，满手牌、带召唤物的阵型也能完成。
+- **性能**　单场战斗速度是 v0.2.2 的 1.7 倍，四席整局 2.2 倍。
+- **修复**（贴近真机）
+  - 战斗：出手时机、自动技能、寻路与阻挡、突袭、首领战、补位和召唤物、单人 20 难的敌人倍率。
+  - 「奇迹」盟约：新回合商店补货时，也可触发下一次刷新免费。
+  - 特殊刷新：干员特质给的特殊刷新不再被新回合的补货消耗。
+  - 未选中的盟约：“无需激活”的加层（如锏的获得时 +8）照常计入。
+  - 首领战：击倒首领的那一击不再加层。
+  - 矩兽：最终攻势中占 2 个阻挡数，过载后占 3 个。
+  - 悬赏决策：第 3、9、11 回合按实际牌面重新分组，腐败骑士也会出现。
+  - 人事部记录：给的特殊刷新算作本回合首次主动刷新，可触发复奏的加层。
 
-## v0.2.1 更新
+更早的更新见 [Releases](../../releases)。
 
-在 `v0.2.0`（`act3autochess@V3_1_1` / `2.8.01`）基础上，补齐一批实机时钟、难度倍率与规则对齐修复（直接沿用 [`v0.2.0`](../../releases/tag/v0.2.0) 公开数据包，无需重下数据）：
+## 性能
 
-- **实机倍速时钟与倒计时校准**：普通波与联合战按 `2.0×` 局内推进，首领战按 **`1.5×`** 推进（120s 倒计时对应 180s 局内时间后每秒扣血，可通过 `SIMCORE_COMBAT_TIME_SCALE=2` 切回统一 2× 口径对照）；同步校准 R7 倒计时（`70s`）与联机联合战倒计时（`40s / 60s / 80s`）。
-- **单人 9–20 难敌人倍率拟合**：在不改动赛季表的前提下，当数据包中单人 15–20 难仍沿用重复旧表时，按联机锚点（`8 / 13 / 19 / 20`）对单人 9–20 难做逐回合几何插值（1–8 难与领袖血池保持原表；因 9 难起点锚定联机标准行，8→9 难在部分回合存在已知倍率非单调，支持 `SIMCORE_SOLO_SCALE=shipped` 切回原表或 `SIMCORE_SOLO_SCALE_SHIFT` 偏移）。
-- **可配置干员潜能与养成（`BoxProfile`）**：CLI 启动时自动读取 `SIMCORE_BOX_PROFILE=<path|auto>` 按稀有度/单干员配置潜能（1–6）与养成档位（0–3）（作为 Rust 库调用时可按需显式调用 `load_box_profile_from_env`），配合 `SIMCORE_BOX_JITTER=1` 开启按局种子确定性微扰动；未命中席位 `ops` 与 `BoxProfile` 时，也支持通过 `SIMCORE_DEFAULT_POTENTIAL` / `SIMCORE_DEFAULT_CULTIVATE` 设置全局默认值（优先级：席位 `ops` > `BoxProfile` > 环境变量默认值）。示例配置：`{"by_rarity":{"6":{"potential":1,"cultivate":0,"cultivate_range":[0,1]}},"overrides":{}}`。
-- **2.8.01 规则与接口更新**：修复亡语召唤怪漏算、规程指令草稿抽选、禁用核心盟约拦截、默认兜底策略修正为阿米娅（`band_amiya`），以及拒绝无对应波次模板（或模板缺失）的非法领袖；满槽干员的消耗品装备保护已统一接入 `equip`、合法动作枚举与新增的 `Match::can_equip` 辅助校验。Rust 库接口变更：`waves::build_boss_wave` 返回值改为 `Result<Wave, String>`，`PlayerState` 新增 `box_seed` 字段。
+单线程，两个版本跑同样的战斗：
 
-## v0.2.0 更新（2.8.01）
+| 场景 | v0.2.2 | v0.3.1 | 倍数 |
+| --- | ---: | ---: | ---: |
+| 单场战斗（单人 20 难的完整阵容） | 12.6 ms | 7.6 ms | **1.7×** |
+| 单席整局（随机策略） | 15.7 ms | 10.3 ms | **1.5×** |
+| 四席整局（随机策略） | 85 ms | 39 ms | **2.2×** |
 
-当前版本对应国服 **`2.8.01`（`act3autochess@V3_1_1`）** 赛季更新，相比 [`v0.1.0`](../../releases/tag/v0.1.0)（`2.7.91` / `act3autochess@V3_1`）主要补全与对齐了：
+## 数据与运行
 
-- **新干员与召唤物机制**：补全 2.8.01 更新涉及的干员技能、模组与召唤物结算逻辑（如镜匠/卡尔顿、诗怀雅、白铁、异格银灰相关结算与触发）。
-- **赛季特质与战斗规则**：对齐双盟约特质触发与层数上限、元素暴走结算、主场/支援场宝箱收益与飞行单位交互、伊比利亚指令费用与出牌费用规则，以及新规程下移除回合移速/攻速加成等变更。
-- **非战斗格校验修复**：统一收紧备战区与装备槽（`tile_achand` / `tile_acbag`）的战斗格判定，修复部分干员召唤物、飞行落点或场地装置落入非战斗槽位的边界问题。
-- **接口与测试**：保留主要 `Session`、CLI 与 JSON-lines 接口（底层 `prepare_player_rows` / `LoadEffects` 回调新增了 1 个版本开关布尔参数，运行需匹配本版 `act3autochess@V3_1_1` 数据目录）；工作区 118 项单元测试全部通过。
-
-## 性能实测
-
-以下均为桌面端 Windows 单核、`--release` 构建、数据加载完成后的实测参考（测于 `v0.1.0` / `2.7.91` 基准；`v0.2.0` 配套公开数据下同参数单人 20 局同为 427 步、四人 5 局为 496 步）：
-
-| 评测场景 | 测试规模 | 实测速度 | 备注 |
-| --- | --- | ---: | --- |
-| **单场战斗核心** | `simcore bench`，33 场 × 10 轮 = 843,260 帧（含建场与结算） | **2.66 µs/帧**<br>（**~37.6 万帧/秒**） | 同盘面相比原 JS 战斗核心快约一个数量级 |
-| **完整整局（单人）** | `simcore bench-match`，随机策略 20 局（427 步，含全量动作枚举） | **0.25 s**<br>（**~1,730 步/秒**） | 约 `0.012 s/局` |
-| **完整整局（四人）** | `simcore bench-match`，随机策略 5 局（484 步，含全量动作枚举） | **0.37 s**<br>（**~1,320 步/秒**） | 约 `0.074 s/局` |
-
-## 环境与数据准备
-
-1. **工具链**：需要 **Rust 1.88+**（支持 Rust 2024 edition 与 `let chains`，实测 `rustc/cargo 1.99.0` 通过）。
-2. **赛季数据目录（`--data <DIR>`）**：
-   源码只包含规则与结算逻辑，不含游戏数据文件。`cargo test --release --locked --workspace` 的 136 项单元测试可直接运行、不依赖外部数据；运行 `simcore` 整局或战斗命令时，可直接下载 [`v0.2.0`](../../releases/tag/v0.2.0) Release 附带的 `act3autochess-v3_1_1-data.tar.gz`（`1.61 MiB`，SHA-256: `e7113243e76597224c7587e3523337cec132f19618bc5601987c5dadc69298a4`）并在仓库根目录解压（`tar -xzf act3autochess-v3_1_1-data.tar.gz`，解压后即得到 `./data/`），或自行提供匹配 `act3autochess@V3_1_1`（2.8.01）的数据目录（含 `format: 2` 的 `battle.json` 与 16 份核心 `season/*.json`；若未提供可选的 `attackTiming` / `skillBegin` / `skillLayers` / `bornDelay`，启动时会给出提示并自动替换为默认数值/规则估算，部分帧级细节可能与真机略有偏差）。
-
-<details>
-<summary>查看数据目录结构（1 份战斗包 + 16 份核心赛季 JSON）</summary>
-
-```text
-data/
-├── battle.json          # 战斗引擎打包定义（defs / stages / effect 等）
-└── season/              # 16 份核心赛季与对局 JSON（可选表缺失时启动提示并替换为默认数值）
-    ├── backups.json
-    ├── bands.json
-    ├── bonds.json
-    ├── bosses.json
-    ├── chess.json
-    ├── choices.json
-    ├── config.json      # 需匹配 act3autochess@V3_1_1 且含 4 个多人模式配置
-    ├── effects.json
-    ├── enemies.json
-    ├── factions.json
-    ├── garrisons.json
-    ├── items.json
-    ├── stages.json
-    ├── tokens.json
-    ├── tuning.json
-    └── waves.json
-```
-
-</details>
-
-## 快速开始
-
-### 编译与测试
+需要 **Rust 1.88+**。源码不含游戏数据，请下载 [`v0.3.1`](../../releases/tag/v0.3.1) 附带的 `act3autochess-v3_1_1-data-r4.tar.gz`，在仓库根目录解压得到 `./data/`：
 
 ```bash
-cargo build --release --locked --bin simcore
-cargo test --release --locked --workspace
+tar -xzf act3autochess-v3_1_1-data-r4.tar.gz
+cargo build --release --locked
 ```
 
-### 常用命令
+`data/battle.json` 是战斗定义，`data/season/` 是 16 张赛季表，缺一张都会报错并指出文件名。`battle.json` 里有三类时序记录缺了或整类不可用也能跑（技能起手动画、属性叠加层级、敌人攻击节奏），这时启动会逐条提示缺了什么、哪些行为因此不准。用旧数据包也会提示：矩兽的阻挡数和悬赏分组仍不准。
 
 ```bash
-# 1. 跑单场战斗（从标准输入读入一份战斗配置 field.json）
+# 随机策略跑一局，参数为数据目录、模式、席位数
+cargo run --release --example random -- ./data mode_single_20 1
+python examples/random_policy.py ./target/release/simcore ./data mode_multi_normal 4
+
+# 单场战斗，从标准输入读一份战场
 ./target/release/simcore battle --data ./data < field.json
 
-# 2. 单场战斗测速（同一配置重跑 10 次）
+# 测速
 ./target/release/simcore bench --data ./data --runs 10 < field.json
-
-# 3. 完整整局测速（随机策略，4 席、难度 2、种子从 1 起跑 5 局）
-./target/release/simcore bench-match --data ./data --seats 4 --tier 2 --seed 1 --runs 5
-
-# 4. 启动整局交互服务（stdin/stdout 逐行 JSON）
-./target/release/simcore match --data ./data
+./target/release/simcore bench-match --data ./data --mode mode_multi_normal --seats 4 --runs 5
 ```
 
-Windows PowerShell 下读入文件把 `< field.json` 换成管道即可：
-
-```powershell
-Get-Content field.json -Raw | .\target\release\simcore.exe battle --data .\data
-```
-
-- **单场输入 `field.json`**：直接传包含 `kind`、`version`、`stageId`、`rect`、`seed`、`players`、`spawns` 等字段的战斗对象。输出包含 `frames`（30 帧/秒）、`leaks`（计入结算的漏怪数）、`damage`、逐席结果（`result.perPlayer`）以及 `victory`（普通场清场且零漏怪为胜，Boss 场以共享血池归零为胜；整局胜负由对局结算决定）。
-
-<details>
-<summary>查看最小可运行 field.json 示例（空场 / 单敌带路线）</summary>
-
-空场最小输入（用于快速校验运行环境）：
-
-```json
-{"kind":"normal","version":"act3autochess@V3_1_1","seed":1,"stageId":"act3autochess_m01","rect":{"r0":9,"r1":12,"c0":2,"c1":10},"players":[{"playerId":"p0"}],"spawns":[]}
-```
-
-带一名敌人与显式起终点的最小战斗输入（会完整走完路径并结算）：
+最小的 `field.json`，一只敌人从左走到右：
 
 ```json
 {"kind":"normal","version":"act3autochess@V3_1_1","seed":1,"stageId":"act3autochess_m01","rect":{"r0":9,"r1":12,"c0":2,"c1":10},"players":[{"playerId":"p0"}],"spawns":[{"enemyKey":"enemy_1000_gopro_2","time":0,"route":{"start":{"row":9,"col":2},"end":{"row":9,"col":10}}}]}
 ```
 
-</details>
-
-### 运行自带的最小示例
-
-仓库提供 Rust 和 Python 两份最小随机策略示例，用来演示接口接入方式：
-
-```bash
-# Rust 示例：参数依次为 <数据目录> [席位数] [起始种子] [局数] [难度1..4]
-cargo run --release --example random -- ./data 4 1 5 2
-
-# Python 示例（经由 JSON-lines 子进程驱动，零第三方依赖）
-python examples/random_policy.py ./target/release/simcore ./data 4
-```
-
-## 整局对接协议（JSON-lines）
-
-运行 `simcore match --data <DIR>` 后，程序从标准输入**每行读入一条 JSON 请求**，向标准输出**返回一行 JSON 结果**，适合 Python / Node / Go 等任意语言通过管道接入。
-
-先发一条开局请求：
+自己写战场时，如果阵容里有会让整备区棋子补位上场的特质或盟约，席位除了 `contentInfo.handPieces` 还要给 `bench`：每项是那张棋子的配置，外加手牌位置 `idx` 和盟约 `bonds`。缺了会报 `missing hand loadout`。用 `match` 打整局时会自动带上。
 
 ```json
-{"op":"reset","seed":1,"tier":2,"seats":4}
+"bench":[{"uid":9,"kind":"chess","chessId":"chess_char_1_12_a","items":[],"skillIndex":0,"potential":1,"cultivate":1,"idx":0,"bonds":["raidShip"]}]
 ```
 
-- `tier` `1`–`4` 对应多人规则的标准 / 险境 / 绝境 / 终极，可用 `1`–`4` 席。
-- 跑单人规程时，用数据中的 `mode` 代替 `tier`，例如：`{"op":"reset","seed":1,"mode":"mode_single_20","seats":1}`。
-- 可选 `profiles` 按席位传入自定义配置（`loadout`、`ops`、`notOwned`、`diy`）。其中 `diy` 以槽位 ID 为键，值为 `{ "charId", "skillIndex", "uniEquipId"? }`，开局时会在合规组合里做携带选择。
-- 每次成功 `reset` 会开启新根会话（`session: 0`）并释放此前所有分支。
+测试分两档，后一档会用到数据包：
 
-`reset`、`observe`、`step`、`clone` 成功时默认返回 `session`（会话句柄，根会话为 `0`）、`state`（对局/各席玩家/库存/装备债/时钟）、`decision`（`id`、`seat`、`kind`）、`legal`（当前合法动作数组）、`done` 与 `result`（终局结算）。动作涵盖选盟约、选卡、选悬赏、商店买卖/刷新/冻结/升级、领奖、指令与目标、装备与替换、棋子与召唤物移动及朝向、结束整备等。
+```bash
+cargo test --release --workspace
+SIMCORE_DATA="$PWD/data" cargo test --release --workspace -- --include-ignored
+```
 
-| 请求示例 | 说明 |
+## 整局接口（JSON-lines）
+
+`simcore match --data ./data` 从标准输入每行读一条请求，向标准输出回一行结果。
+
+```json
+{"op":"reset","mode":"mode_single_20","seed":1}
+```
+
+| 请求 | 作用 |
 | --- | --- |
-| `{"op":"observe"}` | 查看当前状态（可加 `"session": N`） |
-| `{"op":"step","id":1,"action":["infoReady"]}` | 提交动作；`id` 必须匹配当前回复的 `decision.id`，非法动作返回 `{"error":...}` 且不破坏原状态 |
-| `{"op":"clone"}` | 从当前决策点做内存快照分叉，返回新的 `session` 句柄（适合试算/搜索） |
-| `{"op":"clone","seed":42}` | 分叉并替换新分支的随机种子 |
-| `{"op":"drop","session":1}` | 释放不再需要的分支句柄，返回 `{"dropped":1}` |
-| `{"op":"battle","spec":{...}}` | 复用当前进程已加载的数据直接跑一场独立战斗，返回战斗结算对象 |
+| `{"op":"reset","mode":…,"seed":…,"seats":…,"players":[…]}` | 开一局。单人 `mode_single_1`–`mode_single_20`，联机 `mode_multi_funny` / `normal` / `hard` / `abyss`（标准 / 险境 / 绝境 / 终极），1–4 席 |
+| `{"op":"step","id":1,"action":["buy",0]}` | 回答编号为 `id` 的决策。被拒绝时返回 `{"error":…}`，对局不变 |
+| `{"op":"step","id":1,"layout":{"pieces":[…],"summons":[…]}}` | 整备时一次摆好整个阵型，字段见下，摆完仍在整备，直到提交 `["end"]` |
+| `{"op":"observe"}` | 重看当前决策 |
+| `{"op":"clone","seed":5}` | 从当前决策分叉出新的 `session`。`seed` 可省，填了就换掉之后的随机数；已经抽定的（本回合敌人、隐藏首领等）不变 |
+| `{"op":"drop","session":1}` | 释放一个分叉，主局 `0` 不能释放 |
+| `{"op":"battle","spec":{…}}` | 单独跑一场战斗 |
 
-> [!TIP]
-> `reset`、`observe`、`step`、`clone` 均支持传入 `"includeLegal": false`。如果外部策略自己维护动作构造，关闭它可以跳过全量合法动作枚举与序列化，明显加快 JSON-lines 交互速度。
+`step`、`observe`、`clone` 可带 `session` 指定分叉，默认是主局 `0`。每次回复都长这样：
 
-## Rust 库接口
+```json
+{"session":0,"done":false,"round":1,"phase":"prep","id":5,"seat":0,"observation":{…},"legal":[["end"],["buy",0],…]}
+```
 
-如果直接用 Rust 写搜索或批量采样，可以跳过 JSON-lines 管道，直接调用 `simcore_match::session`：
+- `observation` 是该席此刻能看到的全部：商店、手牌、棋盘、盟约、下一波敌人、队友公开信息。看不到的东西不会出现在里面。
+- `legal` 是可以直接提交的动作。
+- 摆位动作数量太多，不放进 `legal`，用 `observation.self.moves` 表示，每个能摆的棋子一项：
+  - `mask[i]` 对应 `deployMap[i]` 这一格，第 `j` 位为 1 就能朝 `directions[j]` 摆放。手牌里的用 `["deploy",uid,行,列,朝向]`，场上的换格用 `["move",uid,行,列,朝向]`，原地转向用 `["turn",uid,行,列,朝向]`。
+  - `withdraw` 为 `true` 时可以用 `["withdraw",uid]` 撤回手牌。
+  - `handMask` 第 `j` 位为 1 时，可以用 `["reorder",uid,j]` 把这张手牌换到第 `j` 格（从 0 开始）。
+- `layout` 是完整的目标阵型，没列出的会撤下。`pieces` 和 `summons` 都要给，没有就写 `[]`；和当前阵型完全一样会返回错误。元素字段如下，`owner` 是召唤者的 `uid`：
 
-| 接口 | 用途 |
-| --- | --- |
-| `load(path)` | 加载外部数据目录，返回可跨线程共享的 `Season` |
-| `Session::reset` / `Session::reset_mode` | 开启多人或单人规程对局 |
-| `Session::decision` / `observe` / `observe_with_legal` / `legal_actions` | 读取当前决策点、状态视图与合法动作列表 |
-| `Session::step` | 提交动作并推进到下一个外部决策点或终局 |
-| `Session::clone_for_trial` | 内存快照分叉（可选替换种子），只克隆动态对局状态，静态配置零拷贝共享 |
-| `battle(&season.pack, &spec)` | 直接执行单场战斗 |
+  ```json
+  {"pieces":[{"uid":3,"row":10,"col":4,"dir":"RIGHT"}],"summons":[{"owner":3,"token":"token_10037_mitm_trshrb","row":10,"col":6,"dir":"DOWN"}]}
+  ```
 
-完整调用示例见 [examples/random.rs](examples/random.rs)（随机决策循环实现见 [crates/match/src/random.rs](crates/match/src/random.rs)）。
+- 终局时 `done` 为 `true`，`result` 里是胜负、通过回合数和各席统计。
+
+`players` 按席位给出账号，不填就是全员满潜满养成：
+
+```json
+[{"ops":{"char_355_ethan":{"potential":1,"cultivate":2}},"loadout":{"chess_char_1_01_a":{"skill":0}}}]
+```
+
+`ops` 是练度，`potential` 1–6、`cultivate` 0–3。`loadout` 指定技能（从 0 开始）和模组，`diy` 是自选位。
+
+`notOwned` 列出没有的干员，由替补顶上，例如 `{"notOwned":["chess_char_5_02_a"]}`。填的是基础棋子 ID（不是 `char_` 开头的干员 ID，也不能是金色棋子或自选位），而且该棋子要有替补，否则开局报错。
+
+## 外部对局接口
+
+用于对局由外部进行的场景：发牌、敌人和战斗结果由调用方提供，模拟器负责规则计算和状态跟踪。调用方每次传入一席可见的完整局面，接口返回合法动作。
+
+一局的调用顺序：
+
+1. `open` 加载数据。之后每个请求带调用方自定的局号 `game_id`，支持中途接入。
+2. `live_view` 传入当前局面，返回决策编号 `decision_id`、`observation` 和 `legal`，格式与上一节相同。
+3. `live_project` 返回某个动作执行后的预期局面；`live_plan` 把目标阵型拆成逐步移动。动作为 `["end"]` 时，`live_project` 另附 `replay`，即本席开战前的完整局面；联机首领战中敌人波次由全队共享，其 `wave` 为 `null`。
+4. 动作执行后再次调用 `live_view`，在 `confirm` 中带上决策编号和动作：
+   - `confirmed`　动作已生效，同时返回下一个决策。
+   - `waiting`　尚未观察到变化，`paths` 列出需要重新读取的字段。
+   - `conflict`　观察值与规则计算结果不一致，`issues` 逐项列出。确认读数无误后，把这些字段写入 `verified` 重新提交。
+5. 提交 `["end"]` 后，用 `"view":{"round":1,"battle":true}` 确认开战；战斗结束用 `live_battle` 上报漏怪数，未读到时传 `null`。
+6. `live_export` 导出快照，`live_import` 导入后继续。
+
+出错、`waiting` 和 `conflict` 不修改已记录的状态。无法观察到的字段为 `null`，并列入 `unknown`，不以 0 或推测值填充。联机轮选中途接入时，`choice.order` 里已选完的位置可以传 `null`。
+
+命令行和动态库收发同样的 JSON。命令行每行一条：
+
+```bash
+./target/release/simcore live
+```
+
+```json
+{"op":"open","directory":"/path/to/data","clock":"device"}
+{"op":"live_view","game_id":"g1","mode":"mode_single_20","seats":1,"seat":0,"view":{"round":1,"map":"act3autochess_m02","self":{"lp":10,"funds":4,"strategy":null,"board":[],"temp":[],"hand":[{"uid":1,"kind":"chess","id":"chess_char_1_01_a","items":[]}],"shop":{"level":1,"slots":[{"kind":"chess","id":"chess_char_1_02_a","price":2}],"frozen":false,"freeRefreshes":0,"refreshPrice":1,"upgradePrice":4,"offer":null}}}}
+{"op":"live_plan","game_id":"g1","seat":0,"decision_id":1,"layout":{"pieces":[{"uid":1,"row":9,"col":3,"dir":"RIGHT"}],"summons":[]}}
+```
+
+`directory` 为绝对路径，`uid` 由调用方分配，整局不变。上面三行依次返回：
+
+```json
+{"ok":true,"data":{"version":"act3autochess@V3_1_1","clock":"device","combat":2.0,"leader":1.5}}
+{"ok":true,"data":{…,"status":"read","decision_id":1,"legal":[["end"],["buy",0],["freeze"],["refresh"],["levelUp"],["sell",1]]}}
+{"ok":true,"data":{"steps":[{"op":"deploy","uid":1,"row":9,"col":3,"dir":"RIGHT"}]}}
+```
+
+动态库随整个仓库一起编出来，也可以单独编：
+
+```bash
+cargo build --release --locked -p simcore-ffi
+```
+
+产物是 `target/release/` 下的 `simcore_ffi.dll`、`libsimcore_ffi.so` 或 `libsimcore_ffi.dylib`。在 Python 里调用：
+
+```python
+import ctypes, json
+
+lib = ctypes.CDLL("./target/release/libsimcore_ffi.so")
+lib.simcore_create.restype = ctypes.c_void_p
+lib.simcore_request.argtypes = ctypes.c_void_p, ctypes.c_char_p
+lib.simcore_request.restype = ctypes.c_void_p
+lib.simcore_free.argtypes = lib.simcore_destroy.argtypes = ctypes.c_void_p,
+
+handle = lib.simcore_create()  # 一个句柄跟一局
+
+def ask(request):
+    reply = lib.simcore_request(handle, json.dumps(request).encode())
+    text = ctypes.string_at(reply)
+    lib.simcore_free(reply)
+    return json.loads(text)
+
+print(ask({"op": "open", "directory": "/path/to/data", "clock": "device"}))
+```
+
+选盟约、选策略、选卡这些页面和联机的写法，以及局面里每个字段的含义，见 [`crates/live/src/lib.rs`](crates/live/src/lib.rs) 开头的说明。
+
+## 作为 Rust 库使用
+
+```rust
+use simcore_session::{Action, Season, Session};
+
+let season = Season::open("data".as_ref())?;
+let mut game = Session::reset(&season, "mode_single_20", 1, 1, &[])?;
+while let Some(decision) = game.decision() {
+    let action = decision.legal[0].clone(); // 摆位不在 legal 里，见上
+    game.step(decision.id, Action::Menu(action))?;
+}
+println!("{}", game.result().unwrap());
+```
+
+`Session` 可以直接 `clone()` 出去试算，赛季数据是共享的，不会重复占内存。只跑战斗用 `simcore_session::battle(&season.pack, &spec)`。
 
 ## 仓库结构
 
 ```text
-.
-├── src/                # 顶层 simcore 封装（战斗入口、结果汇总、注册表）
-├── crates/
-│   ├── model/          # 基础数据结构、RNG、数值与几何工具
-│   ├── season/         # 赛季数据解析、模式索引、盟约与配置校验
-│   ├── engine/         # 战斗核心引擎（寻路、索敌、伤害、状态、弹道、光环等）
-│   ├── units/          # 干员与召唤物技能实现
-│   ├── effects/        # 装备、策略与通用效果逻辑
-│   ├── enemies/        # 敌人与领袖机制
-│   ├── stages/         # 场地与地形装置
-│   └── match/          # 整局状态机、合法动作校验、Session API 与 simcore CLI
-└── examples/           # Rust / Python 最小外部驱动示例
+crates/
+├── session/    对外入口：Session、命令行、JSON-lines
+├── live/       外部对局接口
+├── ffi/        上面这套接口的动态库
+├── match/      整局流程：商店、整备、盟约、结算、合法动作与可见信息
+├── battle/     把下面的内容组装成一场战斗
+├── units/      干员与召唤物
+├── enemies/    敌人与首领
+├── effects/    盟约、特质、装备、指令效果
+├── stages/     地形与场地装置
+├── engine/     逐帧推进：寻路、索敌、攻击、伤害、状态
+├── season/     赛季数据的读取与校验
+└── model/      共享类型、数值、网格、随机数
+examples/       Rust 和 Python 示例
 ```
+
+改一名干员去 `units/src/authored/`，改对局规则从 `match/src/player/` 和 `match/src/flow/` 看起。
 
 ## 目前的 AI 战绩
 

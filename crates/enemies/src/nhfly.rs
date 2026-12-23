@@ -20,7 +20,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let r = if reach == 0. { 1. } else { reach };
         let (x, y) = e.position();
         let target = (0..b.actors().len())
-            .filter(|&j| b.enemy_can_target(i, j, true) && b.actors()[j].body_near(x, y, r))
+            .filter(|&j| b.enemy_can_target(i, j, true) && b.actors()[j].overlaps_circle(x, y, r))
             .min_by(|&j, &k| {
                 let dist = |j: usize| {
                     let a = &b.actors()[j];

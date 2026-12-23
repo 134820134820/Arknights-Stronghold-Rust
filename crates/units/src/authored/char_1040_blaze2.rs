@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/chess_char_5_03-blaze2.js — chess_char_5_03_a.
 use super::{tier5::*, *};
 use serde_json::json;
 use simcore_engine::engine::{
@@ -7,16 +6,15 @@ use simcore_engine::engine::{
 };
 use std::rc::Rc;
 
-// chess_char_5_03-blaze2.js chess_char_5_03_a: skills keys and the S3 install gate.
 const S1: &str = "skchr_blaze2_1";
 const S2: &str = "skchr_blaze2_2";
 const S3: &str = "skchr_blaze2_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
-const NEARBY_RADIUS: f64 = 1.7; // chess_char_5_03-blaze2.js NEARBY_RADIUS.
-const SPLASH_RADIUS: f64 = 1.7; // chess_char_5_03-blaze2.js BLAZE_S3_SPLASH.
-const MELT_ATK: &str = "blaze2:meltAtk"; // upstream dev chess_char_5_03-blaze2.js 熔点引爆 module buff.
-const DOWNED: &str = "blaze2:downed"; // chess_char_5_03-blaze2.js chess_char_5_03_a fatal listener.
+const NEARBY_RADIUS: f64 = 1.7; // in tiles
+const SPLASH_RADIUS: f64 = 1.7; // S3 splash, in tiles
+const MELT_ATK: &str = "blaze2:meltAtk"; // 熔点引爆 module buff
+const DOWNED: &str = "blaze2:downed"; // held between a fatal hit and the revive
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum SelectedSkill {
@@ -47,7 +45,7 @@ struct Blaze {
     burst_sp: f64,
     melt_atk: f64,
     melt_duration: f64,
-    /// uniequip_003_blaze2 talentChanges -1 (blaze2_e_003_t[inverse]): the downed counter's ATK scale, its burn
+    /// Module Y: the downed counter's ATK scale, its burn
     /// share of the arts damage dealt, and the SP on revival. Zero without that module.
     counter: f64,
     counter_burn: f64,
@@ -61,7 +59,6 @@ struct State {
     elapsed: f64,
 }
 
-// chess_char_5_03-blaze2.js chess_char_5_03_a: skills and the default ammo skill.
 pub(super) fn configure(
     u: &mut UnitContent,
     d: &Value,
@@ -139,6 +136,8 @@ pub(super) fn configure(
         shield: n(rebirth, "dynamic", 0.),
         burst_scale: n(&d["traitBb"], "damage_scale", 1.),
         burst_sp: n(&d["moduleTalents"], "sp_recovery_per_sec", 0.),
+        // The level-three module grants a ten-second
+        // ATK bonus at the beginning of a burn burst.
         melt_atk: n(&d["moduleTalents"], "atk", 0.),
         melt_duration: n(&d["moduleTalents"], "duration", 0.),
         counter: n(&d["moduleTalents"], "damage_scale", 0.),
@@ -155,7 +154,7 @@ fn state(b: &mut Battle, i: usize) -> &mut State {
 #[derive(Debug, Default)]
 struct BurnReceipts(Vec<f64>);
 
-// chess_char_5_03-blaze2.js chess_char_5_03_a: burnTiles and S1 onTick use the actual Arts damage dealt.
+// One Arts hit of the burning tiles or S1. It is marked so that the damage actually dealt is recorded.
 fn burn_hit(b: &mut Battle, i: usize, j: usize, c: Blaze, tag: &'static str) {
     let mut hit = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack() * c.arts);
     hit.is_skill = true;
@@ -182,7 +181,6 @@ fn burn_hit(b: &mut Battle, i: usize, j: usize, c: Blaze, tag: &'static str) {
     }
 }
 
-// tier5.js elementHit.
 fn element_hit(b: &mut Battle, i: usize, j: usize, scale: f64, tag: &'static str) {
     let amount = b.actors()[i].attack() * scale;
     if amount > 0. && b.actors()[j].alive {
@@ -194,9 +192,9 @@ fn element_hit(b: &mut Battle, i: usize, j: usize, scale: f64, tag: &'static str
     }
 }
 
-// chess_char_5_03-blaze2.js chess_char_5_03_a: S1 onStart installs this buff onTick.
+// Tick of the S1 buff: burns the enemies around its bearer.
 fn aid_pulse(b: &mut Battle, bearer: usize, buff: &Buff) {
-    // JS stores the caster in buff.data.src, without setting buff.source.
+    // The ticker's data holds the caster's index; the buff's source is left unset.
     let i = buff.ticker.map_or(0., |t| t.data) as usize;
     let Some(c) = b.actors()[i].unit_config::<Blaze>().copied() else {
         return;
@@ -206,8 +204,8 @@ fn aid_pulse(b: &mut Battle, bearer: usize, buff: &Buff) {
     }
 }
 
-// chess_char_5_03-blaze2.js chess_char_5_03_a: skchr_blaze2_1.onStart.
-fn start_aid(b: &mut Battle, i: usize, c: Blaze) {
+// S1 picks its ally at the cast's start; the buff is given when the spell lands.
+fn start_aid(b: &mut Battle, i: usize) {
     let mut best = None;
     for (j, a) in b.actors().iter().enumerate() {
         if a.is_operator()
@@ -220,7 +218,11 @@ fn start_aid(b: &mut Battle, i: usize, c: Blaze) {
             best = Some(j);
         }
     }
-    if let Some(j) = best {
+    b.set_spell_targets(i, best.into_iter().collect());
+}
+
+fn spell_aid(b: &mut Battle, i: usize, c: Blaze) {
+    if let Some(j) = b.spell_targets(i).first().copied().filter(|&j| b.actors()[j].alive) {
         let mut buff = Buff::new(&format!("blaze2:aid:{}", i + 1), Value::Null);
         buff.left = c.duration;
         buff.ticker = Some(BuffTicker {
@@ -233,7 +235,7 @@ fn start_aid(b: &mut Battle, i: usize, c: Blaze) {
     }
 }
 
-// chess_char_5_03-blaze2.js chess_char_5_03_a.burnTiles, using tier5.js AURA_IV and AURA_DUR.
+// S2's burning tiles: refreshed every AURA_IV, dealing damage once per second.
 fn burn_tiles(b: &mut Battle, i: usize, c: Blaze) {
     let s = state(b, i);
     let Some(tiles) = s.tiles.as_ref().filter(|tiles| !tiles.is_empty()).cloned() else {
@@ -267,7 +269,7 @@ fn burn_tiles(b: &mut Battle, i: usize, c: Blaze) {
     }
 }
 
-// chess_char_5_03-blaze2.js chess_char_5_03_a: fatal listener installs this buff onTick.
+// Tick of the buff that revives her after a fatal hit.
 fn revive(b: &mut Battle, i: usize, buff: &Buff) {
     let a = &b.actors()[i];
     let Some(c) = a.unit_config::<Blaze>().copied() else {
@@ -283,7 +285,7 @@ fn revive(b: &mut Battle, i: usize, buff: &Buff) {
     let at = a.position();
     b.actor_mut(i).remove_by_seq(buff.seq);
     state(b, i).downed = false;
-    for j in b.foes_in_radius(at, NEARBY_RADIUS) {
+    for j in b.foes_overlapping_circle(at, NEARBY_RADIUS) {
         b.status(i, j, Status::Stun, c.stun);
     }
     // On reviving at full HP, restore eight SP.
@@ -342,7 +344,7 @@ fn downed_counter(b: &mut Battle, i: usize, hit: &DamageEvent) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    // chess_char_5_03-blaze2.js chess_char_5_03_a.install: tier5.js burstSpUp and whileOn.
+    // One periodic check serves both the SP gain from element bursts and S2's burning tiles.
     h.install_unit.on(0, false, |b, i| {
         let Some(c) = b.actors()[i].unit_config::<Blaze>().copied() else {
             return;
@@ -369,13 +371,12 @@ pub(super) fn install(h: &mut Hooks) {
             });
         }
     });
-    // chess_char_5_03-blaze2.js chess_char_5_03_a: S1, S2 and ammo skill onStart.
     h.on_skill_open.on(0, false, |b, i, _| {
         let Some(c) = b.actors()[i].unit_config::<Blaze>().copied() else {
             return;
         };
         if c.skill == SelectedSkill::Aid {
-            start_aid(b, i, c);
+            start_aid(b, i);
         } else {
             let s = state(b, i);
             s.elapsed = 0.;
@@ -384,13 +385,20 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    // chess_char_5_03-blaze2.js chess_char_5_03_a: skchr_blaze2_2.onEnd.
+    h.on_skill_spell.on(0, false, |b, i, _| {
+        if let Some(c) = b.actors()[i].unit_config::<Blaze>().copied()
+            && c.skill == SelectedSkill::Aid
+        {
+            spell_aid(b, i, c);
+        }
+    });
+    // The burning tiles go out when S2 ends.
     h.on_before_skill_cleanup.on(0, false, |b, i| {
         if let Some(s) = b.actor_mut(i).content_mut().get_mut::<State>() {
             s.tiles = None;
         }
     });
-    // chess_char_5_03-blaze2.js chess_char_5_03_a: skchr_blaze2_2.attack.onEachHit.
+    // S2 sets fire to the tile under each enemy it hits.
     h.on_attack_hit.on(0, false, |b, i, j, impact| {
         if impact.is_skill()
             && b.actors()[j].is_enemy()
@@ -398,23 +406,23 @@ pub(super) fn install(h: &mut Hooks) {
             && let Some(s) = b.actor_mut(i).content_mut().get_mut::<State>()
             && let Some(tiles) = &mut s.tiles
         {
-            // Match the reference’s Math.round for grid coordinates.
+            // Round to the nearest tile, halves up.
             let key = ((y + 0.5).floor() * f64::from(COLS) + (x + 0.5).floor()) as u16;
             if !tiles.contains(&key) {
                 tiles.push(key);
             }
         }
     });
-    // chess_char_5_03-blaze2.js chess_char_5_03_a: skchr_blaze2_2.onAttack.
+    // Each S2 attack costs her HP.
     h.on_skill_attack_performed.on(0, false, |b, i, _| {
         if let Some(c) = b.actors()[i]
             .unit_config::<Blaze>()
             .filter(|c| c.skill == SelectedSkill::Ground)
         {
-            b.lose_hp(i, b.actors()[i].max_hp() * c.hp_cost, Some(i), &[]);
+            b.apply_skipped_loss(i, b.actors()[i].max_hp() * c.hp_cost, Some(i), &[]);
         }
     });
-    // chess_char_5_03-blaze2.js chess_char_5_03_a: ammo skill onTick.
+    // The ammo skill costs her HP while it runs.
     h.on_skill_tick.on_kit::<Blaze>(|b, i, _| {
         let Some(c) = b.actors()[i]
             .unit_config::<Blaze>()
@@ -426,10 +434,10 @@ pub(super) fn install(h: &mut Hooks) {
         state(b, i).elapsed += DT;
         while b.actors()[i].alive && state(b, i).elapsed >= 1. {
             state(b, i).elapsed -= 1.;
-            b.lose_hp(i, b.actors()[i].max_hp() * c.hp_cost, Some(i), &[]);
+            b.apply_skipped_loss(i, b.actors()[i].max_hp() * c.hp_cost, Some(i), &[]);
         }
     });
-    // chess_char_5_03-blaze2.js chess_char_5_03_a: burnTiles and S1 onTick read the dealDamage return value.
+    // The burning tiles and S1 need the damage their hits actually dealt.
     h.on_damage_applied.on(0, false, |b, j, hit, _, removed| {
         // Capture this hit's HP drop before other callbacks can change the target's HP.
         if hit.source.is_some_and(|i| hit.marked_by::<BurnReceipts>(i))
@@ -472,6 +480,7 @@ fn install_owned(b: &mut Battle, owner: usize) {
                 && b.actors()[i].alive
                 && !b.actors()[i].hidden
             {
+                // A new burst restarts the ten-second duration.
                 let mut buff = Buff::new(MELT_ATK, json!({"atkPct": c.melt_atk}));
                 buff.left = c.melt_duration;
                 b.actor_mut(i).put(buff);
@@ -490,7 +499,7 @@ fn install_owned(b: &mut Battle, owner: usize) {
             }
         });
     }
-    // chess_char_5_03-blaze2.js chess_char_5_03_a: rebirth talent install, fatal listener.
+    // The rebirth talent answers a fatal hit.
     h.on_fatal
         .on_owned(owner, -50, false, |b, i, _, _, prevented| {
             if b.hook_owner() != Some(i) {

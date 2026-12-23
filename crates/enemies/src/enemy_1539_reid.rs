@@ -1,12 +1,14 @@
 use super::helpers::low_hp_buff;
 use super::*;
 
-const RUSH_RADIUS: f64 = 3.;
+/// Base radius of Rush's target search. It is multiplied by `range_radius` 1.5, giving 3 tiles.
+const RUSH_SELECTOR: f64 = 2.;
 const REBORN: &str = "ab:reborn";
 
 #[derive(Debug)]
 pub(super) struct Params {
     rush: Value,
+    rush_family: u8,
     low_ratio: f64,
     attack: f64,
     rebirth: f64,
@@ -17,6 +19,7 @@ pub(super) struct Params {
 pub(super) fn read(input: AbilityInput<'_>) -> Params {
     Params {
         rush: input.skill("Rush").clone(),
+        rush_family: input.enemy_skill("Rush").family,
         low_ratio: input.talent_or("atkup.hp_ratio", 0.5),
         attack: input
             .talent("AtkUp.atk")
@@ -30,11 +33,15 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 #[derive(Debug)]
 struct Reborn;
 
+/// Whether the reid is rushing, in either form.
+fn rushing(actor: &Actor) -> bool {
+    actor.buffs().iter().any(|b| b.key == "ab:rush")
+}
+
+// Rebirth resets Rush to its initial cooldown and grants a window of invincibility.
 fn finish(actor: &mut Actor, p: &Params) {
     actor.finish_enemy_rebirth(p.rebirth_ratio);
-    actor
-        .content_mut()
-        .insert(SkillCooldown(num(&p.rush, "initCooldown", 0.)));
+    set_skill_timer(actor, "Rush", num(&p.rush, "initCooldown", 0.));
     if p.invincible > 0. {
         let mut buff = Buff::new("ab:reborn:inv", Value::Null);
         buff.left = p.invincible;
@@ -44,11 +51,13 @@ fn finish(actor: &mut Actor, p: &Params) {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    taken: Some(|battle, source, ability, _, _| {
+    spawn: Some(|battle, enemy, ability| {
         if let Some(p) = ability.config::<Params>() {
-            low_hp_buff(battle.actor_mut(source), p.low_ratio, p.attack);
+            low_hp_buff(battle, enemy, p.low_ratio, "atkPct", p.attack);
         }
+        install_status_rejection(battle, enemy, 100, |actor, status| status == Status::Stun && stun_immune_cast(actor));
     }),
+    // The first knock-out triggers the rebirth instead.
     prevent_death: Some(|battle, source, ability| {
         let Some(p) = ability.config::<Params>() else {
             return false;
@@ -64,6 +73,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         true
     }),
+    // The rebirth completes when its buff expires.
     buff_expired: Some(|battle, source, ability, key| {
         let actor = battle.actor_mut(source);
         if key == REBORN
@@ -78,33 +88,46 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(p) = ability.config::<Params>().filter(|p| !p.rush.is_null()) else {
             return;
         };
-        let now = battle.time();
         let actor = battle.actor_mut(source);
-        if !tick_cooldown(actor, num(&p.rush, "initCooldown", 0.))
-            || actor.blocker().is_some()
-            || !actor.can_cast_enemy_skill(now, false)
+        // Rush's timer stands still during a rush.
+        let in_mode = !rushing(actor);
+        tick_mode_skill(actor, "Rush", num(&p.rush, "initCooldown", 0.), in_mode, false);
+    }),
+    // Rush needs a ground target on the route ahead. It is never cast while blocked or during another rush, and
+    // unblocked it does not have to wait for the attack interval.
+    attack_turn: Some(|battle, source, ability, _| {
+        let p = ability.config::<Params>().filter(|p| !p.rush.is_null())?;
+        let actor = &battle.actors()[source];
+        if rushing(actor)
+            || !skill_turn::ready(actor, "Rush", num(&p.rush, "initCooldown", 0.))
+            || !family::pickable(actor, p.rush_family)
+            || !can_cast_skill(actor, battle.time(), "Rush")
         {
-            return;
+            return None;
         }
         let ahead = actor.route_tiles_ahead();
         if !battle
-            .enemy_skill_targets(source, RUSH_RADIUS)
+            .enemy_skill_targets(source, skill_select_radius(&p.rush, actor, RUSH_SELECTOR, true))
             .into_iter()
             .any(|i| battle.low_ground(i) && ahead.contains(&battle.actors()[i].tile()))
         {
-            return;
+            return None;
         }
         let actor = battle.actor_mut(source);
-        actor
-            .content_mut()
-            .insert(SkillCooldown(num(&p.rush, "cooldown", 0.).max(DT)));
+        // Rush has a 0.566667 s wind-up that attack speed can shorten but never lengthen; the rush starts when
+        // it ends.
+        let cast = Cast::AttackSpeed { clip: 17. / 30., max_scale: Some(1.) }.seconds(actor);
+        // After the rebirth, a stun does not interrupt Rush's wind-up.
+        let reborn = actor.content().get::<Reborn>().is_some();
+        begin_skill_cast(actor, "Rush", num(&p.rush, "cooldown", 0.), cast, reborn);
         let bb = &p.rush["bb"];
-        let mut buff = Buff::new(
-            "ab:rush",
-            json!({"movePct": num(bb, "move_speed", 0.)}), // enemy_reid_switch_mode MULTIPLIER
-        );
-        buff.left = num(bb, "duration", 0.);
-        actor.put(buff);
+        let (speed, duration) = (num(bb, "move_speed", 0.), num(bb, "duration", 0.));
+        on_skill_event(battle, source, "Rush", cast, move |battle| {
+            let mut buff = Buff::new("ab:rush", json!({"movePct": speed})); // a multiplier
+            buff.left = duration;
+            battle.actor_mut(source).put(buff);
+        });
+        Some(cast)
     }),
     ..Hooks::EMPTY
 };

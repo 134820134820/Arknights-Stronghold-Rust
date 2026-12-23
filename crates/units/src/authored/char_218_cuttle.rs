@@ -57,6 +57,7 @@ fn pulse(b: &mut Battle, i: usize) -> bool {
             continue;
         }
         if i != j {
+            // Applies a pending max-HP change to the ally before isolation is checked.
             b.actor_mut(j).effective_max_hp();
         }
         let a = &b.actors()[j];

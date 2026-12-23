@@ -8,7 +8,7 @@ const S2: &str = "skchr_billro_2";
 const S3: &str = "skchr_billro_3";
 const MARK: &str = "billro:mark";
 const RAMP: &str = "billro:s3atk";
-const RAMP_SECONDS: f64 = 20.;
+const RAMP_SECONDS: f64 = 20.; // S3: time to reach the full ATK bonus
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 #[derive(Debug, Default)]
@@ -44,6 +44,7 @@ pub(super) fn configure(
     let bb = &raw["bb"];
     let tb = &d["traitBb"];
     let mb = &d["moduleTalents"];
+    // 沙缚镣锁 keeps its own behaviour when a skill change selects it.
     let sand_chains = skill.id == S2 && !yes(d, "otherBody");
     match skill.id.as_str() {
         S1 => {
@@ -77,13 +78,13 @@ pub(super) fn configure(
     unit.kit_config = Some(Rc::new(Billro {
         sand_chains,
         atk: n(bb, "atk", 0.),
-        mark_scale: n(bb, "attack@damage_scale", 0.2),
+        mark_scale: n(bb, "attack@damage_scale", 0.2), // S3 mark
         crowd_scale: n(mb, "damage_scale", 0.),
-        crowd_cap: n(mb, "max_valid_stack_cnt", 5.) as usize,
-        sluggish: n(bb, "attack@sluggish", 0.3),
-        heal: n(t0, "heal_scale", 0.4),
-        charged_heal: n(t0, "billro_t_1[enhance].heal_scale", 0.8),
-        sp: n(&d["namedTalents"][1]["bb"], "sp_recovery_per_sec", 0.6),
+        crowd_cap: n(mb, "max_valid_stack_cnt", 5.) as usize, // module PLX-Y
+        sluggish: n(bb, "attack@sluggish", 0.3), // S2 slow
+        heal: n(t0, "heal_scale", 0.4), // 生命之餐
+        charged_heal: n(t0, "billro_t_1[enhance].heal_scale", 0.8), // 生命之餐, cast with all charges stored
+        sp: n(&d["namedTalents"][1]["bb"], "sp_recovery_per_sec", 0.6), // 蓄势待发
         hit_sluggish: n(bb, "attack@sluggish", 0.),
         hit_root: n(bb, "attack@root", 0.),
         keep_def: n(tb, "billro_e_002[buff].def", 0.0),
@@ -96,10 +97,12 @@ fn kit(b: &Battle, i: usize) -> Option<Billro> {
     b.actors()[i].unit_config::<Billro>().copied()
 }
 
+/// Asked at skill start, when the cast has already spent its charge, hence the +1.
 fn is_charged(b: &Battle, i: usize, skill: &SkillContent) -> bool {
     skill.charges > 1 && b.actors()[i].charges() + 1 >= skill.charges
 }
 
+// S3: the mark is shared, and its first source owns it and sets its multiplier.
 fn mark_hit(b: &mut Battle, i: usize, target: usize, hit: &mut DamageEvent, k: Billro) {
     let mut mark = b.actors()[target]
         .buffs()
@@ -111,7 +114,7 @@ fn mark_hit(b: &mut Battle, i: usize, target: usize, hit: &mut DamageEvent, k: B
         let new = mark.is_none();
         let mut updated = mark.unwrap_or_else(|| {
             let mut v = Buff::new(MARK, Value::Null);
-            v.left = (a.time_left + 0.1).max(0.1);
+            v.left = (a.time_left + 0.1).max(0.1); // the mark outlasts the skill by 0.1 s
             v.source = Some(i);
             v
         });
@@ -122,7 +125,7 @@ fn mark_hit(b: &mut Battle, i: usize, target: usize, hit: &mut DamageEvent, k: B
                 .marked
                 .push(target);
         } else {
-            updated.stacks = (updated.stacks + 1).min(5);
+            updated.stacks = (updated.stacks + 1).min(5); // at most 5 stacks
         }
         b.actor_mut(target).put(updated.clone());
         mark = Some(updated);
@@ -132,6 +135,7 @@ fn mark_hit(b: &mut Battle, i: usize, target: usize, hit: &mut DamageEvent, k: B
     }
 }
 
+// S2: one bind or slow for each enemy that survives the hit.
 fn bind_or_slow(b: &mut Battle, target: usize, hit: &DamageEvent) {
     let i = b.hook_owner().unwrap();
     if hit.source != Some(i) {
@@ -165,11 +169,12 @@ fn install_owner(b: &mut Battle, owner: usize) {
     let skill = b.actors()[owner].skill_definition().unwrap().id.as_str();
     let (s2, s3) = (skill == S2, skill == S3);
     let h = b.hooks_mut();
+    // 生命之餐 runs before module PLX-X.
     h.on_skill_start.on_owned(owner, 0, false, |b, i, sk| {
         if b.hook_owner() != Some(i) {
             return;
         }
-        // isCharged(c.skill): cast with every charge stored
+        // Charged: cast with every charge stored.
         let charged = is_charged(b, i, sk);
         let k = kit(b, i).unwrap();
 
@@ -253,6 +258,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
         if sk.id == S2 && !k.sand_chains {
             return;
         }
+        // Read the charge state before paying the skill's SP cost.
         let charged = sk.charges > 1 && b.actors()[i].charges() >= sk.charges;
         let a = b.actor_mut(i);
         a.content_mut().insert(Cast {
@@ -274,6 +280,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
             a.put(Buff::new("billro:charged", json!({"atkPct": k.atk})));
         }
     });
+    // S3: ATK is updated once per full second.
     h.on_skill_tick.on_owned(owner, 0, false, |b, i, sk| {
         if b.hook_owner() != Some(i) {
             return;
@@ -294,6 +301,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
             ));
         }
     });
+    // Runs before the skill-end listeners.
     h.on_before_skill_cleanup.on_owned(owner, 0, false, |b, i| {
         if b.hook_owner() != Some(i) {
             return;
@@ -319,6 +327,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
             }
         }
     });
+    // On-hit effect of the alternate S2 (`sand_chains`).
     h.on_attack_hit.on_owned(owner, 0, false, |b, i, j, _| {
         if b.hook_owner() != Some(i) {
             return;

@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Battle, Buff, BuffTicker, Flag, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, BuffTicker, Flag, HealFilter, StatusEvent};
 use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_lumen_1", "skchr_lumen_2", "skchr_lumen_3"];
@@ -34,6 +34,10 @@ struct Lumen {
     emergency_scale: f64,
     emergency_cd: f64,
 }
+
+/// Whether the S2 cast started at full charges.
+#[derive(Debug)]
+struct GroupCharged(bool);
 
 #[derive(Debug, Default)]
 struct LumenState {
@@ -86,6 +90,7 @@ pub(super) fn configure(
             mods: vec![("taunt".into(), taunt)],
         });
     }
+    // The scope buffs are installed before the domain buffs.
     let scope_resist = (-n(tb, "one_minus_status_resistance", 0.0)).min(1.0);
     if scope_resist > 0.0 {
         unit.talents.push(Talent::Permanent {
@@ -124,12 +129,8 @@ fn ordered_allies(b: &Battle, i: usize, select: impl Fn(usize) -> bool) -> Vec<u
     let mut targets: Vec<_> = (0..b.actors().len())
         .filter(|&j| in_range(b, i, j) && select(j))
         .collect();
-    targets.sort_by(|&j, &k| {
-        let (a, other) = (&b.actors()[j], &b.actors()[k]);
-        a.hp_ratio()
-            .total_cmp(&other.hp_ratio())
-            .then(a.deployment().cmp(&other.deployment()))
-    });
+    // The S2 group heal and the S3 choice of an ally with an abnormal status both order by HP ratio.
+    b.sort_patients(HealFilter::HpRatio, &mut targets);
     targets
 }
 
@@ -206,8 +207,8 @@ fn install_owned(b: &mut Battle, i: usize) {
                 return;
             }
             if let Some(&target) = abnormal(b, i).first() {
-                // 2c G1: the normal attack at the target the kit picks is the attack ability's cast (begin_attack: with a model-2
-                // record the cooldown is set at the cast and the strike follows the wind-up; else at once, interval restarted)
+                // the normal attack at the target the kit picks is the attack ability's cast (begin_attack: when its
+                // timing is known the cooldown starts with the wind-up; else it strikes at once)
                 b.begin_attack(i, &[target]);
             }
         });
@@ -274,13 +275,13 @@ fn install_owned(b: &mut Battle, i: usize) {
                 }
                 let a = &b.actors()[i];
                 let Some(&Lumen {
-                    skill: HealSkill::Group { scale, count },
+                    skill: HealSkill::Group { count, .. },
                     ..
                 }) = a.unit_config::<Lumen>()
                 else {
                     return;
                 };
-                let charged = skill.charges > 1 && a.charges() >= skill.charges;
+                let charged = skill.charges > 1 && a.charges() >= skill.charges; // Check for maximum charges before the skill spends SP.
                 let mut targets = ordered_allies(b, i, |j| b.needs_ally_heal(i, j));
                 if charged {
                     for target in abnormal(b, i) {
@@ -289,7 +290,30 @@ fn install_owned(b: &mut Battle, i: usize) {
                         }
                     }
                 }
-                for target in targets.into_iter().take(count) {
+                // S2 takes its patients when the cast starts and heals them when the spell fires.
+                targets.truncate(count);
+                b.set_spell_targets(i, targets);
+                b.actor_mut(i).content_mut().insert(GroupCharged(charged));
+            });
+        b.hooks_mut()
+            .on_skill_spell
+            .on_owned(i, 0, false, |b, i, _| {
+                if b.hook_owner() != Some(i) {
+                    return;
+                }
+                let a = &b.actors()[i];
+                let Some(&Lumen {
+                    skill: HealSkill::Group { scale, .. },
+                    ..
+                }) = a.unit_config::<Lumen>()
+                else {
+                    return;
+                };
+                let charged = a.content.get::<GroupCharged>().is_some_and(|c| c.0);
+                for target in b.spell_targets(i) {
+                    if !b.actors()[target].alive {
+                        continue;
+                    }
                     b.heal(i, target, b.actors()[i].s.atk * scale, false);
                     if charged {
                         cleanse(b, target);

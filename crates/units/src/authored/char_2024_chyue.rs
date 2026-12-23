@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, DamageEvent, Flag, SkillActivation, SpGainOptions, SpSource,
+    Battle, Buff, DamageEvent, Flag, SkillActivation, SpGainOptions, SpSource,
     StatusEvent, hooks::Hooks,
 };
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
@@ -12,6 +12,7 @@ const S2: &str = "skchr_chyue_2";
 const S3: &str = "skchr_chyue_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
+// Target grids, the S3 splash radius, and S2's levitation time and the delay before its second strike.
 const X4: &[[i32; 2]] = &[
     [1, -1],
     [1, 0],
@@ -36,7 +37,7 @@ const X6: &[[i32; 2]] = &[
 ];
 const SPLASH: f64 = 0.8;
 const LEVITATE: f64 = 2.;
-const SECOND_DELAY: f64 = 0.833 + 0.033 - 0.367;
+const SECOND_DELAY: f64 = 25. / 30. + 1. / 30. - 11. / 30.;
 const ASPD: &str = "trait:chyue:aspd";
 
 #[derive(Debug)]
@@ -155,10 +156,10 @@ fn settle(b: &mut Battle, i: usize) {
     }
 }
 
-fn skill_hit(b: &mut Battle, i: usize, j: usize, amount: f64, attack_type: AttackType) {
+fn skill_hit(b: &mut Battle, i: usize, j: usize, amount: f64, off_target: bool) {
     let mut hit = DamageEvent::new(Some(i), DamageType::Phys, amount);
     hit.is_skill = true;
-    hit.attack_type = attack_type;
+    hit.off_target = off_target;
     hit.tags = vec!["skill"];
     b.deal_damage(j, hit);
 }
@@ -200,19 +201,20 @@ fn second_segment(b: &mut Battle, i: usize, deployment: u32) {
             target.remove_by_seq(seq);
         }
         if target.alive {
-            skill_hit(b, i, j, amount, AttackType::Normal);
+            skill_hit(b, i, j, amount, false);
             mark(b, i, j, duration);
         }
     }
     settle(b, i);
 }
 
-fn whisk(b: &mut Battle, i: usize) {
+// S2 chooses its targets at the start of the cast.
+fn whisk_targets(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
     let Some(c) = a.unit_config::<Chongyue>() else {
         return;
     };
-    let (amount, limit) = (a.attack() * c.scale, c.s2_targets);
+    let limit = c.s2_targets;
     let mut targets = b.enemies_on_tiles(
         EnemyTiles::Relative {
             origin: a.tile(),
@@ -224,11 +226,22 @@ fn whisk(b: &mut Battle, i: usize) {
     );
     b.sort_enemy_targets(i, &mut targets, None);
     targets.sort_by_key(|&j| !marked(b, i, j));
+    targets.truncate(limit);
+    b.set_spell_targets(i, targets);
+}
+
+// Lands on the spell, on the targets still alive. The second attack follows.
+fn whisk(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    let Some(c) = a.unit_config::<Chongyue>() else {
+        return;
+    };
+    let amount = a.attack() * c.scale;
     state(b, i).killed = false;
-    for j in targets.into_iter().take(limit) {
+    for j in b.spell_targets(i) {
         if b.actors()[j].alive {
             let lift = marked(b, i, j);
-            skill_hit(b, i, j, amount, AttackType::Normal);
+            skill_hit(b, i, j, amount, false);
             if lift && b.actors()[j].alive {
                 b.apply_status(Some(i), j, StatusEvent::new(Status::Levitate, LEVITATE));
             }
@@ -245,7 +258,7 @@ fn toggle_aspd(b: &mut Battle, i: usize) {
     let Some(c) = a.unit_config::<Chongyue>().filter(|c| c.aspd != 0.) else {
         return;
     };
-    let want = a.alive && !a.hidden && a.hp_ratio() > c.aspd_hp;
+    let want = a.alive && !a.hidden && a.hp_ratio() + 1e-9 >= c.aspd_hp;
     let has = a.buffs().iter().any(|buff| buff.key == ASPD);
     if want && !has {
         let aspd = c.aspd;
@@ -268,7 +281,7 @@ pub(super) fn install(h: &mut Hooks) {
             toggle_aspd(b, i);
         }
     });
-    // The kit install's tick listeners (toggleBuff's check, then the 【变身】 self-cast), owned by him in install order.
+    // His per-tick checks, in order: the attack-speed toggle, then the 【变身】 self-cast.
     h.install_unit.on(0, false, |b, i| {
         if b.actors()[i].unit_config::<Chongyue>().is_none() {
             return;
@@ -287,7 +300,7 @@ pub(super) fn install(h: &mut Hooks) {
                 && b.force_attack(i, None, false)
             {
                 let a = b.actor_mut(i);
-                a.set_attack_timing(a.attack_cooldown().max(a.interval()), None);
+                a.set_attack_timing(a.attack_cooldown().max(a.attack_period()), None);
             }
         });
     });
@@ -321,7 +334,7 @@ pub(super) fn install(h: &mut Hooks) {
             && d.kind != DamageType::Element
         {
             let (chance, duration) = (c.mark_chance, c.mark_duration);
-            // rng.chance consumes a draw even when the probability is 1.
+            // A random number is drawn even when the probability is 1.
             if chance > 0. && b.rng_draw() < chance {
                 mark(b, i, j, duration);
             }
@@ -333,17 +346,29 @@ pub(super) fn install(h: &mut Hooks) {
         }
         match &*skill.id {
             S1 => {
-                let full = skill.charges > 1 && b.actors()[i].charges() >= skill.charges;
+                let full = skill.charges > 1 && b.actors()[i].charges() >= skill.charges; // Check for maximum charges before the skill spends SP.
                 state(b, i).full_cast = full;
                 if full {
                     b.actor_mut(i).clear_skill_points();
                 }
             }
-            S2 => whisk(b, i),
-            _ => state(b, i).casts += 1,
+            S2 => whisk_targets(b, i),
+            _ => {}
         }
     });
-    // The skills' onEnd: before the skill's mods are removed and skillEnd's listeners (a bond's SP refund) run.
+    h.on_skill_spell.on(0, false, |b, i, skill| {
+        if b.actors()[i].unit_config::<Chongyue>().is_none() {
+            return;
+        }
+        match &*skill.id {
+            S2 => whisk(b, i),
+            // S3 counts each cast when its strike is released.
+            S3 => state(b, i).casts += 1,
+            _ => {}
+        }
+    });
+    // Skill end: before the skill's mods are removed and the skill-end listeners (a bond's SP refund)
+    // run.
     h.on_before_skill_cleanup.on(0, false, |b, i| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Chongyue>() else {
@@ -384,12 +409,12 @@ pub(super) fn install(h: &mut Hooks) {
         let amount = b.actors()[i].attack() * c.scale;
         let center = b.actors()[j].position();
         if b.actors()[j].alive {
-            skill_hit(b, i, j, amount, AttackType::Normal);
+            skill_hit(b, i, j, amount, false);
         }
-        for target in b.centre_foes_in_radius(center, SPLASH) {
+        for target in b.foes_overlapping_circle(center, SPLASH) {
             let a = &b.actors()[target];
             if target != j && a.alive && !a.is_flying() && !a.flag(Flag::Untargetable) {
-                skill_hit(b, i, target, amount, AttackType::Splash);
+                skill_hit(b, i, target, amount, true);
             }
         }
     });

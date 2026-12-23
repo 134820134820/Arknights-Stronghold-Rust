@@ -9,6 +9,40 @@ enum OperatorExit {
     },
 }
 
+/// A revive card: the operator's next deployment has no redeploy time and no cost. The seat's
+/// deployment poll brings the operator back; the next spawn spends the card, whatever brings it.
+#[derive(Debug, Default)]
+struct RebornCard {
+    pending: bool,
+    spent_by: Option<u32>,
+}
+
+impl Actor {
+    /// The waiting operator holds an unspent revive card: its next deployment is
+    /// immediate and free.
+    pub fn has_reborn_card(&self) -> bool {
+        self.content
+            .get::<RebornCard>()
+            .is_some_and(|card| card.pending)
+    }
+
+    /// The current deployment spent a revive card.
+    pub fn revived_by_card(&self) -> bool {
+        self.content
+            .get::<RebornCard>()
+            .is_some_and(|card| card.spent_by == Some(self.seq))
+    }
+
+    pub(super) fn spend_reborn_card(&mut self) {
+        let seq = self.seq;
+        if let Some(card) = self.fields.content.get_mut::<RebornCard>()
+            && std::mem::take(&mut card.pending)
+        {
+            card.spent_by = Some(seq);
+        }
+    }
+}
+
 impl Battle {
     /// Strongest-wins effect under one key: the larger value holds, a weaker grant that outlasts it waits
     /// behind it and resumes when it lapses; an equal grant only extends the holder.
@@ -49,7 +83,7 @@ impl Battle {
             let waiting = Box::new(Held {
                 value: old_value,
                 until: old_end,
-                mods: old.mods.clone(),
+                mods: old.mods().clone(),
                 source: old.source,
                 tail: None,
             });
@@ -60,7 +94,7 @@ impl Battle {
             };
             u.put(make(tail));
         } else if value.abs() < old_value.abs() - 1e-12 {
-            // kept even when it ends first: the holder may be withdrawn before
+            // A shorter grant can still take over if the holder leaves early.
             let incoming = Box::new(Held {
                 value,
                 until: new_end,
@@ -82,7 +116,7 @@ impl Battle {
                 old.tail = held_push(old.tail.take(), incoming, now);
             } else if duration > old.left {
                 // the holder's own source refreshes it; another source never lends it its end
-                old.left = duration;
+                u.refresh_duration(key, duration);
             }
         }
     }
@@ -101,7 +135,7 @@ impl Battle {
             return;
         }
         let gone = u.fields.buffs.remove(at);
-        // a dead unit takes no new holder (JS withdrawStrongest: target.alive; 凛御银灰 S3 fragile on a fallen enemy)
+        // A dead unit takes no new holder.
         let alive = u.alive;
         if let Some(next) = held_take_best(tail, now + 1e-6).filter(|_| alive) {
             let mut b = Buff::new(&gone.key, next.mods.clone());
@@ -115,9 +149,14 @@ impl Battle {
             u.recalc();
         }
     }
-    pub(super) fn resist_ticker() -> BuffTicker {
+    /// Status resistance sheds palsy over time. The timer, checked every frame (`interval` 0), starts once
+    /// the bearer has both palsy and resistance. Its period is clamp(10 × max(0.001, 1 − resistance), 0.03,
+    /// 10) s; each period takes off a stack, or ends the timer if the resistance has gone. The period is
+    /// recomputed after each stack, so it follows the current resistance. `data` is the running period (0:
+    /// no timer), `acc` the time since it started.
+    pub(in crate::engine) fn palsy_ticker() -> BuffTicker {
         BuffTicker {
-            interval: 5.,
+            interval: 0.,
             acc: 0.,
             data: 0.,
             tick: Self::decay_resisted_palsy,
@@ -125,14 +164,37 @@ impl Battle {
     }
 
     fn decay_resisted_palsy(&mut self, j: usize, _: &Buff) {
+        let resistance = self.resistance(j);
         let target = &mut self.actors[j];
-        if let Some(palsy) = target.fields.buffs.iter_mut().find(|b| b.key == "palsy") {
-            if palsy.stacks <= 1 {
-                target.remove("palsy");
-            } else {
-                palsy.stacks -= 1;
-                target.recalc();
+        let Some(palsy) = target.fields.buffs.iter_mut().find(|b| b.key == "palsy") else {
+            return;
+        };
+        let Some(timer) = palsy.ticker.as_mut() else {
+            return;
+        };
+        let period = |resistance: f64| (10. * (1. - resistance).max(0.001)).clamp(0.03, 10.);
+        if timer.data <= 0. {
+            if resistance > 0. {
+                timer.data = period(resistance);
+                timer.acc = 0.;
             }
+            return;
+        }
+        timer.acc += DT;
+        if timer.acc < timer.data - 1e-9 {
+            return;
+        }
+        timer.acc -= timer.data;
+        if resistance <= 0. {
+            timer.data = 0.;
+            return;
+        }
+        if palsy.stacks <= 1 {
+            target.remove("palsy");
+        } else {
+            palsy.stacks -= 1;
+            timer.data = period(resistance);
+            target.recalc();
         }
     }
 
@@ -144,10 +206,13 @@ impl Battle {
             .buffs
             .iter()
             .filter_map(|b| {
-                b.mods["statusResistance"].as_f64().or_else(|| {
-                    (b.catalogue_status && b.key == "resist")
-                        .then(|| b.value.filter(|value| value.is_finite()).unwrap_or(0.5))
-                })
+                b.mods
+                    .get()
+                    .and_then(|m| m["statusResistance"].as_f64())
+                    .or_else(|| {
+                        (b.catalogue_status && b.key == "resist")
+                            .then(|| b.value.filter(|value| value.is_finite()).unwrap_or(0.5))
+                    })
             })
             .fold(0., f64::max)
     }
@@ -156,6 +221,16 @@ impl Battle {
     /// resistance. Use a minimum factor of 0.001 when advancing the timer each frame.
     pub fn resist_scale(&self, unit: usize) -> f64 {
         (1. - self.resistance(unit)).max(0.001)
+    }
+
+    /// How much longer a buff on this unit lasts than its remaining time says.
+    pub(in crate::engine) fn status_time_scale(&mut self, unit: usize, resistible: bool) -> f64 {
+        if !resistible {
+            return 1.;
+        }
+        let mut scale = self.resist_scale(unit);
+        self.on_status_time_scale(unit, &mut scale);
+        scale.max(0.001)
     }
 
     /// A unit that can be neither hurt nor selected takes no status from the other side.
@@ -189,6 +264,9 @@ impl Battle {
         if !event.force && status.immunity().is_some_and(immune) {
             return false;
         }
+        if !event.force && status == Status::Sleep && self.actors[j].flag(Flag::SleepImmune) {
+            return false;
+        }
         let target = &self.actors[j];
         if status == Status::Levitate
             && (target.flag(Flag::Levitate)
@@ -215,8 +293,8 @@ impl Battle {
             event.duration = span;
         }
         event.status = status;
-        // 抵抗 no longer shortens the status here: its time runs faster while it is held (engine buff tick).
-        let resistible = !event.resist_applied && status.is_status_resistible();
+        // 抵抗 does not shorten the status here: its time runs faster while it is held (engine buff tick).
+        let resistible = !event.resist_applied && event.resistible;
         if !(event.duration > 0.) {
             return false;
         }
@@ -233,7 +311,7 @@ impl Battle {
                 let default = if matches!(status, Status::Resist | Status::Slow) {
                     0.5
                 } else if status == Status::ElementalFragile {
-                    0.2
+                    0.2 // default elemental fragility
                 } else {
                     0.3
                 };
@@ -262,9 +340,6 @@ impl Battle {
                     .find(|b| b.key == key)
                 {
                     buff.catalogue_status = true;
-                    if status == Status::Resist && buff.ticker.is_none() {
-                        buff.ticker = Some(Self::resist_ticker());
-                    }
                 }
                 self.on_status_applied(source, j, &event, entered);
                 return true;
@@ -305,6 +380,7 @@ impl Battle {
             Status::Bind => (json!({"moveMul":0}), json!({"bind":true,"noMove":true})),
             Status::Taunt => (json!({"taunt":event.value.unwrap_or(1.0)}), Value::Null),
         };
+        // Levitate and groundbind last half as long above weight 3.
         if matches!(status, Status::Levitate | Status::Groundbind) && self.actors[j].mass() > 3. {
             event.duration *= 0.5;
         }
@@ -313,41 +389,50 @@ impl Battle {
             let prev = self.actors[j]
                 .buffs
                 .iter()
-                .find(|v| v.key == "cold")
+                .find(|v| v.key == "cold" || (!enemy && v.key == "freeze"))
                 .map(|v| v.left);
             if let Some(prev) = prev {
-                // Both spans are valid here: the longer one freezes.
-                // both spans unscaled; the 冻结 is resistible itself (buff c2e_freeze[double_cold]: YES)
-                let froze = self.status_inner(
-                    source,
-                    j,
-                    StatusEvent::new(Status::Freeze, prev.max(duration)),
-                );
+                // On an operator, cold on top of cold or freeze becomes a freeze with
+                // this application's duration, and the cold ends.
+                // On an enemy the longer duration is kept.
+                let span = if enemy { prev.max(duration) } else { duration };
+                let froze = self.status_inner(source, j, StatusEvent::new(Status::Freeze, span));
                 if !self.actors[j].alive {
                     return false;
                 }
-                if froze && enemy {
+                if froze {
                     self.actors[j].remove("cold");
                     return true;
                 }
             }
         }
-        let (mut buff, existing) = match self.actors[j].buffs.iter().find(|b| b.key == key) {
+        // Different ground bind templates share a flag but have independent clocks.
+        let creator_bind = status == Status::Groundbind && event.resistible;
+        let buff_key = if creator_bind {
+            "groundbind:resistible"
+        } else {
+            key
+        };
+        let (mut buff, existing) = match self.actors[j].buffs.iter().find(|b| b.key == buff_key) {
             Some(b) => (b.clone(), true),
+            None if creator_bind => (Buff::new_status_as(buff_key, key, Value::Null), false),
             None => (Buff::new(key, Value::Null), false),
         };
-        buff.left = if existing {
-            duration.max(buff.left)
-        } else {
-            duration
-        };
-        buff.mods = m;
+        // Both applications stay, each on its own clock and shortened by 抵抗 or not on its own. The one that
+        // ends last carries the status.
+        if !existing
+            || duration * self.status_time_scale(j, resistible)
+                > buff.left * self.status_time_scale(j, buff.resistible)
+        {
+            buff.left = duration;
+            buff.resistible = resistible;
+        }
+        buff.mods = m.into();
         buff.flags = f;
         buff.catalogue_status = true;
         if !existing {
             buff.source = source;
             buff.value = event.value;
-            buff.resistible = resistible;
         }
         if status == Status::Fear && enemy {
             let hit = self.actors[j].position();
@@ -398,6 +483,11 @@ impl Battle {
                     .map(move |&DeathInRangeSp(i, sp)| (roster.start + i, sp))
             })
             .collect();
+        // The drum ignores summons of the trap, item or obstacle categories: their fall grants nothing.
+        use simcore_model::token_category::{DEFAULT, category};
+        if victim.token.is_some() && category(victim.key()) & DEFAULT == 0 {
+            return;
+        }
         for (i, sp) in drums {
             if i != j && self.actors[i].alive && self.body_in_keys(j, &self.actors[i].range_keys) {
                 self.gain_skill_points(i, sp, SpSource::Talent, SpGainOptions::default());
@@ -409,7 +499,9 @@ impl Battle {
         loop {
             let actor = &self.actors[unit];
             match actor.token {
-                Some(token) if token.owner != unit => unit = token.owner,
+                Some(Token {
+                    owner: Some(owner), ..
+                }) if owner != unit => unit = owner,
                 Some(_) => return 1,
                 None => return actor.op.as_ref().map_or(1, |op| op.tier),
             }
@@ -471,6 +563,7 @@ impl Battle {
                     };
                     if near {
                         let amount = b.actors[i].effective_max_hp() * ratio;
+                        // Estelle's talent restores HP even while ordinary healing is blocked.
                         let options = HealOptions {
                             ignore_heal_free: true,
                             ..HealOptions::SELF
@@ -502,6 +595,9 @@ impl Battle {
         self.end_departing_skill(unit);
         self.release(unit);
         if self.actors[unit].is_summon() {
+            if permanent {
+                self.actors[unit].removed = true;
+            }
             self.retire_token(unit);
         } else if self.actors[unit].is_device() {
             let actor = &mut self.actors[unit];
@@ -522,8 +618,8 @@ impl Battle {
         self.actors[replaced].removed = true;
         self.actors[replaced].respawn = f64::INFINITY;
         self.actors[reserve].defer_deploy = false;
-        if !self.actors[reserve].alive {
-            self.deploy(reserve, false);
+        if !self.actors[reserve].alive && self.deploy(reserve, false) {
+            self.add_board_piece(reserve);
         }
     }
 
@@ -537,6 +633,7 @@ impl Battle {
         }
     }
 
+    // Force out an operator that ended its previous field down.
     pub(super) fn force_carried_exit(&mut self, j: usize) {
         self.actors[j].hp.set(0.);
         self.actors[j].fields.alive = false;
@@ -584,6 +681,7 @@ impl Battle {
                 }
             )
         {
+            // Preserve the fall position for effects triggered by death.
             let fallen = a.rest_tile();
             if fallen != a.home
                 && self.actors.iter().enumerate().any(|(i, piece)| {
@@ -645,7 +743,7 @@ impl Battle {
                     self.add_dp(i, c.profile.dp_on_kill);
                 }
             }
-            let bounty = &self.actors[j].input["bounty"];
+            let bounty = &self.actors[j].spawn_input()["bounty"];
             let coins = num(bounty, "coins", 0.);
             self.coins += coins;
         } else if self.actors[j].device {
@@ -669,7 +767,6 @@ impl Battle {
         if reason != DeathReason::Killed || !self.actors[j].is_operator() {
             return;
         }
-        let now = self.time();
         let slot = self.field_slot(j);
         let local = j - self.field.players[slot].roster_start;
         for h in 0..self.field_effects(slot).hooks::<ReviveOnExit>().len() {
@@ -679,31 +776,39 @@ impl Battle {
             }
             let sp = hook.sp_on_exit(local, reason);
             if sp > 0. {
-                // The bond remembers the operators present when it was installed.
+                // The bond remembers the operators present when it was installed. The fallen one gets nothing,
+                // even when an earlier revive has already stood it up again.
                 let (_, roster) = self.player_effect_roster(slot);
                 for i in roster {
                     let actor = &self.actors[i];
-                    if actor.is_operator() && actor.alive {
+                    if i != j && actor.is_operator() && actor.alive {
                         self.gain_skill_points(i, sp, SpSource::Bond, SpGainOptions::default());
                     }
                 }
             }
-            let (alive, removed) = (self.actors[j].alive, self.actors[j].removed);
+            // An earlier revive already answered this knock-out when the operator stands again or holds a card.
+            let actor = &self.actors[j];
+            let (answered, removed) = (actor.alive || actor.has_reborn_card(), actor.removed);
             let mut rng = self.rng;
             let effects = self.field_effects_mut(slot);
-            let revived = effects.state.get_or_default::<Vec<ReviveOnExit>>()[h].on_exit(
-                local,
-                reason,
-                alive,
-                removed,
-                now,
-                &effects.layers,
-                &mut rng,
-            );
+            let hook = &mut effects.state.get_or_default::<Vec<ReviveOnExit>>()[h];
+            let revived = hook.on_exit(local, reason, answered, removed, &effects.layers, &mut rng);
             self.rng = rng;
-            if revived && self.redeploy_operator(j, None, false) {
-                self.field_effects_mut(slot).hooks_mut::<ReviveOnExit>()[h].record_deploy();
+            if revived {
+                self.grant_reborn_card(j);
             }
         }
+    }
+
+    /// Hand a waiting operator a revive card: its redeploy time drops to now and its next deployment is free.
+    /// The seat's 0.2 s deployment poll brings it back, at most one piece per poll, once its tile is free.
+    pub fn grant_reborn_card(&mut self, j: usize) {
+        let now = self.time();
+        let a = &mut self.actors[j];
+        if !a.is_waiting_operator() {
+            return;
+        }
+        a.respawn = a.respawn.min(now);
+        a.fields.content.get_or_default::<RebornCard>().pending = true;
     }
 }

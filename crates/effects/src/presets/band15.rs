@@ -27,8 +27,8 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
 }
 
 pub(super) fn install_hooks(hooks: &mut Hooks) {
-    // This native event already means death(reason: 'killed') of an operator.
-    // The reference's positive-priority revivals run before this band.
+    // This hook fires only when an operator is killed. The low priority
+    // lets revivals run first.
     hooks.on_ally_death.on(-1, false, scavenge);
 }
 

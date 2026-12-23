@@ -15,31 +15,38 @@ impl Actor {
 }
 
 impl Battle {
+    /// Bleed of the 乌萨斯 bond: 10 pulses, one per second, the first one second after the hit. Every bleed is
+    /// separate, so overlapping bleeds keep their own damage and clock. Each pulse first checks that the
+    /// source is alive.
     pub fn schedule_deferred_bleed(&mut self, source: usize, target: usize, amount: f64) {
         self.schedule(
-            0.,
+            1.,
             Action::Bleed {
                 source,
                 target,
+                // The bleed ends when the target dies, even if the unit revives or is redeployed.
+                deployment: self.actors[target].seq,
                 amount,
                 left: 10,
             },
         );
     }
 
+    // Fixed true damage: no hit events, no SP, no source modifiers and no invulnerability check.
     pub(crate) fn deferred_bleed_tick(&mut self, source: usize, target: usize, amount: f64) {
-        let origin = DamageOrigin::Additional(source);
-        let mut hit = DamageEvent::new(origin.source(), DamageType::True, amount);
-        hit.credit = origin.credit();
-        hit.attack_type = AttackType::Addition;
+        let mut hit = DamageEvent::new(Some(source), DamageType::True, amount);
+        hit.attack_type = AttackType::Buff;
+        hit.no_sp = true;
         hit.tags = vec!["bond:ursus", "periodic"];
-        self.resolve_event(origin, target, hit);
+        self.apply_skipped_damage(target, &hit);
     }
 
+    /// The bleed alone cannot take an operator below one HP.
     pub(in crate::engine) fn enemy_bleed_tick(&mut self, j: usize, amount: f64) {
         let mut hit = DamageEvent::new(None, DamageType::Arts, amount);
         hit.tags = vec!["enemyAbility", "bleed"];
         hit.can_dodge = false;
+        hit.nonlethal = true;
         self.resolve_event(DamageOrigin::EnemyBleed, j, hit);
     }
 
@@ -124,6 +131,7 @@ impl Battle {
     }
 }
 
+// One draw per stack until the first success.
 fn roll_injury_dodge(
     battle: &mut Battle,
     target: usize,
@@ -148,6 +156,7 @@ pub(super) enum InjuryCleanup {
     RemoveBuff(u64),
 }
 
+// Of the buffs held when the hit arrives, only the strongest reduction of each kind applies.
 fn fixed_reductions(buffs: &[Buff], kind: DamageType) -> impl Iterator<Item = (u64, f64)> {
     let mut strongest = std::collections::HashMap::<&str, (i32, u64, f64)>::new();
     for buff in buffs {
@@ -182,12 +191,25 @@ pub(super) fn injury(
     event: &DamageEvent,
     can_dodge: bool,
 ) -> (bool, bool, Vec<InjuryCleanup>) {
+    // Ordinary stat modifiers have no damage-order work. Shields may be
+    // replenished in place, so inspect current storage rather than a stale count.
+    if !battle.actors[target].buffs.iter().any(|b| {
+        b.reactions.is_some()
+            || b.compiled.injury_mod
+            || b.compiled.legacy_shield
+            || (event.attack_type == AttackType::Buff && b.compiled.buff_damage)
+    }) {
+        return (false, false, Vec::new());
+    }
     let strongest = if event.attack_type == AttackType::Buff {
         battle.actors[target]
             .buffs
             .iter()
             .filter_map(|buff| {
-                let multiplier = buff.mods["buffDamageMul"].as_f64()?;
+                if !buff.compiled.buff_damage {
+                    return None;
+                }
+                let multiplier = buff.mods()["buffDamageMul"].as_f64()?;
                 (multiplier > 1.).then_some((buff.seq, multiplier))
             })
             .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
@@ -221,10 +243,13 @@ pub(super) fn injury(
                     .is_some_and(|shield| shield.layers > 0)
                 || (kind == DamageType::Phys && b.injury.physical_block_probability > 0.)
                 || b.injury.block_probability > 0.
-                || b.absorption() > 0.0
-                || !b.mods["dmgTakenMul"].is_null()
-                || !b.mods[taken].is_null()
-                || num(&b.mods, dodge, 0.) > 0.
+                || (!b.injury.energy_shield
+                    && (b.compiled.legacy_shield || b.absorption > 0.)
+                    && b.absorption() > 0.)
+                || (b.compiled.injury_mod
+                    && (!b.mods()["dmgTakenMul"].is_null()
+                        || !b.mods()[taken].is_null()
+                        || num(b.mods(), dodge, 0.) > 0.))
                 || strongest.is_some_and(|(seq, _)| seq == b.seq)
                 || reductions.iter().any(|&(seq, _)| seq == b.seq))
             .then(|| (std::cmp::Reverse(b.injury.priority), b.seq, observer))
@@ -253,7 +278,7 @@ pub(super) fn injury(
             .is_some_and(|shield| shield.layers > 0 && (shield.matches)(battle, target, event));
         let buff = &buffs[index];
         let part = |key: &str| {
-            buff.mods[key]
+            buff.mods()[key]
                 .as_f64()
                 .filter(|v| v.is_finite())
                 .unwrap_or(1.0)
@@ -291,6 +316,7 @@ pub(super) fn injury(
             consumed = true;
         } else if *damage > 0.0
             && absorbs
+            && !buff.injury.energy_shield
             && !buff.injury.scripted_barrier
             && buff.absorption() > 0.0
         {
@@ -301,6 +327,7 @@ pub(super) fn injury(
             *damage -= absorbed;
             consumed = true;
         }
+        // A full shield is spent even against a hit that ignores blocking; that hit then keeps its damage.
         if consumed && *damage <= 0. && event.ignores_cancellation(DamageCancellation::Block) {
             *damage = before_shield;
         }
@@ -309,6 +336,7 @@ pub(super) fn injury(
         {
             *damage *= multiplier;
         }
+        // A scripted barrier absorbs here, in buff order, rather than as an ordinary block.
         if *damage > 0. && absorbs && buff.injury.scripted_barrier && buff.absorption() > 0. {
             let capacity = buff.absorption();
             let absorbed = capacity.min(*damage);
@@ -321,6 +349,7 @@ pub(super) fn injury(
                 buff.set_absorption(left);
             }
         }
+        // A layered shield is checked after the absorbing shields.
         let scripted_block = can_block && *damage > 0.;
         let mut depleted = false;
         if scripted_block && let Some(shield) = buff.injury.conditional_shield.as_mut() {
@@ -337,9 +366,10 @@ pub(super) fn injury(
         } else {
             buff.injury.block_probability
         };
-        let chance = num(&buff.mods, dodge, 0.);
+        let chance = num(buff.mods(), dodge, 0.);
         let stacks = buff.stacks;
         let reaction = buff.injury.reaction;
+        let on_block = buff.injury.on_block;
         let scripted_dodge = buff.injury.dodge;
         let observation = observer.map(|notify| (notify, buff.clone()));
         if consumed || depleted {
@@ -348,7 +378,7 @@ pub(super) fn injury(
                 || (!buff.injury.keep_empty_shield
                     && buff.shield == 0
                     && buff.absorption() == 0.0
-                    && buff.reference_mods().is_null()
+                    && buff.state_mods().is_null()
                     && buff.flags.is_null()
                     && observer.is_none()
                     && buff.injury.conditional_shield.is_none()
@@ -364,6 +394,7 @@ pub(super) fn injury(
                 }
             }
         }
+        // The block chance is rolled before the same buff's dodge.
         if *damage > 0.
             && block > 0.
             && battle.rng.draw() < block.min(1.)
@@ -372,11 +403,15 @@ pub(super) fn injury(
             *damage = 0.;
             stopped = true;
             cancelled = true;
+            if let Some(notify) = on_block {
+                notify(battle, target);
+            }
         }
         if *damage > 0.
             && let Some(reaction) = reaction
             && (reaction.ready)(battle, target, event)
         {
+            // Roll only the dodge buffs that come later in this order.
             let mut dodged = false;
             if can_dodge && skip_dodge_after.is_none() {
                 skip_dodge_after = Some(position);
@@ -388,7 +423,7 @@ pub(super) fn injury(
                     else {
                         continue;
                     };
-                    let chance = num(&buff.mods, dodge, 0.);
+                    let chance = num(buff.mods(), dodge, 0.);
                     let stacks = buff.stacks;
                     if roll_injury_dodge(battle, target, event, Some(chance), stacks) == Some(true)
                     {

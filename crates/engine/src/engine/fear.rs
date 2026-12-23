@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::BTreeSet;
 
+// Radius and half-angle of the fan, maximum checkpoint distance in four-way steps,
+// and size of the square used to jitter the checkpoint.
 const RADIUS: f64 = 10.;
 const HALF_COS: f64 = std::f64::consts::FRAC_1_SQRT_2;
 const REACH: usize = 5;
@@ -36,7 +38,7 @@ fn reachable_tiles(grid: &Grid, actor: &Actor) -> Vec<Tile> {
     let (ux, uy) = (dx / len, dy / len);
     let fly = actor.enemy.as_ref().is_some_and(|d| d.flying);
     let goal = actor.route.legs.iter().rev().find_map(|leg| match leg {
-        Leg::Move(tile, true) if !fly => Some(*tile),
+        Leg::Move(checkpoint, true) if !fly => Some(checkpoint.tile),
         _ => None,
     });
     let reaches_goal = goal.map(|tile| grid.ground_goal_field(tile));
@@ -182,7 +184,7 @@ impl Battle {
         }
         route.path.clear();
         a.moving = false;
-        let mut dist = (a.s.speed * 0.5) * DT;
+        let mut dist = (a.s.speed * 0.5) * DT; // 0.5 tiles per second for each point of move speed
         for _ in 0..8 {
             if dist <= 1e-9 {
                 break;

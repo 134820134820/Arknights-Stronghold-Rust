@@ -28,6 +28,7 @@ pub(super) fn configure(
         unit.kit_config = Some(Rc::new(Forge { attack, defense }));
     } else {
         unit.kit_config = Some(Rc::new(crawler::Overclock(num(&bb["overwrite_ratio"]))));
+        unit.install_owned_hooks = Some(withdraw_tokens_on_exit);
         skill.kind = SkillKind::Duration;
         skill.attack.enabled = true;
         skill.attack.no_attack = true;
@@ -42,6 +43,7 @@ pub(super) fn install(hooks: &mut Hooks) {
 }
 
 fn install_forge(battle: &mut Battle, owner: usize) {
+    withdraw_tokens_on_exit(battle, owner);
     battle
         .hooks_mut()
         .on_skill_open

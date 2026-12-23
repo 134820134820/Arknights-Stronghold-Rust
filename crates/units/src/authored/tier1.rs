@@ -1,4 +1,4 @@
-// server/sim/content/kits/shared/tier1.js: spTimeBonus, enemyInRange, installReveal.
+// Shared helpers: conditional SP recovery, enemy-in-range checks and reveal.
 use simcore_engine::engine::{Battle, DT, Flag, SpSource};
 use simcore_model::combat::Status;
 
@@ -36,17 +36,20 @@ pub(super) fn sp_time_bonus(
 }
 
 pub(super) fn enemy_in_range(b: &Battle, i: usize) -> bool {
-    !b.current_range_targets(i, true, false, None, 1).is_empty()
+    b.range_has(i, false, 1)
 }
 
+/// Reveal suppresses invisibility while the enemy is
+/// inside the aura. Refresh the short duration each
+/// frame so exposure ends as soon as coverage lapses.
 pub(super) const AURA_REVEAL: f64 = 2. * DT + 0.05;
 
-/// Install a reveal aura on unit `i`: every tick in the tick hook — after movement and the buff clock, as JS
-/// revealEveryTick (battle.on('tick')) — while the unit is on the field. An effect timer ran at the start of the tick,
-/// so an enemy entering the range was revealed one tick late (jsbase: tier2-29140015-14 @828 and three more).
-/// It is held only while the enemy is in range and the source is on the field: an enemy that left the range, or every
-/// one when the source fell or left, loses this source's reveal at once (svrash / udflow / jesca2 / rmixer aura
-/// rules: the buff goes when the target leaves the range and when the ability is detached).
+/// Check reveal after movement and
+/// buff updates on every frame. An
+/// enemy entering the aura is visible
+/// that frame. Leaving the area or losing
+/// the source immediately removes this
+/// source's reveal from the enemy.
 pub(super) fn reveal_aura(b: &mut Battle, i: usize) {
     b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
         let Some(i) = b.hook_owner() else { return };

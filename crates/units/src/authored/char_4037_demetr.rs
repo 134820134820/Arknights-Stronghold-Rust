@@ -16,6 +16,7 @@ const SLUGGISH: &str = "talent:demetr:means:sluggish";
 const STREET: &str = "talent:demetr:street";
 const ASPD: &str = "trait:demetr:aspd";
 const UNDEAD: &str = "skill:demetr:undeadable";
+// Seconds between updates of Means, and seconds of undying after the return.
 const MEANS_TICK: f64 = 0.1;
 const RETURN_UNDYING: f64 = 0.5;
 
@@ -99,6 +100,7 @@ pub(super) fn configure(
             skill.kind = SkillKind::Instant;
             skill.attack.enabled = true;
             skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
+            // Both strikes of S1 apply Means.
             skill.attack.hits = Some(2);
         }
         S2 => {
@@ -170,6 +172,9 @@ fn parent_expired(b: &mut Battle, j: usize, _: &Buff) {
     sync_means(b, j);
 }
 
+// Each source builds its own defence
+// reduction. Of all active reductions,
+// only the strongest applies to the target.
 fn sync_means(b: &mut Battle, j: usize) {
     let a = &b.actors()[j];
     let live: Vec<MeansStack> = a
@@ -209,6 +214,7 @@ fn sync_means(b: &mut Battle, j: usize) {
     buff.source = Some(top.source);
     a.put(buff);
     if let Some((source, left)) = sluggish {
+        // This sluggish is a separate buff that cuts movement speed by 80%.
         let mut buff = Buff::new(SLUGGISH, json!({"moveMul":0.2}));
         buff.left = left;
         buff.source = Some(source);
@@ -287,6 +293,7 @@ fn deploy_street(b: &mut Battle, i: usize) {
     let deployment = a.deployment();
     set_street(b, i, probability);
     if decay > 0. && remaining > 0 {
+        // A new deployment stops the previous one-second clock.
         b.every_owned_effect(i, 1., false, move |b| {
             let a = &b.actors()[i];
             if !a.alive || a.deployment() != deployment {
@@ -306,7 +313,7 @@ fn refresh_aspd(b: &mut Battle, i: usize) {
         return;
     };
     let aspd = cfg.aspd;
-    let wanted = a.alive && a.hp_ratio() > cfg.aspd_hp;
+    let wanted = a.alive && a.hp_ratio() + 1e-9 >= cfg.aspd_hp;
     let held = a.buffs().iter().any(|buff| buff.key == ASPD);
     if wanted && !held {
         b.actor_mut(i).put(Buff::new(ASPD, json!({"aspd":aspd})));
@@ -362,6 +369,7 @@ fn move_to(b: &mut Battle, i: usize, dash: &mut Dash, tile: Tile) -> bool {
 fn pick_target(b: &Battle, i: usize, dash: &Dash, cfg: &Demetr) -> Option<Tile> {
     let a = &b.actors()[i];
     let (r, c) = dash.home;
+    // The search stays centred on the home tile, even after relocation.
     let tiles: Vec<_> = cfg
         .area
         .iter()
@@ -487,8 +495,8 @@ pub(super) fn install(h: &mut Hooks) {
             refresh_aspd(b, i);
         }
     });
-    on_kit_tick::<Demetr>(h, |b, _| {
-        for i in 0..b.actors().len() {
+    on_kit_tick::<Demetr>(h, |b, _, slots| {
+        for &i in slots {
             refresh_aspd(b, i);
         }
     });
@@ -536,7 +544,7 @@ pub(super) fn install(h: &mut Hooks) {
             start_dash(b, i);
         }
     });
-    h.on_skill_tick.on(0, false, |b, i, skill| {
+    h.on_skill_tick.on_kit::<Demetr>(|b, i, skill| {
         if skill.id == S3 {
             tick_dash(b, i);
         }
@@ -573,6 +581,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_attack.on(-100, false, |b, attacker, _, _, _| {
+        // The hit can make Demetr untargetable, so the attacker's block is checked again here.
         if let Some(i) = b.actors()[attacker].blocker()
             && b.actors()[i].flag(Flag::NoBlock)
             && b.actors()[i]

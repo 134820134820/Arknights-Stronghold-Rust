@@ -1,9 +1,9 @@
 use super::*;
-use radian::{Grants, NoInspire};
+use radian::NoInspire;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag, RadiusOrder};
-use simcore_engine::math::{cos, hypot, powi, sin};
-use std::{collections::BTreeMap, rc::Rc};
+use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag};
+use simcore_engine::math::{cos, hypot, sin};
+use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_cetsyr_1", "skchr_cetsyr_2", "skchr_cetsyr_3"];
 #[derive(Debug, Clone, Copy)]
@@ -28,6 +28,8 @@ struct Bard {
 enum CetsyrSkill {
     Past,
     Future {
+        count: usize,
+        speed: f64,
         radius: f64,
         damage: f64,
         bind: f64,
@@ -42,7 +44,7 @@ enum CetsyrSkill {
 #[derive(Debug, Default)]
 struct Motes {
     ready: Vec<f64>,
-    hit_at: BTreeMap<usize, f64>,
+    launched: f64,
     redistribute: f64,
 }
 
@@ -61,6 +63,8 @@ pub(super) fn configure(
             CetsyrSkill::Past
         }
         "skchr_cetsyr_2" => CetsyrSkill::Future {
+            count: n(bb, "extra_cnt", 6.) as usize,
+            speed: n(bb, "dynamic_spd", 0.9),
             radius: n(bb, "outside_radius", 2.),
             damage: n(bb, "atk_scale", 2.2),
             bind: n(bb, "unmoveable_duration", 3.),
@@ -165,73 +169,31 @@ fn orbit(b: &mut Battle, i: usize, c: Bard, key: &str) {
         }
     }
 }
-fn inspire(b: &mut Battle, i: usize, j: usize, amount: f64, hp: bool) {
-    let actor = &b.actors()[j];
-    if amount <= 0. || !actor.alive || actor.content().get::<NoInspire>().is_some() {
+/// While S2 or S3 runs, the allies in her range, not herself, are inspired: S2 adds a share of her
+/// ATK, S3 a share of her max HP. The bonus ends when an ally leaves the range (radian::encourage).
+fn encourage(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    let Some(c) = a.unit_config::<Bard>().copied() else {
         return;
-    }
-    let (key, flat, pct, mul) = if hp {
-        ("inspire:hp", "hpFlat", "hpPct", "hpMul")
-    } else {
-        ("inspire", "atkFlat", "atkPct", "atkMul")
     };
-    let mut sum: f64 = 0.;
-    let mut product: f64 = 1.;
-    for f in &actor.buffs {
-        if f.key != key {
-            sum += n(f.mods(), pct, 0.) * f.stacks as f64;
-            let factor = n(f.mods(), mul, 1.);
-            product *= powi(factor, f.stacks as i32);
-        }
-    }
-    let factor = (1. + sum).max(0.) * product;
-    // `cur.data.src !== src.id && cur.data.val > val && cur.timeLeft > 1e-6`: the data travels with the buff, so a
-    // grant of 浊心斯卡蒂 / Raidian under the same key counts too.
-    if let Some(old) = actor.buffs.iter().find(|f| f.key == key)
-        && old.source != Some(i)
-        && old.left > 1e-6
-        && actor
-            .content
-            .get::<Grants>()
-            .and_then(|g| g.0.get(key))
-            .is_some_and(|&(seq, strength)| seq == old.seq && strength > amount)
-    {
-        return;
-    }
-    let mut f = Buff::new(
-        key,
-        json!({(flat): if factor > 1e-6 { amount / factor } else { amount }}),
-    );
-    f.source = Some(i);
-    f.left = 0.25; // tier4.js AURA_DUR
-    let seq = b.actors()[j].assign_buff_seq(&mut f);
-    let actor = b.actor_mut(j);
-    actor.put(f);
-    actor
-        .content_mut()
-        .get_or_default::<Grants>()
-        .0
-        .insert(key, (seq, amount));
+    let grant = match c.skill {
+        CetsyrSkill::Past => return,
+        CetsyrSkill::Future { inspire, .. } => (0, inspire, a.attack()),
+        CetsyrSkill::Present { inspire, .. } => (2, inspire, a.max_hp()),
+    };
+    let on = a.alive && !a.hidden && a.active;
+    let inside = on.then(|| b.allies_in_grid(i).into_iter().filter(|&j| j != i).collect());
+    radian::encourage(b, i, "cetsyr:encourage", inside, &[grant]);
 }
 
+/// S3: every `interval` while the skill runs, the allies in range share out their HP.
 fn skill_tick(b: &mut Battle, i: usize, _: &SkillContent) {
     let Some(c) = b.actors()[i].unit_config::<Bard>().copied() else {
         return;
     };
-    let (ratio, hp, interval) = match c.skill {
-        CetsyrSkill::Past => return,
-        CetsyrSkill::Future { inspire, .. } => (inspire, false, 0.),
-        CetsyrSkill::Present { inspire, interval } => (inspire, true, interval),
-    };
-    for j in b.allies_in_grid(i).into_iter().filter(|&j| j != i) {
-        let source = &b.actors()[i];
-        let max_hp = source.max_hp();
-        let stat = if hp { max_hp } else { source.attack() };
-        inspire(b, i, j, stat * ratio, hp);
-    }
-    if !hp {
+    let CetsyrSkill::Present { interval, .. } = c.skill else {
         return;
-    }
+    };
     let state = b.actor_mut(i).content_mut().get_or_default::<Motes>();
     state.redistribute += DT;
     if state.redistribute + 1e-9 < interval {
@@ -261,6 +223,8 @@ fn skill_tick(b: &mut Battle, i: usize, _: &SkillContent) {
 
 fn attack_motes(b: &mut Battle, i: usize, c: Bard) {
     let CetsyrSkill::Future {
+        count,
+        speed,
         radius,
         damage,
         bind,
@@ -274,18 +238,25 @@ fn attack_motes(b: &mut Battle, i: usize, c: Bard) {
         return;
     }
     let now = b.time();
-    let mut foes = b.ordered_foes_in_radius(a.position(), radius, &[], RadiusOrder::Body);
-    foes.sort_unstable();
-    for j in foes {
-        let state = b.actor_mut(i).content_mut().get_or_default::<Motes>();
-        if state.hit_at.get(&j).is_some_and(|&t| t > now + 1e-9) {
+    let Some(state) = a.content.get::<Motes>() else {
+        return;
+    };
+    let elapsed = (now - state.launched).max(0.);
+    // The orbit starts 1 tile out and widens by 0.01 per tick up to `radius`.
+    let distance = (1. + 0.01 * (elapsed / DT).round()).min(radius);
+    let center = a.position();
+    for slot in 0..count {
+        let Some(ready) = b.actors()[i].content.get::<Motes>()
+            .and_then(|m| m.ready.get(slot)) else { break };
+        if now + 1e-9 < *ready {
             continue;
         }
-        let Some(slot) = state.ready.iter_mut().find(|t| **t <= now + 1e-9) else {
-            break;
+        // On both the inner and the outer orbit the angular speed is in radians per second (0.9).
+        let angle = speed * elapsed + std::f64::consts::TAU * slot as f64 / count as f64;
+        let Some(j) = orbit_contact(b, center, distance, angle, 0.4, false) else {
+            continue;
         };
-        *slot = now + c.cooldown;
-        state.hit_at.insert(j, now + 0.5); // JS MOTE_GAP
+        b.actor_mut(i).content_mut().get_or_default::<Motes>().ready[slot] = now + c.cooldown;
         let mut event =
             DamageEvent::new(Some(i), DamageType::True, b.actors()[i].attack() * damage);
         event.is_skill = true;
@@ -326,9 +297,11 @@ fn module_pulse(b: &mut Battle, i: usize, c: Bard) {
 fn install_cetsyr(b: &mut Battle, i: usize) {
     let c = *b.actors()[i].unit_config::<Bard>().unwrap();
     b.actor_mut(i).content_mut().insert(NoInspire);
+    // The first heal comes 1 s after an ally enters the aura.
     crate::professions::install_bard(
         b,
         i,
+        1.,
         move |a| if a.active { c.active_ratio } else { c.ratio },
     );
     b.actor_mut(i).content_mut().insert(Motes {
@@ -336,7 +309,7 @@ fn install_cetsyr(b: &mut Battle, i: usize) {
         ..Motes::default()
     });
     if matches!(c.skill, CetsyrSkill::Future { .. }) {
-        b.every_owned_effect(i, 0.25, false, move |b| {
+        b.every_owned_effect(i, DT, false, move |b| {
             attack_motes(b, i, c);
             true
         });
@@ -346,6 +319,7 @@ fn install_cetsyr(b: &mut Battle, i: usize) {
         orbit(b, i, c, &key);
         true
     });
+    b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| encourage(b, b.hook_owner().unwrap()));
     b.hooks_mut()
         .on_bard_regen
         .on_owned(i, 0, false, |b, i, j, v| {
@@ -390,12 +364,12 @@ fn install_cetsyr(b: &mut Battle, i: usize) {
         let Some(c) = b.actors()[i].unit_config::<Bard>().copied() else {
             return;
         };
+        let now = b.time();
         let state = b.actor_mut(i).content_mut().get_or_default::<Motes>();
         state.redistribute = 0.;
-        if matches!(c.skill, CetsyrSkill::Future { .. }) {
-            // JS S2's onStart adds three orbit slots and resets every slot's cooldown.
-            state.ready = vec![f64::NEG_INFINITY; c.count + 3];
-            state.hit_at.clear();
+        if let CetsyrSkill::Future { count, .. } = c.skill {
+            state.ready = vec![now; count];
+            state.launched = now;
         }
     });
     h.on_skill_tick.on_owned(i, 0, false, |b, i, k| {
@@ -414,7 +388,6 @@ fn install_cetsyr(b: &mut Battle, i: usize) {
             let state = b.actor_mut(i).content_mut().get_or_default::<Motes>();
             state.ready.sort_by(f64::total_cmp);
             state.ready.truncate(c.count);
-            state.hit_at.clear();
         }
     });
 }

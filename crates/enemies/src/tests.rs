@@ -87,7 +87,7 @@ fn confinement_changes_before_damage_frame() {
 }
 
 #[test]
-fn strike_stun_counts_only_unsilenced_attacks() {
+fn strike_stun_gains_during_silence_and_spends_only_when_available() {
     let defs = json!({"a": {"key": "enemy_a", "hooks": ["enemy_a"], "ability": {
         "key": "enemy_a", "kind": "strikeStun", "skill": {"spCost": 2, "bb": {"stun": 1}},
     }}});
@@ -103,16 +103,18 @@ fn strike_stun_counts_only_unsilenced_attacks() {
     else {
         panic!("expected strike stun")
     };
-    let mut attacks = 0.0;
-    assert_eq!(
-        strike_stun::after_attack(ability, &mut attacks, false),
-        None
-    );
-    assert_eq!(strike_stun::after_attack(ability, &mut attacks, true), None);
-    assert_eq!(
-        strike_stun::after_attack(ability, &mut attacks, false),
-        Some(2.0)
-    );
+    assert_eq!((ability.cost, ability.duration), (1., 2.));
+    let mut charge = skill_sp::ChargedStrike::default();
+    for (silenced, stuns) in [
+        (true, false),
+        (true, false),
+        (false, true),
+        (false, false),
+        (false, true),
+    ] {
+        charge.select(ability.cost, silenced);
+        assert_eq!(charge.resolve(ability.cost), stuns);
+    }
 }
 
 #[test]
@@ -142,4 +144,70 @@ fn bombardier_uses_its_declared_child_override() {
     assert_eq!(child(&unrelated).as_deref(), Some("standard"));
     let overrides = json!({"parent":{"talents":{"bbStr":{"Attack.enemy_key":"elite", "DeadSpawn.enemy_key":"other"}}}});
     assert_eq!(child(&overrides).as_deref(), Some("elite"));
+}
+
+// A kit that cannot work without a blackboard value refuses the enemy when the value is missing, rather than
+// reading zero: 泥岩's charge, the 直击 guard's shell count and scale, the 收割者's summon count.
+#[test]
+fn kits_refuse_enemies_missing_a_required_blackboard_value() {
+    let read = |key: &str, record: Value| {
+        (REGISTRY.read_ability)(key, &record, &Value::Null, &Value::Null).is_some()
+    };
+    let mdrock = |talent: Value| json!({"kind": "mdrock", "skills": [], "talent": talent});
+    assert!(read(
+        "enemy_1511_mdrock",
+        mdrock(json!({"charge.attack@enemy_mdrock_s_1[charge].atk": 0.6}))
+    ));
+    assert!(!read("enemy_1511_mdrock", mdrock(json!({}))));
+    let guard = |bb: Value| json!({"kind": "cross_bomb", "skills": [{"prefabKey": "CrossBomb", "bb": bb}], "talent": {}});
+    assert!(read(
+        "enemy_1409_bdguad_2",
+        guard(json!({"times": 2, "atk_scale": 0.4}))
+    ));
+    assert!(!read(
+        "enemy_1409_bdguad_2",
+        guard(json!({"atk_scale": 0.4}))
+    ));
+    let harchn = |bb: Value| json!({"kind": "harchn", "skills": [{"prefabKey": "SummonToken", "bb": bb}], "talent": {}});
+    assert!(read("enemy_1133_harchn", harchn(json!({"cnt": 1}))));
+    assert!(!read("enemy_1133_harchn", harchn(json!({}))));
+}
+
+#[test]
+fn an_enhanced_strike_must_be_selected_again_after_resolution() {
+    let mut charge = skill_sp::ChargedStrike::default();
+    for _ in 0..2 {
+        charge.select(2., false);
+        assert!(!charge.resolve(2.));
+    }
+    charge.select(2., false);
+    assert!(charge.resolve(2.));
+    // A strike without a new selection cannot spend the previous skill again.
+    assert!(!charge.resolve(2.));
+    charge.select(2., false);
+    assert!(!charge.resolve(2.));
+    charge.select(2., false);
+    assert!(charge.resolve(2.));
+}
+
+#[test]
+fn native_enemy_ability_requires_a_matching_key_and_full_content() {
+    let flower = "enemy_10003_trwlpl_2";
+    for (key, full, expected) in [
+        (flower, true, true),
+        (flower, false, false),
+        ("enemy_1007_slime", true, false),
+        ("wolfLord", true, false),
+    ] {
+        let defs = json!({(key):{"key":key,"hooks":[],"ability":null}});
+        let spawn = json!({"enemyKey":key});
+        assert_eq!(
+            resolve(&defs, &Value::Null, &spawn, full)
+                .unwrap()
+                .ability
+                .is_some(),
+            expected,
+            "{key}"
+        );
+    }
 }

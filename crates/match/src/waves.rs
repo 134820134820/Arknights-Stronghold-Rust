@@ -4,6 +4,8 @@ use crate::{
 use serde_json::{Map, Value, json};
 use simcore_model::rng::{Rng, derive};
 
+mod preview;
+
 const ACLOON: &str = "enemy_9012_acloon";
 const DEFAULT_PLACEHOLDERS: [(&str, &str, bool); 6] = [
     ("N", "normal", false),
@@ -14,7 +16,7 @@ const DEFAULT_PLACEHOLDERS: [(&str, &str, bool); 6] = [
     ("SF", "special", true),
 ];
 const MIN_ACTION_INTERVAL_RATIO: f64 = 0.05;
-const MAX_ACTION_UNITS: i32 = 50;
+const MAX_ACTION_UNITS: i32 = 50; // most units in one spawn action
 const UNITE_OWNER_STEP: f64 = 0.5;
 const UNITE_MAX_UNIT_STEP: f64 = 5.;
 const BOSS_MID_COL: f64 = 10.;
@@ -321,6 +323,7 @@ pub fn class_of(gd: &GameData, key: &str) -> &'static str {
     }
 }
 
+// The gate a route starts from. The wave preview and the Duck Lord both use it.
 pub fn gate_of(start: &Value, leader: Option<bool>) -> &'static str {
     let Some(row) = start[0].as_f64() else {
         return "lower";
@@ -406,23 +409,26 @@ fn template_spawns(
         if !is_boss
             && !is_part
             && let Some(p) = ph.get(key0).filter(|p| truthy(p))
-            && let Some(pick) = pick
         {
             let field = match p["cls"].as_str() {
                 Some("special") => "key",
                 Some("elite") => "elite",
                 _ => "normal",
             };
-            if let Some(new_key) = pick[field].as_str().filter(|key| gd.enemy(key).is_some()) {
-                if is_fly_key(gd, new_key) != truthy(&p["fly"]) {
-                    actions.push(json!({"index":i,"key":null,"tplKey":key0,"slot":p.get("slot").filter(|v| !v.is_null()).unwrap_or(&s["slot"]),
-                        "time":time,"count":0,"tplCount":n,"window":window,"routeIndex":route,"valid":false,"server":false}));
-                    continue;
-                }
-                count = replaced_count(gd, key0, n, new_key);
-                step = (window / f64::from(count)).max(MIN_ACTION_INTERVAL_RATIO * window);
-                key = new_key;
-            }
+            // A template enemy the round's result cannot replace (no result, no attribute row, or the other
+            // movement class) stays in the wave as an invalid action. It spawns nothing; its time and route still
+            // host bounties.
+            let new_key = pick
+                .and_then(|pick| pick[field].as_str())
+                .filter(|key| gd.enemy(key).is_some() && is_fly_key(gd, key) == truthy(&p["fly"]));
+            let Some(new_key) = new_key else {
+                actions.push(json!({"index":i,"key":null,"tplKey":key0,"slot":p.get("slot").filter(|v| !v.is_null()).unwrap_or(&s["slot"]),
+                    "time":time,"count":0,"tplCount":n,"window":window,"routeIndex":route,"valid":false,"server":false}));
+                continue;
+            };
+            count = replaced_count(gd, key0, n, new_key);
+            step = (window / f64::from(count)).max(MIN_ACTION_INTERVAL_RATIO * window);
+            key = new_key;
         }
         if gd.enemy(key).is_none() {
             continue;
@@ -564,9 +570,9 @@ pub fn build_normal_wave(gd: &GameData, rng: &mut Rng, factions: &Value, round: 
     )
 }
 
-/// The wave template of leader `boss_id` in `round`. A round that lists no leader templates has none (its wave
-/// is empty). A round that lists some templates but none for this leader is refused rather than falling back
-/// to an unrelated leader's template.
+/// The wave template of leader `boss_id` in `round`. A round that lists no leader templates has none (its
+/// wave is empty). A round that lists some but none for this leader is an error, since any other
+/// template would bring another leader's escorts.
 pub fn boss_template<'a>(
     gd: &'a GameData,
     round: i32,
@@ -887,13 +893,33 @@ pub fn with_bounties(
     out
 }
 
-pub fn preview_of(spawns: &[Value]) -> Vec<Value> {
-    preview_spawns(spawns.iter())
+/// A leader field's spawns, with each seat's `(bounties, playerId)` in pairing order. With one seat the
+/// bounties go into their host actions as in a normal field. A paired field adds each seat's bounties on
+/// its own half.
+pub fn boss_field_spawns(
+    gd: &GameData,
+    round: i32,
+    wave: &Wave,
+    seats: &[(&[Value], &str)],
+) -> Vec<Value> {
+    if let [(bounties, player)] = seats {
+        return with_bounties(gd, round, wave, bounties, player, Some("L"));
+    }
+    let mut spawns = wave.spawns.clone();
+    for (j, (bounties, player)) in seats.iter().enumerate() {
+        let side = if j == 0 { "L" } else { "R" };
+        spawns.extend(bounty_spawns(gd, round, wave, bounties, player, Some(side)));
+    }
+    spawns
+}
+
+pub(crate) fn visible_spawn(s: &Value) -> bool {
+    s["enemyKey"].is_string() && s["tag"] != "part"
 }
 
 pub(crate) fn preview_spawns<'a>(spawns: impl Iterator<Item = &'a Value>) -> Vec<Value> {
     let mut out = Vec::new();
-    for s in spawns.filter(|s| s["enemyKey"].is_string() && s["tag"] != "part") {
+    for s in spawns.filter(|s| visible_spawn(s)) {
         let boss = s["tag"] == "boss";
         let bounty = s["tag"] == "bounty";
         let tag = if boss || bounty {
@@ -1067,7 +1093,7 @@ fn a_leader_without_a_template_in_the_round_is_refused() {
         "m",
     );
     assert_eq!(boss_template(&gd, 14, "boss_13"), Ok(Some("h07_10")));
-    // The plain leader's id carried into the hidden round: the reference fought boss_8's template there.
+    // A plain leader's id is refused in the hidden round, which has its own templates.
     assert!(boss_template(&gd, 15, "boss_13").is_err());
     assert!(boss_template(&gd, 15, "").is_err());
     assert!(boss_template(&gd, 15, "boss_8").is_err());
@@ -1075,12 +1101,70 @@ fn a_leader_without_a_template_in_the_round_is_refused() {
     assert_eq!(boss_template(&gd, 3, "boss_13"), Ok(None));
     let mut rng = Rng::new(1);
     assert!(build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_13", true).is_err());
-    // Dangling mapped template ID is refused in both solo (even if `_s` exists) and co-op.
     assert!(build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_8", true).is_err());
     assert!(build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_8", false).is_err());
-    // A round with no bossTemplates still returns an empty wave.
     let none_wave = build_boss_wave(&gd, &mut rng, &json!({}), 3, "boss_13", true).unwrap();
     assert!(none_wave.template_id.is_none());
     let wave = build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_16", true).unwrap();
     assert_eq!(wave.template_id.as_deref(), Some("h08_06"));
+}
+
+#[cfg(test)]
+#[test]
+fn an_unreplaced_template_enemy_is_an_invalid_action_that_still_hosts_bounties() {
+    // A template enemy is invalid when there is no result for its slot class, no attribute row, or the
+    // result has the other movement class. The action keeps its place in the wave.
+    let walker = |hp: f64| json!({"stats":{"maxHp":hp,"atk":100,"def":0,"res":0,"motion":"WALK"},"isFlyEnemy":false});
+    let gd = GameData::new(
+        std::sync::Arc::new(json!({
+            "enemies": {"tpl_n": walker(1000.), "tpl_e": walker(3000.), "grunt": walker(1000.), "crow":
+                {"stats":{"maxHp":500,"atk":100,"def":0,"res":0,"motion":"FLY"},"isFlyEnemy":true}},
+            "factions": {"templateSlots": {"N": "tpl_n", "E": "tpl_e"}},
+            "waves": {"w": {"routes": [{"start":[9,5],"end":[9,2]}], "spawns": [
+                {"key":"tpl_n","time":2,"count":3,"interval":2,"routeIndex":0},
+                {"key":"tpl_e","time":5,"count":1,"interval":0,"routeIndex":0}]}},
+            "config": {"modes": {"m": {"rounds": {"1": {}}}}}
+        })),
+        "m",
+    );
+    let wave_with = |pick: Value| {
+        let source = json!({"picks": [null, pick]});
+        make_wave(&gd, &mut Rng::new(1), &source, 1, Some("w"), 30., None)
+    };
+    let invalid = |w: &Wave, i: i32| {
+        let a = w
+            .actions
+            .iter()
+            .find(|a| int(&a["index"]) == Some(i))
+            .unwrap();
+        a["valid"] == false && a["server"] == false && a["count"] == 0 && a["key"].is_null()
+    };
+    // A ground normal and no elite: N is replaced, E is not spawned.
+    let w = wave_with(json!({"normal":"grunt","elite":null}));
+    assert_eq!(
+        w.spawns
+            .iter()
+            .map(|s| s["enemyKey"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["grunt"]
+    );
+    assert!(invalid(&w, 1));
+    // The elite is a flyer for a ground slot, or not an enemy at all.
+    for elite in ["crow", "missing"] {
+        let w = wave_with(json!({"normal":"grunt","elite":elite}));
+        assert_eq!(w.spawns.len(), 1, "{elite}");
+        assert!(invalid(&w, 1), "{elite}");
+    }
+    // No result for the round: neither template enemy spawns.
+    let w = wave_with(Value::Null);
+    assert!(w.spawns.is_empty());
+    assert!(invalid(&w, 0) && invalid(&w, 1));
+    // The invalid N action still hosts a ground bounty at its own time.
+    let bounty = json!({"id":"b","card":{"enemyKey":"grunt","count":1,"coin":1,"payout":"kill"}});
+    let spawns = with_bounties(&gd, 1, &w, &[bounty], "p", None);
+    assert_eq!(spawns.len(), 1);
+    assert_eq!(
+        (spawns[0]["tag"].as_str(), spawns[0]["time"].as_f64()),
+        (Some("bounty"), Some(2.))
+    );
 }

@@ -9,7 +9,6 @@ struct Context<'a> {
     id: &'a str,
     i: usize,
     layer_gains: bool,
-    regulation_hotfix: bool,
     late: bool,
 }
 
@@ -43,7 +42,7 @@ fn register_damage_garrisons(
             DamageGarrison::Slow(rule) => slow.push((seat, start, rule)),
         }
     }
-    // JS dispatches same-key groups in order of their first appearance in the starting roster.
+    // Traits of the same kind run as a group, in order of first appearance in the starting roster.
     if cold_first {
         first_damage_cold::register(battle, cold);
         gain_buff::register_slow(battle, slow);
@@ -53,6 +52,7 @@ fn register_damage_garrisons(
     }
 }
 
+/// 周围八格: range x-4 without the carrier's own tile.
 const AROUND_8: &[[i32; 2]] = &[
     [-1, -1],
     [-1, 0],
@@ -86,7 +86,6 @@ pub(super) fn install(
     definitions: &[&Value],
     data: &Value,
     layer_gains: bool,
-    regulation_hotfix: bool,
     effects: &mut PlayerEffects,
 ) -> Result<(), String> {
     let units = list(&player["units"])
@@ -94,15 +93,7 @@ pub(super) fn install(
         .zip(definitions)
         .enumerate()
         .map(|(i, (input, definition))| (i, input, *definition));
-    install_instances(
-        player,
-        data,
-        layer_gains,
-        regulation_hotfix,
-        false,
-        units,
-        effects,
-    )
+    install_instances(player, data, layer_gains, false, units, effects)
 }
 
 pub(super) fn install_late(
@@ -116,7 +107,6 @@ pub(super) fn install_late(
     let definition = &data["units"][s(&input["chessId"])];
     gain_buff::inherit_bench_cuts(battle, unit);
     let seat = battle.field_slot(unit);
-    let regulation_hotfix = battle.uses_regulation_hotfix();
     let (effects, local) = battle
         .owner_effects_mut(unit)
         .expect("bench actor has a seat");
@@ -126,7 +116,6 @@ pub(super) fn install_late(
         player,
         data,
         layer_gains,
-        regulation_hotfix,
         true,
         [(local, input, definition)],
         effects,
@@ -143,7 +132,7 @@ pub(super) fn install_late(
         buff.persist = true;
         battle.actor_mut(unit).put(buff);
     }
-    // dispatchInstallers registers this batch after the arriving operator's kit.
+    // This batch is registered after the arriving operator's kit.
     register_damage_garrisons(battle, damage);
     deploy_layers::install_late(battle, unit);
     add_bond::install_late(battle, unit);
@@ -160,7 +149,6 @@ fn install_instances<'a>(
     player: &'a Value,
     data: &'a Value,
     layer_gains: bool,
-    regulation_hotfix: bool,
     late: bool,
     units: impl IntoIterator<Item = (usize, &'a Value, &'a Value)>,
     effects: &mut PlayerEffects,
@@ -198,7 +186,6 @@ fn install_instances<'a>(
                 id,
                 i,
                 layer_gains,
-                regulation_hotfix,
                 late,
             };
             if let Some((_, instances)) = by_key.iter_mut().find(|(current, _)| *current == key) {
@@ -208,7 +195,7 @@ fn install_instances<'a>(
             }
         }
     }
-    // dispatchInstallers keeps effect groups in first roster occurrence order.
+    // Effect groups run in the order of their first occurrence in the roster.
     if !late
         && let Some(order) = by_key.iter().find_map(|(key, _)| match *key {
             "act2autochess_gar_event_onstart" => Some(deploy_layers::OpeningOrder::Own),

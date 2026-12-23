@@ -1,9 +1,12 @@
 use super::*;
+use simcore_model::battle_spec::place_on_ranged;
 
+// The deployable board, and the row offset of the boss field.
 const BOARD_ROWS: (i32, i32) = (9, 12);
 const BOARD_COLS: (i32, i32) = (2, 10);
 const BOSS_ROW_OFFSET: i32 = -7;
 
+// Players in this battle, in input order.
 #[derive(Debug)]
 pub(super) struct TeamField {
     pub players: Vec<FieldPlayer>,
@@ -13,10 +16,10 @@ pub(super) struct TeamField {
 #[derive(Debug)]
 pub(super) struct FieldPlayer {
     pub id: String,
+    arena_row_offset: i32,
     pub(super) roster_start: usize,
     pub(super) roster_end: usize,
     pub(super) effects: Option<PlayerEffects>,
-    pub(super) hand: serde_json::Map<String, Value>,
     bench: Vec<BenchPiece>,
     bench_player: Option<Rc<Value>>,
     pub(super) dp: f64,
@@ -33,6 +36,7 @@ pub(super) struct BenchPiece {
     input: Value,
     loadout: Value,
     ranged: bool,
+    melee: bool,
 }
 
 impl FieldPlayer {
@@ -55,12 +59,17 @@ impl FieldPlayer {
         self.bench = inputs
             .iter()
             .zip(rows)
-            .map(|(input, row)| BenchPiece {
-                ranged: effects["units"][input["chessId"].as_str().unwrap_or_default()]["position"]
+            .map(|(input, row)| {
+                let ranged = effects["units"][input["chessId"].as_str().unwrap_or_default()]
+                    ["position"]
                     == "RANGED"
-                    || row["definition"]["position"] == "RANGED",
-                input: input.clone(),
-                loadout: row.clone(),
+                    || row["definition"]["position"] == "RANGED";
+                BenchPiece {
+                    melee: !ranged,
+                    ranged: ranged || place_on_ranged(&row["definition"]),
+                    input: input.clone(),
+                    loadout: row.clone(),
+                }
             })
             .collect();
         Ok(())
@@ -77,10 +86,19 @@ impl TeamField {
             .map(|player| {
                 Ok(FieldPlayer {
                     id: player["playerId"].as_str().ok_or("playerId")?.into(),
+                    // The ten regulation stages share the same 36x55 arena.
+                    // The offset maps field rows to arena rows.
+                    arena_row_offset: match spec.kind {
+                        BattleKind::Boss | BattleKind::Hidden => 15,
+                        BattleKind::Unite => 0,
+                        BattleKind::Normal => match player["seat"].as_u64() {
+                            Some(2 | 3) => 29 - 7,
+                            _ => -7,
+                        },
+                    },
                     roster_start: 0,
                     roster_end: 0,
                     effects: None,
-                    hand: serde_json::Map::new(),
                     bench: Vec::new(),
                     bench_player: None,
                     dp: spec.dp_init,
@@ -104,6 +122,7 @@ impl TeamField {
         })
     }
 
+    /// An unassigned tile belongs to the player on its half of the field.
     pub(super) fn owner_for_column(&self, column: Option<f64>) -> Option<usize> {
         let first = self.players.first().map(|_| 0);
         if self.players.len() < 2 {
@@ -118,33 +137,53 @@ impl TeamField {
             .or(first)
     }
 
+    /// A paired final shares one deployment list across both players. Otherwise each player has a list,
+    /// including that player's tokens, in input order.
     pub(super) fn initial_deployment_order(&self, roster: &[Actor], bottom_up: bool) -> Vec<usize> {
+        let paired_final = self.players.len() == 2 && self.players[0].final_field;
         let mut order = Vec::with_capacity(roster.len());
-        for (slot, player) in self.players.iter().enumerate() {
-            let mut owned: Vec<_> = roster
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| !a.defer_deploy && a.field_owner == Some(slot) && a.op.is_some())
-                .collect();
-            owned.sort_by_key(|&(index, a)| {
-                let (row, col) = a.tile();
-                let col = if player.mirror { -col } else { col };
-                let (x, y) = if bottom_up { (row, col) } else { (col, -row) };
-                (a.token.is_some(), x, y, index)
-            });
-            let mut ordinal = [0, 0];
-            for (index, actor) in owned {
-                let kind = usize::from(actor.token.is_some());
-                order.push((kind, ordinal[kind], slot, index));
-                ordinal[kind] += 1;
+        for (index, actor) in roster.iter().enumerate() {
+            let Some(slot) = actor.field_owner else {
+                continue;
+            };
+            if actor.defer_deploy || actor.op.is_none() {
+                continue;
             }
+            let (row, col) = actor.tile();
+            let (group, distance, x, y) = if paired_final {
+                // map_unit already mirrored the right seat. Both 21-column arenas
+                // have the same local midpoint. Equal distances use the lower column.
+                (0, col.abs_diff(targeting::COLS / 2), col, -row)
+            } else {
+                let col = if self.players[slot].mirror { -col } else { col };
+                let (x, y) = if bottom_up { (row, col) } else { (col, -row) };
+                (slot, 0, x, y)
+            };
+            order.push((
+                group,
+                actor.token.is_some(),
+                std::cmp::Reverse(distance),
+                x,
+                y,
+                index,
+            ));
         }
         order.sort_unstable();
-        order.into_iter().map(|(_, _, _, index)| index).collect()
+        order.into_iter().map(|key| key.5).collect()
     }
 }
 
 impl FieldPlayer {
+    pub(super) fn boss_deployment_boundary(&self, col: i32) -> Option<i32> {
+        self.final_field.then(|| {
+            if col > BOARD_COLS.1 {
+                targeting::COLS - 1 - BOARD_COLS.1
+            } else {
+                BOARD_COLS.1
+            }
+        })
+    }
+
     fn board_tile(&self, (row, col): Tile) -> Tile {
         let row = row.saturating_add(self.row_offset.unwrap_or(if self.final_field && row >= 7 {
             BOSS_ROW_OFFSET
@@ -163,12 +202,14 @@ impl FieldPlayer {
         (row, col)
     }
 
-    fn on_board(&self, (r, c): Tile) -> bool {
+    // Board bounds are mapped to this player's field even when the roster already uses field coordinates.
+    pub(super) fn on_board(&self, (r, c): Tile) -> bool {
         let (r0, c0) = self.board_tile((BOARD_ROWS.0, BOARD_COLS.0));
         let (r1, c1) = self.board_tile((BOARD_ROWS.1, BOARD_COLS.1));
         (r0..=r1).contains(&r) && (c0.min(c1)..=c0.max(c1)).contains(&c)
     }
 
+    // Absolute coordinates leave both the tile and the direction unchanged.
     pub(super) fn map_unit<'a>(&self, tile: Tile, dir: &'a str, absolute: bool) -> (Tile, &'a str) {
         if absolute || self.absolute {
             return (tile, dir);
@@ -183,6 +224,8 @@ impl FieldPlayer {
 }
 
 impl Battle {
+    /// A bond effect replaces a downed operator with the hand piece at `bench_slot`. The piece keeps its own
+    /// loadout, equipment and identity, and takes the fallen operator's facing.
     pub fn spawn_bench_operator(
         &mut self,
         fallen: usize,
@@ -197,50 +240,42 @@ impl Battle {
         {
             return None;
         }
-        let slot = bench_slot.to_string();
-        let player = &self.field.players[owner];
-        let Some(row) = player.hand.get(&slot) else {
+        let bench = &self.field.players[owner].bench;
+        let Some(piece) = bench
+            .iter()
+            .find(|piece| piece.input["idx"].as_u64() == Some(bench_slot as u64))
+        else {
             self.fault
                 .get_or_insert_with(|| format!("missing hand loadout for slot {bench_slot}"));
             return None;
         };
-        if !row.is_object() {
+        if !self.bench_piece_can_join(piece, tile) {
             return None;
         }
-        let row = row.clone();
-        // The same hand piece as a garrison-switch bench piece (bench input idx = hand position): carry its uid,
-        // and skip it when that uid is already on the field (upstream 12fb5b39, GitHub #1005).
-        let uid = player
-            .bench
-            .iter()
-            .find(|piece| piece.input["idx"].as_u64() == Some(bench_slot as u64))
-            .map(|piece| piece.input["uid"].clone())
-            .filter(|uid| !uid.is_null());
-        if uid
-            .as_ref()
-            .is_some_and(|uid| self.actors.iter().any(|a| !a.is_enemy() && &a.uid == uid))
-        {
-            return None;
-        }
-        let dir = if player.mirror { "LEFT" } else { "RIGHT" };
-        let mut actor = self.prepare_hand_actor(owner, tile, dir, &row, &Value::Null)?;
-        if let Some(uid) = uid {
-            actor.uid = uid;
-        }
-        self.actors[fallen].removed = true;
-        // Reserve the slot before deploy hooks can enter another hand replacement.
-        self.field.players[owner]
-            .hand
-            .insert(slot.clone(), Value::Null);
-        if let Some(unit) = self.deploy_hand_actor(actor, None) {
-            Some(unit)
-        } else {
-            self.actors[fallen].removed = false;
-            self.field.players[owner].hand.insert(slot, row);
-            None
-        }
+        let piece = piece.clone();
+        self.replace_with_bench_piece(fallen, owner, tile, &piece)
     }
 
+    /// A piece joins once (its actor stays in the encounter after it falls), and only on a tile it may stand on.
+    fn bench_piece_can_join(&self, piece: &BenchPiece, tile: Tile) -> bool {
+        !self
+            .actors
+            .iter()
+            .any(|a| !a.is_enemy() && a.uid == piece.input["uid"])
+            && (piece.ranged && self.grid.can_stand_ranged(tile)
+                || piece.melee && self.grid.can_stand(tile))
+    }
+
+    /// Search the bench from the right for
+    /// a piece with a matching bond that
+    /// can deploy on the carrier's tile.
+    /// The replacement inherits the tile
+    /// and facing and retains its own equipment
+    /// and identity. If no piece qualifies,
+    /// the carrier stays. The simulation
+    /// removes a replaced carrier for the
+    /// rest of the battle and omits the
+    /// special Harmony match for core bonds.
     pub fn summon_from_bench(&mut self, holder: usize, required: &[String]) -> Option<usize> {
         let seat = self.actors.get(holder)?.field_owner?;
         let tile = self.actors[holder].home_tile();
@@ -253,32 +288,36 @@ impl Battle {
             .iter()
             .rev()
             .filter(|piece| {
+                // Any one of the listed bonds qualifies the replacement.
                 required
                     .iter()
                     .any(|id| list(&piece.input["bonds"]).iter().any(|b| b == id))
-                    && !self
-                        .actors
-                        .iter()
-                        .any(|a| !a.is_enemy() && a.uid == piece.input["uid"])
-                    && if piece.ranged {
-                        self.grid.can_stand_ranged(tile)
-                    } else {
-                        self.grid.can_stand(tile)
-                    }
+                    && self.bench_piece_can_join(piece, tile)
             })
             .max_by_key(|piece| piece.input["idx"].as_i64())?;
         let piece = piece.clone();
-        let dir = self.actors[holder].dir.clone();
-        let dir = dir.as_str();
-        let mut actor = self.prepare_hand_actor(seat, tile, dir, &piece.loadout, &piece.input)?;
+        self.replace_with_bench_piece(holder, seat, tile, &piece)
+    }
+
+    /// Deploy a bench piece on the tile and with the facing of the operator it replaces.
+    fn replace_with_bench_piece(
+        &mut self,
+        replaced: usize,
+        seat: usize,
+        tile: Tile,
+        piece: &BenchPiece,
+    ) -> Option<usize> {
+        let dir = self.actors[replaced].dir.clone();
+        let mut actor =
+            self.prepare_hand_actor(seat, tile, dir.as_str(), &piece.loadout, &piece.input)?;
         let effects = self.bench_effects.clone()?;
         actor.apply_equipment_bonds(&piece.input, &effects);
-        self.actors[holder].removed = true;
-        let Some(unit) = self.deploy_hand_actor(actor, Some(&piece.input)) else {
-            self.actors[holder].removed = false;
-            return None;
-        };
-        Some(unit)
+        self.actors[replaced].removed = true;
+        let unit = self.deploy_hand_actor(actor, &piece.input);
+        if unit.is_none() {
+            self.actors[replaced].removed = false;
+        }
+        unit
     }
 
     fn prepare_hand_actor(
@@ -331,7 +370,7 @@ impl Battle {
         Some(actor)
     }
 
-    fn deploy_hand_actor(&mut self, actor: Actor, bench_input: Option<&Value>) -> Option<usize> {
+    fn deploy_hand_actor(&mut self, actor: Actor, input: &Value) -> Option<usize> {
         let unit = self.actors.len();
         let ground = actor
             .op
@@ -339,8 +378,10 @@ impl Battle {
             .is_some_and(|op| op.deployment_position == Some(DeploymentPosition::Melee));
         self.push_actor(actor);
         self.operator_end = unit + 1;
+        // Roster-wide talents apply when a unit is made: the new piece hands its own to the seat's operators
+        // and takes those of the pieces already there.
+        let seat = self.actors[unit].field_owner;
         if let Some(content) = self.actors[unit].op.clone() {
-            let seat = self.actors[unit].field_owner;
             for talent in content
                 .talents
                 .iter()
@@ -353,12 +394,26 @@ impl Battle {
                 }
             }
         }
-        self.schedule(0., Action::UnitPulse(unit));
+        let held: Vec<_> = (0..unit)
+            .filter(|&i| {
+                let a = &self.actors[i];
+                a.field_owner == seat && a.is_operator() && !a.removed
+            })
+            .filter_map(|i| self.actors[i].op.clone().map(|content| (i, content)))
+            .collect();
+        for (holder, content) in held {
+            for talent in content
+                .talents
+                .iter()
+                .filter(|t| matches!(t, Talent::RosterPermanent { .. }))
+            {
+                self.actors[unit].put_roster_talent(talent, holder);
+            }
+        }
+        self.schedule_talent_auras(unit);
         self.install_unit(unit);
         self.install_actor_hooks(unit);
-        if let Some(input) = bench_input
-            && !self.install_late_garrisons(unit, input)
-        {
+        if !self.install_late_garrisons(unit, input) {
             self.actors[unit].removed = true;
             self.remove_actor_handlers(unit);
             return None;
@@ -368,6 +423,7 @@ impl Battle {
             self.remove_actor_handlers(unit);
             return None;
         }
+        self.add_board_piece(unit);
         if ground {
             let seat = self.field_slot(unit);
             let local = unit - self.field.players[seat].roster_start;
@@ -377,6 +433,11 @@ impl Battle {
             }
         }
         Some(unit)
+    }
+
+    /// Whether bench arrivals can introduce new seat effects after setup.
+    pub fn can_install_late_garrisons(&self) -> bool {
+        self.bench_effects.is_some() && self.registry.late_garrisons.is_some()
     }
 
     /// Run the content installer after the kit is installed and before the first deployment.
@@ -400,6 +461,11 @@ impl Battle {
         }
     }
 
+    /// Translate the local combat row to the regulation arena's grid row.
+    pub fn arena_row(&self, slot: usize, row: i32) -> i32 {
+        row + self.field.players[slot].arena_row_offset
+    }
+
     /// Whether placement in the owner's field mirrors column offsets.
     pub fn field_mirrored(&self, owner: usize) -> bool {
         self.actors[owner]
@@ -414,6 +480,7 @@ impl Battle {
         Some(player.map_unit(tile, "RIGHT", false).0)
     }
 
+    /// Credit one player's coin balance.
     pub fn add_field_coins(&mut self, player: &str, amount: f64) -> f64 {
         let Some(slot) = self
             .field
@@ -440,6 +507,8 @@ impl Battle {
             .is_some_and(|player| player.on_board(tile))
     }
 
+    /// Whether the tile is on any player's board, optionally with the empty half of a multiplayer final
+    /// field.
     pub fn on_field_board(&self, tile: Tile, include_empty_final_half: bool) -> bool {
         let (row, col) = tile;
         self.field.players.iter().any(|p| p.on_board(tile))
@@ -449,6 +518,7 @@ impl Battle {
                 && (BOARD_COLS.0..targeting::COLS - BOARD_COLS.0).contains(&col))
     }
 
+    // Restore carried HP and SP after the opening effects have established the stats.
     pub(super) fn restore_carried_units(&mut self) {
         let now = self.time();
         for i in 0..self.n_ops {
@@ -566,6 +636,15 @@ impl Battle {
             .map_or(0., |(effects, local)| effects.deployment_sp(local))
     }
 
+    /// Hit modifiers of this unit in its seat's effects, bench arrivals included.
+    pub fn unit_hit_modifiers(&self, actor: usize) -> HitModifiers {
+        self.owner_effects(actor)
+            .map_or_else(HitModifiers::default, |(effects, local)| {
+                effects.hit_modifiers(local)
+            })
+    }
+
+    /// Apply a signed DP adjustment to this unit's seat, or to every seat for a field-wide effect.
     pub fn add_dp(&mut self, unit: impl Into<Option<usize>>, amount: f64) {
         if !amount.is_finite() || amount == 0. {
             return;
@@ -614,6 +693,7 @@ impl Battle {
         }
     }
 
+    // Assign natural leaks by exit position and timeouts by spawn owner.
     pub(super) fn record_field_leak(&mut self, enemy: usize, timeout: bool) {
         let a = &self.actors[enemy];
         let slot = if timeout {
@@ -659,9 +739,10 @@ impl Battle {
                     let slot = b.field_slot(unit);
                     b.field.players[slot].settlement.killed += u32::from(a.counted);
                     b.field.players[slot].settlement.killed_in_total += u32::from(a.in_total);
-                    let bounty = &a.input["bounty"];
+                    let bounty = &a.spawn_input()["bounty"];
                     let coins = num(bounty, "coins", 0.);
                     if coins.is_finite() && coins > 0. {
+                        // Pay the bounty to the killer's owner, then the bound owner, then the tile's owner.
                         let payee = killer
                             .filter(|&i| !b.actors[i].is_enemy())
                             .and_then(|i| b.actors[i].field_owner)
@@ -685,40 +766,6 @@ impl Battle {
 }
 
 impl Battle {
-    /// Counted leaks recorded so far for one seat: the rows `count_leaks` would read from a result taken now.
-    /// Rows are only ever appended, so the count never goes down during a battle.
-    pub fn counted_leaks(&self, player: &str) -> usize {
-        let Some(seat) = self.field.players.iter().find(|p| p.id == player) else {
-            return 0;
-        };
-        let leaks = if self.field.players.len() == 1 {
-            &self.leaks
-        } else {
-            &seat.settlement.leaks
-        };
-        leaks.iter().filter(|leak| leak["counted"] != false).count()
-    }
-
-    pub(super) fn write_player_state(&self, out: &mut impl Output) {
-        if self.field.players.len() == 1 {
-            out.array(1, |out| {
-                out.field((
-                    self.coins,
-                    self.damage,
-                    self.heal,
-                    self.deaths,
-                    &self.effects.layer_gains(),
-                ));
-            });
-        } else {
-            let empty = json!({});
-            out.field(Seq(self.field.players.iter().map(|player| {
-                let stats = &player.settlement;
-                (stats.coins, stats.damage, stats.heal, stats.deaths, &empty)
-            })));
-        }
-    }
-
     pub(super) fn field_result(&self, slot: usize) -> Value {
         let p = &self.field.players[slot];
         let (
@@ -777,6 +824,7 @@ impl Battle {
         }
         result
     }
+    // Replace SP and charges without firing the skill.
     pub(super) fn set_total_skill_points(&mut self, i: usize, skill: &SkillContent, total: f64) {
         let actor = &mut self.actors[i];
         if skill.kind == SkillKind::Passive

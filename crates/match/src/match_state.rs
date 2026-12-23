@@ -1,13 +1,13 @@
+//! One independent game. Its chosen mode comes from GameData, inputs from MatchOptions and Seat.
+//! To fork a pending decision clone the entire Flow, including queued events and the decision id.
 use crate::{
-    flow::infra::EffectEvent,
     gamedata::GameData,
     player_state::{PlayerState, Seat},
-    pool::{BondChoice, SharedItemPool, SharedPool, draw_disabled_bonds},
-    scheduler::VirtualScheduler,
+    pool::{BondChoice, SharedItemPool, SharedPool, banned_chess_for_bonds, draw_disabled_bonds},
     waves::setup_match_waves,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use simcore_model::rng::{Rng, derive};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -30,18 +30,13 @@ pub enum Phase {
     Result,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 pub struct MatchState {
     pub mode: String,
     pub difficulty: String,
     pub mode_id: String,
     pub seed: u32,
-    pub version: Option<String>,
     pub is_solo: bool,
-    pub timer_scale: f64,
-    pub battle_prefix: String,
-    pub lone_human: bool,
     pub stage_id: Option<String>,
     pub factions: Vec<String>,
     pub boss_id: Option<String>,
@@ -52,15 +47,9 @@ pub struct MatchState {
     pub banned_chess: Vec<String>,
     pub phase: Phase,
     pub round: i32,
-    pub deadline: f64,
-    pub overtime_at: f64,
+    pub elapsed_ms: u64,
     pub uid_seq: u64,
     pub ended: bool,
-    pub disposed: bool,
-    pub setup_revision: u32,
-    pub setup_vote: Value,
-    pub errors: Vec<Value>,
-    pub error_count: u32,
     pub sim_errors: u32,
     pub draft: Value,
     pub sp: Value,
@@ -76,14 +65,17 @@ pub struct MatchState {
     pub hidden_layer_sum: f64,
     pub hidden_reached: bool,
     pub outcome: Value,
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub rules: Value,
-    // Trace fields belonging to later stages and platform metadata.
-    #[serde(flatten)]
-    pub deferred: Map<String, Value>,
 }
 
 impl MatchState {
+    pub(crate) fn inactive_bond_set(&self) -> BTreeSet<&str> {
+        self.disabled_bonds
+            .iter()
+            .chain(&self.static_inactive_bonds)
+            .map(String::as_str)
+            .collect()
+    }
+
     pub fn is_prep(&self) -> bool {
         self.phase == Phase::Prep
     }
@@ -110,69 +102,61 @@ impl MatchRng {
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum MatchEvent {
-    Flow(crate::flow::phases::FlowEvent),
-    PhaseDeadline,
-    FinishSpDraft,
-    PrepReady,
-}
-
-fn base36(n: u32) -> String {
-    let d = char::from_digit(n % 36, 36).unwrap();
-    if n < 36 {
-        d.to_string()
-    } else {
-        format!("{}{d}", base36(n / 36))
-    }
-}
-
+/// Difficulty, rules and version come from the selected season mode. The player supplies the roster.
 #[derive(Default)]
 pub struct MatchOptions {
     pub seed: u32,
-    pub solo: bool,
-    pub difficulty: String,
-    pub version: Option<String>,
-    pub timer_scale: Option<f64>,
-    pub match_no: Option<u32>,
-    pub solo_unlimited: bool,
-    pub now: Option<f64>,
-    pub rules: Value,
-    pub diy_kitted: Option<BTreeSet<String>>,
 }
 
 #[derive(Clone)]
 pub struct Match {
     pub gd: Arc<GameData>,
     pub state: MatchState,
-    pub restrict_shop_during_offers: bool,
     pub players: Vec<PlayerState>,
     pub rng: MatchRng,
     pub pool: SharedPool,
     pub item_pool: SharedItemPool,
-    pub clock: VirtualScheduler<MatchEvent>,
     pub fields: Vec<String>,
+    pub(crate) base_maps: Arc<crate::flow::infra::BaseMaps>,
     pub wave_setup: Value,
-    pub solo_unlimited: bool,
-    pub phase_timer: Option<u64>,
-    pub effect_events: Vec<EffectEvent>,
-    pub meta_registry: crate::effects_meta::MetaRegistry,
     pub(crate) effect_dispatch: crate::effects_meta::EffectDispatch,
 }
 
 impl Match {
-    pub fn new(gd: Arc<GameData>, options: MatchOptions, seats: Vec<Seat>) -> Result<Self, String> {
-        let mut seen = BTreeSet::new();
-        let mut players: Vec<_> = seats
-            .into_iter()
-            .filter(|s| seen.insert(s.player_id.clone()))
-            .map(|s| PlayerState::new(&gd, s, &options.rules, options.diy_kitted.as_ref()))
-            .collect::<Result<_, _>>()?;
-        if players.is_empty() {
-            return Err("Match: seats required".into());
+    /// A planning query has read-only access to all seats and pools. A real
+    /// draw advances the stream even if the attempted plan returns None.
+    pub(crate) fn draw_meta<T>(&mut self, plan: impl FnOnce(&Self, &mut Rng) -> T) -> T {
+        let mut rng = self.rng.meta;
+        let result = plan(self, &mut rng);
+        self.rng.meta = rng;
+        result
+    }
+
+    pub fn check_seats(gd: &GameData, count: usize) -> Result<(), String> {
+        if !(1..=4).contains(&count) || (gd.is_solo() && count != 1) {
+            return Err("expected one seat for solo, one to four for co-op".into());
         }
-        players.sort_by_key(|s| s.seat);
-        let seed = if options.seed != 0 { options.seed } else { 1 };
+        Ok(())
+    }
+
+    pub fn new(gd: Arc<GameData>, options: MatchOptions, seats: Vec<Seat>) -> Result<Self, String> {
+        Self::check_seats(&gd, seats.len())?;
+        let mut seats = seats;
+        seats.sort_by_key(|s| s.seat);
+        let mut ids = BTreeSet::new();
+        for (index, seat) in seats.iter().enumerate() {
+            if seat.seat != index as i32 {
+                return Err("seat indices must be distinct and consecutive from zero".into());
+            }
+            if seat.player_id.trim().is_empty() || !ids.insert(seat.player_id.as_str()) {
+                return Err("player ids must be distinct and nonempty".into());
+            }
+        }
+        let mut players = seats
+            .into_iter()
+            .map(|s| PlayerState::new(&gd, s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let seed = options.seed;
         let mut rng = MatchRng::new(seed);
         let setup = setup_match_waves(&gd, &mut rng.setup);
         let bans = draw_disabled_bonds(&gd, &mut rng.setup);
@@ -183,61 +167,83 @@ impl Match {
             .map(String::as_str)
             .collect();
         for ps in &mut players {
-            ps.box_seed = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                ^ (ps.seat as u64).wrapping_add(1);
             ps.init_diy_stock(&gd, &off);
         }
         let pool = SharedPool::new(gd.clone(), &bans.banned);
         let item_pool = SharedItemPool::new(gd.clone());
-        let mut prefix = base36(seed);
-        if let Some(n) = options.match_no.filter(|n| *n > 0) {
-            prefix.push('-');
-            prefix.push_str(&base36(n));
-        }
-        let mut state = MatchState {
-            mode:if options.solo {"solo"} else {"coop"}.into(),
-            difficulty:if options.difficulty.is_empty() { gd.difficulty().into_owned() } else { options.difficulty }, mode_id:gd.mode_id().into(), seed, version:options.version,
-            is_solo:options.solo || gd.is_solo(),
-            timer_scale:options.timer_scale.filter(|n| n.is_finite() && *n >= 0.).unwrap_or(1.),
-            battle_prefix:prefix, lone_human:players.len() == 1,
-            stage_id:setup["stageId"].as_str().map(str::to_owned),
-            factions:serde_json::from_value(setup["factions"].clone()).map_err(|e| e.to_string())?,
-            boss_id:setup["bossId"].as_str().map(str::to_owned),
-            hidden_boss_id:setup["hiddenBossId"].as_str().map(str::to_owned),
-            bond_choice:bans.choice, disabled_bonds:bans.drawn, static_inactive_bonds:bans.static_off, banned_chess:bans.banned,
-            phase:Phase::Lobby, round:0, deadline:0., overtime_at:0., uid_seq:0, ended:false, disposed:false,
-            setup_revision:0, setup_vote:Value::Null, errors:vec![], error_count:0, sim_errors:0,
-            draft:Value::Null, sp:Value::Null, wave:Value::Null.into(), boss_waves:Value::Null.into(), boss_pairs:Value::Null,
-            boss_pairs_round:None, last_results:vec![], unite_plan:Value::Null, unite_result_view:Value::Null,
-            team_lp:None, boss_pool:Value::Null, hidden_layer_sum:0., hidden_reached:false, outcome:Value::Null,
-            rules:options.rules,
-            deferred: json!({"cs":null,"vs":null,"requireCs":false,"offers":[],"offerWin":[],"_offerResume":null,"offerSeq":0,
-                "hostId":null,"test":false,"_battleSeq":0,"paused":false,"_pausedAt":0,"pausedMs":0,
-                "_bossClockOn":false,"_setupVoteSeq":0,"_rerollStartAt":[],"_prepEndQueued":false,"_uniteLeftKey":null,
-                "_uniteBounds":null}).as_object().unwrap().clone(),
+        let state = MatchState {
+            mode: if gd.is_solo() { "solo" } else { "coop" }.into(),
+            difficulty: gd.difficulty().into_owned(),
+            mode_id: gd.mode_id().into(),
+            seed,
+            is_solo: gd.is_solo(),
+            stage_id: setup["stageId"].as_str().map(str::to_owned),
+            factions: serde_json::from_value(setup["factions"].clone())
+                .map_err(|e| e.to_string())?,
+            boss_id: setup["bossId"].as_str().map(str::to_owned),
+            hidden_boss_id: setup["hiddenBossId"].as_str().map(str::to_owned),
+            bond_choice: bans.choice,
+            disabled_bonds: bans.drawn,
+            static_inactive_bonds: bans.static_off,
+            banned_chess: bans.banned,
+            phase: Phase::Lobby,
+            round: 0,
+            elapsed_ms: 0,
+            uid_seq: 0,
+            ended: false,
+            sim_errors: 0,
+            draft: Value::Null,
+            sp: Value::Null,
+            wave: Value::Null.into(),
+            boss_waves: Value::Null.into(),
+            boss_pairs: Value::Null,
+            boss_pairs_round: None,
+            last_results: vec![],
+            unite_plan: Value::Null,
+            unite_result_view: Value::Null,
+            team_lp: None,
+            boss_pool: Value::Null,
+            hidden_layer_sum: 0.,
+            hidden_reached: false,
+            outcome: Value::Null,
         };
-        let clock = options.now.map_or_else(VirtualScheduler::default, |at| {
-            VirtualScheduler::new(at, true)
-        });
-        state
-            .deferred
-            .insert("startedAt".into(), json!(clock.now()));
         Ok(Self {
+            base_maps: Arc::new(crate::flow::infra::BaseMaps::new(&gd, &state)),
             gd,
             state,
             players,
             rng,
             pool,
             item_pool,
-            clock,
             fields: vec![],
             wave_setup: setup,
-            solo_unlimited: options.solo_unlimited,
-            phase_timer: None,
-            effect_events: vec![],
-            restrict_shop_during_offers: false,
-            meta_registry: Default::default(),
             effect_dispatch: Default::default(),
         })
+    }
+
+    /// Apply a revealed ban set before populating inventories. Rebuilds the shared and DIY stock.
+    pub fn set_disabled_bonds(&mut self, mut disabled: Vec<String>) {
+        disabled.sort();
+        disabled.dedup();
+        self.state.disabled_bonds = disabled;
+        if self
+            .state
+            .bond_choice
+            .as_ref()
+            .is_some_and(|choice| choice.picked.is_none())
+        {
+            self.state.bond_choice = None;
+        }
+        let state = &mut self.state;
+        state.banned_chess = banned_chess_for_bonds(
+            &self.gd,
+            &state.disabled_bonds,
+            &state.static_inactive_bonds,
+        );
+        self.pool = SharedPool::new(self.gd.clone(), &state.banned_chess);
+        let off = state.inactive_bond_set();
+        for player in &mut self.players {
+            player.init_diy_stock(&self.gd, &off);
+        }
     }
 }

@@ -65,7 +65,7 @@ pub(super) fn configure(
     let trait_bb = &data["traitBb"];
     let bb = &data["skill"]["bb"];
     skill.attack.enabled = true;
-    skill.attack.hits = Some(if skill.id == S2 { 1 } else { 2 });
+    skill.attack.hits = Some(if skill.id == S2 { 1 } else { 2 }); // S1 and S3 strike twice
     if skill.id == S1 {
         skill.kind = instant_kind(skill.charges);
         skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
@@ -95,9 +95,9 @@ pub(super) fn configure(
         shield_chance: n(second, "prob", 0.),
         shield_cast_scale: n(bb, "talent_scale", 1.),
         enhanced_duration: n(bb, "enhance_duration", skill.duration),
-        shield_cap: n(second, "max_stack_cnt", 1.).floor().max(1.) as u32,
+        shield_cap: n(second, "max_stack_cnt", 1.).floor().max(1.) as u32, // most shield layers held at once
         module_element: n(trait_bb, "ep_damage_ratio", 0.),
-        fragile: n(trait_bb, "damage_scale", 1.) - 1.,
+        fragile: n(trait_bb, "damage_scale", 1.) - 1., // AFT-Y module
         steal: (skill.id == S2).then(|| StealConfig {
             chance: n(bb, "attack@prob_twice", 0.),
             scale: n(bb, "attack@atk_scale_twice", 1.),
@@ -108,6 +108,7 @@ pub(super) fn configure(
     Ok(())
 }
 
+// Talent 1 is refreshed before either side of a hit reads the buff.
 fn candle(battle: &mut Battle, unit: usize) {
     let actor = &battle.actors()[unit];
     let Some(kit) = actor
@@ -145,6 +146,7 @@ fn candle(battle: &mut Battle, unit: usize) {
     ));
 }
 
+// An enemy's hit that is not ranged can spend one shield layer.
 fn melee_from_enemy(battle: &Battle, _: usize, hit: &DamageEvent) -> bool {
     hit.path != Some(AttackPath::Ranged)
         && hit
@@ -152,6 +154,7 @@ fn melee_from_enemy(battle: &Battle, _: usize, hit: &DamageEvent) -> bool {
             .is_some_and(|source| battle.actors()[source].is_enemy())
 }
 
+// Talent 2: no roll is made when the shield is already full.
 fn grant_shield(battle: &mut Battle, unit: usize, target: usize, kit: Viviana) {
     let actor = &battle.actors()[unit];
     let chance = kit.shield_chance
@@ -188,6 +191,7 @@ fn grant_shield(battle: &mut Battle, unit: usize, target: usize, kit: Viviana) {
     battle.actor_mut(unit).put(buff);
 }
 
+// The charged S1 is over: restore the normal attack range.
 fn leave_charge(battle: &mut Battle, unit: usize) {
     let state = battle
         .actor_mut(unit)
@@ -198,6 +202,7 @@ fn leave_charge(battle: &mut Battle, unit: usize) {
     battle.set_base_attack_range(unit, None);
 }
 
+// When several operators steal from one enemy, only the highest loss counts.
 fn apply_loss(enemy: &mut simcore_engine::engine::Actor) {
     let speed = enemy
         .content_mut()
@@ -213,6 +218,7 @@ fn apply_loss(enemy: &mut simcore_engine::engine::Actor) {
     }
 }
 
+// S2 steals once from each surviving main target, after the double strike.
 fn steal(battle: &mut Battle, unit: usize, target: usize, cfg: StealConfig) {
     let enemy = battle.actor_mut(target);
     if cfg.speed <= 0. || !enemy.alive || !enemy.is_enemy() {
@@ -234,6 +240,7 @@ fn steal(battle: &mut Battle, unit: usize, target: usize, cfg: StealConfig) {
     actor.put(Buff::new(LOOT, json!({"aspd": speed})));
 }
 
+// What was stolen is given back, in the order it was taken, when a skill starts or ends or she goes down.
 fn return_loot(battle: &mut Battle, unit: usize) {
     let actor = battle.actor_mut(unit);
     actor.remove(LOOT);
@@ -278,18 +285,20 @@ pub(super) fn install(hooks: &mut Hooks) {
                 steal(battle, unit, target, cfg);
             }
         });
+    // S1 cast at full charges is the charged version.
     hooks.on_skill_open.on(0, false, |battle, unit, skill| {
         if skill.id != S1 || battle.actors()[unit].unit_config::<Viviana>().is_none() {
             return;
         }
         let actor = battle.actor_mut(unit);
-        let full = skill.charges > 1 && actor.charges() >= skill.charges;
+        let full = skill.charges > 1 && actor.charges() >= skill.charges; // Check for maximum charges before the skill spends SP.
         let state = actor.content_mut().get_or_default::<CandleState>();
         state.charged_cast = state.charged || full;
         if state.charged_cast {
             actor.clear_skill_points();
         }
     });
+    // S3's extended range applies only from the second cast on.
     hooks.on_skill_open.on(0, false, |battle, unit, skill| {
         let Some(kit) = battle.actors()[unit].unit_config::<Viviana>().copied() else {
             return;
@@ -306,6 +315,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             battle.set_base_attack_range(unit, Some(CHARGED_RANGE));
         }
     });
+    // S2 rolls once per attack for all its targets.
     hooks
         .on_before_attack
         .on(0, false, |battle, unit, _, is_skill, profile| {
@@ -320,7 +330,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                     .get_or_default::<Loot>()
                     .twice = twice;
                 if twice {
-                    profile.hits = 2;
+                    profile.hits = 2; // S2's double strike
                     profile.attack_scale = cfg.scale;
                 }
             } else if is_skill
@@ -329,7 +339,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                     .get::<CandleState>()
                     .is_some_and(|state| state.charged_cast || state.later_cast)
             {
-                profile.hits = 3;
+                profile.hits = 3; // charged S1, or S3 from the second cast on
             }
         });
     hooks.on_skill_end.on(0, false, |battle, unit, _| {
@@ -343,6 +353,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         if skill.id == S1 {
             leave_charge(battle, unit);
         } else if skill.id == S3 {
+            // After an S3 ends, the larger range decides when the next cast triggers.
             let state = battle
                 .actor_mut(unit)
                 .content_mut()
@@ -352,10 +363,13 @@ pub(super) fn install(hooks: &mut Hooks) {
             if later {
                 battle.set_base_attack_range(unit, None);
             }
+            // Later casts use the same automatic
+            // skill grid as the first cast.
             let _ = has_cast;
         }
     });
     hooks.on_damage_hit.on(100, false, |battle, target, hit| {
+        // Runs first, so that the talent buff is current for both attacker and target.
         if let Some(source) = hit.source {
             candle(battle, source);
         }
@@ -364,6 +378,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         }
     });
     hooks.on_damage_hit.on(50, false, |battle, target, hit| {
+        // Effects of her own hits, after the candle refresh above.
         let Some(source) = hit.source else { return };
         let a = &battle.actors()[source];
         let Some(kit) = a.unit_config::<Viviana>().copied() else {
@@ -393,6 +408,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             battle.deal_damage(target, rider);
         }
     });
+    // AFT-D: her arts damage also builds up burn, except periodic damage.
     hooks
         .on_damage_taken
         .on(0, false, |battle, target, hit, amount| {
@@ -444,13 +460,14 @@ pub(super) fn install(hooks: &mut Hooks) {
                     .and_then(|c| c.skill.as_ref())
                     .is_some_and(|skill| skill.id == S3)
                 {
+                    // Each deployment starts with no cast made and the normal ranges.
                     let state = battle
                         .actor_mut(unit)
                         .content_mut()
                         .get_or_default::<CandleState>();
                     state.has_cast = false;
                     state.later_cast = false;
-                    // the first cast of a deployment: the data's rule (OFFICIAL since autocast)
+                    // The first cast of a deployment uses the trigger rule from the data.
                     let data = battle.actors()[unit].unit_content().and_then(|c| c.skill.as_ref())
                         .map(|k| (k.rule, k.trigger_range.clone()));
                     if let Some((rule, grid)) = data {
@@ -465,6 +482,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                     .factor = None;
                 candle(battle, unit);
             });
+        // The candle and the full-charge range are refreshed at battle start and every tick.
         battle
             .hooks_mut()
             .on_battle_start
@@ -507,6 +525,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                     battle.set_base_attack_range(unit, Some(CHARGED_RANGE));
                 }
             });
+        // AFT-Y: only the enemies she is blocking become arts-fragile, renewed every 0.2 s.
         if kit.fragile <= 0. {
             return;
         }
@@ -516,7 +535,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                 for target in actor.blocked_enemies().to_vec() {
                     if battle.actors()[target].alive {
                         let mut status =
-                            simcore_engine::engine::StatusEvent::new(Status::ArtsFragile, 0.3);
+                            simcore_engine::engine::StatusEvent::new(Status::ArtsFragile, 0.3); // outlasts the 0.2 s renewal
                         status.value = Some(kit.fragile);
                         battle.apply_status(Some(unit), target, status);
                     }

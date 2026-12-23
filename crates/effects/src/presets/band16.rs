@@ -44,7 +44,7 @@ fn stack_on_deploy(battle: &mut Battle, i: usize, _: bool) {
 
 fn add_stack(actor: &mut Actor, mut buff: Buff) {
     // Knockout retains the modifier. Only a successful deployment adds a stack;
-    // replacement uses the new blackboard value for all stacks, like JS 'stack'.
+    // the replacement's values apply to all stacks.
     if let Some(current) = actor.buffs().iter().find(|b| b.key == buff.key) {
         buff.stacks += current.stacks;
         buff.seq = current.seq;

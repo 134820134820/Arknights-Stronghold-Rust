@@ -3,6 +3,7 @@ use simcore_model::math::{cos, sin};
 use std::f64::consts::PI;
 
 const PICKUP: f64 = 0.25;
+const SUMMON_CAST: Cast = Cast::Clip(1.5);
 const CHARGE_CAP: usize = 3;
 const ORBIT: f64 = 0.9;
 const COLLISION: f64 = 0.45;
@@ -76,13 +77,16 @@ fn tick(battle: &mut Battle, actor: usize, ability: &EnemyAbility) {
                 && other.is_alive()
                 && !other.is_hidden()
                 && !other.is_flying()
-                && other.body_near(x, y, PICKUP)
+                && other.overlaps_circle(x, y, PICKUP)
             {
                 battle
                     .actor_mut(actor)
                     .content_mut()
                     .get_or_default::<Orbit>()
                     .charges += 1;
+                // Collecting a vortex kills it and runs its
+                // death effects. No operator receives kill
+                // credit or triggers an on-kill effect.
                 battle.kill_wave_actor(target, None);
             }
         }
@@ -108,24 +112,43 @@ fn tick(battle: &mut Battle, actor: usize, ability: &EnemyAbility) {
         hit.is_none()
     });
 
-    let now = battle.time();
     let source = battle.actor_mut(actor);
-    let ready = params.cooldown > 0.
-        && tick_cooldown(source, params.initial)
-        && source.can_cast_enemy_skill(now, false);
-    let state = source.content_mut().get_or_default::<Orbit>();
-    if ready && state.charges > 0 && fragments.len() < params.limit {
-        state.charges -= 1;
-        fragments.push(state.front);
-        source
-            .content_mut()
-            .insert(SkillCooldown(params.cooldown.max(DT)));
-    }
     source.content_mut().get_or_default::<Orbit>().fragments = fragments;
+    tick_skill(source, "summonFireball", params.initial);
+}
+
+/// Summoning a fireball needs a held soul charge and room for another fireball.
+fn attack_turn(battle: &mut Battle, actor: usize, ability: &EnemyAbility, _: bool) -> Option<f64> {
+    let params = ability.config::<Params>()?;
+    let source = &battle.actors()[actor];
+    let state = source.content().get::<Orbit>()?;
+    if params.cooldown <= 0.
+        || !skill_turn::ready(source, "summonFireball", params.initial)
+        || !can_cast_skill(source, battle.time(), "summonFireball")
+        || state.charges == 0
+        || state.fragments.len() >= params.limit
+    {
+        return None;
+    }
+    let source = battle.actor_mut(actor);
+    let seconds = SUMMON_CAST.seconds(source);
+    begin_skill(source, "summonFireball", params.cooldown, seconds);
+    // The fireball appears and its charge is spent 0.467 s into the clip.
+    let (at, limit) = (SUMMON_CAST.at(source, 14. / 30.), params.limit);
+    on_skill_event(battle, actor, "summonFireball", at, move |b| {
+        let state = b.actor_mut(actor).content_mut().get_or_default::<Orbit>();
+        if state.charges > 0 && state.fragments.len() < limit {
+            state.charges -= 1;
+            let front = state.front;
+            state.fragments.push(front);
+        }
+    });
+    Some(seconds)
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
     tick: Some(tick),
+    attack_turn: Some(attack_turn),
     tick_hidden: true,
     ..Hooks::EMPTY
 };

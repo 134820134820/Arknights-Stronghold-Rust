@@ -187,17 +187,18 @@ pub fn diy_record(gd: &GameData, id: &str, pick: &DiyPick, proto: bool) -> Optio
 }
 
 impl PlayerState {
-    pub fn set_diy(
-        &mut self,
-        gd: &GameData,
-        picks: &Value,
-        kitted: Option<&BTreeSet<String>>,
-    ) -> bool {
+    pub fn set_diy(&mut self, gd: &GameData, picks: &Value) -> bool {
         let Some(picks) = picks.as_object().filter(|p| p.len() <= 12) else {
             return false;
         };
         if picks.iter().any(|(id, p)| {
             !is_id(id)
+                || !p.is_object()
+                || p.as_object().is_some_and(|entry| {
+                    entry
+                        .keys()
+                        .any(|k| !matches!(k.as_str(), "charId" | "skillIndex" | "uniEquipId"))
+                })
                 || (!p.is_null()
                     && (!p["charId"].as_str().is_some_and(is_id)
                         || (!p["skillIndex"].is_null()
@@ -217,9 +218,7 @@ impl PlayerState {
             let Some((pick, proto)) = check_diy_pick(gd, base, input) else {
                 continue;
             };
-            if chars.contains(&pick.char_id)
-                || kitted.is_some_and(|set| !set.contains(&pick.char_id))
-            {
+            if chars.contains(&pick.char_id) {
                 continue;
             }
             let Some(golden) = slot["goldenId"].as_str() else {
@@ -235,6 +234,11 @@ impl PlayerState {
             records.insert(base.clone(), normal_rec);
             records.insert(golden.into(), golden_rec);
             kept.insert(base.clone(), json!(pick));
+        }
+        // An invalid slot, duplicate character or unsupported skill is an input error.
+        // Never silently play a subset of the submitted roster.
+        if kept.len() != picks.len() {
+            return false;
         }
         self.diy = kept;
         self.diy_records = records.into();

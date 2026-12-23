@@ -1,19 +1,15 @@
-// Prepared stage units enter after the initial board, with an earlier target priority.
+// Stage map presets keep their own aliases, tiles and initial visibility.
 use super::*;
+use simcore_model::effect_content::{map_grant, preset_rows};
+use std::collections::BTreeMap;
 
 #[derive(Debug)]
 struct MapUnit {
-    slots: Vec<(Tile, String, bool)>,
+    tile: Tile,
+    dir: String,
+    owner: usize,
     content: Rc<UnitContent>,
     name: Value,
-}
-
-#[derive(Debug)]
-struct MapDeployment {
-    seat: usize,
-    elites: Vec<usize>,
-    by_count: Vec<usize>,
-    units: Vec<MapUnit>,
 }
 
 pub(super) fn prepare(
@@ -22,119 +18,167 @@ pub(super) fn prepare(
     players: &[Value],
     data: crate::spec_check::FieldData,
     effects: &Value,
+    field: &TeamField,
+    grid: &Grid,
 ) -> SimResult<()> {
-    let held = list(&data.stage["mapChars"])
+    let stage_slots = list(&data.stage["mapChars"]);
+    let held = stage_slots
         .iter()
-        .filter_map(|v| tile(&v["pos"]).ok())
+        .filter_map(|slot| tile(&slot["pos"]).ok())
         .collect();
     state.insert(token_content::MapSlots(held));
-    let mut deployments = Vec::new();
-    for (seat, player) in players.iter().enumerate() {
-        if let Some(deployment) = prepare_deployment(seat, player, load_unit, data, effects)? {
-            deployments.push(deployment);
+
+    let count_at = |source: &Value| source["goldenChess"].as_u64().unwrap_or_default();
+    let mut commands = BTreeMap::new();
+    let mut global_lists = Vec::new();
+    for player in players {
+        let info = &player["contentInfo"];
+        for source in list(&info["mapCommands"]) {
+            let seat = source["seat"].as_u64().ok_or("missing map command seat")?;
+            commands.insert(
+                seat,
+                (
+                    count_at(source),
+                    scene_rows(source, effects)?,
+                    text(&source["bandId"]),
+                    text(&source["effectId"]),
+                ),
+            );
         }
+        let global = list(&info["globalMapEffects"]);
+        if !global.is_empty() && !global_lists.contains(&global) {
+            global_lists.push(global);
+        }
+    }
+    let mut participants = BTreeMap::new();
+    for (index, player) in players.iter().enumerate() {
+        let seat = player["seat"].as_u64().unwrap_or(index as u64);
+        let golden = list(&player["units"])
+            .iter()
+            .zip(list(&data.roster["unit"]["units"][index]))
+            .filter(|(piece, row)| {
+                let def = &row["definition"];
+                piece["kind"] == "chess"
+                    && (def["golden"] == true
+                        || def["id"].as_str().is_some_and(|id| id.ends_with("_b")))
+            })
+            .count() as u64;
+        participants.insert(seat, golden);
+        commands.insert(
+            seat,
+            (
+                golden,
+                preset_rows(player, effects)?,
+                text(&player["bandId"]),
+                text(&player["commandEffectId"]),
+            ),
+        );
+    }
+
+    let mut visibility: BTreeMap<&str, bool> = stage_slots
+        .iter()
+        .filter_map(|slot| Some((slot["alias"].as_str()?, slot["hidden"] != true)))
+        .collect();
+    let mut apply = |rows: &[Value], golden: u64, band: &str, effect: &str| -> SimResult<()> {
+        for row in rows {
+            let grant = map_grant(row, effects).map_err(|error| format!(
+                "unsupported preset map effect (bandId={band}, commandEffectId={effect}): {error}"
+            ))?;
+            if let Some(grant) = grant.filter(|grant| grant.applies(golden)) {
+                for (alias, visible) in grant.aliases {
+                    if let Some(current) = visibility.get_mut(alias) {
+                        *current = visible;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    for (golden, rows, band, effect) in commands.into_values() {
+        apply(rows, golden, band, effect)?;
+    }
+    for source in global_lists.into_iter().flatten() {
+        let golden = source["seat"]
+            .as_u64()
+            .and_then(|seat| participants.get(&seat).copied())
+            .unwrap_or_else(|| count_at(source));
+        apply(
+            scene_rows(source, effects)?,
+            golden,
+            text(&source["bandId"]),
+            text(&source["effectId"]),
+        )?;
+    }
+
+    let mut deployments = Vec::new();
+    let mut units = BTreeMap::new();
+    for slot in stage_slots {
+        let alias = text(&slot["alias"]);
+        if visibility.get(alias) != Some(&true) {
+            continue;
+        }
+        let tile = tile(&slot["pos"])?;
+        if !grid.combat_tile(tile) {
+            continue;
+        }
+        let mut sides = field
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, player)| player.on_board(tile));
+        let side = if alias.ends_with("_multi_only") {
+            (field.players.len() > 1)
+                .then(|| sides.next_back())
+                .flatten()
+        } else {
+            sides.next()
+        };
+        let Some((owner, _)) = side else { continue };
+        let id = text(&slot["key"]);
+        if alias.split_once('#').is_none_or(|(unit, _)| unit != id) {
+            return Err(format!("map preset {alias} does not match unit {id}"));
+        }
+        let content = match units.entry(id) {
+            std::collections::btree_map::Entry::Occupied(entry) => Rc::clone(entry.get()),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                Rc::clone(entry.insert(prepare_map_unit(id, load_unit, effects)?))
+            }
+        };
+        deployments.push(MapUnit {
+            tile,
+            dir: slot["dir"].as_str().unwrap_or("RIGHT").into(),
+            owner,
+            content,
+            name: effects["mapUnits"][id]["name"].clone(),
+        });
     }
     state.insert(deployments);
     Ok(())
 }
 
-fn prepare_deployment(
-    seat: usize,
-    p: &Value,
-    load_unit: LoadUnit,
-    data: crate::spec_check::FieldData,
-    effects: &Value,
-) -> SimResult<Option<MapDeployment>> {
-    let band = p["bandId"].as_str().unwrap_or("");
-    for id in match_bands(p, effects) {
-        if list(&effects["presets"][id]["buffs"]).iter().any(|buff| {
-            buff["key"] == "auto_chess_change_map"
-                && buff["p"].as_object().is_some_and(|p| {
-                    p.keys()
-                        .any(|alias| alias.starts_with("trap_") && alias.contains('#'))
-                })
-        }) {
-            return Err(format!("unsupported match band device override {id}"));
-        }
-    }
-    let Some(map_band) = match_bands(p, effects).find(|id| medic_band(effects, id)) else {
-        return Ok(None);
-    };
-    if let Some(command) = p["commandEffectId"].as_str().filter(|id| !id.is_empty()) {
-        if !list(&effects["effects"][command]).iter().any(is_map_grant) {
-            return Ok(None);
-        }
-    }
-    let band = if medic_band(effects, band) {
-        band
-    } else {
-        map_band
-    };
-    let elites: Vec<usize> = list(&data.roster["unit"]["units"][seat])
-        .iter()
-        .zip(list(&p["units"]))
-        .enumerate()
-        .filter(|(_, (row, unit))| {
-            unit["kind"] == "chess"
-                && (row["definition"]["golden"] == true
-                    || row["definition"]["id"]
-                        .as_str()
-                        .is_some_and(|id| id.ends_with("_b")))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    let mut ids_by_count = Vec::new();
-    let mut definitions = Vec::new();
-    let mut units = Vec::new();
-    for n in 0..=elites.len() {
-        let variant = list(&effects["presets"][band]["buffs"]).iter().find(|b| {
-            if b["key"] != "auto_chess_change_map" {
-                return false;
-            }
-            let params = &b["p"];
-            let threshold = num(params, "cnt", 0.);
-            match params["common_condition"].as_str() {
-                Some("condition_golden_chess_le") => n as f64 <= threshold,
-                Some("condition_golden_chess_ge") => n as f64 >= threshold,
-                _ => false,
-            }
-        });
-        let Some(params) = variant.and_then(|v| v["p"].as_object()) else {
-            return Err("unsupported map character condition".into());
-        };
-        let mut ids = params
-            .iter()
-            .filter(|(k, v)| k.contains('#') && v.as_f64().is_some_and(|x| x > 0.))
-            .filter_map(|(k, _)| k.split_once('#').map(|(id, _)| id));
-        let id = ids.next().ok_or("missing map character variant")?;
-        if ids.any(|other| other != id) || !effects["mapUnits"][id].is_object() {
-            return Err(format!("unsupported map character variant {id}"));
-        }
-        let index = if let Some(index) = definitions.iter().position(|old| *old == id) {
-            index
-        } else {
-            let index = units.len();
-            units.push(prepare_map_unit(id, load_unit, data.stage, effects)?);
-            definitions.push(id);
-            index
-        };
-        ids_by_count.push(index);
-    }
-    Ok(Some(MapDeployment {
-        seat,
-        elites,
-        by_count: ids_by_count,
-        units,
-    }))
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
 }
 
-fn prepare_map_unit(
-    id: &str,
-    load_unit: LoadUnit,
-    data: &Value,
-    effects: &Value,
-) -> SimResult<MapUnit> {
+fn scene_rows<'a>(source: &Value, effects: &'a Value) -> SimResult<&'a [Value]> {
+    let id = text(&source["effectId"]);
+    effects["effects"][id]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| {
+            format!(
+                "unsupported map effect record (seat={}, bandId={}, effectId={id})",
+                source["seat"],
+                text(&source["bandId"])
+            )
+        })
+}
+
+fn prepare_map_unit(id: &str, load_unit: LoadUnit, effects: &Value) -> SimResult<Rc<UnitContent>> {
     let raw = &effects["mapUnits"][id];
+    if !raw.is_object() {
+        return Err(format!("unsupported map character {id}"));
+    }
     let mut content = load_unit(&json!({"definition":raw}), "map")?;
     for (i, t) in list(&raw["talents"]).iter().enumerate() {
         if let Some(m) = raw["statTalents"][i].as_object() {
@@ -147,24 +191,11 @@ fn prepare_map_unit(
             });
         }
     }
-    let mut slots = vec![];
-    for s in list(&data["mapChars"]) {
-        if s["key"] == id {
-            slots.push((
-                tile(&s["pos"])?,
-                s["dir"].as_str().unwrap_or("RIGHT").to_owned(),
-                s["alias"].as_str().unwrap_or("").contains("multi_only"),
-            ));
-        }
-    }
-    Ok(MapUnit {
-        slots,
-        content: Rc::new(content),
-        name: raw["name"].clone(),
-    })
+    Ok(Rc::new(content))
 }
 
 impl hooks::Hooks {
+    /// Map visibility has already been evaluated against the opening board snapshot.
     pub fn install_map_unit_deployment(&mut self) {
         self.on_battle_start.on(0, true, Battle::deploy_map_units);
     }
@@ -172,55 +203,29 @@ impl hooks::Hooks {
 
 impl Battle {
     fn deploy_map_units(&mut self) {
-        let Some(deployments) = self.content.get_mut::<Vec<MapDeployment>>() else {
+        let Some(deployments) = self.content.get_mut::<Vec<MapUnit>>() else {
             return;
         };
-        let deployments = std::mem::take(deployments);
-        let prepared = deployments.len() as i64;
-        let shared = self.field.players.len() > 1;
-        for (order, config) in deployments.into_iter().enumerate() {
-            let player = &self.field.players[config.seat];
-            let count = config
-                .elites
-                .iter()
-                .filter(|&&i| self.actors[player.roster_start + i].alive)
-                .count();
-            let map = &config.units[config.by_count[count]];
-            let left = player.map_unit((9, 2), "RIGHT", false).0.1;
-            let right = player.map_unit((9, 10), "RIGHT", false).0.1;
-            let Some((tile, dir, _)) = map
-                .slots
-                .iter()
-                .filter(|(p, _, multi_only)| {
-                    (shared || !multi_only) && self.grid.inside(*p) && !self.reserved(*p, None)
-                })
-                .min_by_key(|(p, _, multi_only)| {
-                    (
-                        shared && !(left.min(right)..=left.max(right)).contains(&p.1),
-                        *multi_only,
-                    )
-                })
-            else {
-                continue;
-            };
+        let deploy: Vec<_> = std::mem::take(deployments)
+            .into_iter()
+            .filter(|map| self.grid.combat_tile(map.tile) && !self.reserved(map.tile, None))
+            .collect();
+        let count = deploy.len() as i64;
+        for (order, map) in deploy.into_iter().enumerate() {
             let index = self.actors.len();
-            let mut actor = Actor::from_unit(
-                Rc::clone(&map.content),
-                *tile,
-                map.name.clone(),
-                &self.buff_seq,
-            );
-            actor.fields.dir.clone_from(dir);
-            actor.field_owner = Some(config.seat);
+            let mut actor = Actor::from_unit(map.content, map.tile, map.name, &self.buff_seq);
+            actor.fields.dir = map.dir;
+            actor.field_owner = Some(map.owner);
             actor.token = Some(Token {
-                owner: index,
+                owner: Some(index),
                 kind: TokenKind::Map,
                 removed: false,
             });
             self.push_actor(actor);
             self.install_actor_hooks(index);
             if self.deploy(index, false) {
-                self.actors[index].aggro = order as i64 - prepared;
+                self.actors[index].aggro = order as i64 - count;
+                self.actors[index].opening_rank = Some(order as i64 - count);
             } else {
                 self.remove_actor_handlers(index);
             }

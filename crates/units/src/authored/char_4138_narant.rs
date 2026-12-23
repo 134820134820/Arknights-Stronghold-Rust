@@ -95,6 +95,7 @@ pub(super) fn configure(
     if k.id == S1 {
         k.kind = SkillKind::Toggle;
         let shrink = (-n(bb, "ability_range_forward_extend", -1.).round()).max(0.) as i32;
+        // The range loses its farthest tiles in each row separately.
         let mut far = BTreeMap::new();
         for &[r, col] in &unit.range {
             far.entry(r)
@@ -160,7 +161,7 @@ fn up(a: &Actor) -> bool {
     a.alive && !a.hidden
 }
 
-// tier1.js cheb measures to the occupied body of a large enemy.
+// For a large enemy the distance is measured to the nearest tile its body occupies.
 fn near(a: &Actor, enemy: &Actor) -> bool {
     enemy.body_tile_reach(a.tile()) <= 1
 }
@@ -220,6 +221,7 @@ fn apply_loss(b: &mut Battle, j: usize) {
 }
 
 fn steal(b: &mut Battle, i: usize, j: usize, c: Narantuya) {
+    // Stolen stats add up per thief; for each stat the enemy suffers only the strongest thief's total.
     let times = if near(&b.actors()[i], &b.actors()[j]) {
         c.near_steals
     } else {
@@ -266,12 +268,13 @@ fn bounce(
         seen.push(on);
     }
     if left > 0 && flight.home(b) {
+        // A bounce looks for its next target within 1.7 tiles.
         let (x, y) = point;
         let target = b
             .actors()
             .iter()
             .enumerate()
-            .filter(|(j, a)| Some(*j) != on && selectable(b, i, *j) && a.body_near(x, y, 1.7))
+            .filter(|(j, a)| Some(*j) != on && selectable(b, i, *j) && a.overlaps_circle(x, y, 1.7))
             .map(|(j, a)| {
                 let (ex, ey) = a.position();
                 (
@@ -306,10 +309,12 @@ fn dash(b: &mut Battle, i: usize, flight: ReturningAttack, point: (f64, f64), ah
         let (row, col) = rotate_offset((0, 1), a.direction());
         (f64::from(col), f64::from(row))
     };
+    // The outward flight covers one tile per second.
     let end = EnemyShotTarget::Point(x + dx * ahead, y + dy * ahead);
     let deployment = a.deployment();
     b.projectile_from(i, point, end, 1., true, move |b, _, x, y| {
         if let Some(path) = flight.come_back(b, (x, y)) {
+            // Each return checks for hits on its own, from the moment it begins.
             let returns = b.content_mut().get_or_default::<Returns>();
             returns.next += 1;
             let id = returns.next;
@@ -352,7 +357,7 @@ fn hit_passing(b: &mut Battle, id: u64) {
                 .filter_map(|(j, a)| {
                     (!pass.victims.contains(&j)
                         && selectable(b, i, j)
-                        && a.body_near(x, y, c.pass_radius))
+                        && a.overlaps_circle(x, y, c.pass_radius))
                     .then_some(j)
                 })
                 .collect();
@@ -408,7 +413,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         if c.miss.iter().any(|&p| p > 0.) && b.content().get::<MissInstalled>().is_none() {
             b.content_mut().insert(MissInstalled);
-            b.hooks_mut().on_damage_hit.on(300, false, miss_hit);
+            b.hooks_mut().on_damage_hit.on(300, false, miss_hit); // miss rolls run early
         }
         b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
             let Some(i) = b.hook_owner() else { return };
@@ -432,6 +437,7 @@ pub(super) fn install(h: &mut Hooks) {
         let s = b.actor_mut(i).content_mut().get_or_default::<Stash>();
         s.loot = [0.; 2];
         s.hurt_at = f64::NEG_INFINITY;
+        // This also runs at the opening deployment.
         sync_calm(b, i, c);
     });
     h.on_damage_hit.on(0, false, |b, j, hit| {
@@ -536,6 +542,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
         if s3 {
+            // The blast covers the 3x3 tiles around the catcher's current tile.
             const AROUND: [[i32; 2]; 9] = [
                 [-1, -1],
                 [-1, 0],

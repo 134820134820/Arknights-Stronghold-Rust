@@ -1,10 +1,15 @@
-use super::helpers::{area_allies, area_allies_in_cross, hurt};
+use super::helpers::{area_allies_in_cross, hurt};
 use super::*;
 use simcore_engine::engine::BuffTicker;
 
 const DRIFT: usize = 0;
 const STORM: usize = 1;
-const CLIPS: [f64; 2] = [2.333, 1.333];
+const CLIPS: [f64; 2] = [70. / 30., 40. / 30.]; // cast lengths of drift and storm
+/// Mark is cast once, 1 s after entry at the earliest, and ignores silence. The cast lasts 2.333333 s.
+const MARK: &str = "Mark";
+const MARK_INITIAL: f64 = 1.;
+const MARK_COOLDOWN: f64 = 9999.;
+const MARK_CLIP: f64 = 2.333333;
 
 #[derive(Debug)]
 pub(super) struct Params {
@@ -28,7 +33,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 #[derive(Debug)]
 struct Sand {
     left: [f64; 2],
-    enraged: bool,
 }
 
 fn storm_tick(battle: &mut Battle, target: usize, buff: &Buff) {
@@ -56,10 +60,10 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(params) = ability.config::<Params>() else {
             return;
         };
+        helpers::low_hp_buff(battle, i, params.threshold, "dmgDealtMul", params.damage_scale);
         let actor = battle.actor_mut(i);
         actor.content_mut().insert(Sand {
             left: params.skills.each_ref().map(|s| num(s, "initCooldown", 0.)),
-            enraged: false,
         });
         if params.shield > 0. {
             let mut buff = Buff::new("ab:sandDef", json!({"defFlat": params.defense}));
@@ -70,23 +74,9 @@ pub(super) const HOOKS: Hooks = Hooks {
             actor.put(buff);
         }
     }),
-    taken: Some(|battle, i, ability, _, _| {
-        let Some(params) = ability.config::<Params>() else {
-            return;
-        };
-        let actor = battle.actor_mut(i);
-        if actor.effective_hp_ratio() < params.threshold
-            && let Some(sand) = actor.content_mut().get_mut::<Sand>()
-            && !sand.enraged
-        {
-            sand.enraged = true;
-            let mut buff = Buff::new("ab:lowhp", json!({"dmgDealtMul": params.damage_scale}));
-            buff.persist = true;
-            actor.put(buff);
-        }
-    }),
     tick_hidden: true,
     tick: Some(|battle, i, _| {
+        tick_skill(battle.actor_mut(i), MARK, MARK_INITIAL);
         if let Some(sand) = battle.actor_mut(i).content_mut().get_mut::<Sand>() {
             for left in &mut sand.left {
                 *left -= DT;
@@ -100,7 +90,23 @@ pub(super) const HOOKS: Hooks = Hooks {
         if !actor.can_cast_enemy_skill(battle.time(), false) {
             return None;
         }
-        let ready = |slot: usize| !params.skills[slot].is_null() && sand.left[slot] <= 1e-9;
+        let now = battle.time();
+        // Mark (priority 1) goes before DriftSand and SandStorm (priority 0) once, on a ready attack with a target
+        // on the field. It takes that attack and deals no damage.
+        if skill_ready(actor, MARK)
+            && can_cast_skill(actor, now, MARK)
+            && (0..battle.actors().len()).any(|j| battle.enemy_can_target(i, j, true))
+        {
+            let e = battle.actor_mut(i);
+            let seconds = Cast::Clip(MARK_CLIP).seconds(e);
+            begin_skill(e, MARK, MARK_COOLDOWN, seconds);
+            return Some(seconds);
+        }
+        let ready = |slot: usize| {
+            !params.skills[slot].is_null()
+                && sand.left[slot] <= 1e-9
+                && can_cast_skill(actor, now, params.skills[slot]["prefabKey"].as_str().unwrap_or_default())
+        };
         let drift = ready(DRIFT);
         let storm = ready(STORM);
         if !drift && !storm {
@@ -156,7 +162,13 @@ pub(super) const HOOKS: Hooks = Hooks {
             }
         } else {
             let (x, y) = battle.actors()[target].position();
-            let area: Vec<_> = area_allies(battle, i, x, y, 1.).collect();
+            // The shot hits everything in a 3x3 box, whatever the target's size.
+            let area: Vec<_> = (0..battle.actors().len())
+                .filter(|&j| {
+                    battle.actors()[j].overlaps_box(x, y, 1.5, 1.5)
+                        && battle.enemy_area_selectable(i, j)
+                })
+                .collect();
             for ally in area {
                 let mut buff = Buff::new("ab:sandStorm", json!({"atkPct": num(bb, "atk", 0.)}));
                 buff.left = num(bb, "duration", 0.);

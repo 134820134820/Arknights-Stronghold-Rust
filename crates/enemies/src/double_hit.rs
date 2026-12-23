@@ -4,7 +4,6 @@ use super::*;
 pub(super) struct PowerAttack {
     nth: f64,
     scale: f64,
-    element: Option<burn_hit::Params>,
 }
 
 pub(super) fn read(input: AbilityInput<'_>) -> PowerAttack {
@@ -12,11 +11,8 @@ pub(super) fn read(input: AbilityInput<'_>) -> PowerAttack {
     let sp = num(skill, "spCost", 0.);
     let scale = num(&skill["bb"], "atk_scale", 1.);
     PowerAttack {
-        nth: if sp > 0. { sp + 1. } else { 3. },
+        nth: if sp > 0. { sp + 1. } else { 3. }, // SP attacks charge it and the next one is powered; every third by default
         scale: if scale == 0. { 1. } else { scale },
-        element: input.record["element"]
-            .as_str()
-            .map(|_| burn_hit::read(input)),
     }
 }
 
@@ -27,7 +23,7 @@ struct Strike {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    // nthAttackPower.before tracks the current attack for the damage frame.
+    // Remember the strength of the current attack for its damage frame.
     before_attack: Some(|battle, source, ability| {
         let Some(config) = ability.config::<PowerAttack>() else {
             return;
@@ -42,7 +38,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             1.
         };
     }),
-    // nthAttackPower.hitOut scales the amount before defense.
+    // Scales the amount before defense.
     hit_out: Some(|battle, source, _, _, event| {
         if event.is_attack
             && let Some(strike) = battle.actors()[source].content().get::<Strike>()
@@ -50,14 +46,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             event.amount *= strike.scale;
         }
     }),
-    dealt: Some(|battle, source, target, ability, _, _| {
-        let Some(config) = ability.config::<PowerAttack>() else {
-            return;
-        };
-        if let Some(element) = config.element {
-            burn_hit::apply(battle, source, target, element);
-            return;
-        }
+    dealt: Some(|battle, source, target, _, _, _| {
+        // The attack deals a second physical hit at the same scale.
         let actor = &battle.actors()[source];
         if let Some(strike) = actor.content().get::<Strike>()
             && battle.actors()[target].is_alive()
@@ -72,7 +62,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             battle.deal_damage(target, event);
         }
     }),
-    // nthAttackPower.attack advances only on a completed attack.
+    // The count advances only on a completed attack.
     after_attack: Some(|battle, source, _, _| {
         battle
             .actor_mut(source)

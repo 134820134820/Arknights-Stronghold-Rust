@@ -32,6 +32,7 @@ pub(super) fn configure(
     let bb = &d["skill"]["bb"];
     let third = k.id == SKILLS[1];
     let second = k.id == SKILLS[2];
+    // S3 has a line range across the whole field, even when a skill change selects it.
     if !second {
         attack_bonus(k, bb);
     }
@@ -134,7 +135,7 @@ fn install_fartooth(b: &mut Battle, owner: usize) {
                 if hit.source == Some(i)
                     && amount > 0.
                     && hit.is_attack
-                    && hit.attack_type != simcore_engine::engine::AttackType::Splash
+                    && !hit.off_target
                     && b.actors()[j].is_enemy()
                     && b.actors()[j].alive
                     && b.actors()[j].hp() > 0.

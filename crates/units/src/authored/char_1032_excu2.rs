@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/chess_char_5_01-excu2.js — chess_char_5_01_a.
 use super::{tier5::*, *};
 use crate::professions::ReaperHealScale;
 use simcore_engine::engine::{AttackPath, Battle, Buff, DamageEvent, Flag, InjuryDodge};
@@ -8,6 +7,7 @@ const S1: &str = "skchr_excu2_1";
 const S2: &str = "skchr_excu2_2";
 const S3: &str = "skchr_excu2_3";
 const DODGE: &str = "excu2:meleeDodge";
+const AMMO_DODGE: &str = "excu2:ammoDodge";
 const VERDICT: &str = "excu2:verdict";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
@@ -24,19 +24,23 @@ struct Verdict {
 struct Executor {
     double_attack: f64,
     per_round: f64,
+    followup_penetration: f64,
     laterano_ammo: usize,
     laterano_cap: usize,
     dodge: f64,
+    ammo_dodge: f64,
+    ammo_ratio: f64,
     refill: usize,
     verdict: Option<Verdict>,
 }
 
 #[derive(Debug, Default)]
 struct State {
+    magazine: usize,
     spent: usize,
     extra_attack: bool,
     attempting_dodge: Cell<bool>,
-    /// S3 `unit.mem.verdict`: enemies hit during the skill, in first-hit order.
+    /// S3: enemies hit during the skill, in first-hit order.
     verdict: Option<Vec<usize>>,
 }
 
@@ -57,7 +61,7 @@ pub(super) fn configure(
         _ => 12.,
     };
     skill.ammo = n(bb, "attack@trigger_time", default_ammo).max(1.) as usize;
-    let mut mods = vec![("atkPct", n(bb, "atk", 0.))];
+    let mut mods = vec![("atkPct", n(bb, "atk", 0.) + n(second, "atk", 0.))];
     match skill.id.as_str() {
         S1 => {
             mods.push(("defIgnoreFlat", n(bb, "def_penetrate_fixed", 0.)));
@@ -67,7 +71,7 @@ pub(super) fn configure(
             let bat = bat_pct(n(bb, "base_attack_time", 0.), unit.stats.bat);
             mods.push(("batPct", bat));
             skill.range = grid(&raw["rangeGrid"]);
-            // The spec's `attack` (onEachHit) is an attack override for the whole skill.
+            // The skill overrides the attack for its whole duration.
             skill.attack.enabled = true;
         }
         _ => {
@@ -81,7 +85,7 @@ pub(super) fn configure(
             .map(|(k, v)| (k.to_owned(), v)),
     );
     if !d["moduleTalents"]["trigger_cnt[equip]"].is_null() {
-        // REA-Y's DISPLAY trait value is ASPD; the reaper heal keeps the base value.
+        // This module's trait value is attack speed; the reaper heal keeps the base value.
         unit.profile.trait_behavior = Some(TraitBehavior::Reaper {
             heal: 50.,
             ignore_buff_damage: false,
@@ -90,10 +94,13 @@ pub(super) fn configure(
     unit.install_owned_hooks = Some(install_talents);
     unit.kit_config = Some(Rc::new(Executor {
         double_attack: n(first, "prob", 0.),
+        followup_penetration: n(first, "def_penetrate_fixed", 0.),
         per_round: n(first, "prob_add", 0.),
         laterano_ammo: n(second, "add_count", 1.).max(0.) as usize,
         laterano_cap: n(second, "add_count_max_stack", 4.).max(0.) as usize,
         dodge: n(bb, "prob", 0.),
+        ammo_dodge: n(second, "prob", 0.),
+        ammo_ratio: n(second, "ratio", 0.),
         refill: n(bb, "recover_cnt", 1.).max(0.) as usize,
         verdict: (skill.id == S3).then(|| Verdict {
             atk: n(bb, "attack@atk", 0.),
@@ -125,10 +132,37 @@ fn after_injury(b: &mut Battle, i: usize, _: &Buff, _: &DamageEvent, _: f64, _: 
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    // The penetration applies to every shot after the first, including its splash.
+    h.on_damage_calculate.on(0, false, |b, _, hit| {
+        if hit.is_attack
+            && let Some(i) = hit.source
+            && let Some(cfg) = b.actors()[i].unit_config::<Executor>()
+            && b.actors()[i].content().get::<State>().is_some_and(|s| s.extra_attack)
+        {
+            hit.def_ignore_flat += cfg.followup_penetration;
+        }
+    });
     h.on_skill_open.on(0, false, |b, i, skill| {
         let Some(cfg) = b.actors()[i].unit_config::<Executor>().copied() else {
             return;
         };
+        if cfg.ammo_dodge > 0. {
+            let mut buff = Buff::new(AMMO_DODGE, Value::Null);
+            buff.injury.dodge = Some(InjuryDodge {
+                matches: |b, i, hit| {
+                    let a = &b.actors()[i];
+                    let Some(cfg) = a.unit_config::<Executor>() else { return false };
+                    // The module reads the current maximum, including Laterano ammo.
+                    let max = a.content().get::<State>().map_or(0, |s| s.magazine);
+                    matches!(hit.kind, DamageType::Phys | DamageType::Arts)
+                        && a.active
+                        && a.skill_rounds() as f64 >= max as f64 * cfg.ammo_ratio
+                },
+                probability: Some(cfg.ammo_dodge),
+                consume_on_success: false,
+            });
+            b.actor_mut(i).put(buff);
+        }
         if skill.id == S2 {
             let mut buff = Buff::new(DODGE, Value::Null);
             buff.injury.priority = 2000;
@@ -140,7 +174,7 @@ pub(super) fn install(h: &mut Hooks) {
             buff.injury.observe = Some(after_injury);
             b.actor_mut(i).put(buff);
         }
-        // skchr_excu2_3.onStart: the reaper trait reads profile.selfHeal on every output.
+        // S3 start: the reaper trait reads this heal ratio on every output.
         if let Some(v) = cfg.verdict {
             state(b, i).verdict = Some(Vec::new());
             b.actor_mut(i)
@@ -149,7 +183,7 @@ pub(super) fn install(h: &mut Hooks) {
                 .0 = Some(v.heal_ratio);
         }
     });
-    // skchr_excu2_3.attack.onEachHit: main and splash victims of an attack under the skill override.
+    // S3: main and splash victims of an attack made under the skill.
     h.on_main_attack_hit.on(0, false, |b, i, j, impact| {
         verdict_hit(b, i, j, impact.is_skill())
     });
@@ -173,6 +207,7 @@ pub(super) fn install(h: &mut Hooks) {
         if let Some(v) = cfg.verdict {
             verdict_end(b, i, v);
         }
+        b.actor_mut(i).remove(AMMO_DODGE);
         b.actor_mut(i).remove(DODGE);
     });
 }
@@ -191,10 +226,10 @@ fn verdict_hit(b: &mut Battle, i: usize, j: usize, is_skill: bool) {
     }
 }
 
-// skchr_excu2_3.onEnd: runs while the skill mods and the verdict stacks still apply.
+// S3 end: runs while the skill mods and the verdict stacks still apply.
 fn verdict_end(b: &mut Battle, i: usize, v: Verdict) {
     let hit = state(b, i).verdict.take();
-    // selfHeal is restored before the final damage, whose reaper heals use the trait value.
+    // The trait's heal ratio is restored before the final damage, whose reaper heals use it.
     b.actor_mut(i)
         .content_mut()
         .get_or_default::<ReaperHealScale>()
@@ -302,8 +337,9 @@ fn install_talents(b: &mut Battle, unit: usize) {
                 .count();
             b.actor_mut(i)
                 .add_ammo(allies.min(cfg.laterano_cap) * cfg.laterano_ammo);
+            state(b, i).magazine = b.actors()[i].skill_rounds();
         });
-    // chess_char_5_01_a.install runs after the talents: S3 +attack@atk ATK per bullet spent.
+    // S3: each bullet spent adds `attack@atk` ATK. Installed after the talents.
     if b.actors()[unit]
         .unit_config::<Executor>()
         .is_some_and(|c| c.verdict.is_some())
@@ -320,6 +356,7 @@ fn install_talents(b: &mut Battle, unit: usize) {
                 else {
                     return;
                 };
+                // The buff already held gains a stack in place.
                 let mut buff = b.actors()[i]
                     .buffs()
                     .iter()

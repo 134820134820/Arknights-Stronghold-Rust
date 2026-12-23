@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/chess_char_5_15-thorn2.js — chess_char_5_15_a
 use super::*;
 use serde_json::{Map, json};
 use simcore_engine::engine::{AttackType, Battle, Buff, DT, DamageEvent, Flag, hooks::Hooks};
@@ -29,6 +28,7 @@ struct Thorn {
     growth: f64,
     speed: f64,
     heal_taken: f64,
+    regen_taken: f64,
     regen: f64,
     def: f64,
     anchors: usize,
@@ -92,6 +92,18 @@ pub(super) fn configure(
             unit.range = range;
         }
     }
+    // S2 on enemies: the flat and the by-max-HP regeneration
+    // are both scaled by factors from the skill blackboard.
+    // The engine keeps one regeneration total, so both scalers must agree.
+    let regen_taken = if skill.id == S2 {
+        let flat = 1. + need(bb, "hp_recovery_per_sec", &unit.id)?;
+        if flat != 1. + need(bb, "hp_recovery_per_sec_by_max_hp_ratio", &unit.id)? {
+            return Err(format!("{}: S2 must scale flat and by-max-HP regeneration equally", unit.id));
+        }
+        flat
+    } else {
+        1. + v("hp_recovery_per_sec", 0.)
+    };
     unit.kit_config = Some(Rc::new(Thorn {
         extend: n(t0, "projectile_extend", 0.).min(n(t0, "projectile_extend_max", f64::INFINITY)),
         road: n(t1, "cnt", 6.) as usize,
@@ -114,6 +126,7 @@ pub(super) fn configure(
         growth: v("value", 0.),
         speed: v("projectile_move_speed", 0.),
         heal_taken: v("heal_scale", 1.).max(0.),
+        regen_taken: regen_taken.max(0.),
         regen: if skill.id == S1 {
             v("hp_recovery_per_sec_ratio", 0.)
         } else {
@@ -150,11 +163,11 @@ fn allies(b: &Battle, i: usize) -> impl Iterator<Item = usize> + '_ {
         .map(|(j, _)| j)
 }
 
-fn foes(b: &Battle, x: f64, y: f64, radius: f64) -> impl Iterator<Item = usize> + '_ {
+fn tide_foes(b: &Battle, x: f64, y: f64, radius: f64) -> impl Iterator<Item = usize> + '_ {
     b.actors()
         .iter()
         .enumerate()
-        .filter(move |(_, a)| a.is_area_target() && !a.stealthed() && a.body_near(x, y, radius))
+        .filter(move |(_, a)| a.is_area_target() && !a.stealthed() && a.overlaps_circle(x, y, radius))
         .map(|(j, _)| j)
 }
 
@@ -310,6 +323,48 @@ fn start(b: &mut Battle, i: usize, skill: &str) {
             elapsed: 0.,
         });
     }
+    if skill == S2 {
+        let seq = state.seq;
+        tide_damage(b, i, seq);
+    }
+}
+
+// S2 creates a separate damage effect, which others do not replace, per
+// enemy and alchemy unit. In this mode each entry draws its own delay.
+// Movement and the friendly aura retain their coarser update interval.
+fn tide_damage(b: &mut Battle, i: usize, seq: u32) {
+    let mut timers: Vec<(usize, f64)> = Vec::new();
+    b.every_owned_effect(i, DT, false, move |b| {
+        let a = &b.actors()[i];
+        let Some(zone) = a.content().get::<Zones>().and_then(|state| {
+            state
+                .zones
+                .iter()
+                .find(|z| matches!(z.kind, Kind::Tide(_, _, id) if id == seq))
+        }) else {
+            return false;
+        };
+        let c = a.unit_config::<Thorn>().unwrap();
+        let scale = c.arts[0];
+        let radius = c.radius + c.growth * zone.elapsed;
+        let inside: Vec<_> = tide_foes(b, zone.x, zone.y, radius)
+            .filter(|&j| !b.actors()[j].is_flying())
+            .collect();
+        let now = b.time();
+        timers.retain(|(j, _)| inside.contains(j));
+        for j in inside {
+            if !timers.iter().any(|&(target, _)| target == j) {
+                timers.push((j, now + b.rng_draw()));
+            }
+        }
+        for (j, next) in &mut timers {
+            if now + 1e-9 >= *next && b.actors()[*j].alive {
+                *next += 1.;
+                damage(b, i, *j, scale, "alchemy");
+            }
+        }
+        true
+    });
 }
 
 fn damage(b: &mut Battle, i: usize, j: usize, scale: f64, tag: &'static str) {
@@ -386,24 +441,22 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
                 z.x = (z.x + dx * IV).clamp(c0, c1);
                 z.y = (z.y + dy * IV).clamp(r0, r1);
                 let r = c.radius + c.growth * z.elapsed;
-                let targets: Vec<_> = foes(b, z.x, z.y, r)
+                let targets: Vec<_> = tide_foes(b, z.x, z.y, r)
                     .filter(|&j| !b.actors()[j].is_flying())
                     .collect();
+                // Every alchemy unit holds its own instance on an enemy, so overlapping units multiply.
                 for &j in &targets {
                     apply(
                         b,
                         j,
-                        "thorn2:rot",
+                        &format!("thorn2:rot:{}:{}", i + 1, seq),
                         HOLD,
-                        json!({"healingTakenMul":c.heal_taken}),
+                        json!({"healingTakenMul":c.heal_taken,"hpRegenMul":c.regen_taken}),
                         None,
                     );
                 }
                 if z.acc >= 1. - 1e-9 {
                     z.acc -= 1.;
-                    for j in targets {
-                        damage(b, i, j, c.arts[0], "alchemy");
-                    }
                     for j in b.ally_targets_in_radius(i, (z.x, z.y), r) {
                         damage(b, i, j, c.arts[0], "alchemy");
                     }
@@ -435,7 +488,11 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
                     (z.x, z.y) = a.position();
                 }
                 let n = c.steps.min(((z.elapsed - IV + 1e-9) / c.interval).floor());
-                let targets: Vec<_> = foes(b, z.x, z.y, 1.5).collect();
+                // S3 uses its own polygon range, not the growing circle of S2.
+                let targets: Vec<_> = b.actors().iter().enumerate()
+                    .filter(|(_, a)| a.is_area_target() && !a.stealthed() && a.body_near(z.x, z.y, 1.5))
+                    .map(|(j, _)| j)
+                    .collect();
                 for &j in &targets {
                     if let Some((_, old)) = debuffs.iter_mut().find(|(id, _)| *id == j) {
                         *old = old.max(n);
@@ -485,7 +542,9 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_skill_open.on(0, false, |b, i, k| start(b, i, &k.id));
+    // Each skill's zone lands with its projectile when the spell comes, and the target is taken then.
+    // S2 falls back to a tile when there is no target.
+    h.on_skill_spell.on(0, false, |b, i, k| start(b, i, &k.id));
 }
 
 fn install_timers(b: &mut Battle, i: usize) {

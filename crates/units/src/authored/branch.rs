@@ -79,7 +79,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.apply_status(Some(i), i, event);
         }
     });
-    h.on_skill_tick.on(0, false, |b, i, k| {
+    h.on_skill_tick.on_kit::<Branch>(|b, i, k| {
         let a = &b.actors()[i];
         if k.id == SKILLS[1]
             && a.attack_cooldown() <= 0.
@@ -116,6 +116,7 @@ fn install_branch(b: &mut Battle, i: usize) {
             if emits && b.hook_owner() == Some(i) && b.actors()[i].alive {
                 let a = &b.actors()[i];
                 let amount = a.max_hp() * a.unit_config::<Branch>().unwrap().heal_ratio;
+                // This talent restores HP even when ordinary healing is blocked.
                 let options = HealOptions {
                     ignore_heal_free: true,
                     ..HealOptions::SELF

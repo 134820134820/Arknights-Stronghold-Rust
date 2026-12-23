@@ -124,7 +124,7 @@ fn pursuit(
         }
         if hits > 1
             && let Some(&next) = b
-                .ordered_foes_in_radius((x, y), 1.5, &seen, RadiusOrder::Body)
+                .ordered_overlapping_foes((x, y), 1.5, &seen, RadiusOrder::Body)
                 .first()
         {
             pursuit(b, source, (x, y), next, hits - 1, seen.clone(), cfg);
@@ -138,12 +138,13 @@ fn install_archet(b: &mut Battle, i: usize) {
         tactics(b, i, cfg.tactics_sp);
         true
     });
+    // Register the module's ground attack-speed
+    // bonus once, after the talent effects,
+    // so the updates run in deployment order.
     if cfg.ground_aspd > 0. {
         b.every_owned_effect(i, 0.1, false, move |b| {
             let a = &b.actors()[i];
-            let want = a.alive
-                && !a.hidden
-                && !b.current_range_targets(i, false, true, None, 1).is_empty();
+            let want = a.alive && !a.hidden && b.range_has(i, true, 1);
             let key = GROUND;
             let present = a.buffs.iter().any(|buff| buff.key == key);
             if want && !present {
@@ -173,12 +174,17 @@ fn install_archet(b: &mut Battle, i: usize) {
             b.actor_mut(i).put(shield);
         }
     });
-    hooks.on_skill_open.on_owned(i, 0, false, |b, i, sk| {
-        if b.hook_owner() == Some(i)
-            && sk.id == "skchr_archet_2"
-            && let Some(cfg) = b.actors()[i].unit_config::<Archet>().copied()
-            && let Some(&first) = b.current_range_targets(i, true, false, None, 1).first()
-        {
+    // S2 is aimed and fired when its spell lands, not at the cast's start.
+    hooks.on_skill_spell.on_owned(i, 0, false, |b, i, sk| {
+        if b.hook_owner() != Some(i) || sk.id != "skchr_archet_2" {
+            return;
+        }
+        // The target is picked at the spell; with none in range nothing is fired.
+        let Some(&first) = b.current_range_targets(i, true, false, None, 1).first() else {
+            b.spell_found_no_target(i);
+            return;
+        };
+        if let Some(cfg) = b.actors()[i].unit_config::<Archet>().copied() {
             pursuit(
                 b,
                 i,
@@ -203,7 +209,7 @@ fn install_archet(b: &mut Battle, i: usize) {
                 return;
             }
             for j in b
-                .ordered_foes_in_radius(point, 1.5, impact.main_target().as_slice(), RadiusOrder::Body)
+                .ordered_overlapping_foes(point, 1.5, impact.main_target().as_slice(), RadiusOrder::Body)
                 .into_iter()
                 .take(cfg.scatter_count)
             {

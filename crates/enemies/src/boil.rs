@@ -1,3 +1,4 @@
+// 鼎沸: periodic Arts and Burn damage.
 use super::*;
 use simcore_model::combat::Status;
 #[derive(Debug, Default)]
@@ -16,6 +17,7 @@ pub(super) fn read(a: AbilityInput<'_>) -> (f64, f64, f64) {
 }
 pub(super) const HOOKS: Hooks = Hooks {
     spawn: Some(|b, i, _| {
+        // 鼎沸 is immune to sluggish.
         install_status_rejection(b, i, 50, |_, status| status == Status::Sluggish);
     }),
     tick_hidden: true,
@@ -40,7 +42,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             .filter(|&j| {
                 b.enemy_area_selectable(i, j)
                     && !b.actors()[j].is_flying()
-                    && b.actors()[j].body_near(x, y, r)
+                    && b.actors()[j].overlaps_circle(x, y, r)
             })
             .collect();
         for j in ts {

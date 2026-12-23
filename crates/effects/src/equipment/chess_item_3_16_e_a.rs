@@ -46,6 +46,7 @@ pub(super) fn install(hooks: &mut Hooks) {
 mod tests {
     use super::*;
 
+    // the acarm059 shield (不退者之盾, 浓缩嗅盐, 卫护系统) blocks silence and lets palsy through.
     #[test]
     fn shield_immunity_list_follows_the_template() {
         for status in [

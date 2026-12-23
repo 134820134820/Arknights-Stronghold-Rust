@@ -9,6 +9,7 @@ const S2: &str = "skchr_mantra_2";
 const S3: &str = "skchr_mantra_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
+// Fixed intervals and projectile parameters that the skill data does not carry.
 const MARK_PERIOD: f64 = 0.5;
 const GRANT_DELAY: f64 = 0.1;
 const JUMP_RADIUS: f64 = 2.;
@@ -112,7 +113,7 @@ fn element(
     if amount <= 0. || !b.actors()[target].alive || b.actors()[target].hp() <= 0. {
         return;
     }
-    let mut hit = DamageEvent::legacy(Some(i), kind, amount, tags.to_vec());
+    let mut hit = DamageEvent::from_tags(Some(i), kind, amount, tags.to_vec());
     hit.element = Some("neural");
     hit.is_skill = skill;
     hit.can_dodge = false;
@@ -147,6 +148,7 @@ fn riders(b: &mut Battle, i: usize, target: usize, dealt: f64, c: Mantra) {
     }
 }
 
+// Nearly equal distances tie by spawn order.
 fn nearest(b: &Battle, from: (f64, f64), seen: &[usize]) -> Option<usize> {
     let (x, y) = from;
     let mut best = None;
@@ -159,7 +161,7 @@ fn nearest(b: &Battle, from: (f64, f64), seen: &[usize]) -> Option<usize> {
             || e.flag(Flag::Sleep)
             || e.stealthed()
             || seen.contains(&i)
-            || !e.body_near(x, y, JUMP_RADIUS)
+            || !e.overlaps_circle(x, y, JUMP_RADIUS)
         {
             continue;
         }
@@ -301,7 +303,7 @@ fn give_palsy(b: &mut Battle, i: usize, enemy: usize, count: usize) {
         .flatten()
     });
     let cur = palsy_of(&b.actors()[enemy]);
-    let cap: usize = if owner.is_some() { S3_CAP } else { 3 };
+    let cap: usize = if owner.is_some() { S3_CAP } else { 3 }; // 3 is the general palsy stack cap
     let added = count.min(cap.saturating_sub(cur));
     b.actor_mut(enemy)
         .content_mut()
@@ -397,7 +399,7 @@ fn sync_field(b: &mut Battle, i: usize, c: Mantra) {
 
 fn flush(b: &mut Battle, i: usize, records: Vec<(usize, Overflow)>, c: Mantra) {
     for (j, rec) in records {
-        // burstLimit(3) uses its minimum safety cap of 64.
+        // At most 64 bounces per record, as a safety cap.
         for _ in 0..rec.count.min(64) {
             bounce(b, i, j, c);
         }

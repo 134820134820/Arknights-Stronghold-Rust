@@ -2,27 +2,31 @@ use super::*;
 
 const TAKEOFF: &str = "ab:takeoff";
 
-pub(super) fn read(input: AbilityInput<'_>) -> Value {
-    input.skill("TakeOff").clone()
+pub(super) fn read(input: AbilityInput<'_>) -> family::EnemySkill {
+    input.enemy_skill("TakeOff")
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     tick: Some(|battle, source, ability| {
-        let Some(skill) = ability.config::<Value>().filter(|s| !s.is_null()) else {
-            return;
-        };
-        let now = battle.time();
-        let actor = battle.actor_mut(source);
-        if !tick_cooldown(actor, num(skill, "initCooldown", 0.))
-            || actor.blocker().is_none()
-            || !actor.can_cast_enemy_skill(now, false)
-        {
-            return;
+        if let Some(picked) = ability.config::<family::EnemySkill>().filter(|s| !s.record.is_null()) {
+            tick_skill(battle.actor_mut(source), "TakeOff", num(&picked.record, "initCooldown", 0.));
         }
-        actor
-            .content_mut()
-            .insert(SkillCooldown(num(skill, "cooldown", 0.)));
+    }),
+    // TakeOff is cast only while blocked, in place of a ready melee attack.
+    attack_turn: Some(|battle, source, ability, _| {
+        let picked = ability.config::<family::EnemySkill>().filter(|s| !s.record.is_null())?;
+        let skill = &picked.record;
+        let actor = &battle.actors()[source];
+        if !skill_turn::ready(actor, "TakeOff", num(skill, "initCooldown", 0.))
+            || !picked.pickable(actor)
+            || !can_cast_skill(actor, battle.time(), "TakeOff")
+        {
+            return None;
+        }
+        let actor = battle.actor_mut(source);
+        // TakeOff is treated as an instant cast.
+        begin_skill(actor, "TakeOff", num(skill, "cooldown", 0.), 0.);
         let bb = &skill["bb"];
         let mut flight = Buff::new(
             TAKEOFF,
@@ -31,15 +35,17 @@ pub(super) const HOOKS: Hooks = Hooks {
         flight.left = num(bb, "duration", 0.);
         flight.flags = json!({"unblockable": true, "float": true, "noDisplace": true});
         actor.put(flight);
-        let mut brake = Buff::new("ab:takeoffBrake", json!({"moveMul": 0.1}));
+        let mut brake = Buff::new("ab:takeoffBrake", json!({"moveMul": 0.1})); // moves at 10% speed while rising
         brake.left = 1.5;
         actor.put(brake);
+        Some(0.)
     }),
+    // When the flight ends, it lands slowly and stays unblockable until it is down.
     buff_expired: Some(|battle, source, _, key| {
         let actor = battle.actor_mut(source);
         if key == TAKEOFF && actor.is_alive() {
-            let mut brake = Buff::new("ab:landing", json!({"moveMul": 0.1}));
-            brake.left = 1.333;
+            let mut brake = Buff::new("ab:landing", json!({"moveMul": 0.1})); // moves at 10% speed while landing
+            brake.left = 40. / 30.;
             brake.flags = json!({"unblockable": true});
             actor.put(brake);
         }

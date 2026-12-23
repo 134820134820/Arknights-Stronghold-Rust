@@ -60,7 +60,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let blocked = actor.blocker().is_some();
         charge(actor, a, blocked);
     }),
-    // The JS enemy loop also ticks during a route's DISAPPEAR/WAIT segment.
+    // Charging continues while the enemy is hidden or waiting on its route.
     before_tick: Some(|actor, a| {
         if actor.is_hidden() {
             let blocked = actor.blocker().is_some();

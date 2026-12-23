@@ -1,3 +1,4 @@
+// 琳琅诗怀雅 and her champagne trap.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag};
@@ -37,7 +38,6 @@ struct Swire {
 struct Wallet {
     coins: f64,
     saves: i32,
-    next_heal: f64,
     bomb_hold: f64,
 }
 #[derive(Debug, Clone, Copy)]
@@ -125,11 +125,14 @@ fn stack(a: &mut Actor, key: &str, atk: f64, cap: usize) {
     v.stacks = count;
     a.put(v);
 }
-fn heal(b: &mut Battle, i: usize, c: &Swire) {
+// S1 tries to heal an ally before it attacks. Both
+// strike on frame six and share the same attack interval and interruption path.
+fn choose_attack(b: &mut Battle, i: usize) -> bool {
     let a = &b.actors()[i];
+    let c = a.unit_config::<Swire>().unwrap();
     let w = a.content.get::<Wallet>().unwrap();
-    if w.coins < c.spend || c.heal <= 0. || b.time() < w.next_heal - 1e-9 {
-        return;
+    if w.coins < c.spend || c.heal <= 0. {
+        return true;
     }
     let p = a.tile();
     let best = b
@@ -156,19 +159,16 @@ fn heal(b: &mut Battle, i: usize, c: &Swire) {
         })
         .map(|(j, _)| j);
     if let Some(j) = best {
-        let next = b.time() + a.interval();
-        let amount = a.s.atk * c.heal;
-        let w = b.actor_mut(i).content_mut().get_or_default::<Wallet>();
-        w.coins -= c.spend;
-        w.next_heal = next;
-        b.heal(i, j, amount, false);
+        b.begin_attack(i, &[j]);
+        return false;
     }
+    true
 }
 fn can_pay_for_bomb(b: &Battle, i: usize, c: &Swire) -> bool {
     b.actors()[i]
         .content
         .get::<Wallet>()
-        .is_some_and(|w| w.coins >= c.spend && b.time() >= w.bomb_hold)
+        .is_some_and(|w| w.coins >= c.spend && b.time() + 1e-9 >= w.bomb_hold)
 }
 fn place(b: &mut Battle, i: usize, c: &Swire) {
     if b.actors()[i].flag(Flag::Disarm)
@@ -208,7 +208,7 @@ fn place(b: &mut Battle, i: usize, c: &Swire) {
             .get_or_default::<Wallet>()
             .coins -= c.spend;
     } else {
-        let hold = b.time() + b.actors()[i].interval();
+        let hold = b.time() + b.actors()[i].attack_period();
         b.actor_mut(i)
             .content_mut()
             .get_or_default::<Wallet>()
@@ -256,6 +256,8 @@ fn detonate(b: &mut Battle, i: usize, c: Bomb) {
     }
     b.withdraw_token(i);
 }
+// A trap created in battle gets this hold before its own flags; one deployed from the hand runs its
+// kit after setup.
 fn setup_bomb(unit: &mut UnitContent, dynamic: bool) {
     unit.install_owned_hooks = Some(install_bomb);
     unit.elemental_hit_immune = true;
@@ -273,8 +275,11 @@ fn setup_bomb(unit: &mut UnitContent, dynamic: bool) {
 }
 fn install_swire(b: &mut Battle, unit: usize) {
     let mode = b.actors()[unit].unit_config::<Swire>().unwrap().mode;
+    if mode == 1 {
+        b.set_attack_action(unit, choose_attack);
+    }
     let h = b.hooks_mut();
-    // chess_char_3_04-swire2.js merchantInstall: a successful payment earns coins.
+    // A successful merchant payment earns coins.
     h.on_merchant_pay
         .on_owned(unit, 0, false, |b, i, cost, cancel| {
             if b.hook_owner() != Some(i) {
@@ -361,12 +366,26 @@ fn install_swire(b: &mut Battle, unit: usize) {
         return;
     }
     if mode == 1 {
-        h.on_attack.on_owned(unit, -10, false, |b, i, _, _, _| {
-            if b.hook_owner() == Some(i) {
-                let c = b.actors()[i].unit_config::<Swire>().unwrap().clone();
-                heal(b, i, &c);
-            }
-        });
+        h.on_before_attack
+            .on_owned(unit, 0, false, |b, i, targets, _, profile| {
+                if b.hook_owner() == Some(i)
+                    && targets.first().is_some_and(|&j| !b.actors()[j].is_enemy())
+                {
+                    profile.damage = DamageType::Heal;
+                    profile.heal_scale = b.actors()[i].unit_config::<Swire>().unwrap().heal;
+                }
+            });
+        h.on_attack_heal
+            .on_owned(unit, 0, false, |b, i, _, _, _, _| {
+                if b.hook_owner() == Some(i) {
+                    let spend = b.actors()[i].unit_config::<Swire>().unwrap().spend;
+                    b.actor_mut(i)
+                        .content_mut()
+                        .get_or_default::<Wallet>()
+                        .coins -= spend;
+                }
+            });
+        return;
     }
     h.on_tick.on_owned(unit, 0, false, |b, _| {
         let i = b.hook_owner().unwrap();
@@ -375,11 +394,7 @@ fn install_swire(b: &mut Battle, unit: usize) {
             return;
         }
         let c = a.unit_config::<Swire>().unwrap().clone();
-        if c.mode == 2 {
-            place(b, i, &c);
-        } else if b.had_attack_target(i) != Some(true) {
-            heal(b, i, &c);
-        }
+        place(b, i, &c);
     });
 }
 

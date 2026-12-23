@@ -2,24 +2,20 @@ use super::*;
 
 pub(super) mod shadow;
 
+/// Shadow loans can change the recipient list while a fight is running.
+/// Keep the normal slot for these listeners on every Victoria field.
+fn may_have_item<T: std::fmt::Debug + 'static>(battle: &simcore_engine::engine::Battle) -> bool {
+    has_seat_hooks::<T>(battle)
+        || battle
+            .player_effect_rosters()
+            .any(|(effects, _)| effects.layers.is_active("victoriaShip"))
+}
+
 type Handler = fn(usize, &str, &str, &Value, &mut PlayerEffects);
 
 include!(concat!(env!("OUT_DIR"), "/equipment.rs"));
 
 type Behavior = fn(usize, Option<&Value>, &mut PlayerEffects);
-
-fn status_resistable(status: simcore_model::combat::Status) -> bool {
-    use simcore_model::combat::Status;
-    matches!(
-        status,
-        Status::Stun
-            | Status::Freeze
-            | Status::Fear
-            | Status::Cold
-            | Status::Attract
-            | Status::Groundbind
-    )
-}
 
 #[derive(Clone, Copy, Debug)]
 enum DamageProc {
@@ -98,13 +94,8 @@ pub(super) fn install(
                 "eff_acarm049" => Some("act1autochess_equip_acarm049_global_buff"),
                 _ => None,
             };
-            // The season's spear and helmet fuse on acquisition. The older set uses a separate buff.
-            let stat_only = match behavior_id {
-                "eff_acarm117" => Some("act2autochess_equip_acarm117_global_buff"),
-                "eff_acarm118" => Some("act2autochess_equip_acarm118_global_buff"),
-                _ => None,
-            }
-            .is_some_and(|key| params(&item["buffs"], key).is_none());
+            // The spear and helmet fuse on acquisition; in battle they only add attributes.
+            let stat_only = matches!(behavior_id, "eff_acarm117" | "eff_acarm118");
             if !behavior_id.is_empty()
                 && special.is_none()
                 && !stat_only
@@ -149,9 +140,9 @@ pub(super) fn install(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use simcore_model::combat::Status;
 
+    // The statuses that status resistance shortens.
     #[test]
     fn class_status_list_status_resistable_category() {
         for status in [
@@ -160,20 +151,20 @@ mod tests {
             Status::Fear,
             Status::Cold,
             Status::Attract,
-            Status::Groundbind,
         ] {
-            assert!(status_resistable(status), "{status:?}");
+            assert!(status.is_status_resistible(), "{status:?}");
         }
         for status in [
             Status::Sleep,
             Status::Silence,
             Status::Palsy,
             Status::Tremble,
+            Status::Groundbind,
             Status::Disarm,
             Status::Levitate,
             Status::Bind,
         ] {
-            assert!(!status_resistable(status), "{status:?}");
+            assert!(!status.is_status_resistible(), "{status:?}");
         }
     }
 }

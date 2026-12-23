@@ -1,7 +1,8 @@
 use super::{
+    combat::Opening,
     common::SETTLE,
     phases::{Flow, FlowEvent},
-    settle::{battle_coins, count_leaks, credited_kills_of, settle_bounties, stat_add},
+    settle::{add_battle_stats, battle_coins, count_leaks, settle_bounties, stat_add},
 };
 use crate::{
     array,
@@ -9,7 +10,7 @@ use crate::{
     final_assault::{SharedBossPool, boss_pair_salt, boss_pool_hp, hidden_eligible, pair_players},
     match_state::{Match, Phase},
     number,
-    waves::{bounty_spawns, build_boss_wave},
+    waves::{boss_field_spawns, build_boss_wave},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,16 +28,13 @@ pub struct BossResolution {
     pub cumulative_damage: BTreeMap<String, f64>,
 }
 
+// Side and column offset by pairing order: the second seat plays 8 columns to the right.
 pub(crate) fn boss_seat(index: usize) -> (&'static str, i32) {
     if index == 0 { ("L", 0) } else { ("R", 8) }
 }
 
-pub(crate) fn perfect_boss(
-    victory: bool,
-    result: &crate::fields::BattleResult,
-    seat: &Value,
-) -> bool {
-    victory && *result.synthetic() != true && seat["perfect"] == true && count_leaks(seat) == 0
+pub(crate) fn perfect_boss(victory: bool, seat: &Value) -> bool {
+    victory && seat["perfect"] == true && count_leaks(seat) == 0
 }
 
 impl Match {
@@ -86,7 +84,7 @@ impl Match {
         self.state.boss_pairs = json!(groups);
         self.state.boss_pairs_round = Some(round);
         self.state.boss_waves = if waves.len() == groups.len() {
-            json!(waves).into()
+            Value::Array(waves).into()
         } else {
             Value::Null.into()
         };
@@ -131,39 +129,41 @@ impl Match {
                         .ok_or("unknown boss seat")
                 })
                 .collect::<Result<_, _>>()?;
-            let mut spawns = wave.spawns.clone();
-            for (j, &seat) in seats.iter().enumerate() {
-                let ps = &self.players[seat];
-                let (side, _) = boss_seat(j);
-                spawns.extend(bounty_spawns(
-                    &self.gd,
-                    round,
-                    &wave,
-                    &ps.bounties,
-                    &ps.player_id,
-                    Some(side),
-                ));
-            }
+            let owners: Vec<_> = seats
+                .iter()
+                .map(|&seat| {
+                    (
+                        &self.players[seat].bounties[..],
+                        &self.players[seat].player_id[..],
+                    )
+                })
+                .collect();
+            let mut spawns = boss_field_spawns(&self.gd, round, wave, &owners);
             let mut players = Vec::new();
             for (j, &seat) in seats.iter().enumerate() {
                 let (side, col) = boss_seat(j);
-                let mut input = self.battle_input(seat, side, col, &Default::default(), false);
-                input["lpForBoss"] = json!(self.state.team_lp);
-                let ev = self.emit_effect(seat,"onBattleStart",json!({"input":input,"kind":kind,"round":round,
-                    "spawns":spawns,"waveSpawns":wave.spawns,"routes":wave.routes,"side":(ids.len() > 1).then_some(side)}));
-                if let Some(updated) = ev["spawns"].as_array() {
-                    spawns.clone_from(updated);
-                }
-                players.push(
-                    ev.get("input")
-                        .filter(|x| x.is_object())
-                        .cloned()
-                        .unwrap_or(input),
+                let input = self.battle_input(seat, side, col, &Default::default(), false);
+                let (player, updated) = self.open_field(
+                    seat,
+                    input,
+                    spawns,
+                    Opening {
+                        kind,
+                        round,
+                        wave,
+                        side: (ids.len() > 1).then_some(side),
+                    },
                 );
+                spawns = updated;
+                players.push(player);
             }
             let field_id = format!("b{}", i + 1);
             let seed = derive(self.state.seed, &format!("{field_id}:{round}"));
             let mut flags = self.gd.fight_flags(round);
+            // Each player gains and uses their own layers
+            // in ordinary and leader battles. Joint defence
+            // does not grant new layers. Final settlement
+            // does not carry the leader battle gains forward.
             flags["layerGainsEnabled"] = json!(true);
             flags["enemyScale"] = self.gd.enemy_scale(round);
             let header = self.battle_header(json!({
@@ -172,7 +172,7 @@ impl Match {
                 "flags":flags,"enemyOverrides":wave.overrides,"waveId":wave.template_id,"bossId":boss,
                 "boss":{"poolHp":self.state.boss_pool["hp"],"poolMax":max_hp}
             }));
-            specs.push(self.field(header, seed, players, self.sanitize_spawns(&spawns, None)));
+            specs.push(self.field(header, seed, players, self.sanitize_spawns(spawns, None)));
         }
         Ok(specs)
     }
@@ -196,19 +196,13 @@ impl Match {
             &self.state.boss_id
         };
         let boss = boss.as_deref().ok_or("missing round boss")?;
-        let hp = SharedBossPool::new(
-            boss_pool_hp(&self.gd, boss, Some(self.alive_players().count() as f64)),
-            None,
-        )
+        let hp = SharedBossPool::new(boss_pool_hp(
+            &self.gd,
+            boss,
+            Some(self.alive_players().count() as f64),
+        ))
         .max_hp;
-        self.state.boss_pool = json!({"hp":hp,"maxHp":hp,"byPlayer":[],"ops":[]});
-        let start = self.gd.boss_overtime_start(self.state.round);
-        self.state
-            .deferred
-            .insert("bossOvertimeStartReal".into(), json!(start));
-        self.state
-            .deferred
-            .insert("overtimeApplied".into(), json!(0));
+        self.state.boss_pool = json!({"hp":hp,"maxHp":hp,"byPlayer":[]});
         self.boss_opts(hidden)
     }
 
@@ -249,9 +243,6 @@ impl Match {
     fn apply_boss_resolution(&mut self, resolution: &BossResolution) {
         self.state.boss_pool["hp"] = json!(resolution.hp);
         self.state.boss_pool["byPlayer"] = json!(resolution.by_player.iter().collect::<Vec<_>>());
-        self.state
-            .deferred
-            .insert("overtimeApplied".into(), json!(resolution.overtime_applied));
         self.state.team_lp = Some(resolution.team_lp);
         for ps in &mut self.players {
             if let Some(&total) = resolution.cumulative_damage.get(&ps.player_id) {
@@ -260,6 +251,17 @@ impl Match {
                 stat_add(ps, "bossDamage", damage);
             }
         }
+    }
+
+    pub(crate) fn settle_boss_seat(&mut self, seat: usize, pp: &Value, perfect: bool) {
+        let ps = &mut self.players[seat];
+        add_battle_stats(ps, pp, perfect);
+        settle_bounties(ps, battle_coins(pp), perfect);
+        self.emit_effect(
+            seat,
+            "onBattleResult",
+            json!({"result":pp,"lpLoss":0,"perfect":perfect,"boss":true}),
+        );
     }
 
     pub fn settle_final(&mut self, results: &[crate::fields::FieldSettlement]) {
@@ -274,22 +276,10 @@ impl Match {
                 let Some(seat) = self.players.iter().position(|p| p.player_id == id) else {
                     continue;
                 };
-                let ps = &mut self.players[seat];
-                stat_add(ps, "dmgDealt", number(&pp["damageDealt"]));
-                stat_add(ps, "kills", number(&pp["killed"]));
-                ps.credited_kills += credited_kills_of(pp);
-                let perfect = perfect_boss(victory, &res.result, pp);
-                settle_bounties(ps, battle_coins(pp), perfect);
-                self.emit_effect(
-                    seat,
-                    "onBattleResult",
-                    json!({"result":pp,"lpLoss":0,"perfect":pp["perfect"] == true,"boss":true}),
-                );
+                self.settle_boss_seat(seat, pp, perfect_boss(victory, pp));
             }
         }
         self.sync_team_lp();
-        self.state.deadline = 0.;
-        self.state.overtime_at = 0.;
     }
 }
 
@@ -311,9 +301,9 @@ impl Flow {
     pub(crate) fn run_boss(
         &self,
         runner: FieldRunner,
-    ) -> Result<(crate::fields::FieldOutput, BossResolution), String> {
+    ) -> Result<(Vec<crate::fields::FieldSettlement>, BossResolution), String> {
         let m = &self.game;
-        let mut pool = SharedBossPool::new(number(&m.state.boss_pool["maxHp"]), None);
+        let mut pool = SharedBossPool::new(number(&m.state.boss_pool["maxHp"]));
         let mut team_lp = m.state.team_lp.ok_or("missing team life")?;
         let mut overtime_applied = 0.;
         let mut cumulative_damage: BTreeMap<_, _> = m
@@ -326,14 +316,14 @@ impl Flow {
                 )
             })
             .collect();
-        let overtime = m.state.deferred["bossOvertimeStartReal"].as_f64();
+        let overtime = Some(m.gd.boss_overtime_start(m.state.round));
         let results = runner.run_boss(&mut pool, |pool, event, time| {
             if let Some(event) = event {
                 match event[0].as_str() {
                     Some("hit") => {
                         let owner = event[2]["ownerId"].as_str();
                         let damage = pool.damage(owner, number(&event[1]));
-                        // JS credits each hit to the running total across both boss rounds.
+                        // The running total spans both leader rounds.
                         if let Some(total) = owner.and_then(|id| cumulative_damage.get_mut(id)) {
                             *total += damage;
                         }
@@ -369,8 +359,7 @@ impl Flow {
     ) {
         self.game.apply_boss_resolution(resolution);
         self.game.settle_final(results);
-        let m = &self.game;
-        let hidden = m.state.phase == Phase::HiddenCore;
+        let hidden = self.game.state.phase == Phase::HiddenCore;
         let victory = resolution.hp <= 0.;
         let eligible = self.can_open_hidden(resolution);
         self.queue(

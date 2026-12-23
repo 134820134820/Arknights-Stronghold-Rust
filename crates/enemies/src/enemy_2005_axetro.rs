@@ -1,7 +1,7 @@
 use super::*;
 
 const AXE_STACK: &str = "ab:axeStack";
-const CHECK_PERIOD: f64 = 0.5;
+const CHECK_PERIOD: f64 = 0.5; // seconds between idle checks
 
 #[derive(Debug)]
 pub(super) struct Params {
@@ -16,7 +16,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
         attack: input.talent_or("atkup.atk", 0.),
         speed: input.talent_or("atkup.attack_speed", 0.),
         cap: input.talent_or("atkup.max_stack_cnt", 1.).max(1.) as usize,
-        idle: input.talent_or("checker.delay", 4.),
+        idle: input.talent_or("checker.delay", 4.), // seconds without attacking before it counts as idle
     }
 }
 
@@ -27,6 +27,7 @@ struct Axe {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
+    // Each attack restarts the idle countdown and adds one stack, up to the cap.
     after_attack: Some(|battle, source, ability, _| {
         let Some(p) = ability.config::<Params>() else {
             return;
@@ -45,6 +46,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         actor.put(buff);
     }),
     tick_hidden: true,
+    // Idleness is checked only every 0.5 s.
     tick: Some(|battle, source, ability| {
         let Some(p) = ability.config::<Params>() else {
             return;

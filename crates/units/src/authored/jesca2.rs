@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/op-jesca2.js
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{SpGainOptions, SpSource};
@@ -126,7 +125,6 @@ pub(super) fn configure(
     u.board_token = Some(shield_kit);
     Ok(())
 }
-// op-jesca2.js shieldKit
 fn shield_kit(_: &UnitContent, u: &mut UnitContent, raw: &Value) -> Result<bool, String> {
     if u.id != SHIELD {
         return Ok(false);
@@ -171,34 +169,24 @@ fn direction(d: &str) -> (i32, i32) {
         _ => (0, 1),
     }
 }
-// op-jesca2.js talent aura
+/// First talent: DEF for her and the ally behind her while her shield stands beside her. Only the strongest
+/// source counts. Held each frame.
 fn aura(b: &mut Battle, o: usize, c: Guard) {
     let a = &b.actors()[o];
-    if c.def <= 0. || !a.alive || !mark(b, o) {
-        return;
-    }
+    let on = a.alive && !a.hidden && mark(b, o);
     let (r, col) = a.tile();
     let (y, x) = direction(&a.dir);
-    let back = (r - y, col - x);
-    let j = b
-        .ally_occupying_tile(back)
-        .filter(|&j| !b.actors()[j].is_device());
-    for j in std::iter::once(o).chain(j) {
-        if b.actors()[j].buffs().iter().any(|v| {
-            v.key == DEF
-                && v.source != Some(o)
-                && n(v.mods(), "defPct", 0.) > c.def
-                && v.left > 0.05
-        }) {
-            continue;
-        }
-        let mut v = Buff::new(DEF, json!({"defPct":c.def}));
-        v.left = 0.25;
-        v.source = Some(o);
-        b.actor_mut(j).put(v);
-    }
+    let back = if on { b.ally_occupying_tile((r - y, col - x)).filter(|&j| !b.actors()[j].is_device()) } else { None };
+    let allies: Vec<usize> = b.ally_indices().collect();
+    b.lease_strongest(
+        allies,
+        DEF,
+        o,
+        c.def,
+        |b, j| on && b.actors()[j].alive && (j == o || Some(j) == back),
+        |_, _| json!({"defPct": c.def}),
+    );
 }
-// op-jesca2.js fireBomb / farthestAhead
 fn fire_bomb(b: &mut Battle, o: usize) {
     let a = &b.actors()[o];
     let (r, c) = a.tile();
@@ -221,10 +209,9 @@ fn fire_bomb(b: &mut Battle, o: usize) {
     field(b, o).shells.push(s);
     b.actor_mut(o).start_attack_interval();
 }
-// op-jesca2.js explode
 fn explode(b: &mut Battle, o: usize, s: &Shell, c: Guard) {
     field(b, o).dodged.clear();
-    for j in b.foes_in_radius((s.x, s.y), c.radius) {
+    for j in b.foes_overlapping_circle((s.x, s.y), c.radius) {
         if !b.actors()[j].alive {
             continue;
         }
@@ -238,14 +225,14 @@ fn explode(b: &mut Battle, o: usize, s: &Shell, c: Guard) {
     }
     field(b, o).dodged.clear();
 }
-// op-jesca2.js flyShells
+// Shells fly 5 tiles per second and explode on touching an enemy or at the target point.
 fn fly_shells(b: &mut Battle, o: usize, c: Guard) {
     let mut shells = std::mem::take(&mut field(b, o).shells);
     shells.retain_mut(|s| {
         let (dx, dy) = (s.tx - s.x, s.ty - s.y);
         let d = hypot(dx, dy);
         let step = 5. * DT;
-        let mut hit = !b.foes_in_radius((s.x, s.y), 0.5).is_empty();
+        let mut hit = !b.foes_overlapping_circle((s.x, s.y), 0.5).is_empty();
         if !hit {
             if d <= step {
                 s.x = s.tx;
@@ -254,7 +241,7 @@ fn fly_shells(b: &mut Battle, o: usize, c: Guard) {
             } else {
                 s.x += dx / d * step;
                 s.y += dy / d * step;
-                hit = !b.foes_in_radius((s.x, s.y), 0.5).is_empty();
+                hit = !b.foes_overlapping_circle((s.x, s.y), 0.5).is_empty();
             }
         }
         if hit {
@@ -326,10 +313,7 @@ pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
         if let Some(c) = b.actors()[i].unit_config::<Guard>().copied() {
             if c.def > 0. {
-                b.every_owned_effect(i, 0.2, true, move |b| {
-                    aura(b, i, c);
-                    true
-                });
+                b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| aura(b, i, c));
             }
             if c.reveal {
                 // Refresh the module aura every simulation tick.
@@ -346,7 +330,7 @@ pub(super) fn install(h: &mut Hooks) {
             });
         }
     });
-    // shieldKit installs its permanent buff before the initial battle snapshot.
+    // The shield's permanent buff is in place before the initial battle snapshot.
     h.on_roster_setup.on(0, false, |b| {
         for i in 0..b.operator_count() {
             if let Some(c) = b.actors()[i].unit_config::<Shield>() {
@@ -358,14 +342,6 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_deploy.on(0, false, |b, i, _| {
-        if b.actors()[i].unit_config::<Guard>().is_some() {
-            for j in shields(b, i) {
-                if !b.actors()[j].alive {
-                    b.ready_hand_token(j);
-                }
-            }
-            return;
-        }
         if let Some(dev) = b.actors()[i].unit_config::<Shield>().copied() {
             let Some((o, &c)) = summon_owner_config::<Guard>(b, i) else {
                 return;
@@ -415,7 +391,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
             let t = b.actor_mut(j).content_mut().get_or_default::<ShieldTime>();
             let cut = std::mem::take(&mut t.cut);
-            b.respawn_hand_token_after(j, (c.respawn - cut).max(0.), 0.1);
+            b.respawn_hand_token_after(j, (c.respawn - cut).max(0.));
         }
     });
     h.on_skill_open.on(0, false, |b, o, _| {

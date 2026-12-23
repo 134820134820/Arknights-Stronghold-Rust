@@ -1,7 +1,8 @@
 use super::*;
 use simcore_engine::engine::AttackType;
 
-// Flight speed in tiles per second (independent of the enemy's own move speed).
+// Tiles per second. The shell rides a homing projectile, so the enemy's own move speed plays no part
+// in the flight.
 const FLIGHT_SPEED: f64 = 0.45;
 
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +46,7 @@ fn pulse(b: &mut Battle, shell: usize, aim: Target, p: Params) {
         let mut hit = DamageEvent::new(None, DamageType::Phys, p.damage);
         hit.credit = Some(aim.boss);
         hit.attack_type = AttackType::Splash;
+        hit.off_target = true;
         hit.can_dodge = false;
         hit.ignore_select = true;
         hit.tags.extend(["enemyAbility", "helmShell"]);
@@ -63,7 +65,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let p = ability.config::<Params>().unwrap();
         super::helpers::set_token_hits(a, p.supply_exempt);
         let mut guard = Buff::new("boss:shellGuard", Value::Null);
-        // The shell guard cancels every hit it counts.
+        // The shell cancels every hit it counts.
         guard.flags = json!({"noDisplace":true,"hitCancel":true});
         guard.persist = true;
         a.put(guard);
@@ -73,6 +75,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(&aim) = a.content().get::<Target>() else {
             return;
         };
+        // The flight advances after the enemy movement phase.
         let step = FLIGHT_SPEED * DT;
         if !a.step_toward((f64::from(aim.col), f64::from(aim.row)), step) {
             return;

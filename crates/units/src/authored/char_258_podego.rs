@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, SkillActivation};
-use std::rc::Rc;
+use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, EnemyShotTarget, SkillActivation};
+use std::{collections::BTreeMap, rc::Rc};
 
 pub(super) const SKILLS: &[&str] = &["skchr_podego_1", "skchr_podego_2"];
 const GARDEN: &str = "talent:podego";
@@ -90,42 +90,76 @@ fn install_podego(b: &mut Battle, i: usize) {
             }
         });
     } else {
+        // S2 chooses its target at the start of the cast; the bottle leaves at the spell point.
         h.on_skill_open.on_owned(i, 0, false, |b, i, skill| {
             if b.hook_owner() != Some(i) || skill.id != SKILLS[1] {
                 return;
             }
+            let target = b.current_range_targets(i, true, false, None, 1);
+            b.set_spell_targets(i, target);
+        });
+        h.on_skill_spell.on_owned(i, 0, false, |b, i, skill| {
+            if b.hook_owner() != Some(i) || skill.id != SKILLS[1] {
+                return;
+            }
+            let targets = b.spell_targets(i);
             let a = &b.actors()[i];
             let c = a.unit_config::<Podego>().unwrap();
             let amount = a.attack() * c.scale;
-            let mut pulses = c.duration.round().max(1.) as usize;
-            let (x, y) = b
-                .current_range_targets(i, true, false, None, 1)
-                .first()
-                .map_or_else(
-                    || {
-                        let (x, y) = a.position();
-                        match a.dir.as_str() {
-                            "UP" => (x, y + 1.),
-                            "DOWN" => (x, y - 1.),
-                            "LEFT" => (x - 1., y),
-                            _ => (x + 1., y),
-                        }
-                    },
-                    |&j| b.actors()[j].position(),
-                );
-            b.every_effect(1., true, move |b| {
-                for j in b.foes_in_radius((x, y), 0.9) {
-                    b.status(i, j, Status::Sluggish, 1.05);
-                    b.status(i, j, Status::Silence, 1.05);
-                    let mut hit =
-                        DamageEvent::legacy(Some(i), DamageType::Arts, amount, vec!["dot", "zone"]);
-                    hit.is_skill = true;
-                    hit.can_dodge = false;
-                    b.deal_damage(j, hit);
+            let duration = c.duration.round().max(1.);
+            let from = a.position();
+            let target = match targets.first() {
+                // If the target died before the bottle is thrown, it goes to where the target was.
+                Some(&j) if !b.actors()[j].alive => {
+                    let (x, y) = b.actors()[j].position();
+                    EnemyShotTarget::Point(x, y)
                 }
-                pulses -= 1;
-                pulses > 0
+                Some(&j) => EnemyShotTarget::Homing(j),
+                None => {
+                    let (x, y) = from;
+                    match a.dir.as_str() {
+                        "UP" => EnemyShotTarget::Point(x, y + 1.),
+                        "DOWN" => EnemyShotTarget::Point(x, y - 1.),
+                        "LEFT" => EnemyShotTarget::Point(x - 1., y),
+                        _ => EnemyShotTarget::Point(x + 1., y),
+                    }
+                }
+            };
+            // The bottle chases its target, or flies to the last place it stood if it dies. The spores act only after
+            // the bottle lands.
+            b.projectile_from(i, from, target, BOTTLE_SPEED, true, move |b, _, x, y| {
+                spores(b, i, (x, y), amount, duration)
             });
         });
     }
+}
+
+/// Tiles per second.
+const BOTTLE_SPEED: f64 = 10.;
+
+// Each enemy is hit the frame it first touches the cloud, then again 1 s after its own last hit while it
+// stays: there is no common clock for the whole cloud. The cloud lasts `duration` from the landing.
+fn spores(b: &mut Battle, i: usize, (x, y): (f64, f64), amount: f64, duration: f64) {
+    let until = b.time() + duration;
+    let mut hit_until: BTreeMap<usize, f64> = BTreeMap::new();
+    b.every_effect(DT, true, move |b| {
+        let now = b.time();
+        if now > until - 1e-9 {
+            return false;
+        }
+        for j in b.foes_overlapping_circle((x, y), 0.9) {
+            if hit_until.get(&j).is_some_and(|&t| now + 1e-9 < t) {
+                continue;
+            }
+            hit_until.insert(j, now + 1.);
+            b.status(i, j, Status::Sluggish, 1.05);
+            b.status(i, j, Status::Silence, 1.05);
+            let mut hit =
+                DamageEvent::from_tags(Some(i), DamageType::Arts, amount, vec!["dot", "zone"]);
+            hit.is_skill = true;
+            hit.can_dodge = false;
+            b.deal_damage(j, hit);
+        }
+        true
+    });
 }

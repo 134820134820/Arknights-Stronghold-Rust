@@ -48,7 +48,7 @@ fn select(
         return;
     };
     let (x, y) = actor.position();
-    let mut free: Vec<_> = helpers::area_allies(battle, source, x, y, def.range_radius + 0.25)
+    let mut free: Vec<_> = helpers::area_allies(battle, source, x, y, def.range_radius)
         .filter(|&i| {
             let ally = &battle.actors()[i];
             !ally.flag(Flag::Camou)

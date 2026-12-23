@@ -12,7 +12,7 @@ pub enum AttackCheck {
     AfterSkill,
     /// A candidate for the effective attack, including a retained pre-move target.
     Target(usize),
-    /// A locked target being reviewed by an authored beforeAttack listener.
+    /// A locked target checked right before the attack.
     LockedTarget(usize),
 }
 
@@ -21,6 +21,9 @@ pub struct UnitContent {
     pub id: String,
     pub character_id: String,
     pub deployment_position: Option<DeploymentPosition>,
+    /// A melee operator whose trait reads "可以放置于远程位": its class stays melee, but it may stand on
+    /// ranged tiles.
+    pub place_on_ranged: bool,
     pub tier: u32,
     pub profession: String,
     pub nation: String,
@@ -41,7 +44,13 @@ pub struct UnitContent {
     pub elemental_hit_immune: bool,
     pub board_token:
         Option<fn(&UnitContent, &mut UnitContent, &serde_json::Value) -> Result<bool, String>>,
+    /// A temporary attack mode on a passive skill can expire before the skill does.
+    pub skill_attack_mode: Option<fn(&crate::engine::Actor) -> bool>,
+    pub after_reload: Option<fn(&ContentState) -> bool>,
     pub attack_condition: Option<fn(&Battle, usize, AttackCheck) -> bool>,
+    /// The part of the skill's cast trigger over state the kit holds (simcore_model::skill_cast_trigger
+    /// CastTarget::Kit, KitAnd): whether it finds its targets now.
+    pub kit_trigger: Option<fn(&Battle, usize) -> bool>,
     /// A base attack profile can read source state when the hits resolve.
     pub attack_hit_count: Option<fn(&ContentState, usize) -> usize>,
     pub store_energy: Option<fn(&mut Battle, usize) -> bool>,
@@ -51,21 +60,32 @@ pub struct UnitContent {
     pub cultivate_atk: f64,
     pub cultivate_def: f64,
     pub cultivate_hp: f64,
+    /// Seconds of wind-up for a timed normal attack.
+    /// With no wind-up the strike is immediate.
     pub attack_windup: Option<Rc<AttackWindup>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum WindupAction {
+    Strike(PreparedAttack),
+    Owner(fn(&mut Battle, usize)),
+}
+
+/// An operator's attack between its cast start and its strike: the targets are the actor's `swing`.
 #[derive(Clone, Copy, Debug)]
 pub struct Windup {
     pub melee: bool,
     /// The strike uses the attack profile selected when the cast began.
     /// Target-changing effects run before the targets are locked.
-    pub prepared: PreparedAttack,
+    pub action: WindupAction,
     /// When true, end the pre-cast wait early if every locked target dies.
     pub interrupt: bool,
     /// The actor's deployment (`seq`) the cast belongs to.
     pub seq: u32,
     /// When this attack selects its targets.
     pub select: u8,
+    /// Playback of a three-part attack (begin, loop, end): its timing record, the cast's tick and interval,
+    /// the begin's frames, the strike clip's speed and the animation time reached by `anim_tick`.
     pub three: Option<ThreePlayback>,
 }
 
@@ -85,14 +105,19 @@ pub struct ThreePlayback {
 /// state as it was then: the impacts and whether a skill's attack was on.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedAttack {
+    /// Delays of the hits after the first, counted from the same animation start.
+    pub follow: simcore_model::wave_content::FollowTiming,
     pub profile: crate::engine::hooks::StrikeProfile,
     pub impacts: [crate::engine::UnitImpact; 2],
     pub is_skill: bool,
     pub skill_live: bool,
 }
 
+/// Definition `attackWindup`: the default mode's attack and, per skill that
+/// changes it, the attack it makes while active (None: no record settled — that state strikes at once).
 #[derive(Clone, Debug, Default)]
 pub struct AttackWindup {
+    pub melee: Option<simcore_model::wave_content::AttackTiming>,
     pub default: Option<simcore_model::wave_content::AttackTiming>,
     pub skills: Vec<(String, Option<simcore_model::wave_content::AttackTiming>)>,
 }

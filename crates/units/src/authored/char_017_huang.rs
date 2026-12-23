@@ -7,6 +7,7 @@ pub(super) const SKILLS: &[&str] = &["skchr_huang_1", "skchr_huang_2", "skchr_hu
 
 const RAMP: &str = "skill:huang:ramp";
 const PENETRATION: &str = "talent:huang:defPen";
+// Range 3-6.
 const BURST_GRID: [[i32; 2]; 9] = [
     [1, 0],
     [1, 1],
@@ -134,7 +135,7 @@ fn penetration(b: &mut Battle, i: usize) {
     if c.penetration <= 0. {
         return;
     }
-    let want = a.alive && !a.hidden && a.hp_ratio() > c.penetration_hp;
+    let want = a.alive && !a.hidden && a.hp_ratio() + 1e-9 >= c.penetration_hp;
     let has = a.buffs().iter().any(|buff| buff.key == PENETRATION);
     if want && !has {
         a.put(Buff::new(
@@ -172,13 +173,11 @@ fn attack(b: &Battle, i: usize) -> f64 {
 
 fn finish(b: &mut Battle, i: usize, c: Huang) {
     let a = &b.actors()[i];
-    let loss = (a.max_hp() * c.hp_loss).min(a.hp() - 1.);
-    if loss > 0. {
-        b.lose_hp(i, loss, Some(i), &[]);
-    }
+    b.pay_nonlethal_hp_cost(i, a.max_hp() * c.hp_loss);
     let a = &b.actors()[i];
     if a.alive && !a.hidden {
         let amount = attack(b, i) * c.burst_scale;
+        // The final burst hits by tile, then encounter order, without a priority sort.
         for j in b.grid_targets_unsorted(i, &BURST_GRID, false) {
             skill_damage(b, i, j, amount);
         }
@@ -217,8 +216,10 @@ pub(super) fn install(h: &mut Hooks) {
             penetration(b, i);
         }
     });
+    // Each one has her own tick listener, registered when the talent is installed.
     h.install_unit.on(0, false, |b, i| {
         if b.actors()[i].unit_config::<Huang>().is_some() {
+            b.hooks_mut().on_hp_tick(i, defibrillate);
             b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
                 if let Some(i) = b.hook_owner() {
                     penetration(b, i);
@@ -247,35 +248,9 @@ pub(super) fn install(h: &mut Hooks) {
             .map(|defib| defib.floor)
             .fold(0., f64::max);
         if floor > 0. {
-            // `unit.hp - floor * unit.s.maxHp`: the plain HP is read before the stats sync it.
+            // Cut the damage so that HP does not fall below the floor, a share of max HP.
             let hp = a.current_hp();
             damage.amount = damage.amount.min((hp - floor * a.max_hp()).max(0.));
-        }
-    });
-    h.on_damage_taken.on(0, false, |b, i, _, _| {
-        let a = &b.actors()[i];
-        let Some(c) = a.unit_config::<Huang>().copied() else {
-            return;
-        };
-        if !a.alive || a.hidden {
-            return;
-        }
-        let now = b.time();
-        for (index, defib) in [Some(c.first), c.second].into_iter().enumerate() {
-            let Some(defib) = defib else { continue };
-            let a = b.actor_mut(i);
-            if a.hp_ratio() > defib.threshold + 1e-9 {
-                continue;
-            }
-            let health = a.max_hp();
-            let s = a.content_mut().get_or_default::<State>();
-            if s.unspent[index] && (index == 0 || !s.unspent[0]) {
-                s.unspent[index] = false;
-                s.lock_until[index] = now + defib.duration;
-                if index == 0 || now >= s.lock_until[0] {
-                    b.heal_with_options(i, i, health * defib.heal, HealOptions::SELF);
-                }
-            }
         }
     });
     h.on_damage_hit.on(0, false, |b, j, damage| {
@@ -290,7 +265,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
         if let Some(c) = target.unit_config::<Huang>()
             && damage.kind == DamageType::Phys
-            && target.hp_ratio() > c.phys_reduction_hp
+            && target.hp_ratio() + 1e-9 >= c.phys_reduction_hp
         {
             damage.multiplier *= 1. - c.phys_reduction;
         }
@@ -307,7 +282,6 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = a.unit_config::<Huang>().copied() else {
             return;
         };
-        // `!unit.canAct || unit.s.flags.sleep`: both read her stats (an HP sync).
         if !a.can_act() || a.flag(Flag::Sleep) {
             if a.content.get::<State>().is_some_and(|s| s.ramp.is_some()) {
                 b.end_skill(i);
@@ -322,6 +296,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         ramp.elapsed += DT;
+        // Eight cuts one second apart, then the maximum ramp and the burst at nine seconds.
         if ramp.cycles == 9 || ramp.elapsed < f64::from(ramp.cycles + 1) - 1e-9 {
             return;
         }
@@ -362,4 +337,28 @@ pub(super) fn install(h: &mut Hooks) {
         }
         b.actor_mut(i).remove(RAMP);
     });
+}
+
+fn defibrillate(b: &mut Battle, i: usize, _: f64) {
+    let a = &b.actors()[i];
+    let Some(c) = a.unit_config::<Huang>().copied() else {
+        return;
+    };
+    let now = b.time();
+    for (index, defib) in [Some(c.first), c.second].into_iter().enumerate() {
+        let Some(defib) = defib else { continue };
+        let a = b.actor_mut(i);
+        if a.hp_ratio() > defib.threshold + 1e-9 {
+            continue;
+        }
+        let health = a.max_hp();
+        let s = a.content_mut().get_or_default::<State>();
+        if s.unspent[index] && (index == 0 || !s.unspent[0]) {
+            s.unspent[index] = false;
+            s.lock_until[index] = now + defib.duration;
+            if index == 0 || now >= s.lock_until[0] {
+                b.heal_with_options(i, i, health * defib.heal, HealOptions::SELF);
+            }
+        }
+    }
 }

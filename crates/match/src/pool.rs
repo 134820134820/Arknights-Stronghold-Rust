@@ -36,22 +36,19 @@ pub fn draw_disabled_bonds(gd: &GameData, rng: &mut Rng) -> DisabledBonds {
         })
         .cloned()
         .partition(|id| truthy(&gd.bond(id).unwrap()["isCore"]));
-    let (mut drawn, choice) = if gd.regulation_bond_draw() {
-        let shuffled = sample(&core, core.len(), rng);
-        let half = core.len() / 2;
-        if gd.is_solo() {
-            (
-                Vec::new(),
-                Some(BondChoice {
-                    groups: [shuffled[..half].to_vec(), shuffled[half..2 * half].to_vec()],
-                    picked: None,
-                }),
-            )
-        } else {
-            (shuffled.into_iter().take(n_core as usize).collect(), None)
-        }
+    let shuffled = sample(&core, core.len(), rng);
+    let half = core.len() / 2;
+    let (mut drawn, choice) = if gd.is_solo() {
+        (
+            Vec::new(),
+            Some(BondChoice {
+                groups: [shuffled[..half].to_vec(), shuffled[half..2 * half].to_vec()],
+                picked: None,
+            }),
+        )
     } else {
-        (sample(&core, n_core as usize, rng), None)
+        let drawn = shuffled.into_iter().take(n_core as usize).collect();
+        (drawn, None)
     };
     drawn.extend(sample(&addon, n_addon as usize, rng));
     drawn.sort();
@@ -117,8 +114,8 @@ impl Default for RollOptions<'_> {
 #[derive(Clone)]
 pub struct SharedPool {
     gd: Arc<GameData>,
-    // The constructor inserts in visibleChess order (sorted).
-    entries: BTreeMap<String, Entry>,
+    // Match snapshots share the sorted inventory until a purchase or return.
+    entries: Arc<BTreeMap<String, Entry>>,
     pub banned: Vec<String>,
 }
 
@@ -146,15 +143,8 @@ impl SharedPool {
             .collect();
         Self {
             gd,
-            entries,
+            entries: Arc::new(entries),
             banned: ban.into_iter().collect(),
-        }
-    }
-    pub fn restore(gd: Arc<GameData>, banned: Vec<String>, entries: Vec<(String, Entry)>) -> Self {
-        Self {
-            gd,
-            banned,
-            entries: entries.into_iter().collect(),
         }
     }
     pub fn entries(&self) -> impl Iterator<Item = (&String, &Entry)> {
@@ -170,7 +160,10 @@ impl SharedPool {
         self.entries.get(id).map_or(0, |e| e.left.max(0))
     }
     pub fn take(&mut self, id: &str, n: i32, overdraw: bool) -> i32 {
-        let Some(e) = self.entries.get_mut(id).filter(|_| n > 0) else {
+        let Some(e) = Arc::make_mut(&mut self.entries)
+            .get_mut(id)
+            .filter(|_| n > 0)
+        else {
             return 0;
         };
         let taken = if overdraw { n } else { n.min(e.left.max(0)) };
@@ -178,7 +171,10 @@ impl SharedPool {
         taken
     }
     pub fn give(&mut self, id: &str, n: i32) -> i32 {
-        let Some(e) = self.entries.get_mut(id).filter(|_| n > 0) else {
+        let Some(e) = Arc::make_mut(&mut self.entries)
+            .get_mut(id)
+            .filter(|_| n > 0)
+        else {
             return 0;
         };
         let given = n.min(e.cap - e.left);
@@ -202,19 +198,30 @@ impl SharedPool {
             .collect()
     }
     pub fn roll<'b>(&'b self, rng: &mut Rng, opts: &RollOptions<'b>) -> Option<&'b str> {
+        self.chess_draw(opts)(rng)
+    }
+
+    // Taking stock happens on acquisition. Within one shop roll every fresh chess
+    // slot uses the same ordered, weighted candidates, each with its own draw.
+    pub(crate) fn chess_draw<'b>(
+        &'b self,
+        opts: &RollOptions<'b>,
+    ) -> impl Fn(&mut Rng) -> Option<&'b str> + use<'b> {
         let eligible = self.eligible(opts);
         let total: f64 = eligible.iter().map(|p| f64::from(p.1)).sum();
-        if total <= 0. {
-            return None;
-        }
-        let mut draw = rng.draw() * total;
-        for &(id, count) in &eligible {
-            draw -= f64::from(count);
-            if draw < 0. {
-                return Some(id);
+        move |rng| {
+            if total <= 0. {
+                return None;
             }
+            let mut draw = rng.draw() * total;
+            for &(id, count) in &eligible {
+                draw -= f64::from(count);
+                if draw < 0. {
+                    return Some(id);
+                }
+            }
+            eligible.last().map(|p| p.0)
         }
-        eligible.last().map(|p| p.0)
     }
     pub fn tier_shares(&self, max_tier: i32) -> BTreeMap<i32, f64> {
         let mut tiers = BTreeMap::new();
@@ -237,7 +244,6 @@ impl SharedPool {
         max_tier: i32,
         stock: Option<&SharedItemPool>,
         owned: &[&Value],
-        bias: &BTreeSet<&str>,
     ) -> Option<&str> {
         let shares = self.tier_shares(max_tier);
         let mut draw = rng.draw();
@@ -256,7 +262,7 @@ impl SharedPool {
             let Some(ids) = self.gd.shop_items_by_tier.get(&tier) else {
                 continue;
             };
-            let mut list: Vec<_> = ids
+            let list: Vec<_> = ids
                 .iter()
                 .map(String::as_str)
                 .filter(|id| stock.is_none_or(|stock| stock.can_gain(id, owned)))
@@ -264,26 +270,8 @@ impl SharedPool {
             if list.is_empty() {
                 continue;
             }
-            if !bias.is_empty() {
-                let biased: Vec<_> = list
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        self.gd
-                            .item(id)
-                            .and_then(|rec| rec["giveBondId"].as_str())
-                            .is_some_and(|b| bias.contains(b))
-                    })
-                    .collect();
-                if !biased.is_empty() {
-                    list = biased;
-                }
-            }
-            return if let Some(stock) = stock {
-                stock.pick(rng, &list, None, owned)
-            } else {
-                pick(rng, &list).copied()
-            };
+            // Shop IDs are already unique and stock-checked. All have equal weight.
+            return pick(rng, &list).copied();
         }
         None
     }
@@ -293,29 +281,16 @@ impl SharedPool {
             .map(|(id, e)| (id.as_str(), e.left.max(0)))
             .collect()
     }
-    pub fn total_left(&self) -> i32 {
-        self.entries.values().map(|e| e.left.max(0)).sum()
-    }
 }
 
 /// Equipment ownership is supplied at the call site from all seats' board, hand and temp.
 #[derive(Clone)]
 pub struct SharedItemPool {
     gd: Arc<GameData>,
-    debt: Vec<(String, i32)>,
 }
 impl SharedItemPool {
     pub fn new(gd: Arc<GameData>) -> Self {
-        Self {
-            gd,
-            debt: Vec::new(),
-        }
-    }
-    pub fn restore(gd: Arc<GameData>, debt: Vec<(String, i32)>) -> Self {
-        Self { gd, debt }
-    }
-    pub fn debt(&self) -> &[(String, i32)] {
-        &self.debt
+        Self { gd }
     }
     pub fn cap(&self, id: &str) -> Option<i32> {
         self.gd.item_pool_copies(id)
@@ -347,40 +322,6 @@ impl SharedItemPool {
     pub fn can_gain(&self, id: &str, owned: &[&Value]) -> bool {
         self.left(id, owned).is_none_or(|n| n >= self.need(id))
     }
-    pub fn debt_of(&self, id: &str) -> i32 {
-        self.debt
-            .iter()
-            .find(|(key, _)| *key == self.gd.base_id_of(id))
-            .map_or(0, |(_, count)| *count)
-    }
-    pub fn owe(&mut self, id: &str, copies: i32) -> i32 {
-        let base = self.gd.base_id_of(id);
-        if copies <= 0 || self.cap(&base).is_none() {
-            return 0;
-        }
-        if let Some((_, n)) = self.debt.iter_mut().find(|(key, _)| *key == base) {
-            *n += copies;
-        } else {
-            self.debt.push((base.into_owned(), copies));
-        }
-        copies
-    }
-    pub fn repay(&mut self, id: &str, copies: i32) -> i32 {
-        let base = self.gd.base_id_of(id);
-        let Some(i) = self
-            .debt
-            .iter()
-            .position(|(key, _)| *key == base && copies > 0)
-        else {
-            return 0;
-        };
-        let n = copies.min(self.debt[i].1);
-        self.debt[i].1 -= n;
-        if self.debt[i].1 == 0 {
-            self.debt.remove(i);
-        }
-        n
-    }
     pub fn pick<'b>(
         &self,
         rng: &mut Rng,
@@ -407,4 +348,21 @@ impl SharedItemPool {
         }
         crate::waves::weighted_pick(rng, &pairs).copied()
     }
+}
+
+#[test]
+fn inventory_snapshots_isolate_takes_and_returns() {
+    let gd = GameData::new(
+        Arc::new(serde_json::json!({"chess":{"unit":{"tier":1,"visible":true}}})),
+        "mode_single_20",
+    );
+    let original = SharedPool::new(Arc::new(gd), &[]);
+    let initial = original.left("unit");
+    let mut bought = original.clone();
+    assert_eq!(bought.take("unit", 1, false), 1);
+    let mut sold = bought.clone();
+    assert_eq!(sold.give("unit", 1), 1);
+    assert_eq!(original.left("unit"), initial);
+    assert_eq!(bought.left("unit"), initial - 1);
+    assert_eq!(sold.left("unit"), initial);
 }

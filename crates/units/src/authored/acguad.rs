@@ -109,7 +109,7 @@ fn install_sharp(b: &mut Battle, i: usize) {
             .get_or_default::<SkillState>()
             .undying = Some(handle);
     });
-    // S3 onEnd: before the skill's mods are removed.
+    // S3 end: before the skill's mods are removed.
     h.on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {
         if b.hook_owner() == Some(i) {
             remove_undying(b, i);

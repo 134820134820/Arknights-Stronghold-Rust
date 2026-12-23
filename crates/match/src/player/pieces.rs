@@ -24,14 +24,12 @@ pub struct Location {
 #[derive(Clone, Copy, Debug)]
 pub struct Stow {
     pub allow_temp: bool,
-    pub to_temp: bool,
     pub prefer_idx: Option<usize>,
 }
 impl Default for Stow {
     fn default() -> Self {
         Self {
             allow_temp: true,
-            to_temp: false,
             prefer_idx: None,
         }
     }
@@ -56,9 +54,14 @@ impl MatchState {
 }
 
 impl PlayerState {
-    pub fn hand_slot(&self, gd: &GameData, kind: PieceKind) -> Option<usize> {
-        if self.equip_hand(gd) && kind == PieceKind::Item {
-            free_slot(&self.temp[..self.temp.len().min(TEMP_SIZE)])
+    /// The equipment bar does not expose overflow pieces behind it.
+    pub fn visible_temp(&self) -> &[Option<Piece>] {
+        &self.temp[..self.temp.len().min(TEMP_SIZE)]
+    }
+
+    pub fn hand_slot(&self, kind: PieceKind) -> Option<usize> {
+        if kind == PieceKind::Item {
+            free_slot(self.visible_temp())
         } else {
             free_slot(&self.hand)
         }
@@ -72,26 +75,20 @@ impl PlayerState {
             .filter(|p| p.kind == PieceKind::Item)
     }
 
-    fn stow_split(
-        &mut self,
-        gd: &GameData,
-        piece: Piece,
-        prep: bool,
-        opts: Stow,
-    ) -> Result<Area, Piece> {
+    pub fn stow(&mut self, piece: Piece, prep: bool, opts: Stow) -> Result<Area, Piece> {
         let item = piece.kind == PieceKind::Item;
         let row = if item {
-            &self.temp[..self.temp.len().min(TEMP_SIZE)]
+            self.visible_temp()
         } else {
             &self.hand
         };
         let idx = opts
             .prefer_idx
             .filter(|&i| row.get(i).is_some_and(Option::is_none))
-            .or_else(|| self.hand_slot(gd, piece.kind));
+            .or_else(|| self.hand_slot(piece.kind));
         if let Some(i) = idx {
             if item {
-                self.put_temp(gd, i, piece, prep);
+                self.put_temp(i, piece, prep);
                 return Ok(Area::Temp(i));
             }
             self.temp_due.retain(|(uid, _)| *uid != piece.uid);
@@ -102,38 +99,7 @@ impl PlayerState {
             return Err(piece);
         }
         let i = self.temp.len().max(TEMP_SIZE);
-        self.put_temp(gd, i, piece, prep);
-        Ok(Area::Temp(i))
-    }
-
-    pub fn stow(
-        &mut self,
-        gd: &GameData,
-        piece: Piece,
-        prep: bool,
-        opts: Stow,
-    ) -> Result<Area, Piece> {
-        if self.equip_hand(gd) {
-            return self.stow_split(gd, piece, prep, opts);
-        }
-        if !opts.to_temp {
-            if let Some(i) = opts
-                .prefer_idx
-                .filter(|&i| self.hand.get(i).is_some_and(Option::is_none))
-                .or_else(|| free_slot(&self.hand))
-            {
-                self.hand[i] = Some(piece);
-                return Ok(Area::Hand(i));
-            }
-            if !opts.allow_temp {
-                return Err(piece);
-            }
-        }
-        let i = (self.temp.len() <= TEMP_SIZE)
-            .then(|| free_slot(&self.temp))
-            .flatten()
-            .unwrap_or(self.temp.len());
-        self.put_temp(gd, i, piece, prep);
+        self.put_temp(i, piece, prep);
         Ok(Area::Temp(i))
     }
 
@@ -266,26 +232,18 @@ impl PlayerState {
         out
     }
 
-    pub fn temp_pieces(&self, gd: &GameData) -> Vec<&Piece> {
-        self.temp_indices(gd)
-            .into_iter()
-            .filter_map(|i| self.temp[i].as_ref())
-            .collect()
+    /// The pieces waiting behind a full equipment bar or hand.
+    pub fn temp_pieces(&self) -> impl Iterator<Item = &Piece> {
+        self.temp.iter().skip(TEMP_SIZE).flatten()
     }
 
-    fn temp_indices(&self, gd: &GameData) -> Vec<usize> {
-        let start = self.temp.len().min(TEMP_SIZE);
-        let visible = if self.equip_hand(gd) { 0 } else { start };
-        (0..visible).rev().chain(start..self.temp.len()).collect()
-    }
-
-    fn fill_split_hand(&mut self, gd: &GameData, prep: bool) -> usize {
+    pub fn fill_hand_from_temp(&mut self, prep: bool) -> usize {
         let mut moved = 0;
         for j in TEMP_SIZE..self.temp.len() {
             let Some(p) = self.temp[j].as_ref() else {
                 continue;
             };
-            let Some(i) = self.hand_slot(gd, p.kind) else {
+            let Some(i) = self.hand_slot(p.kind) else {
                 continue;
             };
             let p = self
@@ -295,7 +253,7 @@ impl PlayerState {
                 })
                 .unwrap();
             if p.kind == PieceKind::Item {
-                self.put_temp(gd, i, p, prep);
+                self.put_temp(i, p, prep);
             } else {
                 self.hand[i] = Some(p);
             }
@@ -307,39 +265,6 @@ impl PlayerState {
             j += 1;
             keep
         });
-        moved
-    }
-
-    pub fn fill_hand_from_temp(&mut self, gd: &GameData, prep: bool) -> usize {
-        if self.equip_hand(gd) {
-            return self.fill_split_hand(gd, prep);
-        }
-        let mut moved = 0;
-        for j in self.temp_indices(gd) {
-            if self.temp[j].is_none() {
-                continue;
-            }
-            let Some(i) = free_slot(&self.hand) else {
-                break;
-            };
-            self.hand[i] = self.detach(Location {
-                area: Area::Temp(j),
-                item_index: None,
-            });
-            moved += 1;
-        }
-        if self.temp.len() > TEMP_SIZE {
-            let pending: Vec<_> = self
-                .temp_indices(gd)
-                .into_iter()
-                .filter_map(|i| self.temp[i].take())
-                .collect();
-            self.temp.clear();
-            self.temp.resize_with(TEMP_SIZE.max(pending.len()), || None);
-            for (i, p) in pending.into_iter().enumerate() {
-                self.temp[if i < TEMP_SIZE { TEMP_SIZE - 1 - i } else { i }] = Some(p);
-            }
-        }
         moved
     }
 
@@ -357,28 +282,6 @@ impl PlayerState {
         for slot in self.hand.iter_mut().chain(&mut self.temp) {
             if slot.as_ref().is_some_and(mine) {
                 *slot = None;
-            }
-        }
-    }
-
-    pub(crate) fn lift_tokens_of(
-        &mut self,
-        gd: &GameData,
-        uid: u64,
-        keep: Option<u64>,
-        prep: bool,
-    ) {
-        let uids: Vec<_> = self
-            .board
-            .iter()
-            .filter(|(_, p)| {
-                p.kind == PieceKind::Token && p.owner_uid == Some(uid) && Some(p.uid) != keep
-            })
-            .map(|(_, p)| p.uid)
-            .collect();
-        for uid in uids {
-            if let Some(p) = self.find(uid).and_then(|l| self.detach(l)) {
-                let _ = self.return_token(gd, p, None, true, prep);
             }
         }
     }
@@ -415,6 +318,19 @@ impl PlayerState {
     }
 }
 
+/// Every fielded operator's summons that are neither on the field nor in the hand, as far as the hand has room.
+pub(crate) fn grant_fielded_tokens(gd: &GameData, state: &mut MatchState, ps: &mut PlayerState) {
+    let owners: Vec<_> = ps
+        .board
+        .iter()
+        .filter(|(_, p)| p.kind == PieceKind::Chess)
+        .map(|(_, p)| p.clone())
+        .collect();
+    for owner in &owners {
+        grant_tokens_for(gd, state, ps, owner);
+    }
+}
+
 pub fn grant_tokens_for(
     gd: &GameData,
     state: &mut MatchState,
@@ -427,7 +343,7 @@ pub fn grant_tokens_for(
     else {
         return;
     };
-    if ps.fields_stand_in(gd, rec) {
+    if crate::array(&rec["tokens"]).is_empty() || ps.fields_stand_in(gd, rec) {
         return;
     }
     let stock = ps.placeable_tokens(gd, &owner.id, &ps.loadout_for(gd, rec));
@@ -443,94 +359,11 @@ pub fn grant_tokens_for(
             })
         {
             p.count = Some(p.count() + missing);
-        } else {
+        } else if ps.hand_slot(PieceKind::Token).is_some() {
             let mut p = state.new_piece(PieceKind::Token, id);
             p.count = Some(missing);
             p.owner_uid = Some(owner.uid);
-            let _ = ps.stow(gd, p, state.is_prep(), Stow::default());
-        }
-    }
-}
-
-impl PlayerState {
-    pub fn resolve_stash(
-        &mut self,
-        gd: &GameData,
-        state: &MatchState,
-        pool: &mut SharedPool,
-        item_pool: &mut crate::pool::SharedItemPool,
-        events: &mut Vec<crate::flow::infra::EffectEvent>,
-    ) -> usize {
-        let due: Vec<_> = self
-            .temp_pieces(gd)
-            .into_iter()
-            .filter(|p| self.temp_due(gd, p.uid) <= f64::from(self.preps_ended))
-            .map(|p| p.uid)
-            .collect();
-        for &uid in &due {
-            let Some(mut p) = self.find(uid).and_then(|loc| self.detach(loc)) else {
-                continue;
-            };
-            if p.kind == PieceKind::Chess {
-                self.remove_tokens_of(uid);
-                self.return_copies(gd, pool, &mut p);
-                for it in p.items.iter().flatten() {
-                    item_pool.repay(&it.id, item_pool.need(&it.id));
-                }
-            } else if p.kind == PieceKind::Item {
-                item_pool.repay(&p.id, item_pool.need(&p.id));
-            }
-        }
-        if !due.is_empty() {
-            self.recompute(gd, state, events);
-        }
-        due.len()
-    }
-}
-
-impl crate::match_state::Match {
-    pub fn reconcile_tokens_for(&mut self, player: usize, owner: &Piece) {
-        let ps = &mut self.players[player];
-        let gd = &self.gd;
-        let deployed = ps.board.iter().any(|(_, p)| p.uid == owner.uid);
-        let stock = if deployed {
-            ps.chess(gd, &owner.id)
-                .filter(|rec| !ps.fields_stand_in(gd, rec))
-                .map(|rec| ps.placeable_tokens(gd, &owner.id, &ps.loadout_for(gd, rec)))
-                .unwrap_or_default()
-        } else {
-            vec![]
-        };
-        let mut remaining: std::collections::BTreeMap<_, _> = stock
-            .iter()
-            .filter_map(|r| Some((r["tokenId"].as_str()?, crate::int(&r["count"])?)))
-            .collect();
-        let uids: Vec<_> = ps
-            .board_order()
-            .into_iter()
-            .map(|(_, p)| p)
-            .chain(ps.hand.iter().chain(&ps.temp).flatten())
-            .filter(|p| p.kind == PieceKind::Token && p.owner_uid == Some(owner.uid))
-            .map(|p| p.uid)
-            .collect();
-        for uid in uids {
-            let Some(loc) = ps.find(uid) else {
-                continue;
-            };
-            let Some(p) = ps.piece_at_mut(loc) else {
-                continue;
-            };
-            let left = remaining.get_mut(p.id.as_str());
-            let n = left.as_deref().copied().unwrap_or(0).min(p.count());
-            if n > 0 {
-                *left.unwrap() -= n;
-                p.count = Some(n);
-            } else {
-                ps.detach(loc);
-            }
-        }
-        if deployed {
-            grant_tokens_for(gd, &mut self.state, ps, owner);
+            let _ = ps.stow(p, state.is_prep(), Stow::default());
         }
     }
 }

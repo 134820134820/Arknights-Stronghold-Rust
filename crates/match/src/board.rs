@@ -3,6 +3,7 @@ use serde_json::Value;
 use simcore_model::grid::{Tile, rotate_offset};
 use std::collections::HashSet;
 
+// The normal deployment field: first and last row, first and last column.
 pub const FIELD: [i32; 4] = [9, 12, 2, 10];
 pub const BOARD_ROWS_ABOVE_BOSS: i32 = 7;
 pub const BOSS_MIRROR_COL: i32 = 20;
@@ -20,9 +21,6 @@ pub fn parse_key(key: &str) -> Option<Tile> {
         (n.fract() == 0. && n >= i32::MIN as f64 && n <= i32::MAX as f64).then_some(n as i32)
     };
     Some((parse(parts.next()?)?, parse(parts.next()?)?))
-}
-pub fn piece_dir(piece: &Value) -> &str {
-    parse_dir(&piece["dir"]).unwrap_or(DEFAULT_DIR)
 }
 pub fn parse_dir(dir: &Value) -> Option<&str> {
     match dir {
@@ -65,6 +63,16 @@ pub enum Position {
     High,
 }
 impl Position {
+    /// Ground and ranged-only are tile types. A ranged operator can use either.
+    pub fn tile_types(self) -> &'static [Position] {
+        use Position::*;
+        match self {
+            Melee => &[Melee],
+            High => &[Ranged],
+            Ranged | All => &[Melee, Ranged],
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Melee => "melee",
@@ -181,6 +189,7 @@ pub fn build_deploy_map(
 }
 
 pub fn position_class(rec: &Value) -> Position {
+    // Only the base trait text is checked; localized records carry the explicit flag instead.
     if rec["rangedTilesOnly"] == true {
         return Position::High;
     }
@@ -219,14 +228,9 @@ pub fn base_position_class(rec: &Value) -> Position {
 }
 pub fn can_place(map: &DeployMap, pos: Position, tile: Tile) -> bool {
     in_field(tile)
-        && map.iter().any(|&(at, cls)| {
-            at == tile
-                && match pos {
-                    Position::Melee => cls == Position::Melee,
-                    Position::High => cls == Position::Ranged,
-                    _ => true,
-                }
-        })
+        && map
+            .iter()
+            .any(|&(at, cls)| at == tile && pos.tile_types().contains(&cls))
 }
 pub fn owner_range_keys(grid: &[Tile], (r, c): Tile, dir: &str) -> Vec<Tile> {
     let mut seen = HashSet::new();
@@ -251,15 +255,15 @@ pub fn board_order<P>(board: &[(Tile, P)]) -> Vec<&(Tile, P)> {
     cells.sort_by_key(|&&((r, c), _)| (std::cmp::Reverse(r), c));
     cells
 }
+// Of the legal tiles, a copy with equipment wins over a bare one, then the greatest (row, column).
 pub fn merge_tile<P>(
-    tiles: &[(Tile, P)],
+    tiles: &[(Tile, bool, P)],
     mut legal: impl FnMut(Tile) -> bool,
-) -> Option<&(Tile, P)> {
-    let mut sorted: Vec<_> = tiles.iter().collect();
-    sorted.sort_by_key(|&&((r, c), _)| (c, std::cmp::Reverse(r)));
-    sorted
-        .into_iter()
-        .find(|&&(tile, _)| in_field(tile) && legal(tile))
+) -> Option<&(Tile, bool, P)> {
+    tiles
+        .iter()
+        .filter(|&&(tile, _, _)| in_field(tile) && legal(tile))
+        .max_by_key(|&&(tile, equipped, _)| (equipped, tile))
 }
 pub fn free_slot<T>(slots: &[Option<T>]) -> Option<usize> {
     slots.iter().rposition(Option::is_none)
@@ -272,6 +276,33 @@ pub fn count_free<T>(slots: &[Option<T>]) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_merge_keeps_the_highest_legal_position_and_its_facing() {
+        let tiles = [
+            ((10, 5), false, "DOWN"),
+            ((9, 6), false, "LEFT"),
+            ((10, 4), false, "RIGHT"),
+        ];
+        assert_eq!(merge_tile(&tiles, |_| true), Some(&tiles[0]));
+        assert_eq!(merge_tile(&tiles, |at| at != (10, 5)), Some(&tiles[2]));
+    }
+
+    #[test]
+    fn ranged_operators_are_not_restricted_to_ranged_tiles() {
+        use Position::*;
+        let map = vec![((10, 5), Melee), ((10, 6), Ranged)];
+        for (unit, ground, high) in [
+            (Melee, true, false),
+            (Ranged, true, true),
+            (High, false, true),
+            (All, true, true),
+        ] {
+            assert_eq!(can_place(&map, unit, (10, 5)), ground);
+            assert_eq!(can_place(&map, unit, (10, 6)), high);
+            assert!(!can_place(&map, unit, (10, 7)));
+        }
+    }
 
     #[test]
     fn boss_candidates_exclude_prep_slots_even_with_overrides() {

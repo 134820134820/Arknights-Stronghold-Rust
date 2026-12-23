@@ -33,7 +33,9 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
 
 pub(super) fn install_hooks(hooks: &mut Hooks) {
     hooks.on_effect_setup.on(0, true, |battle| {
-        battle.hooks_mut().on_tick.on(0, false, |battle, _| tick(battle));
+        if battle.player_effect_rosters().any(|(e, _)| !e.seat_hooks::<FearMark>().is_empty()) {
+            battle.hooks_mut().on_tick.on(0, false, |battle, _| tick(battle));
+        }
     });
 }
 

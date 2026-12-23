@@ -9,9 +9,9 @@ use std::{
 };
 
 pub(super) const SKILLS: &[&str] = &["skchr_shu_1", "skchr_shu_2", "skchr_shu_3"];
-const SOW: &[[i32; 2]] = &[[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]];
-const FARM_HOLD: f64 = 0.35;
-const FARM_EVERY: f64 = 0.25;
+const SOW: &[[i32; 2]] = &[[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]; // a tile and its four neighbours
+const FARM_HOLD: f64 = 0.35; // lifetime of a sown tile's buffs, in seconds
+const FARM_EVERY: f64 = 0.25; // seconds between refreshes
 const FARM: &str = "talent:shu:farm";
 const SUI: &[&str] = &[
     "char_2014_nian",
@@ -83,7 +83,7 @@ pub(super) fn configure(
         s.attack.projectile = Some(Projectile::None);
     }
     if mode == 0 {
-        s.attack.heal_hp_at_most = Some(0.5);
+        s.attack.heal_hp_at_most = Some(0.5); // only allies at or below half HP
         s.attack.heal_scale = Some(n(b, "heal_scale", 1.));
     } else {
         push_mod(&mut s.mods, "atkPct", n(b, "atk", 0.));
@@ -130,6 +130,8 @@ fn add_buff(b: &mut Battle, source: usize, target: usize, key: &str, mods: Value
     b.actor_mut(target).put(f);
 }
 
+// Sown tiles give allies regeneration and protection. The protection is shared between sources: the
+// strongest one counts.
 fn farm(b: &mut Battle, i: usize, c: Shu) {
     let unit = &b.actors()[i];
     if !up(unit) {
@@ -183,6 +185,7 @@ fn farm(b: &mut Battle, i: usize, c: Shu) {
     }
 }
 
+// Sows the tiles inside the map that can be deployed on or walked through.
 fn sow(b: &mut Battle, i: usize, c: Shu, (r, col): Tile, area: &[[i32; 2]]) {
     let available: Vec<_> = area
         .iter()
@@ -206,12 +209,14 @@ fn squad(b: &Battle, owner: usize) -> impl Iterator<Item = (usize, &Actor)> {
 }
 
 fn sui_ready(b: &Battle, owner: usize) -> bool {
+    // Needs four 岁 operators in the squad, the reserve included.
     squad(b, owner)
         .filter(|(_, a)| a.character_id().is_some_and(|id| SUI.contains(&id)))
         .count()
         >= 4
 }
 
+// 天有四时: depends on the professions on the field, counted again on the farm timer.
 fn seasons(b: &mut Battle, i: usize, c: Shu) {
     if !up(&b.actors()[i]) {
         return;
@@ -219,6 +224,13 @@ fn seasons(b: &mut Battle, i: usize, c: Shu) {
     let mut by_profession = HashMap::<&str, usize>::new();
     let deployed: Vec<_> = b
         .deployment_members(false)
+        // Characters placed by the map count toward the professions too; they are not summons.
+        .chain(
+            b.actors()
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.is_map_unit() && a.alive),
+        )
         .filter_map(|(j, a)| {
             if a.hidden {
                 return None;
@@ -229,7 +241,7 @@ fn seasons(b: &mut Battle, i: usize, c: Shu) {
             Some(j)
         })
         .collect();
-    let many = by_profession.len() >= 3;
+    let many = by_profession.len() >= 3; // three different professions
     let same = by_profession.values().any(|&n| n >= 3);
     let atk = c.season_atk > 0.
         && usize::from(many) + usize::from(same) + usize::from(sui_ready(b, i)) >= 2;
@@ -321,6 +333,7 @@ fn install_sui(b: &mut Battle, owner: usize) {
     });
 }
 
+// S3: marks ground enemies that enter sown tiles, and teleports them back once they have moved far enough.
 fn harvest(b: &mut Battle, i: usize, c: Shu) {
     if !up(&b.actors()[i]) {
         return;
@@ -381,7 +394,7 @@ fn harvest(b: &mut Battle, i: usize, c: Shu) {
             .content_mut()
             .get_or_default::<Farm>()
             .fallback_heal = true;
-        // 2c G1: the fallback heal is the attack ability's cast (begin_attack; the attack hooks read fallback_heal at the
+        // the fallback heal is the attack ability's cast (begin_attack; the attack hooks read fallback_heal at the
         // cast, so the stored profile is the heal one)
         b.begin_attack(i, &[j]);
         b.actor_mut(i)
@@ -392,6 +405,7 @@ fn harvest(b: &mut Battle, i: usize, c: Shu) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    // 百谷长青: healing an ally sows tiles; regeneration does not.
     h.on_heal.on(-20, false, |b, i, j, amount, opts| {
         let Some(i) = i else { return };
         if let Some(c) = cfg(b, i).filter(|_| {
@@ -404,6 +418,7 @@ pub(super) fn install(h: &mut Hooks) {
             sow(b, i, c, b.actors()[j].tile(), SOW);
         }
     });
+    // Module: heals on low-HP allies are stronger. This runs before the sowing listener above.
     h.on_heal.on(0, false, |b, i, j, amount, opts| {
         let Some(i) = i else { return };
         if let Some(c) = cfg(b, i).filter(|c| !opts.regen && c.heal_limit > 0.)
@@ -468,6 +483,7 @@ pub(super) fn install(h: &mut Hooks) {
             harvest(b, i, c);
         }
     });
+    // During S3 she can heal instead when there is no enemy to attack.
     h.on_before_attack.on(0, false, |b, i, _, _, p| {
         let a = &b.actors()[i];
         if !a.active || !cfg(b, i).is_some_and(|c| c.mode == 2) {
@@ -480,6 +496,7 @@ pub(super) fn install(h: &mut Hooks) {
             p.hits = 1;
         }
     });
+    // After an S3 attack on an enemy, and any deaths it caused, she also picks an injured ally.
     h.on_skill_attack_performed.on(0, false, |b, i, targets| {
         if !cfg(b, i).is_some_and(|c| c.mode == 2)
             || !targets.first().is_some_and(|&j| b.actors()[j].is_enemy())

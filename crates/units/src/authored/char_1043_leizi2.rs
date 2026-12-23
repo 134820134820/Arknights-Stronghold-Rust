@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/op-leizi2.js — char_1043_leizi2
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -15,6 +14,7 @@ pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const LIFTOFF: &str = "talent:leizi2:liftoff";
 const SKILL_UP: &str = "talent:leizi2:skillUp";
 const THUNDER_ATK: &str = "skill:leizi2:thunderAtk";
+// (row, column), in launch order: up, right, down, left.
 const ADJACENT: [Tile; 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
 
 #[derive(Clone, Copy, Debug)]
@@ -32,7 +32,7 @@ struct Leizi {
     current_tremble: f64,
 }
 
-/// op-leizi2.js `unit.mem.leiziLandUntil`: no normal attack before this time.
+/// No normal attack before this time.
 #[derive(Debug, Default)]
 struct LandUntil(f64);
 
@@ -58,7 +58,7 @@ pub(super) fn configure(
         skill.attack.no_attack = true;
         skill.attack.can_hit_fly = Some(false);
         skill.range = grid(&d["skill"]["rangeGrid"]).or_else(|| {
-            // op-leizi2.js R3_19.
+            // Range 3-19.
             Some(vec![
                 [3, 0],
                 [2, 0],
@@ -73,12 +73,12 @@ pub(super) fn configure(
             ])
         });
     } else if skill.id == S2 {
-        skill.range = Some(vec![[0, 0]]); // op-leizi2.js s2Grid, expanded for this deployment.
+        skill.range = Some(vec![[0, 0]]); // expanded for each deployment
         skill.attack.attack_scale = Some(n(bb, "attack@atk_scale_s2", 1.));
         skill.max_targets = Some(n(bb, "attack@max_target_s2", 3.).floor().max(1.) as usize);
     } else {
         skill.range = grid(&d["skill"]["rangeGrid"]).or_else(|| {
-            // op-leizi2.js R2_1 in its original row order.
+            // Range 2-1.
             Some(vec![
                 [2, 0],
                 [1, 0],
@@ -92,7 +92,8 @@ pub(super) fn configure(
             ])
         });
         skill.attack.attack_scale = Some(n(bb, "attack@atk_scale_s3", 1.));
-        skill.attack.splash_radius = Some(n(bb, "attack@range_radius", 1.65));
+        // S3's attack hits a circle of `ability_range_radius`, 1 tile by default.
+        skill.attack.splash_radius = Some(n(bb, "attack@ability_range_radius", 1.));
         let interval = n(bb, "base_attack_time", 0.);
         if interval != 0. {
             push_mod(
@@ -117,7 +118,7 @@ pub(super) fn configure(
         skill_multiplier: n(first, "atk_scale[skill_up]", 1.),
         thunder_atk: n(bb, "thunder_atk", 0.),
         thunder_cap: n(bb, "thunder_max_stack_cnt", 25.).floor().max(1.) as usize,
-        takeoff: if skill.id == S3 { 0.833 } else { 0.933 }, // op-leizi2.js TAKEOFF.
+        takeoff: if skill.id == S3 { 25. / 30. } else { 28. / 30. }, // take-off time, in seconds
         current_scale: n(bb, "attack@atk_scale_current", 0.),
         current_chance: n(bb, "prob", 0.),
         current_tremble: n(bb, "not_combat", 0.),
@@ -125,7 +126,7 @@ pub(super) fn configure(
     Ok(())
 }
 
-// op-leizi2.js floodGrid: breadth-first, at most three orthogonal low tiles.
+// Breadth-first over orthogonal low tiles, at most three steps away.
 fn flood_grid(b: &Battle, i: usize) -> Range {
     let a = &b.actors()[i];
     let (r, c) = a.tile();
@@ -183,7 +184,7 @@ fn cast(b: &mut Battle, i: usize, tile: Tile, c: Leizi, accuse: bool) {
         buff.stacks = (at + 1).min(c.thunder_cap);
         b.actor_mut(i).put(buff);
     }
-    // op-leizi2.js STRIKE_DELAY: the owner and deployment must still match at impact.
+    // The strike lands 0.15 s later, only if she is still in the same deployment.
     b.after_effect(0.15, false, move |b| {
         let a = &b.actors()[i];
         if !a.alive || a.hidden || a.deployment() != seq {
@@ -245,12 +246,12 @@ fn launch_currents(b: &mut Battle, i: usize, point: (f64, f64)) {
                     });
             }
         };
-        if index == 0 {
-            spawn(b);
-        } else {
-            b.after_effect(0.28 * index as f64, false, spawn); // op-leizi2.js CURRENT_GAP.
-        }
+        b.after_effect((1 + 8 * index) as f64 * DT, false, spawn);
     }
+}
+
+fn can_hit_again(now: f64, last: f64) -> bool {
+    now - last >= 19. * DT - 1e-9
 }
 
 fn tick_currents(b: &mut Battle, i: usize, c: Leizi) {
@@ -286,11 +287,11 @@ fn tick_currents(b: &mut Battle, i: usize, c: Leizi) {
                 || current
                     .last_hits
                     .get(&j)
-                    .is_some_and(|&last| now - last < 0.6 - 1e-9)
+                    .is_some_and(|&last| !can_hit_again(now, last))
             {
                 continue;
             }
-            // op-leizi2.js CURRENT_REHIT tracks each enemy for just this current.
+            // The re-hit interval is tracked per enemy and only within this current.
             current.last_hits.insert(j, now);
             let a = &b.actors()[i];
             let mut hit = DamageEvent::new(
@@ -320,7 +321,7 @@ struct SavedCharge(f64);
 
 fn strike_arms(b: &mut Battle, i: usize, scale: f64) {
     let seq = b.actors()[i].deployment();
-    // op-leizi2.js S1_STRIKE_AT and S1_ARMS; each arm can hit the origin.
+    // S1 strikes 0.3 s in, along three arms; each arm can hit the origin tile.
     b.after_effect(0.3, false, move |b| {
         let a = &b.actors()[i];
         if !a.alive || a.hidden || a.deployment() != seq {
@@ -356,7 +357,7 @@ fn deploy(b: &mut Battle, i: usize, _: bool) {
     }
     let seq = b.actors()[i].deployment();
     let mut counts = BTreeMap::new();
-    // op-leizi2.js COUNT_IV / COUNT_MAX / RESET_MIN / RESET_SPAN, in current range order.
+    // Tiles are counted every 31/30 s, in the order of her current range.
     b.every_owned_effect(i, 31. / 30., false, move |b| {
         let a = &b.actors()[i];
         if !a.alive || a.hidden || a.deployment() != seq {
@@ -383,7 +384,7 @@ fn deploy(b: &mut Battle, i: usize, _: bool) {
     });
 }
 
-// 明断 skillStart (priority 50): land, and ×atk_scale[skill_up] for the skill's time.
+// 明断 at skill start: land, and multiply attack for the skill's time.
 fn land(b: &mut Battle, i: usize, skill: &SkillContent) {
     if b.hook_owner() != Some(i) {
         return;
@@ -391,7 +392,7 @@ fn land(b: &mut Battle, i: usize, skill: &SkillContent) {
     let Some(c) = b.actors()[i].unit_config::<Leizi>().copied() else {
         return;
     };
-    // op-leizi2.js LANDING: no normal attack during S2 / S3's 0.5 second landing clip.
+    // No normal attack during the 0.5 s landing of S2 and S3.
     let landing = if skill.id == S1 { 0. } else { 0.5 };
     let until = b.time() + landing;
     let a = b.actor_mut(i);
@@ -405,7 +406,7 @@ fn land(b: &mut Battle, i: usize, skill: &SkillContent) {
     }
 }
 
-// 明断 skillEnd (priority 0, after the trait's reset): take off again once the clip is over.
+// 明断 at skill end (priority 0, after the trait's reset): take off again once the clip is over.
 fn take_off(b: &mut Battle, i: usize, emits: bool) {
     if !emits || b.hook_owner() != Some(i) {
         return;
@@ -426,7 +427,7 @@ fn take_off(b: &mut Battle, i: usize, emits: bool) {
     }
 }
 
-// 追责 skillStart (priority 0): the low tiles of her range, ring by ring from her tile.
+// 追责 at skill start (priority 0): the low tiles of her range, ring by ring from her tile.
 fn accuse(b: &mut Battle, i: usize, skill: &SkillContent) {
     if b.hook_owner() != Some(i) {
         return;
@@ -460,12 +461,14 @@ fn accuse(b: &mut Battle, i: usize, skill: &SkillContent) {
         if distance == 0 {
             fire(b);
         } else {
-            b.after_effect(f64::from(distance) * gap, false, fire); // op-leizi2.js RING_DELAY.
+            b.after_effect(f64::from(distance) * gap, false, fire); // rings spread outward, one per `gap` seconds
         }
     }
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    // Install skill effects after the profession
+    // trait so the trait resolves first.
     h.install_unit.on(0, false, |b, i| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Leizi>().copied() else {
@@ -482,7 +485,6 @@ pub(super) fn install(h: &mut Hooks) {
         if c.accuse > 0. {
             h.on_skill_start.on_owned(i, 0, false, accuse);
         }
-        // The skill specs' onStart / onEnd.
         if id == Some(S1) {
             h.on_skill_open.on_owned(i, 0, false, |b, i, _| {
                 if b.hook_owner() == Some(i)
@@ -499,7 +501,6 @@ pub(super) fn install(h: &mut Hooks) {
                 }
             });
         }
-        // kit.install.
         if id == Some(S2) {
             b.set_dynamic_skill_grid(i, flood_grid);
         }
@@ -544,4 +545,15 @@ fn keep_s1_ramp(b: &mut Battle, i: usize) {
             }
         }
     });
+}
+
+#[test]
+fn a_stationary_target_can_take_five_hits_per_current() {
+    let mut hits = vec![0];
+    for frame in 1..93 {
+        if can_hit_again(frame as f64 * DT, *hits.last().unwrap() as f64 * DT) {
+            hits.push(frame);
+        }
+    }
+    assert_eq!(hits, [0, 19, 38, 57, 76]);
 }

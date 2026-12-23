@@ -9,6 +9,7 @@ pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", "skchr_thorns_2", "skchr
 const TIDE: &str = "talent:thorns:tide";
 const SPIKES: &str = "skill:thorns:spikes";
 const DESTREZA: &str = "skill:thorns:destreza";
+// Default ranges, used when the skill data has none.
 const R3_1: &[[i32; 2]] = &[
     [1, 0],
     [1, 1],
@@ -182,7 +183,7 @@ fn poison(b: &mut Battle, i: usize, j: usize, c: &Thorns) {
         let mut buff = Buff::new(&key, Value::Null);
         buff.source = Some(i);
         buff.left = c.poison_duration;
-        // thorns_t_1 retains each instance's first damage value and one-second rhythm on refresh.
+        // A refresh keeps each poison instance's first damage value and its one-second rhythm.
         buff.ticker = Some(BuffTicker {
             interval: 1.,
             acc: 0.,
@@ -310,6 +311,7 @@ pub(super) fn install(h: &mut Hooks) {
                 DESTREZA,
                 json!({"atkPct":atk[phase],"aspd":aspd[phase]}),
             ));
+            // S3: a negative duration means no time limit from the second use on.
             a.set_skill_time_left((phase == 0 || !infinite).then_some(k.duration));
         }
     });
@@ -320,6 +322,7 @@ pub(super) fn install(h: &mut Hooks) {
             a.remove(SPIKES);
         }
     });
+    // Runs before the bond listeners.
     h.on_damage_taken.on(1, false, |b, j, d, _| {
         if let Some(i) = d.source
             && let Some(c) = b.actors()[i].unit_config::<Thorns>()

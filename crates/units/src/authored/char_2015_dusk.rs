@@ -1,6 +1,7 @@
+// 夕 and her summoned 小自在.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff};
+use simcore_engine::engine::{Battle, Buff, SpGainOptions, SpSource};
 use std::rc::Rc;
 const DRAGON: &str = "token_10015_dusk_drgn";
 const S1: &str = "skchr_dusk_1";
@@ -15,11 +16,15 @@ struct Dusk {
     cut: f64,
     multiplier: f64,
     third: bool,
+    double_spawn: bool,
 }
 #[derive(Debug, Default)]
 struct FirstAttack(bool);
 #[derive(Debug)]
-struct Dragon(f64);
+struct Dragon {
+    life: f64,
+    recovery: Option<(f64, f64)>,
+}
 #[derive(Debug)]
 struct Until(f64);
 fn dragon(unit: &mut UnitContent, d: &Value) {
@@ -29,10 +34,14 @@ fn dragon(unit: &mut UnitContent, d: &Value) {
         .flatten()
         .find_map(|t| num(&t["bb"]["duration"]))
         .unwrap_or(0.);
-    if life > 0. {
+    let recovery = d["talents"].as_array().into_iter().flatten().find_map(|t| {
+        let bb = &t["bb"];
+        Some((num(&bb["interval"])?, num(&bb["sp"])?))
+    });
+    if life > 0. || recovery.is_some() {
         unit.install_owned_hooks = Some(install_dragon);
     }
-    unit.kit_config = Some(Rc::new(Dragon(life)));
+    unit.kit_config = Some(Rc::new(Dragon { life, recovery }));
 }
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -46,9 +55,12 @@ pub(super) fn configure(
         S1 => {
             sk.kind = SkillKind::Charges;
             sk.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
+            // 工笔入化: "溅射范围扩大".
             sk.attack.splash_radius = Some(1.7);
         }
         S2 => {
+            // The skill's attack has no projectile and hits every target at release.
+            sk.attack.projectile = Some(Projectile::None);
             sk.attack.all_in_range = true;
             sk.attack.splash_radius = Some(0.);
             sk.range = grid(&d["skill"]["rangeGrid"]);
@@ -87,6 +99,7 @@ pub(super) fn configure(
             1.
         },
         third: sk.id == S3,
+        double_spawn: d["moduleActive"] == true && d["loadout"]["moduleId"] == "uniequip_003_dusk",
     }));
     unit.board_token = Some(|_, u, d| {
         if u.id != DRAGON {
@@ -97,44 +110,95 @@ pub(super) fn configure(
     });
     Ok(())
 }
-fn expire(b: &mut Battle, i: usize) {
+fn expire(b: &mut Battle, i: usize, deployment: u32) {
     let a = &b.actors()[i];
-    if !a.alive {
+    if !a.alive || a.deployment() != deployment {
         return;
     }
     let left = a.content().get::<Until>().map_or(0., |s| s.0) - b.time();
     if left > 1e-6 {
-        b.after_effect(left, false, move |b| expire(b, i));
+        b.after_effect(left, false, move |b| expire(b, i, deployment));
     } else {
         b.withdraw_token(i);
     }
 }
-fn summon(b: &mut Battle, i: usize, j: usize, life: f64) {
-    let p = b.actors()[j].tile();
+fn summon(b: &mut Battle, i: usize, p: (i32, i32), life: f64) {
     let until = Until(b.time() + life);
     if let Some(t) = b
         .actors()
         .iter()
-        .position(|a| a.alive && a.key() == DRAGON && a.summon_owner() == Some(i))
+        .position(|a| a.alive && a.tile() == p && a.key() == DRAGON && a.summon_owner() == Some(i))
     {
-        if b.actors()[t].tile() == p {
-            b.actor_mut(t).set_full();
-        } else if !b.free_ground_summon_tile(p) || !b.relocate_ally(t, p) {
-            return;
-        }
+        // A 小自在 already standing on this tile is restored and its time renewed; no second one is placed.
+        b.actor_mut(t).set_full();
         b.actor_mut(t).content_mut().insert(until);
     } else if b.free_ground_summon_tile(p) {
-        if let Some(t) = b.spawn_kit_token(i, DRAGON, p, dragon) {
-            b.actor_mut(t).content_mut().insert(until);
-            b.after_effect(life, false, move |b| expire(b, t));
-        }
+        b.spawn_kit_token(i, DRAGON, p, dragon);
     }
 }
+// Prefer the impact tile, then tiles with enemies, then forward, back, left, right.
+fn first_pair(b: &mut Battle, i: usize, (r, col): (i32, i32), life: f64) {
+    let (dy, dx) = match b.actors()[i].dir.as_str() {
+        "UP" => (1, 0),
+        "DOWN" => (-1, 0),
+        "LEFT" => (0, -1),
+        _ => (0, 1),
+    };
+    let center = (r, col);
+    let mut tiles: Vec<_> = [
+        center,
+        (r + dy, col + dx),
+        (r - dy, col - dx),
+        (r + dx, col - dy),
+        (r - dx, col + dy),
+    ]
+    .into_iter()
+    .filter(|&p| b.free_ground_summon_tile(p))
+    .collect();
+    let enemies = b.enemies_on_tiles(
+        &tiles,
+        simcore_engine::engine::TileCoverage::Occupied,
+        false,
+    );
+    tiles.sort_by_key(|&p| {
+        (
+            p != center,
+            !enemies.iter().any(|&j| b.actors()[j].tile() == p),
+        )
+    });
+    for p in tiles.into_iter().take(2) {
+        summon(b, i, p, life);
+    }
+}
+
 fn install_dragon(b: &mut Battle, i: usize) {
     b.hooks_mut().on_deploy.on_owned(i, 0, false, |b, i, _| {
         if b.hook_owner() == Some(i) {
-            let life = b.actors()[i].unit_config::<Dragon>().unwrap().0;
-            b.expire_token_after(i, life);
+            let dragon = b.actors()[i].unit_config::<Dragon>().unwrap();
+            let (life, recovery) = (dragon.life, dragon.recovery);
+            let deployment = b.actors()[i].deployment();
+            if life > 0. {
+                // Refreshing the lifetime extends it. Recheck this deployment's
+                // refreshed deadline without restarting its recovery ticks.
+                let until = Until(b.time() + life);
+                b.actor_mut(i).content_mut().insert(until);
+                b.after_effect(life, false, move |b| expire(b, i, deployment));
+            }
+            // This module bonus belongs to the summon, not the caster.
+            if let Some((interval, sp)) = recovery
+                && let Some(host) = b.actors()[i].summon_owner()
+            {
+                b.every_owned_effect(i, interval, false, move |b| {
+                    let token = &b.actors()[i];
+                    if !token.is_alive() || token.deployment() != deployment {
+                        return false;
+                    }
+                    if b.actors()[host].is_alive() {
+                        b.gain_skill_points(host, sp, SpSource::Talent, SpGainOptions::default());
+                    }
+                    true
+                });
+            }
         }
     });
 }
@@ -193,7 +257,12 @@ fn install_dusk(b: &mut Battle, i: usize) {
         let first = b.actor_mut(i).content_mut().get_or_default::<FirstAttack>();
         if !first.0 {
             first.0 = true;
-            summon(b, i, j, c.life);
+            let tile = b.actors()[j].tile();
+            if c.double_spawn {
+                first_pair(b, i, tile, c.life);
+            } else {
+                summon(b, i, tile, c.life);
+            }
         }
     });
     if second {
@@ -240,7 +309,7 @@ fn install_dusk(b: &mut Battle, i: usize) {
                 && let Some(&j) = targets.iter().find(|&&j| b.actors()[j].is_enemy())
             {
                 let life = b.actors()[i].unit_config::<Dusk>().unwrap().life;
-                summon(b, i, j, life);
+                summon(b, i, b.actors()[j].tile(), life);
             }
         });
     }

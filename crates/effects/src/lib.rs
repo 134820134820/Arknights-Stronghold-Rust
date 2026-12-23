@@ -1,7 +1,7 @@
 use serde_json::{Map, Value, json};
 use simcore_engine::engine::hooks::Hooks;
 use simcore_model::{
-    battle_spec::resolved_unit_bonds,
+    battle_spec::{place_on_ranged, resolved_unit_bonds},
     effect_content::*,
     json::{list, number},
 };
@@ -37,7 +37,7 @@ fn foe_aoe_candidate(actor: &simcore_engine::engine::Actor) -> bool {
 
 /// A pulse that affects enemies regardless of targetability
 /// still requires them to be on the map. The Siracusa pulse,
-/// riot gear and legacy Kazimierz pulse use this rule, including
+/// riot gear and the periodic Kazimierz pulse use this rule, including
 /// when a struck enemy spreads an effect to its own side.
 fn located_enemy(actor: &simcore_engine::engine::Actor) -> bool {
     actor.is_enemy() && actor.alive && !actor.is_hidden()
@@ -49,14 +49,37 @@ fn cast_succeeds(skill: &simcore_model::unit_content::SkillContent) -> bool {
     skill.kind != simcore_model::unit_content::SkillKind::Passive && !skill.no_events
 }
 
+/// Arcane, Kazimierz, Iberia and Yan share
+/// this damage rule. Ordinary hits, splash
+/// and damage over time qualify, including
+/// arts, true and elemental damage.
+/// Additional damage cannot trigger another
+/// bonus. Dodged and blocked hits and
+/// hits fully absorbed by a shield do not
+/// qualify. The simulation assumes full
+/// absorption takes effect before the
+/// Iberia bonus checks the hit. It also
+/// excludes direct HP loss and elemental
+/// buildup. Buildup is distinct from the
+/// damage a burst deals when the gauge
+/// fills. Counting buildup as a new hit
+/// could repeatedly trigger the same talent.
 fn non_addition_damage(hit: &simcore_engine::engine::DamageEvent) -> bool {
-    !hit.tags.contains(&simcore_engine::engine::CANCELLED)
-        && hit.attack_type != simcore_engine::engine::AttackType::Addition
+    hit.attack_type != simcore_engine::engine::AttackType::Addition
         && hit.kind != simcore_model::combat::DamageType::Element
-        && !hit
-            .tags
-            .iter()
-            .any(|tag| matches!(*tag, "addition" | "hpLoss"))
+        && !hit.tags.iter().any(|tag| {
+            matches!(
+                *tag,
+                "addition" | "hpLoss" | simcore_engine::engine::CANCELLED
+            )
+        })
+}
+
+/// For effects present on the opening roster. Bench garrisons install separately.
+fn has_seat_hooks<T: std::fmt::Debug + 'static>(battle: &simcore_engine::engine::Battle) -> bool {
+    battle
+        .player_effect_rosters()
+        .any(|(effects, _)| !effects.seat_hooks::<T>().is_empty())
 }
 
 mod choices;
@@ -83,6 +106,7 @@ pub fn install_hooks(hooks: &mut Hooks) {
     choices::install_hooks(hooks);
 }
 
+/// An operator that joins from the hand takes the seat's bond effects and installs its own battle traits.
 pub fn install_late_garrison(
     battle: &mut simcore_engine::engine::Battle,
     unit: usize,
@@ -91,6 +115,7 @@ pub fn install_late_garrison(
     data: &Value,
     layer_gains: bool,
 ) -> Result<(), String> {
+    synergies::install_late(battle, unit, player, input, data)?;
     traits::install_late(battle, unit, player, input, data, layer_gains)
 }
 
@@ -172,36 +197,18 @@ fn params<'a>(buffs: &'a Value, key: &str) -> Option<&'a Value> {
         .map(|buff| &buff["p"])
 }
 
-/// Direct wearer buffs installed before dispatching any battle or positional event.
-pub fn placement_item_buffs(
-    input: &Value,
-    data: &Value,
-    position: &str,
-) -> Result<Vec<EffectBuff>, String> {
-    let mut effects = PlayerEffects {
-        buffs: vec![Vec::new()],
-        ..Default::default()
-    };
-    equipment::install(std::slice::from_ref(input), data, &[position], &mut effects)?;
-    // Conditional listeners remain uninstalled in a placement preview.
-    Ok(effects.buffs.pop().unwrap())
-}
-
 /// Resolve domain buffs and hooks in installation order. Unit indices follow the supplied board.
 pub fn prepare_player(
     player: &Value,
     data: &Value,
     resolved: &[Value],
-    mode: &Value,
     layer_gains: bool,
 ) -> Result<PlayerEffects, String> {
     prepare_player_rows(
         player,
         data,
         &resolved.iter().collect::<Vec<_>>(),
-        mode,
         layer_gains,
-        false,
     )
 }
 
@@ -211,9 +218,7 @@ pub fn prepare_player_rows(
     player: &Value,
     data: &Value,
     resolved: &[&Value],
-    mode: &Value,
     layer_gains: bool,
-    regulation_hotfix: bool,
 ) -> Result<PlayerEffects, String> {
     let units = list(&player["units"]);
     let mut effects = PlayerEffects {
@@ -245,7 +250,7 @@ pub fn prepare_player_rows(
         if definition.is_null() || def.is_null() {
             return Err(unsupported("unit effect definition", id));
         }
-        let row = match resolved_unit_bonds(def) {
+        let mut row = match resolved_unit_bonds(def) {
             Some(bonds) if definition["synergies"].as_array() != Some(bonds) => {
                 let mut row = definition.clone();
                 row["synergies"] = Value::Array(bonds.clone());
@@ -253,6 +258,9 @@ pub fn prepare_player_rows(
             }
             _ => Cow::Borrowed(definition),
         };
+        if place_on_ranged(def) && row["placeOnRanged"] != true {
+            row.to_mut()["placeOnRanged"] = Value::Bool(true);
+        }
         definitions.push(row);
         elite.push(enabled(&def["golden"]) || id.ends_with("_b"));
         positions.push(
@@ -264,24 +272,9 @@ pub fn prepare_player_rows(
     let definitions: Vec<_> = definitions.iter().map(Cow::as_ref).collect();
     traits::opening_temp_layers(player, &definitions, data, layer_gains, &mut effects);
     synergies::install(player, data, &positions, &elite, &definitions, &mut effects)?;
-    traits::install(
-        player,
-        &definitions,
-        data,
-        layer_gains,
-        regulation_hotfix,
-        &mut effects,
-    )?;
+    traits::install(player, &definitions, data, layer_gains, &mut effects)?;
     equipment::install(units, data, &positions, &mut effects)?;
-    presets::install(
-        player,
-        data,
-        &elite,
-        &positions,
-        &definitions,
-        mode,
-        &mut effects,
-    )?;
+    presets::install(player, data, &elite, &definitions, &mut effects)?;
     choices::prepare(player, data, &mut effects)?;
     effects
         .hooks_mut::<ReviveOnExit>()
@@ -307,7 +300,7 @@ mod tests {
             "equipment":{"gear":{"active":true,"buffs":[{"bbKey":"attr_common_global_buff","p":{"atk":0.3}}]}},
             "effects":{"preset":[{"bbKey":"attr_common_global_buff","p":{"atk":0.15}}]},
         });
-        let buffs = prepare_player(&player, &data, &[json!({})], &Value::Null, true).unwrap();
+        let buffs = prepare_player(&player, &data, &[json!({})], true).unwrap();
         let buffs = &buffs.buffs[0];
         assert_eq!(
             buffs.iter().map(|b| b.key.as_str()).collect::<Vec<_>>(),
@@ -344,8 +337,7 @@ mod tests {
             }}]}}
         });
         let resolved = [json!({}), json!({}), json!({})];
-        let modifiers =
-            |player: &Value| prepare_player(player, &data, &resolved, &Value::Null, true);
+        let modifiers = |player: &Value| prepare_player(player, &data, &resolved, true);
         let tier_one = modifiers(&player).unwrap();
         assert_eq!(
             tier_one.buffs[0][0].mods,
@@ -379,8 +371,7 @@ mod tests {
                 "base_prob":1,"normal_sp":12
             }}]}}
         });
-        let effects =
-            prepare_player(&player, &data, &[json!({}), json!({})], &Value::Null, true).unwrap();
+        let effects = prepare_player(&player, &data, &[json!({}), json!({})], true).unwrap();
         let swift = effects.seat_state.get::<SkillEndSp>().unwrap();
         let mut rng = simcore_model::rng::Rng::new(7);
         assert_eq!(swift.on_skill_end(1, 0., &mut rng), [0., 0.]);
@@ -414,7 +405,7 @@ mod tests {
             }]}}
         });
         let resolved = [json!({}), json!({}), json!({})];
-        let effects = prepare_player(&player, &data, &resolved, &Value::Null, true).unwrap();
+        let effects = prepare_player(&player, &data, &resolved, true).unwrap();
         assert_eq!(effects.buffs[0][0].mods, json!({"atkPct":0.3 + 0.01 * 2.}));
         assert_eq!(effects.buffs[1], effects.buffs[0]);
         assert!(effects.buffs[2].is_empty());
@@ -439,8 +430,7 @@ mod tests {
                 "damage_resistance":0.4
             }}]}}
         });
-        let effects =
-            prepare_player(&player, &data, &[json!({}), json!({})], &Value::Null, true).unwrap();
+        let effects = prepare_player(&player, &data, &[json!({}), json!({})], true).unwrap();
         let share = effects.state.get::<DamageShare>().unwrap();
         assert_eq!(share.members, [true, false]);
         assert_eq!(share.ratio, 0.4);
@@ -465,7 +455,7 @@ mod tests {
                 "bond_add_type":"by_count","bond_add_count":4,"bond_id":"ursusShip"
             }}}
         });
-        let effects = prepare_player(&player, &data, &[json!({})], &Value::Null, true).unwrap();
+        let effects = prepare_player(&player, &data, &[json!({})], true).unwrap();
         assert_eq!(effects.layers.temp("ursusShip"), 4.0);
         assert_eq!(effects.layers.fixed("ursusShip"), 4.0);
         assert_eq!(effects.layers.live("ursusShip"), 8.0);
@@ -474,7 +464,7 @@ mod tests {
             json!(0.35 + 0.0075 * 8.0)
         );
         // Without layer gains (leader and 联防 battles) the opening grant does not happen.
-        let effects = prepare_player(&player, &data, &[json!({})], &Value::Null, false).unwrap();
+        let effects = prepare_player(&player, &data, &[json!({})], false).unwrap();
         assert_eq!(effects.layers.live("ursusShip"), 4.0);
     }
 }

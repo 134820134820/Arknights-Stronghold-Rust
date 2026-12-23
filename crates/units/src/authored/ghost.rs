@@ -21,8 +21,7 @@ pub(super) fn configure(
     unit.install_owned_hooks = Some(install_owned);
     unit.kit_config = Some(Rc::new(Specter {
         stun: (skill.id == SKILLS[1]).then(|| n(bb, "stun", 0.)),
-        // 肉斩骨断 "技能期间不会因为生命值降到0以下而被撤退" also when it is not the season default
-        // (V3_1 defaults to skcom_atk_up[3]; upstream dev af85676c keys the same spec under skills[id]).
+        // 肉斩骨断: she does not retreat when her HP drops to 0 during the skill.
         undying: skill.id == SKILLS[1] && d["otherBody"] != true,
         blocked_scale: n(&d["traitBb"], "atk_scale", 1.),
     }));

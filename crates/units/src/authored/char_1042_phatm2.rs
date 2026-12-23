@@ -1,8 +1,8 @@
-// server/sim/content/kits/ops/op-phatm2.js — char_1042_phatm2, callKit and cageKit.
+// The operator's kit and those of the call and cage summons.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, StatusEvent,
+    Battle, Buff, BuffTicker, DT, DamageEvent, Flag, StatusEvent,
 };
 use simcore_model::math::hypot;
 use std::rc::Rc;
@@ -33,7 +33,7 @@ impl Call {
     fn read(def: &Value, skill: &Value) -> Self {
         let bb = &def["skill"]["bb"];
         let pick = |key, default| n(bb, key, n(skill, key, default));
-        // callKit prefers the token's own skill and lifetime talent.
+        // The token's own skill and lifetime talent take precedence over the caster's skill values.
         let duration = def["talents"]
             .as_array()
             .into_iter()
@@ -283,8 +283,9 @@ fn delirium_tick(b: &mut Battle, target: usize, buff: &Buff) {
     dot.next += dot.config.interval;
     let (i, cfg, atk) = (dot.source, dot.config, dot.attack);
     let gone = !b.actors()[i].alive;
-    // fixedNeural inverts the intake resistance, but still goes through elementHit.
-    const MIN_INTAKE: f64 = 0.05;
+    // This neural damage is fixed: the target's resistance is divided out in advance, because the
+    // damage still goes through the normal elemental hit.
+    const MIN_INTAKE: f64 = 0.05; // damage never falls below 5%
     let resistance = b.actors()[target]
         .enemy_definition()
         .map_or(0., |e| e.ep_resistance);
@@ -298,7 +299,7 @@ fn delirium_tick(b: &mut Battle, target: usize, buff: &Buff) {
         gone,
     );
     if b.actors()[target].alive {
-        let mut hit = DamageEvent::legacy(
+        let mut hit = DamageEvent::from_tags(
             (!gone).then_some(i),
             DamageType::Arts,
             atk * cfg.arts,
@@ -569,7 +570,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         if d.cancel
             || !d.is_attack
-            || d.attack_type == AttackType::Splash
+            || d.off_target
             || !b.actors()[j].is_enemy()
             || b.actors()[j].hp() <= 0.
         {

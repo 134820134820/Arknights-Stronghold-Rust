@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, DeathReason, Flag, HealOptions};
+use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, DeathReason, Flag, HealOptions};
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_model::grid::Tile;
 use std::{collections::VecDeque, rc::Rc};
@@ -392,28 +392,67 @@ fn crown_strike(b: &mut Battle, i: usize, epoch: u64, left: usize, scale: f64) {
         b.after_effect(0.1, false, move |b| crown_strike(b, i, epoch, left, scale));
         return;
     }
-    for e in b.unsorted_range_targets(i) {
-        strike(b, i, e, scale, &["skill", "necras:s3"], false);
-    }
-    let prey = skeletons(b, i).find(|&j| !has(b, j, DRAGON));
-    if let Some(j) = prey {
-        let twice = has(b, j, UPGRADE);
-        b.withdraw_token(j);
-        upgrade_dragon(b, i);
-        if twice {
-            b.after_effect(DELAY_UPGRADE, false, move |b| {
-                if up(b, i) {
-                    upgrade_dragon(b, i);
-                }
-            });
+    // The S3 attack is a separate loop, not a spell on skill open. Each cast hits at its
+    // attack event and runs its follow-up when the cast ends.
+    let actor = &b.actors()[i];
+    let period = actor.attack_period();
+    let speed_scale =
+        simcore_model::clip::playback_scale(1.6, None, Some(1.), actor.interval(), 1.);
+    let ticks =
+        simcore_model::wave_content::event_steps_from(0.566667, 0., 1. / speed_scale as f32);
+    let hit_time = f64::from(ticks) * DT;
+    let finish = (1.6 * speed_scale / DT).round().max(f64::from(ticks)) * DT;
+    // A stun or freeze cancels this attack, even if it expires before the hit. Both set Flag::Stun.
+    let hit_at = b.time() + hit_time;
+    b.every_owned_effect(i, DT, false, move |b| {
+        if !active_cast(b, i, epoch) || b.actors()[i].flag(Flag::Stun) {
+            return false;
         }
-    }
-    if left <= 1 {
-        b.end_skill(i);
-    } else {
-        b.after_effect(b.actors()[i].interval(), false, move |b| {
-            crown_strike(b, i, epoch, left - 1, scale)
-        });
+        if b.time() + 1e-9 < hit_at {
+            return true;
+        }
+        for e in b.unsorted_range_targets(i) {
+            strike(b, i, e, scale, &["skill", "necras:s3"], false);
+        }
+        false
+    });
+    b.after_effect(finish, false, move |b| {
+        if !active_cast(b, i, epoch) {
+            return;
+        }
+        swallow(b, i, epoch);
+        if left <= 1 {
+            b.end_skill(i);
+        } else if period > finish + 1e-9 {
+            b.after_effect(period - finish, false, move |b| {
+                crown_strike(b, i, epoch, left - 1, scale)
+            });
+        } else {
+            crown_strike(b, i, epoch, left - 1, scale);
+        }
+    });
+}
+
+fn swallow(b: &mut Battle, i: usize, epoch: u64) {
+    let Some(j) = skeletons(b, i).find(|&j| !has(b, j, DRAGON)) else {
+        return;
+    };
+    let twice = has(b, j, UPGRADE);
+    b.withdraw_token(j);
+    // The dragon's upgrade is queued, including the one after the final loop.
+    let deployment = b.actors()[i].deployment();
+    let promote = move |b: &mut Battle| {
+        let a = &b.actors()[i];
+        if up(b, i)
+            && a.deployment() == deployment
+            && a.content().get::<State>().is_some_and(|s| s.epoch == epoch)
+        {
+            upgrade_dragon(b, i);
+        }
+    };
+    b.after_effect(DT, false, promote);
+    if twice {
+        b.after_effect(DELAY_UPGRADE + DT, false, promote);
     }
 }
 
@@ -435,15 +474,13 @@ fn start_links(
     b: &mut Battle,
     i: usize,
     epoch: u64,
-    limit: usize,
+    targets: Vec<usize>,
     duration: f64,
     interval: f64,
     scale: f64,
 ) {
-    let links: Vec<_> = b
-        .grid_targets(i, own_grid(b, i), false)
+    let links: Vec<_> = targets
         .into_iter()
-        .take(limit)
         .map(|target| {
             let a = &b.actors()[target];
             Link {
@@ -479,6 +516,7 @@ fn start_links(
         }
         true
     });
+    // Links are checked on their own 0.05 s timer, after the damage has been registered.
     b.every_owned_effect(i, 0.05, false, move |b| {
         if !active_cast(b, i, epoch) {
             return false;
@@ -632,23 +670,60 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = b.actors()[i].unit_config::<Necras>() else {
             return;
         };
+        // S1 and S2 take their targets at the start of the cast and act on them when it fires.
+        match c.skill {
+            NecrasSkill::Recall { .. } => {
+                let owned = skeletons(b, i).collect();
+                b.set_spell_targets(i, owned);
+            }
+            NecrasSkill::Links { limit, .. } => {
+                let targets = b
+                    .grid_targets(i, own_grid(b, i), false)
+                    .into_iter()
+                    .take(limit)
+                    .collect();
+                b.set_spell_targets(i, targets);
+            }
+            NecrasSkill::Crown { strikes, scale, .. } => {
+                // The first strike comes one frame after the start.
+                b.after_effect(DT, false, move |b| {
+                    crown_strike(b, i, epoch, strikes, scale)
+                });
+            }
+        }
+    });
+    // S1 recalls the skeletons taken at the start. S2, whose cast fires after 0.63 s, links the start
+    // targets still alive.
+    h.on_skill_spell.on(0, false, |b, i, sk| {
+        let Some(c) = b.actors()[i].unit_config::<Necras>() else {
+            return;
+        };
+        let epoch = b.actors()[i]
+            .content()
+            .get::<State>()
+            .map_or(0, |s| s.epoch);
+        let targets = b.spell_targets(i);
         match c.skill {
             NecrasSkill::Recall { .. } => {
                 let mut count = 0;
-                let owned: Vec<_> = skeletons(b, i).collect();
-                for j in owned {
-                    count += if has(b, j, UPGRADE) { 2 } else { 1 };
-                    b.withdraw_token(j);
+                for j in targets {
+                    if up(b, j) {
+                        count += if has(b, j, UPGRADE) { 2 } else { 1 };
+                        b.withdraw_token(j);
+                    }
                 }
                 queue(b, i, count.max(1), None);
             }
             NecrasSkill::Links {
-                limit,
-                interval,
-                scale,
-                ..
-            } => start_links(b, i, epoch, limit, sk.duration, interval, scale),
-            NecrasSkill::Crown { strikes, scale, .. } => crown_strike(b, i, epoch, strikes, scale),
+                interval, scale, ..
+            } => {
+                let targets = targets
+                    .into_iter()
+                    .filter(|&j| b.actors()[j].alive)
+                    .collect();
+                start_links(b, i, epoch, targets, sk.duration, interval, scale)
+            }
+            NecrasSkill::Crown { .. } => {}
         }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {

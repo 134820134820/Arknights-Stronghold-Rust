@@ -7,9 +7,7 @@ use std::rc::Rc;
 pub(super) const SKILLS: &[&str] = &["skchr_demkni_1", "skchr_demkni_2", "skchr_demkni_3"];
 
 const DT: f64 = 1. / 30.;
-const AURA_INTERVAL: f64 = 0.25;
-// Delay before S2 heals its targets.
-const MEDICINE_DELAY: f64 = 0.533;
+const CALCIFY: &str = "saria:calcify";
 const SUIT: &str = "saria:suit";
 
 #[derive(Debug)]
@@ -31,12 +29,8 @@ struct Saria {
 #[derive(Debug, Default)]
 struct SariaState {
     deployed_at: f64,
-    aura_elapsed: f64,
     heal_elapsed: f64,
     last_medicine: Option<f64>,
-    /// The S2 heal waiting out its pre-delay: the cast's number, cleared if she is stunned meanwhile.
-    pending_medicine: Option<u32>,
-    medicine_casts: u32,
 }
 
 pub(super) fn configure(
@@ -65,7 +59,7 @@ pub(super) fn configure(
     if medicine.is_some() {
         // An injured ally in range can trigger S2 independently
         // of an enemy target. The cast heals all eligible
-        // nearby allies after its 0.533 s wind-up.
+        // nearby allies on its spell.
         skill.kind = SkillKind::Instant;
         skill.rule = SkillTrigger::Default;
         skill.range = Some(area.clone());
@@ -117,23 +111,33 @@ fn charge_suit(b: &mut Battle, i: usize) {
     }
 }
 
+/// S3: enemies in the skill grid are slowed and take more arts damage, held each frame. The effects of several
+/// Sarias all count.
+fn calcify_aura(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    let cfg = a.unit_config::<Saria>().unwrap();
+    let on = a.alive && !a.hidden && a.active && a.skill_definition().is_some_and(|k| k.id == SKILLS[2]);
+    let inside = if on { b.side_units_in_grid(i, Some(&cfg.grid), Some(true), 0, false) } else { Vec::new() };
+    let mods = json!({"artsTakenMul":cfg.arts_taken,"moveMul":cfg.move_mul});
+    let enemies: Vec<usize> = (0..b.actors().len()).filter(|&j| b.actors()[j].is_enemy()).collect();
+    b.lease_aura(
+        enemies,
+        CALCIFY,
+        None,
+        Some(i),
+        |b, j| inside.contains(&j) && !b.actors()[j].is_target_free(),
+        || {
+            let mut buff = Buff::new(CALCIFY, mods.clone());
+            buff.source = Some(i);
+            buff
+        },
+    );
+}
+
 fn calcify(b: &mut Battle, i: usize) {
     let state = b.actor_mut(i).content_mut().get_or_default::<SariaState>();
-    state.aura_elapsed += DT;
     state.heal_elapsed += DT;
-    let aura = state.aura_elapsed >= AURA_INTERVAL - 1e-9;
     let heal = state.heal_elapsed >= 1.0 - 1e-9;
-    if aura {
-        state.aura_elapsed = 0.0;
-        let cfg = b.actors()[i].unit_config::<Saria>().unwrap();
-        let targets = b.side_units_in_grid(i, Some(&cfg.grid), Some(true), 0, false);
-        let mods = json!({"artsTakenMul":cfg.arts_taken,"moveMul":cfg.move_mul});
-        for j in targets {
-            let mut buff = Buff::new("saria:calcify", mods.clone());
-            buff.left = 0.5;
-            b.actor_mut(j).put(buff);
-        }
-    }
     if heal {
         b.actor_mut(i)
             .content_mut()
@@ -152,6 +156,7 @@ fn calcify(b: &mut Battle, i: usize) {
 }
 
 fn install_saria(b: &mut Battle, i: usize) {
+    b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| calcify_aura(b, b.hook_owner().unwrap()));
     b.every_owned_effect(i, 1.0, false, move |b| {
         charge_suit(b, i);
         true
@@ -177,11 +182,6 @@ fn install_saria(b: &mut Battle, i: usize) {
     if medicine {
         hooks.on_tick.on_owned(i, 0, false, |b, now| {
             let i = b.hook_owner().unwrap();
-            if !b.actors()[i].can_act() {
-                if let Some(state) = b.actor_mut(i).content_mut().get_mut::<SariaState>() {
-                    state.pending_medicine = None;
-                }
-            }
             let a = &b.actors()[i];
             if let Some(cfg) = a.unit_config::<Saria>()
                 && cfg.medicine.is_some()
@@ -191,7 +191,7 @@ fn install_saria(b: &mut Battle, i: usize) {
                 && a.content
                     .get::<SariaState>()
                     .and_then(|s| s.last_medicine)
-                    .is_none_or(|last| now - last >= a.interval() - 1e-9)
+                    .is_none_or(|last| now - last >= a.attack_period() - 1e-9)
             {
                 let allies = b.side_units_in_grid(i, Some(&cfg.grid), Some(false), 0, false);
                 if allies
@@ -218,40 +218,29 @@ fn install_saria(b: &mut Battle, i: usize) {
                 }
             });
     }
+    // S2 takes its patients at the start of the cast and heals them when it fires; a stun before that interrupts it.
     hooks.on_skill_open.on_owned(i, 0, false, |b, i, skill| {
         if skill.id == SKILLS[1] && b.hook_owner() == Some(i) {
             let now = b.time();
-            let state = b.actor_mut(i).content_mut().get_or_default::<SariaState>();
-            state.last_medicine = Some(now);
-            state.medicine_casts += 1;
-            let cast = state.medicine_casts;
-            state.pending_medicine = Some(cast);
-            // The heal lands after 0.533 s if the caster remains
-            // deployed and avoids stun during the wind-up.
-            b.after_effect(MEDICINE_DELAY, false, move |b| {
-                let pending = b.actors()[i]
-                    .content()
-                    .get::<SariaState>()
-                    .and_then(|s| s.pending_medicine);
-                if let Some(state) = b.actor_mut(i).content_mut().get_mut::<SariaState>() {
-                    state.pending_medicine = None;
-                }
-                if pending == Some(cast) && b.actors()[i].alive && !b.actors()[i].hidden {
-                    medicine_heal(b, i);
-                }
-            });
+            b.actor_mut(i)
+                .content_mut()
+                .get_or_default::<SariaState>()
+                .last_medicine = Some(now);
+            let patients = medicine_targets(b, i);
+            b.set_spell_targets(i, patients);
+        }
+    });
+    hooks.on_skill_spell.on_owned(i, 0, false, |b, i, skill| {
+        if skill.id == SKILLS[1] && b.hook_owner() == Some(i) {
+            medicine_heal(b, i);
         }
     });
     install_saria_skills(b, i);
 }
 
 // Every ally in her range that can take the heal, lowest HP ratio first.
-fn medicine_heal(b: &mut Battle, i: usize) {
+fn medicine_targets(b: &mut Battle, i: usize) -> Vec<usize> {
     let cfg = b.actors()[i].unit_config::<Saria>().unwrap();
-    let Some(scale) = cfg.medicine else {
-        return;
-    };
-    let amount = b.actors()[i].attack() * scale;
     let mut allies: Vec<_> = b
         .side_units_in_grid(i, Some(&cfg.grid), Some(false), 0, false)
         .into_iter()
@@ -261,8 +250,18 @@ fn medicine_heal(b: &mut Battle, i: usize) {
         })
         .collect();
     allies.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)));
-    for (j, _, _) in allies {
-        b.heal(i, j, amount, false);
+    allies.into_iter().map(|(j, _, _)| j).collect()
+}
+
+fn medicine_heal(b: &mut Battle, i: usize) {
+    let Some(scale) = b.actors()[i].unit_config::<Saria>().unwrap().medicine else {
+        return;
+    };
+    let amount = b.actors()[i].attack() * scale;
+    for j in b.spell_targets(i) {
+        if b.actors()[j].alive {
+            b.heal(i, j, amount, false);
+        }
     }
 }
 
@@ -280,7 +279,6 @@ fn install_saria_skills(b: &mut Battle, i: usize) {
     hooks.on_skill_open.on_owned(i, 0, false, |b, i, skill| {
         if skill.id == "skchr_demkni_3" && b.hook_owner() == Some(i) {
             let state = b.actor_mut(i).content_mut().get_or_default::<SariaState>();
-            state.aura_elapsed = AURA_INTERVAL;
             state.heal_elapsed = 0.0;
         }
     });

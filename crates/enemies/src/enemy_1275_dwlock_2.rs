@@ -1,5 +1,6 @@
-use super::helpers::{area_allies, elem, hurt};
+use super::helpers::{area_allies_in_cross, elem, hurt};
 use super::*;
+use simcore_model::math::hypot;
 
 const CHANNEL: &str = "ab:channel";
 
@@ -16,14 +17,15 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
-fn stop(actor: &mut Actor, cooldown: f64) {
-    actor.remove(CHANNEL);
-    if let Some(clock) = actor.content_mut().get_mut::<SkillCooldown>() {
-        clock.0 = clock.0.max(cooldown);
-    }
-}
+/// DeathEye starts one frame after the cast begins: a 0.6 s wind-up, a line thrown at 8 tiles per second, and
+/// a final burst once the line is over.
+const PRE_DELAY: f64 = 0.6;
+const LINE_SPEED: f64 = 8.;
+/// The line strikes as it connects and then every second for `hit_duration`.
+const PULSE: f64 = 1.;
 
 pub(super) const HOOKS: Hooks = Hooks {
+    // Normal attacks also deal apoptosis injury.
     dealt: Some(|battle, source, target, ability, _, _| {
         if let Some(p) = ability.config::<Params>() {
             elem(
@@ -38,70 +40,90 @@ pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     tick: Some(|battle, source, ability| {
         if let Some(p) = ability.config::<Params>() {
-            tick_cooldown(battle.actor_mut(source), num(&p.skill, "initCooldown", 0.));
+            tick_skill(battle.actor_mut(source), "DeathEye", num(&p.skill, "initCooldown", 0.));
         }
     }),
+    // DeathEye takes the place of an attack and locks one target for the whole channel.
     attack_turn: Some(|battle, source, ability, _| {
         let skill = &ability.config::<Params>()?.skill;
         let actor = &battle.actors()[source];
-        let left = actor
-            .content()
-            .get::<SkillCooldown>()
-            .map_or(num(skill, "initCooldown", 0.), |cooldown| cooldown.0);
-        if skill.is_null() || left > 1e-9 || !actor.can_cast_enemy_skill(battle.time(), true) {
+        let left = skill_timer(actor, "DeathEye").unwrap_or(num(skill, "initCooldown", 0.));
+        if skill.is_null() || left > 1e-9 || !can_cast_skill(actor, battle.time(), "DeathEye") {
             return None;
         }
         let range = actor.enemy_definition()?.range_radius;
-        let range = if range > 0. { range } else { 2.5 };
+        let range = if range > 0. { range } else { 2.5 }; // default range
         let target = *battle.enemy_skill_targets(source, range).first()?;
         let bb = &skill["bb"];
         let duration = num(bb, "hit_duration", 0.);
         let scale = num(bb, "atk_scale", 0.);
         let burst = num(bb, "ep_damage_ratio", 0.);
-        let cooldown = num(skill, "cooldown", 0.).max(DT);
+        let cooldown = num(skill, "cooldown", 0.);
+        let now = battle.time();
         let actor = battle.actor_mut(source);
-        actor.content_mut().insert(SkillCooldown(cooldown));
+        // The group's length depends on the line, so the kit ends the cast itself.
+        begin_skill(actor, "DeathEye", cooldown, f64::INFINITY);
+        let serial = cast_serial(actor, "DeathEye");
+        // If the target dies the line breaks, but the cast still lasts one attack interval from its start. It
+        // then ends
+        // without the burst.
+        let line_end = now + DT + actor.interval();
         let mut buff = Buff::new(CHANNEL, Value::Null);
         buff.flags = json!({"disarm": true});
-        buff.hold_route_movement = true;
-        buff.left = duration;
+        buff.hold_route_movement = true; // stops its walk, while waits on the route keep running
+        buff.persist = true;
         actor.put(buff);
+        let throw = now + DT + PRE_DELAY;
+        let mut connect = f64::INFINITY;
         let mut pulses = 0.;
-        battle.every_effect(1., false, move |battle| {
-            let actor = &battle.actors()[source];
-            if !actor.is_alive() {
+        battle.every_effect(DT, false, move |battle| {
+            let now = battle.time();
+            // Silence does not break it: the enemy is immune to silence while casting.
+            if !cast_live(&battle.actors()[source], "DeathEye", serial) {
+                battle.actor_mut(source).remove(CHANNEL);
                 return false;
             }
-            if actor.flag(Flag::Stun)
-                || actor.flag(Flag::Silence)
-                || !battle.actors()[target].is_alive()
-            {
-                stop(battle.actor_mut(source), cooldown);
+            if connect.is_infinite() && now + 1e-9 >= throw && battle.actors()[target].is_alive() {
+                let from = battle.actors()[source].position();
+                let to = battle.actors()[target].position();
+                connect = now + hypot(to.0 - from.0, to.1 - from.1) / LINE_SPEED;
+            }
+            if !battle.actors()[target].is_alive() {
+                if now + 1e-9 < line_end {
+                    return true;
+                }
+                let actor = battle.actor_mut(source);
+                actor.remove(CHANNEL);
+                finish_skill_cast(actor, "DeathEye");
                 return false;
             }
-            let amount = actor.attack() * scale;
-            hurt(battle, Some(source), target, amount, DamageType::Arts);
-            pulses += 1.;
-            if pulses < duration {
+            if pulses < duration && now + 1e-9 >= connect + pulses * PULSE {
+                let amount = battle.actors()[source].attack() * scale;
+                hurt(battle, Some(source), target, amount, DamageType::Arts);
+                pulses += 1.;
+            }
+            if now + 1e-9 < connect + duration {
                 return true;
             }
-            stop(battle.actor_mut(source), cooldown);
-            let (x, y) = battle.actors()[target].position();
-            let area: Vec<_> = area_allies(battle, source, x, y, 1.)
-                .filter(|&i| i != target)
-                .collect();
-            for i in std::iter::once(target).chain(area) {
-                elem(
-                    battle,
-                    source,
-                    i,
-                    battle.actors()[source].attack() * burst,
-                    "apoptosis",
-                );
+            let actor = battle.actor_mut(source);
+            actor.remove(CHANNEL);
+            finish_skill_cast(actor, "DeathEye");
+            // The burst hits everyone in the cross of tiles around the line's target, in order of deployment.
+            // If the cross
+            // missed the target itself, it is hit last.
+            let mut hit: Vec<_> = area_allies_in_cross(battle, source, battle.actors()[target].tile()).collect();
+            hit.sort_by_key(|&i| (battle.actors()[i].deployment(), i));
+            if !hit.contains(&target) {
+                hit.push(target);
+            }
+            for i in hit {
+                if battle.actors()[i].is_alive() {
+                    elem(battle, source, i, battle.actors()[source].attack() * burst, "apoptosis");
+                }
             }
             false
         });
-        Some(0.)
+        Some(0.) // no cast time: the channel buff holds the enemy
     }),
     ..Hooks::EMPTY
 };

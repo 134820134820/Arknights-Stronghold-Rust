@@ -19,8 +19,8 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
         id,
         "garrison_60_a" | "garrison_60_b" | "garrison_63_a" | "garrison_63_b"
     ) {
-        // runChild has no handler for attrbybond_inrange. The carrier also owns
-        // that row directly, so its independent battle-start/layer-gain aura still runs.
+        // This row does nothing when triggered here. The carrier also owns it
+        // directly, so its independent battle-start/layer-gain aura still runs.
         return s(&p["garrison_trigger_buff_key"]) == "act3autochess_gar_effect_attrbybond_inrange";
     }
     if !matches!(
@@ -137,7 +137,6 @@ mod tests {
                 id,
                 i: 0,
                 layer_gains: true,
-                regulation_hotfix: true,
                 late: false,
             };
             let mut effects = PlayerEffects::default();

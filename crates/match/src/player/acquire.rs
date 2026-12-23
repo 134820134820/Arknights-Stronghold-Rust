@@ -1,7 +1,7 @@
 use super::{
     common::MAX_OFFER_SLOTS,
     economy::bump,
-    pieces::{Area, Location, Stow, grant_tokens_for},
+    pieces::{Area, Stow, grant_tokens_for},
 };
 use crate::{
     board::parse_key,
@@ -37,31 +37,26 @@ impl crate::player_state::PlayerState {
 }
 
 impl Match {
-    pub(crate) fn acquirable_chess(&self, seat: usize, id: &str) -> Option<&Value> {
-        let rec = self.players.get(seat)?.chess(&self.gd, id)?;
-        (!(rec["isDiy"] == true && rec["diyFor"].is_null())
-            && !self
-                .state
-                .bond_choice
-                .as_ref()
-                .is_some_and(|c| c.picked.is_none())
-            && !self.chess_excluded(rec))
-        .then_some(rec)
-    }
     pub fn acquire_chess(
         &mut self,
         player: usize,
         id: &str,
         from_pool: bool,
-        to_temp: bool,
         source: &str,
-        silent: bool,
     ) -> Option<u64> {
-        let rec = self.acquirable_chess(player, id)?;
+        let ps = self.players.get(player)?;
+        let rec = ps.chess(&self.gd, id)?;
+        if (rec["isDiy"] == true && rec["diyFor"].is_null())
+            || self
+                .state
+                .bond_choice
+                .as_ref()
+                .is_some_and(|c| c.picked.is_none())
+            || self.chess_excluded(rec)
+        {
+            return None;
+        }
         let golden = rec["isGolden"] == true;
-        let trait_gain = rec["charId"]
-            .as_str()
-            .is_some_and(|id| crate::operator_traits::has_trait_for(&self.gd, id));
         let gd = &self.gd;
         let base = gd.base_id_of(id).into_owned();
         let mut p = self.state.new_piece(PieceKind::Chess, id);
@@ -74,36 +69,19 @@ impl Match {
             );
         }
         bump(&mut ps.round, "gainedChess", 1.);
-        let incoming = trait_gain.then(|| p.clone());
         let uid = if !golden && ps.completes_chess_merge(gd, id) {
             self.merge_chess(player, &base, Some(p))?
         } else {
             let uid = p.uid;
-            let _ = ps.stow(
-                gd,
-                p,
-                self.state.is_prep(),
-                Stow {
-                    to_temp,
-                    ..Stow::default()
-                },
-            );
+            let _ = ps.stow(p, self.state.is_prep(), Stow::default());
             uid
         };
         self.recompute_player(player);
-        if let Some(p) = incoming {
-            self.holding_event(
-                player,
-                "onTraitGain",
-                p,
-                json!({"kind":"chess","source":source}),
-            );
-        }
         let piece = self.players[player]
             .find(uid)
             .and_then(|loc| self.players[player].piece_at(loc))
             .cloned();
-        if let Some(piece) = piece.filter(|_| !silent) {
+        if let Some(piece) = piece {
             self.holding_event(
                 player,
                 "onGain",
@@ -153,7 +131,8 @@ impl Match {
             };
             let p = ps.detach(loc)?;
             if let Some(tile) = tile {
-                tiles.push((tile, p.dir().to_owned()));
+                let equipped = p.items.as_ref().is_some_and(|items| !items.is_empty());
+                tiles.push((tile, equipped, p.dir().to_owned()));
             }
             ps.remove_tokens_of(uid);
             consumed.push(p);
@@ -171,13 +150,13 @@ impl Match {
         let tile = crate::board::merge_tile(&tiles, |at| {
             ps.legal(gd, &map, self.state.round, &elite, at, None)
         });
-        let area = if let Some((tile, dir)) = tile {
+        let area = if let Some((tile, _, dir)) = tile {
             elite.dir = Some(dir.clone());
             ps.set_board(crate::board::tile_key(*tile), elite.clone());
             "board"
         } else {
             match ps
-                .stow(gd, elite.clone(), self.state.is_prep(), Stow::default())
+                .stow(elite.clone(), self.state.is_prep(), Stow::default())
                 .ok()?
             {
                 Area::Hand(_) => "hand",
@@ -188,7 +167,7 @@ impl Match {
             .iter_mut()
             .flat_map(|p| p.items.take().into_iter().flatten())
         {
-            let _ = ps.stow(gd, item, self.state.is_prep(), Stow::default());
+            let _ = ps.stow(item, self.state.is_prep(), Stow::default());
         }
         let consumed_uids: Vec<_> = consumed.iter().map(|p| p.uid).collect();
         self.note_consumed_chess(player, &consumed_uids);
@@ -212,6 +191,7 @@ impl Match {
     }
 }
 
+// The elite keeps the best sell price among the merged copies, at least the table's.
 fn carry_sell_price(elite: &mut Piece, copies: &[Piece], table: f64) {
     let mut best = table;
     let mut picked = None;
@@ -277,10 +257,10 @@ impl Match {
         ps.remove_tokens_of(uid);
         ps.return_copies(&self.gd, &mut self.pool, &mut old);
         for item in old.items.into_iter().flatten() {
-            let _ = ps.stow(&self.gd, item, self.state.is_prep(), Stow::default());
+            let _ = ps.stow(item, self.state.is_prep(), Stow::default());
         }
         self.check_item_merges(player, false);
-        let gained = self.acquire_chess(player, id, true, false, "transform", false);
+        let gained = self.acquire_chess(player, id, true, "transform");
         self.recompute_player(player);
         gained
     }
@@ -332,10 +312,10 @@ impl Match {
             let extra = diy_entries(ps, false);
             for _ in 0..int(&ro["count"]).unwrap_or(0) {
                 for tier in (1..=t).rev() {
-                    let filter = |id: &str, _: &_| !list.iter().any(|s| s == id);
+                    let not_listed = |id: &str, _: &_| !list.iter().any(|s| s == id);
                     let opts = RollOptions {
                         tier: Some(tier),
-                        filter: Some(&filter),
+                        filter: Some(&not_listed),
                         extra: &extra,
                         ..Default::default()
                     };
@@ -358,9 +338,9 @@ impl Match {
         )
     }
 
-    /// 「晋级的特殊奖励无法被刷新、冻结，也不会保留至下一回合」 (activity_table autoChessData.gameTipsList): the promotion
-    /// reward just queued lapses at the end of the prep the player can still act in — this one if it is not ready
-    /// yet, otherwise the next (the same due rule as the temporary bench, `temp_due_now`).
+    /// 「晋级的特殊奖励无法被刷新、冻结，也不会保留至下一回合」: the promotion reward just queued lapses at the
+    /// end of the prep the player can still act in: this one if not ready yet, otherwise the next
+    /// (the same due rule as the temporary bench, `temp_due_now`).
     pub(crate) fn mark_promotion_offer(&mut self, player: usize) {
         let prep = self.state.is_prep();
         let ps = &mut self.players[player];
@@ -411,8 +391,19 @@ impl Match {
         if let Some(picks) = picks.filter(|p| *p > 1) {
             offer["picks"] = json!(picks.min(slots.len() as i32));
         }
-        self.players[player].offers.push(offer);
+        self.enqueue_offer(player, offer);
         true
+    }
+
+    /// Queue a reward, rolled here or read from outside. Every queued reward lapses, unpicked, at the end of the
+    /// preparation in which the player can still act: this one before pressing ready, else the next. The promotion
+    /// reward follows the same rule (`mark_promotion_offer`).
+    pub fn enqueue_offer(&mut self, player: usize, mut offer: Value) {
+        {
+            let ps = &self.players[player];
+            offer["due"] = json!(ps.preps_ended + i32::from(self.state.is_prep() && ps.ready));
+        }
+        self.players[player].offers.push(offer);
     }
 
     fn item_upgrade(&self, id: &str) -> Option<&str> {
@@ -427,7 +418,7 @@ impl Match {
             .filter(|g| self.gd.item(g).is_some())
     }
 
-    fn item_merge_need(&self, id: &str) -> Option<usize> {
+    pub(crate) fn item_merge_need(&self, id: &str) -> Option<usize> {
         let rec = self.gd.item(id)?;
         let n = int(&rec["upgradeNum"]).unwrap_or_else(|| self.gd.item_merge_count());
         (rec["itemType"] == "EQUIP"
@@ -437,7 +428,7 @@ impl Match {
         .then_some(n as usize)
     }
 
-    fn item_locations(&self, player: usize, id: &str) -> Vec<u64> {
+    pub(crate) fn item_locations(&self, player: usize, id: &str) -> Vec<u64> {
         let ps = &self.players[player];
         ps.temp
             .iter()
@@ -508,22 +499,9 @@ impl Match {
             if !deferred && self.completes_item_merge(player, id) {
                 piece = self.merge_item(player, id, Some(piece))?;
             } else {
-                let _ = self.players[player].stow(
-                    &self.gd,
-                    piece.clone(),
-                    self.state.is_prep(),
-                    Stow {
-                        to_temp: opts.to_temp,
-                        ..Default::default()
-                    },
-                );
+                let _ =
+                    self.players[player].stow(piece.clone(), self.state.is_prep(), Stow::default());
             }
-        }
-        if opts.displayed
-            && !unlimited
-            && let Some(left) = left
-        {
-            self.item_pool.owe(id, need - left);
         }
         if let Some((uid, result)) = fusion {
             piece = self.fuse_item(player, piece, uid, &result, false)?;
@@ -571,36 +549,14 @@ impl Match {
         owned: bool,
     ) -> Option<Piece> {
         let ps = &mut self.players[player];
-        let partner_loc = ps.find(partner)?;
-        let holder_of = |ps: &crate::player_state::PlayerState, loc: Location| {
-            loc.item_index
-                .and_then(|_| {
-                    ps.piece_at(Location {
-                        item_index: None,
-                        ..loc
-                    })
-                })
-                .cloned()
-        };
-        let holder = holder_of(ps, partner_loc);
-        let mut incoming_holder = None;
+        ps.find(partner)?;
         if owned {
             let loc = ps.find(incoming.uid)?;
-            incoming_holder = holder_of(ps, loc);
             ps.detach(loc)?;
         }
         let partner = ps.find(partner).and_then(|l| ps.detach(l))?;
         let piece = self.state.new_piece(PieceKind::Item, result);
-        let _ = ps.stow(
-            &self.gd,
-            piece.clone(),
-            self.state.is_prep(),
-            Stow::default(),
-        );
-        self.release_item_stock(&incoming);
-        self.release_item_stock(&partner);
-        self.item_destroy_event(player, &incoming, incoming_holder.as_ref(), "fuse");
-        self.item_destroy_event(player, &partner, holder.as_ref(), "fuse");
+        let _ = ps.stow(piece.clone(), self.state.is_prep(), Stow::default());
         bump(&mut self.players[player].stats, "itemMerges", 1.);
         self.holding_event(
             player,
@@ -634,12 +590,7 @@ impl Match {
             consumed.push(uid);
         }
         let piece = self.state.new_piece(PieceKind::Item, golden);
-        let _ = ps.stow(
-            &self.gd,
-            piece.clone(),
-            self.state.is_prep(),
-            Stow::default(),
-        );
+        let _ = ps.stow(piece.clone(), self.state.is_prep(), Stow::default());
         bump(&mut ps.stats, "itemMerges", 1.);
         self.holding_event(
             player,
@@ -758,7 +709,6 @@ impl Match {
 
 pub struct ItemGain<'a> {
     pub source: &'a str,
-    pub to_temp: bool,
     pub silent: bool,
     pub defer_merge: bool,
     pub require_pool: bool,
@@ -768,7 +718,6 @@ impl Default for ItemGain<'_> {
     fn default() -> Self {
         Self {
             source: "grant",
-            to_temp: false,
             silent: false,
             defer_merge: false,
             require_pool: true,

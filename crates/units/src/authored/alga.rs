@@ -1,7 +1,8 @@
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, Buff, StatusEvent, hooks::Hooks};
+use simcore_engine::engine::{AttackType, AuraClock, Battle, Buff, hooks::Hooks};
 use std::rc::Rc;
 pub(super) const SKILLS: &[&str] = &["skchr_alga_1", "skchr_alga_2"];
+const MARK: &str = "alga_2";
 #[derive(Debug)]
 struct Alga {
     grid: Range,
@@ -49,52 +50,61 @@ fn elite(b: &Battle, i: usize) -> bool {
                 .enemy_definition()
                 .is_some_and(|e| matches!(e.rank.as_str(), "BOSS" | "ELITE")))
 }
-fn aura(b: &mut Battle, i: usize) -> bool {
+/// Talent 先声夺人: operators in her talent grid gain ATK, and more while an elite or boss is in her
+/// attack range (untargetable ones too) or blocked by her. The condition is checked at once and then
+/// every 0.1 s; the ATK buff is replaced when its value changes and ends when the ally leaves the grid.
+/// Each Alga checks separately, but only the strongest ATK buff counts.
+fn aura(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
-    if !a.is_alive() {
-        return true;
-    }
     let c = a.unit_config::<Alga>().unwrap();
-    let strength = c.base.abs() + c.elite.abs() + 1.;
-    let check = c.elite != 0.
-        && b.current_range_targets(i, true, false, None, 0)
-            .iter()
-            .any(|&j| elite(b, j));
-    let pct = (c.base + if check { c.elite } else { 0. })
-        * if c.s2 && a.active { c.talent_scale } else { 1. };
-    let targets = allies_for(b, i)
-        .into_iter()
-        .filter(|&j| b.actors()[j].is_operator() && b.inside_range(i, j, &c.grid))
-        .collect::<Vec<_>>();
-    for j in targets {
-        let a = &b.actors()[j];
-        if a.buffs
-            .iter()
-            .find(|v| v.key == "alga:aura")
-            .is_some_and(|v| {
-                v.left > 0.05
-                    && v.source != Some(i)
-                    && v.source
-                        .and_then(|s| b.actors()[s].unit_config::<Alga>())
-                        .is_some_and(|p| p.base.abs() + p.elite.abs() + 1. > strength)
-            })
-        {
-            continue;
-        }
-        let mut v = Buff::new("alga:aura", serde_json::json!({"atkPct":pct}));
-        v.source = Some(i);
-        v.left = 0.6;
-        b.actor_mut(j).put(v);
+    let on = a.is_alive() && !a.is_hidden();
+    let inside: Option<Vec<(usize, usize)>> = on.then(|| {
+        allies_for(b, i)
+            .into_iter()
+            .filter(|&j| !b.actors()[j].is_hidden() && b.actors()[j].is_operator() && b.inside_range(i, j, &c.grid))
+            .map(|j| (i, j))
+            .collect()
+    });
+    let now = b.time();
+    let due = b.pulse_aura(i, AURA, now, inside.as_deref(), |_| AuraClock { first: 0., interval: 0.1 });
+    let mut values = std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<Granted>().0);
+    let gone: Vec<usize> =
+        values.keys().copied().filter(|j| !inside.as_ref().is_some_and(|v| v.contains(&(i, *j)))).collect();
+    for j in gone {
+        values.remove(&j);
+        b.withdraw_strongest(j, AURA, i);
     }
-    true
+    if !due.is_empty() {
+        let a = &b.actors()[i];
+        let c = a.unit_config::<Alga>().unwrap();
+        let check = c.elite != 0.
+            && (b.aura_enemies_in_range(i, false).into_iter().any(|j| elite(b, j))
+                || b.actors()[i].blocked_enemies().iter().any(|&j| elite(b, j)));
+        let pct = (c.base + if check { c.elite } else { 0. }).abs()
+            * if c.s2 && a.active { c.talent_scale } else { 1. };
+        for (_, j) in due {
+            if values.get(&j).is_some_and(|&v| (v - pct).abs() <= 1e-12) {
+                continue;
+            }
+            if values.insert(j, pct).is_some() {
+                b.withdraw_strongest(j, AURA, i);
+            }
+            b.apply_strongest(j, AURA, f64::INFINITY, pct, serde_json::json!({"atkPct": pct}), Some(i));
+        }
+    }
+    b.actor_mut(i).content_mut().get_or_default::<Granted>().0 = values;
 }
+const AURA: &str = "alga:aura";
+/// The bonus she gives each operator.
+#[derive(Debug, Default)]
+struct Granted(std::collections::BTreeMap<usize, f64>);
 pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
         if b.actors()[i]
             .unit_config::<Alga>()
             .is_some_and(|c| !c.grid.is_empty() && (c.base != 0. || c.elite != 0.))
         {
-            b.every_owned_effect(i, 0.5, true, move |b| aura(b, i));
+            b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| aura(b, i));
         }
     });
     h.on_damage_applied.on(0, false, |b, j, d, _, _| {
@@ -112,15 +122,27 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let (dur, taunt) = (c.duration, c.taunt);
-        if dur > 0. {
-            b.status(i, j, Status::Sluggish, dur);
+        b.status(i, j, Status::Sluggish, dur);
+        // Each hit extends the mark on the target, shared by every Alga. Only its start moves this Alga's taunt here
+        // from any other enemy, so the taunt is not renewed while she keeps hitting. It adds to other sources' taunt.
+        let put = |b: &mut Battle, key: &str, mods| {
+            let mut buff = Buff::new(key, mods);
+            buff.left = dur;
+            buff.source = Some(i);
+            b.actor_mut(j).put(buff);
+        };
+        let extends = b.actors()[j].buffs().iter().any(|v| v.key == MARK);
+        put(b, MARK, serde_json::Value::Null);
+        if extends {
+            return;
         }
-        if taunt != 0. {
-            let mut status =
-                StatusEvent::new(Status::Taunt, if dur > 0. { dur } else { f64::INFINITY });
-            status.value = Some(taunt);
-            b.apply_status(Some(i), j, status);
+        let taunt_key = format!("alga_2[taunt]:{i}");
+        for k in 0..b.actors().len() {
+            if b.actors()[k].buffs().iter().any(|v| v.key == taunt_key) {
+                b.actor_mut(k).remove(&taunt_key);
+            }
         }
+        put(b, &taunt_key, serde_json::json!({"taunt": taunt}));
     });
     h.on_before_attack.on(0, false, |b, i, targets, _, _| {
         if b.actors()[i].unit_config::<Alga>().is_none() {

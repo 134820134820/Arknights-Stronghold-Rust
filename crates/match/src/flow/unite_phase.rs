@@ -1,6 +1,5 @@
 use super::phases::Flow;
 use crate::{
-    array,
     match_state::{Match, Phase},
     unite::{UnitePlan, unite_battle_opts},
 };
@@ -9,19 +8,17 @@ use simcore_model::rng::derive;
 
 impl Match {
     pub fn unite_opts(&mut self, plan: &UnitePlan) -> simcore::field::FieldInput {
-        let wave_limit = self.state.wave["timeLimit"].as_f64().unwrap_or(60.); // MatchUnite fallback
-        let limit = self.gd.unite_time_limit(self.state.round, wave_limit);
-        let (wave, players) = unite_battle_opts(
+        let limit = self.gd.unite_time_limit(self.state.round);
+        let (mut wave, players) = unite_battle_opts(
             self,
             plan,
             limit,
             |m, id, o| {
                 let seat = m.players.iter().position(|p| p.player_id == id).unwrap();
                 let mut input = m.battle_input(seat, o.side, o.col_offset, o.carry, o.reached);
-                if m.gd.config()["version"]["id"] == simcore_season::Season::VERSION
-                    && let Some(marks) = input
-                        .get_mut("commandMarks")
-                        .and_then(|marks| marks.as_array_mut())
+                if let Some(marks) = input
+                    .get_mut("commandMarks")
+                    .and_then(|marks| marks.as_array_mut())
                     && let Some((_, normal)) = m.state.last_results.iter().find(|(p, _)| p == id)
                 {
                     crate::band_commands::retain_surviving_chests(marks, normal);
@@ -30,16 +27,19 @@ impl Match {
             },
             |m, id, o| {
                 let seat = m.players.iter().position(|p| p.player_id == id).unwrap();
-                let event = m.emit_effect(
+                let mut event = m.emit_effect(
                     seat,
                     "onBattleStart",
                     json!({"input":o.input,
                     "kind":o.kind,"round":o.round,"spawns":o.spawns}),
                 );
-                if let Some(spawns) = event["spawns"].as_array() {
-                    o.spawns.clone_from(spawns);
+                if let Some(spawns) = event
+                    .get_mut("spawns")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    *o.spawns = std::mem::take(spawns);
                 }
-                event.get("input").cloned()
+                event.get_mut("input").map(serde_json::Value::take)
             },
         );
         let seed = derive(self.state.seed, &format!("u:{}", self.state.round));
@@ -56,7 +56,13 @@ impl Match {
             header,
             seed,
             players,
-            self.sanitize_spawns(array(&wave["spawns"]), None),
+            self.sanitize_spawns(
+                wave["spawns"]
+                    .as_array_mut()
+                    .map(std::mem::take)
+                    .unwrap_or_default(),
+                None,
+            ),
         )
     }
 }

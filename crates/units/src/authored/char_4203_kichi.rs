@@ -147,7 +147,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             else {
                 return;
             };
-            // S2's debuff (kichi_skchr_02[debuff]) goes with the hit, by the flag the last attack's end left; the flag and
+            // S2's debuff goes with the hit, by the flag the last attack's end left; the flag and
             // S1's stack move on at the attack's end (on_attack_end below)
             let Skill::Cycle(durations) = skill else {
                 return;

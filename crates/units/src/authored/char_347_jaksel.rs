@@ -103,27 +103,22 @@ fn install_jaksel(b: &mut Battle, owner: usize) {
             {
                 return;
             }
-            let target = damage
-                .source
-                .filter(|&source| b.unsorted_range_targets(i).contains(&source))
-                .or_else(|| {
-                    b.actors()
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, e)| e.is_enemy() && e.alive)
-                        .min_by_key(|(_, e)| e.body_tile_reach(a.tile()))
-                        .map(|(j, _)| j)
-                });
+            // The counterattack chooses its own target and cannot hit flying enemies.
+            let Some(j) = b
+                .attack_candidates(i, None)
+                .into_iter()
+                .find(|&j| !b.actors()[j].is_flying())
+            else {
+                return;
+            };
             let ready = now + c.interval.max(0.) * a.interval();
             b.actor_mut(i).content_mut().insert(CounterReady(ready));
-            if let Some(j) = target {
-                let mut event = DamageEvent::new(
-                    Some(i),
-                    DamageType::Phys,
-                    b.actors()[i].attack() * c.counter,
-                );
-                event.tags.push("jaksel:counter");
-                b.deal_damage(j, event);
-            }
+            let mut event = DamageEvent::new(
+                Some(i),
+                DamageType::Phys,
+                b.actors()[i].attack() * c.counter,
+            );
+            event.tags.push("jaksel:counter");
+            b.deal_damage(j, event);
         });
 }

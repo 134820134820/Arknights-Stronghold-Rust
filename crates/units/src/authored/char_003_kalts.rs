@@ -1,3 +1,4 @@
+// 凯尔希 and her Mon3tr.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, DeathReason, StatusEvent};
@@ -96,6 +97,7 @@ pub(super) fn configure(
     Ok(())
 }
 
+// Mon3tr's own kit.
 fn mon3tr_kit(u: &mut UnitContent, d: &Value) {
     let t = d["talents"]
         .as_array()
@@ -123,8 +125,21 @@ fn mon3tr_kit(u: &mut UnitContent, d: &Value) {
             }),
     }));
 }
-// mon3trKit.install: its tick listener is its own (owner: m), installed with its kit.
+// Mon3tr owns this listener, which is installed along with it.
 fn install_mon3tr(b: &mut Battle, m: usize) {
+    // Falling to the HP threshold triggers this once, independently of the death blast.
+    b.hooks_mut().on_hp_tick(m, |b, m, ratio| {
+        let Some(c) = b.actors()[m].unit_config::<Mon>() else {
+            return;
+        };
+        if c.half > 0. && ratio <= c.half + 1e-9 {
+            let f = b.actor_mut(m).content_mut().get_or_default::<Flags>();
+            if !f.half {
+                f.half = true;
+                rattle(b, m);
+            }
+        }
+    });
     b.hooks_mut().on_tick.on_owned(m, 0, false, |b, _| {
         let m = b.hook_owner().unwrap();
         if !b.actors()[m].alive || b.actors()[m].unit_config::<Mon>().is_none() {
@@ -137,6 +152,7 @@ fn install_mon3tr(b: &mut Battle, m: usize) {
         }
     });
 }
+// The Mon3tr pieces owned by `o`.
 fn pieces(b: &Battle, o: usize) -> Vec<usize> {
     b.actors()
         .iter()
@@ -146,6 +162,7 @@ fn pieces(b: &Battle, o: usize) -> Vec<usize> {
         })
         .collect()
 }
+// Hold the buff `key` while `want`, replacing it only when its mods change.
 fn hold_buff(b: &mut Battle, i: usize, key: &str, want: bool, mods: Value) {
     let old = b.actors()[i].buffs.iter().find(|v| v.key == key);
     if !want {
@@ -156,18 +173,20 @@ fn hold_buff(b: &mut Battle, i: usize, key: &str, want: bool, mods: Value) {
         b.actor_mut(i).put(Buff::new(key, mods))
     }
 }
+// Enemies are hit in tile order, without a priority sort.
 fn rattle(b: &mut Battle, m: usize) {
     let Some(c) = b.actors()[m].unit_config::<Mon>() else {
         return;
     };
     let (value, stun) = (c.value, c.stun);
-    // rattle uses absoluteRangeKeys, which clips to the map, not the current field rectangle.
+    // The area is clipped to the map, not to the current field rectangle.
     for e in b.grid_targets_unsorted(m, &c.grid, false) {
         if !b.actors()[e].alive {
             continue;
         }
         let mut hit = DamageEvent::new(Some(m), DamageType::True, value);
         hit.attack_type = AttackType::Splash;
+        hit.off_target = true;
         hit.can_dodge = false;
         hit.tags.push("kalts:rattle");
         b.deal_damage(e, hit);
@@ -176,6 +195,7 @@ fn rattle(b: &mut Battle, m: usize) {
         }
     }
 }
+// Update Mon3tr's five conditional buffs, always in the same order.
 fn token_tick(b: &mut Battle, m: usize, o: usize, c: Medic) {
     let near = b.actors()[o].alive && b.in_current_range(o, m);
     let on = b.actors()[o].active;
@@ -218,6 +238,7 @@ fn token_tick(b: &mut Battle, m: usize, o: usize, c: Medic) {
         json!({"atkPct":atk,"defPct":c.token_def}),
     );
 }
+// Checked before regular SP regeneration; the binding is lifted while a Mon3tr is alive.
 fn binding(b: &mut Battle, o: usize) {
     if !b.actors()[o].alive {
         return;
@@ -237,6 +258,7 @@ fn binding(b: &mut Battle, o: usize) {
         a.put(v)
     }
 }
+// Reorder her heal targets before the attack.
 fn heal_order(b: &Battle, o: usize, targets: &mut Vec<usize>, c: Medic) {
     let best = (0..b.actors().len())
         .filter(|&j| {
@@ -272,15 +294,7 @@ pub(super) fn install(h: &mut Hooks) {
             });
         }
     });
-    // talents[0].deploy and mon3trKit.deploy
     h.on_deploy.on(0, false, |b, i, _| {
-        if b.actors()[i].unit_config::<Medic>().is_some() {
-            for m in pieces(b, i) {
-                if !b.actors()[m].alive {
-                    b.ready_hand_token(m)
-                }
-            }
-        }
         if b.actors()[i].unit_config::<Mon>().is_some() {
             b.actor_mut(i).content_mut().insert(Flags::default());
             if let Some(o) = b.actors()[i].summon_owner() {
@@ -292,12 +306,12 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_death.on(0, false, |b, o| {
         if b.actors()[o].unit_config::<Medic>().is_some() {
             for m in pieces(b, o) {
-                b.retreat(m, DeathReason::Retreat, true, false);
+                b.retreat(m, DeathReason::Retreat, false, false);
             }
         }
     });
-    // mon3trKit.death: the blast and scheduling the return belong to the same listener.
-    // In particular, damage from the blast resolves before making this token available again.
+    // The death blast and scheduling the return belong to the same listener: damage from the blast
+    // resolves before this token becomes available again.
     h.on_death_context.on(-10, false, |b, m, why, _, _| {
         let Some(delay) = b.actors()[m].unit_config::<Mon>().map(|c| c.delay) else {
             return;
@@ -305,26 +319,9 @@ pub(super) fn install(h: &mut Hooks) {
         if why == DeathReason::Killed {
             rattle(b, m);
         }
-        b.respawn_hand_token_after(m, delay, 0.1);
+        b.respawn_hand_token_after(m, delay);
     });
-    // mon3trKit.damaged: PHY-X once per deployment.
-    h.on_damage_taken.on(0, false, |b, m, _, _| {
-        let Some(c) = b.actors()[m].unit_config::<Mon>() else {
-            return;
-        };
-        if c.half > 0.
-            && b.actors()[m].alive
-            && b.actors()[m].hp() > 0.
-            && b.actors()[m].hp_ratio() <= c.half + 1e-9
-        {
-            let f = b.actor_mut(m).content_mut().get_or_default::<Flags>();
-            if !f.half {
-                f.half = true;
-                rattle(b, m);
-            }
-        }
-    });
-    // talents[0].beforeAttack selects the preferred injured ally.
+    // The first talent selects the preferred injured ally right before the attack.
     h.on_before_attack.on(10, false, |b, o, targets, _, p| {
         if p.damage == DamageType::Heal {
             if let Some(c) = b.actors()[o].unit_config::<Medic>().copied() {
@@ -332,7 +329,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    // mon3trKit.beforeAttack: S2 uses normal targeting with hitAllBlocked.
+    // S2 uses normal targeting and hits all blocked enemies.
     h.on_before_attack.on(0, false, |b, m, targets, _, _| {
         if b.actors()[m].unit_config::<Mon>().is_none() {
             return;
@@ -351,7 +348,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    // mon3trKit.hit: S3 changes the attack's damage type.
+    // S3 changes the attack's damage type.
     h.on_damage_hit.on(50, false, |b, _, d| {
         if let Some(m) = d
             .source
@@ -368,7 +365,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    // mon3trKit.kill clears the S3 HP penalty.
+    // A kill by Mon3tr clears the S3 HP penalty.
     h.on_kill_victim.on(0, false, |b, killer, victim| {
         let Some(m) = killer.filter(|_| b.actors()[victim].is_enemy()) else {
             return;
@@ -380,7 +377,6 @@ pub(super) fn install(h: &mut Hooks) {
                 .no_kill = false
         }
     });
-    // skills[S1/S2/S3].onStart
     h.on_skill_open.on(0, false, |b, o, _| {
         let Some(c) = b.actors()[o].unit_config::<Medic>().copied() else {
             return;
@@ -408,6 +404,9 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
+    // Runs when S1 or S3 ends, before the skill's mods are removed, so it is not on_skill_end.
+    // Only S3 running its full duration inflicts the HP loss: when 绑定 ends it there is no live Mon3tr,
+    // and when she leaves she is no longer alive.
     h.on_before_skill_cleanup.on(0, false, |b, o| {
         let Some(c) = b.actors()[o].unit_config::<Medic>().copied() else {
             return;
@@ -425,13 +424,13 @@ pub(super) fn install(h: &mut Hooks) {
                             .content_mut()
                             .get_or_default::<Flags>()
                             .no_kill = false;
-                        b.lose_hp(m, hp, Some(m), &["kalts:meltdown"]);
+                        b.apply_skipped_loss(m, hp, Some(m), &["kalts:meltdown"]);
                     }
                 }
             }
         }
     });
-    // install.heal: the selected module scales healing at output time.
+    // The selected module scales healing at output time.
     h.on_heal.on(0, false, |b, o, j, n, opts| {
         let Some(o) = o else { return };
         if opts.regen {

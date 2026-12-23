@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag, HealOptions, RedeployCost};
+use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, HealOptions, RedeployCost};
 use std::rc::Rc;
 
 const WOLF: &str = "token_10028_vigil_wolf";
@@ -54,6 +54,7 @@ struct Field {
     paid: f64,
 }
 
+// Reads the number directly before `suffix` in the description, searching after `prefix`.
 fn count(text: &Value, prefix: &str, suffix: &str, default: usize) -> usize {
     let Some(text) = text.as_str() else {
         return default;
@@ -132,6 +133,14 @@ pub(super) fn configure(
         Ok(true)
     });
     u.install_owned_hooks = Some(install_vigil);
+    // S1 needs the pack on the field; S2 needs a pack that has no gift waiting.
+    u.kit_trigger = Some(|b, o| {
+        let Some(c) = b.actors()[o].unit_config::<Owner>() else { return false };
+        pack_of(b, o).is_some_and(|w| match c.cast {
+            Cast::Gift { .. } => b.actors()[w].content().get::<Shadows>().is_none_or(|s| s.pending.is_none()),
+            _ => true,
+        })
+    });
     u.kit_config = Some(Rc::new(cfg));
     Ok(())
 }
@@ -196,6 +205,7 @@ fn shadows(b: &mut Battle, i: usize) -> &mut Shadows {
 fn field(b: &mut Battle, i: usize) -> &mut Field {
     b.actor_mut(i).content_mut().get_or_default::<Field>()
 }
+// The wolf pack, also while it is off the field waiting to return.
 fn pack_of(b: &Battle, i: usize) -> Option<usize> {
     let w = b.actors()[i].content().get::<Field>()?.pack?;
     let a = &b.actors()[w];
@@ -222,6 +232,7 @@ fn add_shadow(b: &mut Battle, w: usize, c: Pack) -> bool {
     set_shadows(b, w, c, n + 1);
     true
 }
+// The pack can return only while its owner lives.
 fn return_now(b: &mut Battle, w: usize) -> bool {
     if !shadows(b, w).tactical
         || !b.actors()[w]
@@ -239,6 +250,7 @@ fn return_now(b: &mut Battle, w: usize) -> bool {
     }
     ok
 }
+// If the pack cannot return yet, try again every 0.25 s.
 fn timer_return(b: &mut Battle, w: usize, seq: u32) {
     if !shadows(b, w).tactical || b.actors()[w].deployment() != seq {
         return;
@@ -247,6 +259,7 @@ fn timer_return(b: &mut Battle, w: usize, seq: u32) {
         b.after_effect(0.25, false, move |b| timer_return(b, w, seq))
     }
 }
+// A pack that is killed, retreats or is forced out returns after `respawn` seconds while its owner lives.
 fn pack_exit(b: &mut Battle, w: usize, c: Pack, reason: simcore_engine::engine::DeathReason) {
     use simcore_engine::engine::DeathReason::*;
     if !matches!(reason, Killed | Retreat | ForcedExit)
@@ -291,7 +304,7 @@ fn spawn(b: &mut Battle, o: usize, c: Owner) {
     field(b, o).pack = pack;
     b.set_reinforcement(o, pack);
 }
-// wolfPack.onDeploy / wolfKit.deploy
+// On deployment the pack starts with its initial number of shadows, or one when it is returning.
 fn pack_deploy(b: &mut Battle, w: usize, c: Pack) {
     let count = if shadows(b, w).returning {
         1
@@ -317,6 +330,7 @@ fn pack_deploy(b: &mut Battle, w: usize, c: Pack) {
         });
     }
 }
+// Raises the enemy's taunt for at least 0.25 s.
 fn mark(b: &mut Battle, o: usize, w: usize, j: usize, level: f64) {
     let old = b.actors()[j].buffs.iter().find(|x| x.key == MARK);
     let mut v = Buff::new(MARK, json!({"taunt":level}));
@@ -334,6 +348,7 @@ fn pack_level(b: &Battle, o: usize, w: usize) -> f64 {
         0.
     }
 }
+// Marks the enemies the pack is blocking.
 fn refresh_marks(b: &mut Battle, o: usize) {
     let old = std::mem::take(&mut field(b, o).marks);
     if let Some(w) = b.reinforcement(o) {
@@ -350,18 +365,6 @@ fn refresh_marks(b: &mut Battle, o: usize) {
         if !field(b, o).marks.contains(&j) {
             b.actor_mut(j).remove(MARK)
         }
-    }
-}
-fn cast_ready(b: &mut Battle, o: usize, c: Owner) {
-    let actor = &b.actors()[o];
-    if !b.skill_ready(o) || actor.active || !actor.can_act() || actor.flag(Flag::Silence) {
-        return;
-    }
-    let Some(w) = pack_of(b, o) else { return };
-    if matches!(c.cast, Cast::Call)
-        || matches!(c.cast, Cast::Gift { .. }) && shadows(b, w).pending.is_none()
-    {
-        b.activate_ready_skill(o, simcore_engine::engine::SkillActivation::Explicit);
     }
 }
 fn cast(b: &mut Battle, o: usize, c: Owner) {
@@ -397,6 +400,7 @@ fn cast(b: &mut Battle, o: usize, c: Owner) {
         Cast::Dignity { .. } => {}
     }
 }
+// Pays `cost` DP every `iv` seconds, up to `cap` in total; at most 8 payouts per tick.
 fn gain_dp(b: &mut Battle, o: usize, cost: f64, iv: f64, cap: f64) {
     if iv <= 0. || cost <= 0. {
         return;
@@ -412,12 +416,14 @@ fn gain_dp(b: &mut Battle, o: usize, cost: f64, iv: f64, cap: f64) {
         b.add_dp(o, cost);
     }
 }
+// Second talent: applies only to attacks by the owner or the live pack on an enemy the pack blocks.
 fn blocked_attack(b: &Battle, o: usize, src: usize, j: usize) -> bool {
     b.reinforcement(o)
         .is_some_and(|w| (src == o || src == w) && b.actors()[j].blocker() == Some(w))
 }
 
-// wolfPack and wolfKit fatal handlers have different registration priorities.
+// With more than one shadow left, a fatal hit costs one shadow instead. The pack and the wolf's own
+// kit handle fatal hits at different priorities.
 fn fatal(b: &mut Battle, w: usize, prevented: &mut bool) {
     if *prevented {
         return;
@@ -488,13 +494,6 @@ fn install_vigil(b: &mut Battle, i: usize) {
     });
     let cast = b.actors()[i].unit_config::<Owner>().unwrap().cast;
     let h = b.hooks_mut();
-    if matches!(cast, Cast::Call | Cast::Gift { .. }) {
-        h.on_tick.on_owned(i, 0, false, |b, _| {
-            let o = b.hook_owner().unwrap();
-            let c = *b.actors()[o].unit_config::<Owner>().unwrap();
-            cast_ready(b, o, c);
-        });
-    }
     if matches!(cast, Cast::Gift { .. }) {
         h.on_before_attack
             .on_owned(i, -100, false, |b, w, _, _, _| {
@@ -511,6 +510,7 @@ fn install_vigil(b: &mut Battle, i: usize) {
                     .get::<Shadows>()
                     .and_then(|s| s.attack)
                 {
+                    // Increase the wolf's ordinary attack strength before defence.
                     d.amount *= g.scale;
                 }
             }
@@ -576,7 +576,7 @@ fn install_pack(b: &mut Battle, i: usize) {
             }
         });
     }
-    // The wolf profile's hitsFn is represented by an attack-profile hook.
+    // The wolf strikes once per shadow, at least once.
     h.on_before_attack.on_owned(i, 0, false, |b, w, _, _, p| {
         if b.hook_owner() == Some(w) {
             p.hits = shadows(b, w).count.max(1);
@@ -600,6 +600,7 @@ pub(super) fn install(h: &mut Hooks) {
             gain_dp(b, o, cost, interval, cap)
         }
     });
+    // Pay out what is left of the cap when the skill ends.
     h.on_skill_end.on(0, false, |b, o, _| {
         if let Some(Owner {
             cast: Cast::Dignity { cap, .. },

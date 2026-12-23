@@ -44,6 +44,9 @@ struct Flash {
 }
 #[derive(Debug, Default)]
 struct Armed(bool);
+/// The frame the remnant's trigger may search next.
+#[derive(Debug, Default)]
+struct NextSearch(u32);
 
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -68,8 +71,10 @@ pub(super) fn configure(
             (1, scale)
         }
         S2 => {
+            // S2 needs a free tile for the remnant, and its cast takes the place of the next attack.
             sk.kind = SkillKind::Instant;
-            sk.rule = SkillTrigger::Never;
+            sk.rule = SkillTrigger::Default;
+            sk.requires_free_summon_tile = true;
             (2, 1.)
         }
         S3 => {
@@ -107,7 +112,7 @@ fn energy(b: &mut Battle, i: usize) -> &mut Energy {
 }
 
 fn flash_targets(b: &Battle, token: usize) -> impl Iterator<Item = usize> + '_ {
-    b.centre_foes_in_radius(b.actors()[token].position(), REMNANT_RADIUS)
+    b.foes_overlapping_circle(b.actors()[token].position(), REMNANT_RADIUS)
         .into_iter()
         .filter(|&j| {
             let target = &b.actors()[j];
@@ -148,29 +153,8 @@ fn yiyin(b: &mut Battle, i: usize, j: usize, c: Config) {
 }
 
 fn summon(b: &mut Battle, i: usize) {
-    let mut tiles: Vec<_> = b.free_summon_tiles(i).collect();
-    let foes = b.ordered_ground_foes(i);
-    b.shuffle_tiles(&mut tiles);
-    let rank = |(r, c): (i32, i32)| {
-        let mut nearest = f64::INFINITY;
-        let mut rank = usize::MAX;
-        for (k, &j) in foes.iter().enumerate() {
-            let e = &b.actors()[j];
-            if (e.y + 0.5).floor() as i32 == r && (e.x + 0.5).floor() as i32 == c {
-                rank = rank.min(k);
-            }
-            nearest = nearest.min(simcore_engine::math::hypot(
-                e.x - f64::from(c),
-                e.y - f64::from(r),
-            ));
-        }
-        (rank, nearest)
-    };
-    tiles.sort_by(|&a, &c| {
-        let a = rank(a);
-        let c = rank(c);
-        a.0.cmp(&c.0).then(a.1.total_cmp(&c.1))
-    });
+    let tiles: Vec<_> = b.free_summon_tiles(i).collect();
+    let tiles = b.better_enemy_tiles(i, tiles);
     let v = energy(b, i);
     let count = tiles.len().min(v.normal + v.elite + 1);
     let spend = count.saturating_sub(1);
@@ -187,6 +171,7 @@ fn summon(b: &mut Battle, i: usize) {
                 scale: n(&d["skill"]["bb"], "atk_scale", 1.),
             }));
         }) {
+            // Added during a tick, this listener first runs on the next one.
             b.hooks_mut().on_tick.on_owned(j, 0, false, |b, now| {
                 let Some(unit) = b.hook_owner() else { return };
                 let a = &b.actors()[unit];
@@ -209,9 +194,16 @@ fn summon(b: &mut Battle, i: usize) {
 }
 
 fn flash(b: &mut Battle, i: usize) {
-    if b.actors()[i].content().get::<Armed>().is_some_and(|f| f.0)
-        || flash_targets(b, i).next().is_none()
-    {
+    if b.actors()[i].content().get::<Armed>().is_some_and(|f| f.0) {
+        return;
+    }
+    // The skill searches for targets, then waits 3 frames before the next search, whether it found any or not.
+    let tick = b.tick;
+    if b.actors()[i].content().get::<NextSearch>().is_some_and(|n| tick < n.0) {
+        return;
+    }
+    b.actor_mut(i).content_mut().insert(NextSearch(tick + 3));
+    if flash_targets(b, i).next().is_none() {
         return;
     }
     b.actor_mut(i).content_mut().insert(Armed(true));
@@ -345,14 +337,22 @@ pub(super) fn install(h: &mut Hooks) {
             }
         });
     h.on_skill_open
-        .on(0, false, |b, i, k| match k.id.as_str() {
-            S2 => summon(b, i),
-            S3 => {
+        .on(0, false, |b, i, k| {
+            if k.id == S3 {
                 let v = energy(b, i);
                 v.elite += std::mem::take(&mut v.normal);
             }
-            _ => {}
         });
+    // S2 picks its tiles and summons when the cast fires; with no free tile the cast ends without effect.
+    h.on_skill_spell.on(0, false, |b, i, k| {
+        if k.id == S2 {
+            if b.free_summon_tiles(i).next().is_none() {
+                b.replacement_found_no_target(i);
+            } else {
+                summon(b, i);
+            }
+        }
+    });
     h.on_before_skill_cleanup.on(0, false, |b, i| {
         if let Some(&c) = b.actors()[i]
             .unit_config::<Config>()
@@ -385,20 +385,6 @@ pub(super) fn install(h: &mut Hooks) {
 fn install_tick(b: &mut Battle, i: usize) {
     let c = *b.actors()[i].unit_config::<Config>().unwrap();
     let hooks = b.hooks_mut();
-    if c.skill == 2 {
-        hooks.on_tick.on_owned(i, 0, false, |b, _| {
-            let i = b.hook_owner().unwrap();
-            let a = &b.actors()[i];
-            if b.skill_ready(i)
-                && !a.active
-                && a.can_act()
-                && !a.flag(Flag::Silence)
-                && b.free_summon_tiles(i).next().is_some()
-            {
-                b.activate_ready_skill(i, simcore_engine::engine::SkillActivation::StoredCharge);
-            }
-        });
-    }
     if c.aspd != 0. {
         hooks.on_tick.on_owned(i, 0, false, |b, _| {
             refresh_stored(b, b.hook_owner().unwrap())

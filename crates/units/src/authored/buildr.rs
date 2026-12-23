@@ -124,7 +124,7 @@ fn tick_engineering(battle: &mut Battle, i: usize, skill: &SkillContent) {
         state.elapsed -= interval;
         packets += 1;
     }
-    // Clamp each independent packet as JS addDp does.
+    // Each DP packet is clamped to the limit on its own.
     for _ in 0..packets {
         battle.add_dp(i, packet);
     }

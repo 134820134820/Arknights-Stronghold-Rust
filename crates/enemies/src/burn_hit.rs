@@ -40,6 +40,7 @@ fn dealt(
     apply(battle, source, target, Params { ratio, element });
 }
 
+// Fill this gauge from the attacker's current ATK.
 pub(super) fn apply(
     battle: &mut Battle,
     source: usize,

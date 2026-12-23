@@ -34,13 +34,13 @@ impl Battle {
             ..
         } = options;
         let target = &self.actors[j];
-        let through = source.is_some_and(|i| target.heals_through(i));
+        let through = || source.is_some_and(|i| target.heals_through(i));
         if !target.alive
             || (source != Some(j)
                 && !self_heal
-                && ((target.flag(Flag::NoHeal) && !through)
+                && ((target.flag(Flag::NoHeal) && !through())
                     || target.op.as_ref().is_some_and(|c| c.profile.no_heal)))
-            || (!regen && !ignore_heal_free && target.flag(Flag::HealFree) && !through)
+            || (!regen && !ignore_heal_free && target.flag(Flag::HealFree) && !through())
         {
             return 0.0;
         }
@@ -114,12 +114,13 @@ impl Battle {
                     let key = h.key();
                     let cap = t.s.hp * h.cap_ratio;
                     if let Some(old) = t.fields.buffs.iter_mut().find(|b| b.key == key) {
-                        // A top-up keeps the barrier in its original place in the injury order.
                         old.set_absorption((old.absorption() + overflow).min(cap));
                     } else {
                         let mut buff = Buff::new(key, Value::Null);
+                        buff.injury.energy_shield = true;
                         buff.set_absorption(overflow.min(cap));
                         if h.decay_per_second > 0. {
+                            // The barrier decays in buff order, after any earlier periodic hits.
                             buff.ticker = Some(BuffTicker {
                                 interval: 0.,
                                 acc: 0.,

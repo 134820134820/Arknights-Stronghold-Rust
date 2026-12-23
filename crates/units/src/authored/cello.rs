@@ -8,7 +8,7 @@ const S2: &str = "skchr_cello_2";
 const S3: &str = "skchr_cello_3";
 const APOPTOSIS: &str = "apoptosis";
 const BURST: &str = "apoptosisBurst";
-const PARTNER_PERIOD: f64 = 0.5; // cello.pickPartner
+const PARTNER_PERIOD: f64 = 0.5;
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 #[derive(Debug)]
@@ -45,9 +45,14 @@ pub(super) fn configure(
     match skill.id.as_str() {
         S1 => {
             u.profile.no_attack_unless_skill = true;
-            u.profile.priority = Some(TargetPriority::NotBurst);
+            // S1 cannot target an enemy still recovering from an element burst.
+            u.attack_condition = Some(|b, _, check| match check {
+                AttackCheck::Target(j) => {
+                    !b.actors()[j].flag(simcore_engine::engine::Flag::BurstLock)
+                }
+                _ => true,
+            });
             skill.kind = SkillKind::Charges;
-            skill.target_priority = Some(TargetPriority::NotBurst);
             skill.attack.enabled = true;
             skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
         }
@@ -96,7 +101,6 @@ fn boost(b: &Battle, i: usize, c: &Cello) -> f64 {
     }
 }
 
-// tier6.js elementDmg
 fn element_dmg(b: &mut Battle, i: usize, j: usize, amount: f64, tag: &'static str) {
     if amount > 0. && b.actors()[j].alive && b.actors()[j].hp() > 0. {
         let mut hit = DamageEvent::new(Some(i), DamageType::Element, amount);

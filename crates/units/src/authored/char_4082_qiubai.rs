@@ -72,7 +72,7 @@ pub(super) fn configure(
     }
     let upgraded = num(&t0["atk_scale_t"]);
     unit.kit_config = Some(Rc::new(Qiubai {
-        skill: *SKILLS.iter().find(|&&id| id == skill.id).unwrap(),
+        skill: SKILLS.iter().find(|&&id| id == skill.id).unwrap(),
         gap_key: if upgraded.is_some() {
             "qiubai_e_002_t[damage]"
         } else {
@@ -140,7 +140,7 @@ fn schedule_gap(b: &mut Battle, i: usize, j: usize, c: Qiubai) {
         let sluggish = t
             .buffs()
             .iter()
-            .any(|buff| matches!(buff.key.as_str(), "sluggish" | "sluggish[inf]"));
+            .any(|buff| buff.key == "sluggish");
         let bound = t.flag(Flag::Bind) || t.buffs().iter().any(|buff| buff.key == "bind");
         if t.alive && t.hp() > 0. && (sluggish || bound) {
             damage(
@@ -246,9 +246,7 @@ fn install_qiubai(b: &mut Battle, i: usize) {
     let c = *b.actors()[i].unit_config::<Qiubai>().unwrap();
     if c.crowd_count != 0 && c.crowd_speed != 0. {
         b.every_owned_effect(i, 0.25, false, move |b| {
-            if b.actors()[i].alive
-                && b.range_targets_in_index_order(i, false).len() >= c.crowd_count
-            {
+            if b.actors()[i].alive && b.range_has(i, false, c.crowd_count) {
                 let mut buff = Buff::new("qiubai:crowd", json!({"aspd":c.crowd_speed}));
                 buff.left = 0.4;
                 b.actor_mut(i).put(buff);
@@ -286,8 +284,22 @@ fn install_qiubai(b: &mut Battle, i: usize) {
                 .get_or_default::<QiubaiState>()
                 .snow = 0;
         } else if k.id == S2 {
+            // S2 chooses its targets at the start of the cast.
+            let targets = b.range_targets_in_index_order(i, true);
+            b.set_spell_targets(i, targets);
+        }
+    });
+    // The cut lands on the spell, on the targets still alive.
+    h.on_skill_spell.on_owned(i, 0, false, |b, i, k| {
+        if b.hook_owner() != Some(i) {
+            return;
+        }
+        if k.id == S2 {
             let c = *b.actors()[i].unit_config::<Qiubai>().unwrap();
-            for j in b.range_targets_in_index_order(i, true) {
+            for j in b.spell_targets(i) {
+                if !b.actors()[j].alive {
+                    continue;
+                }
                 damage(
                     b,
                     i,
@@ -300,16 +312,19 @@ fn install_qiubai(b: &mut Battle, i: usize) {
             }
         }
     });
-    h.on_skill_tick.on_owned(i, 0, false, |b, i, k| {
-        if b.hook_owner() != Some(i) {
-            return;
-        }
-        if k.id == S2 {
-            for j in b.range_targets_in_index_order(i, true) {
-                b.status(i, j, Status::Sluggish, 0.25);
-            }
-        }
-    });
+    // S2: sluggish on ground enemies in range while the skill runs. It is held each frame and gone the frame an
+    // enemy leaves or the skill ends.
+    if c.skill == S2 {
+        h.on_tick.on_owned(i, 0, false, |b, _| {
+            let i = b.hook_owner().unwrap();
+            let a = &b.actors()[i];
+            let inside = if a.alive && !a.hidden && a.active { b.range_targets_in_index_order(i, true) } else { vec![] };
+            let enemies: Vec<usize> = (0..b.actors().len()).filter(|&j| b.actors()[j].is_enemy()).collect();
+            b.lease_timed_status(i, enemies, Status::Sluggish, |b, j| {
+                inside.contains(&j) && !b.actors()[j].is_target_free()
+            });
+        });
+    }
     h.on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {
         if b.hook_owner() != Some(i) {
             return;

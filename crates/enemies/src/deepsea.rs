@@ -67,6 +67,12 @@ pub(super) const HOOKS: Hooks = Hooks {
             _ => {}
         }
     }),
+    attack_turn: Some(|b, i, a, own_only| {
+        if !own_only && let Some(Params::Sailor(_, stun)) = a.config::<Params>() {
+            skill_sp::ChargedStrike::choose(b.actor_mut(i), stun.cost);
+        }
+        None
+    }),
     after_attack: Some(|b, i, a, t| {
         if let Some(Params::Sailor(_, stun)) = a.config::<Params>() {
             strike_stun::apply(b, i, *stun, t);

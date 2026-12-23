@@ -8,6 +8,7 @@ const S2: &str = "skchr_chen_2";
 const S3: &str = "skchr_chen_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
+// Default grids, and the S3 clip length and slash times.
 const R3_12: &[[i32; 2]] = &[
     [1, 0],
     [1, 1],
@@ -18,8 +19,8 @@ const R3_12: &[[i32; 2]] = &[
     [-1, 0],
     [-1, 1],
 ];
-const CLIP: f64 = 2.933;
-const SLASH_AT: [f64; 10] = [0.6, 0.8, 1., 1.2, 1.4, 1.6, 1.8, 2., 2.2, 2.833];
+const CLIP: f64 = 88. / 30.;
+const SLASH_AT: [f64; 10] = [0.6, 0.8, 1., 1.2, 1.4, 1.6, 1.8, 2., 2.2, 85. / 30.];
 const X_1: &[[i32; 2]] = &[
     [2, 0],
     [1, -1],
@@ -53,7 +54,7 @@ struct Chen {
 struct Slashes {
     elapsed: f64,
     count: usize,
-    target: Option<usize>,
+    target: Option<(usize, u32)>,
 }
 
 pub(super) fn configure(
@@ -67,6 +68,7 @@ pub(super) fn configure(
     let tb = &d["traitBb"];
     let interval = n(t0, "interval", 0.);
     let sp = n(t0, "sp", 0.);
+    // At this module stage the module's own SP gain merges into 呵斥, with the same interval and SP.
     let extra_sp = d["loadout"]["moduleId"] == "uniequip_002_chen" && d["tier"] == 6;
     let scale = n(bb, "atk_scale", 1.);
     match skill.id.as_str() {
@@ -118,6 +120,13 @@ pub(super) fn configure(
     Ok(())
 }
 
+fn slash_target(b: &Battle, i: usize) -> Option<usize> {
+    let c = b.actors()[i].unit_config::<Chen>()?;
+    let mut targets = b.grid_targets_unsorted(i, &c.grid, true);
+    b.sort_enemy_targets(i, &mut targets, Some(TargetPriority::Nearest));
+    targets.first().copied()
+}
+
 fn skill_tick(b: &mut Battle, i: usize) {
     let Some(c) = b.actors()[i].unit_config::<Chen>() else {
         return;
@@ -134,16 +143,16 @@ fn skill_tick(b: &mut Battle, i: usize) {
     if slashes.count == c.slashes {
         return;
     }
-    let mut targets = b.grid_targets_unsorted(i, &c.grid, true);
-    let target = slashes.target.filter(|t| targets.contains(t)).or_else(|| {
-        b.sort_enemy_targets(i, &mut targets, Some(TargetPriority::Nearest));
-        targets.first().copied()
-    });
+    // A living target is kept even after it leaves the original range.
+    let target = slashes.target.and_then(|(j, seq)| {
+        let a = &b.actors()[j];
+        (a.is_alive() && a.deployment() == seq).then_some(j)
+    }).or_else(|| slash_target(b, i));
     let Some(j) = target else {
         b.end_skill(i);
         return;
     };
-    slashes.target = Some(j);
+    slashes.target = Some((j, b.actors()[j].deployment()));
     let (scale, stun, count) = (c.scale, c.stun, c.slashes);
     if slashes.elapsed + 1e-9 >= SLASH_AT[slashes.count] {
         slashes.count += 1;
@@ -160,17 +169,33 @@ fn skill_tick(b: &mut Battle, i: usize) {
     }
 }
 
-fn draw_sword(b: &mut Battle, unit: usize) {
+#[derive(Debug, Default)]
+struct SwordTargets(Vec<simcore_engine::engine::LaunchTarget>);
+
+// Targets are taken once at the cast's start. The list is not refreshed when the hit lands, even if
+// some of its slots are empty by then.
+fn aim_sword(b: &mut Battle, unit: usize) {
     let Some(c) = b.actors()[unit].unit_config::<Chen>() else {
         return;
     };
     let mut targets = b.grid_targets_unsorted(unit, &c.grid, false);
     b.sort_enemy_targets(unit, &mut targets, None);
     targets.extend(b.ally_targets_in_grid(unit, &c.grid));
-    let (scale, max_targets) = (c.scale, c.max_targets);
-    for target in targets.into_iter().take(max_targets) {
+    targets.truncate(c.max_targets);
+    let locked = b.snapshot_targets(unit, &targets).targets;
+    b.actor_mut(unit).content_mut().insert(SwordTargets(locked));
+}
+
+fn draw_sword(b: &mut Battle, unit: usize) {
+    let Some(scale) = b.actors()[unit].unit_config::<Chen>().map(|c| c.scale) else {
+        return;
+    };
+    let locked = b.actor_mut(unit).content_mut().get_or_default::<SwordTargets>();
+    for slot in std::mem::take(&mut locked.0) {
+        let target = slot.actor;
+        // S2: arts first, then physical if the target survives.
         for kind in [DamageType::Arts, DamageType::Phys] {
-            if !b.actors()[target].is_alive() {
+            if !b.actors()[target].is_alive() || b.actors()[target].deployment() != slot.deployment {
                 break;
             }
             let mut hit = DamageEvent::new(Some(unit), kind, b.actors()[unit].attack() * scale);
@@ -197,6 +222,7 @@ pub(super) fn install(h: &mut Hooks) {
             if !a.is_alive() || a.deployment() != deployment {
                 return false;
             }
+            // Allies whose skill charges by attacking or by being hit, hidden ones included.
             let mates: Vec<_> = allies_for(b, i)
                 .into_iter()
                 .filter(|&j| {
@@ -240,7 +266,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.status(i, j, Status::Stun, c.stun);
         }
     });
-    // guardActivation counts ground units even if a slash cannot select them.
+    // S3 needs a ground enemy in its area; ground units count even if a slash cannot select them.
     h.on_before_skill_activate
         .on(0, false, |b, i, skill, cancel| {
             if skill.id == S3
@@ -252,21 +278,27 @@ pub(super) fn install(h: &mut Hooks) {
                     .any(|j| !b.actors()[j].is_flying());
             }
         });
-    h.on_skill_open.on(0, false, |b, i, skill| {
+    h.on_skill_spell.on(0, false, |b, i, skill| {
         if skill.id == S2 {
             draw_sword(b, i);
+        }
+    });
+    h.on_skill_open.on(0, false, |b, i, skill| {
+        if skill.id == S2 {
+            aim_sword(b, i);
         }
         if skill.id != S3 {
             return;
         }
+        let target = slash_target(b, i).map(|j| (j, b.actors()[j].deployment()));
         let a = b.actor_mut(i);
         let mut buff = Buff::new(&format!("skill:{}", i + 1), Value::Null);
         buff.flags = json!({"invulnerable":true, "noBlock":true});
         a.put(buff);
-        a.content_mut().insert(Some(Slashes::default()));
+        a.content_mut().insert(Some(Slashes { target, ..Slashes::default() }));
         b.release_held(i);
     });
-    h.on_skill_tick.on(0, false, |b, i, skill| {
+    h.on_skill_tick.on_kit::<Chen>(|b, i, skill| {
         if skill.id == S3 {
             skill_tick(b, i);
         }

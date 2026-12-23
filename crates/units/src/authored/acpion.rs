@@ -8,9 +8,9 @@ pub(super) const SKILLS: &[&str] = &[S3];
 const FRAGRANCE: &str = "acpion:fragrance";
 const BOUNDLESS: &str = "acpion:boundless";
 const SOL: &str = "acpion:sol";
+// S3 timings in seconds: the first slash after the cast starts, and the gap between slashes.
 const FIRST: f64 = 0.4;
 const GAP: f64 = 1. / 6.;
-const END: f64 = 0.233;
 
 #[derive(Debug)]
 struct Tulip {
@@ -84,26 +84,34 @@ fn refresh_sol(b: &mut Battle, i: usize) {
     }
 }
 
-fn slash(b: &mut Battle, i: usize, deployment: u32) {
-    let a = &b.actors()[i];
-    if !a.alive || a.hidden || a.deployment() != deployment {
-        return;
-    }
-    let Some(c) = a.unit_config::<Tulip>() else {
-        return;
-    };
+/// S3 strikes one enemy at a time, the one with the highest hatred.
+fn slash_target(b: &Battle, i: usize) -> Option<(usize, u32)> {
+    let c = b.actors()[i].unit_config::<Tulip>()?;
     let targets = c.range.as_ref().map_or_else(
-        || b.range_targets_in_index_order(i, false),
-        |range| b.grid_targets_unsorted(i, range, false),
+        || b.current_range_targets(i, true, false, None, 1),
+        |range| b.grid_targets(i, range, false),
     );
-    let (scale, penetration) = (c.scale, c.penetration);
-    for j in targets {
-        let mut hit = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].s.atk * scale);
-        hit.is_skill = true;
-        hit.def_ignore_pct = penetration;
-        hit.tags = vec!["skill", "slash"];
-        b.deal_damage(j, hit);
-    }
+    targets.first().map(|&j| (j, b.actors()[j].deployment()))
+}
+
+/// One slash on the kept target, wherever it is by now, or on a new one once it is dead. False: nobody is left and
+/// the skill has ended.
+fn slash(b: &mut Battle, i: usize, target: &mut Option<(usize, u32)>) -> bool {
+    *target = target
+        .filter(|&(j, seq)| b.actors()[j].alive && b.actors()[j].deployment() == seq)
+        .or_else(|| slash_target(b, i));
+    let Some((j, _)) = *target else {
+        b.spell_found_no_target(i);
+        return false;
+    };
+    let a = &b.actors()[i];
+    let c = a.unit_config::<Tulip>().unwrap();
+    let mut hit = DamageEvent::new(Some(i), DamageType::Phys, a.s.atk * c.scale);
+    hit.is_skill = true;
+    hit.def_ignore_pct = c.penetration;
+    hit.tags = vec!["skill", "slash"];
+    b.deal_damage(j, hit);
+    true
 }
 
 fn install_tulip(b: &mut Battle, owner: usize) {
@@ -162,7 +170,7 @@ fn install_tulip(b: &mut Battle, owner: usize) {
                 refresh_sol(b, i);
             }
         });
-        // tier1.js toggleBuff: battle.started is already true at the opening deployment.
+        // The opening deployment already counts as in battle, so the buff is refreshed on deploy.
         h.on_deploy.on_owned(owner, 0, false, |b, i, _| {
             if b.hook_owner() == Some(i) {
                 refresh_sol(b, i);
@@ -186,18 +194,44 @@ fn install_tulip(b: &mut Battle, owner: usize) {
         let Some(c) = a.unit_config::<Tulip>() else {
             return;
         };
-        let (cost, times, deployment) = (c.cost, c.times, a.deployment());
+        // The DP cost and the buff both come at the cast's start.
+        let (cost, times) = (c.cost, c.times);
         dp(b, i, cost);
         let mut buff = Buff::new(FRAGRANCE, Value::Null);
-        buff.left = FIRST + (times - 1) as f64 * GAP + END;
+        buff.left = FIRST + (times - 1) as f64 * GAP;
         buff.flags = json!({"invulnerable": true, "noBlock": true, "disarm": true});
         buff.source = Some(i);
         b.actor_mut(i).put(buff);
         b.release_held(i);
-        for hit in 0..times {
-            b.after_effect(FIRST + hit as f64 * GAP, false, move |b| {
-                slash(b, i, deployment);
-            });
+    });
+    // The buff goes with the cast, however it finishes.
+    h.on_before_skill_cleanup.on_owned(owner, 0, false, |b, i| {
+        if b.hook_owner() == Some(i) {
+            b.actor_mut(i).remove(FRAGRANCE);
         }
+    });
+    // The slashes start when the skill's spell lands. The cast has no target of its own: the first slash picks
+    // one and the next ones keep it.
+    h.on_skill_spell.on_owned(owner, 0, false, |b, i, skill| {
+        if b.hook_owner() != Some(i) || skill.id != S3 {
+            return;
+        }
+        let Some(times) = b.actors()[i].unit_config::<Tulip>().map(|c| c.times) else {
+            return;
+        };
+        let deployment = b.actors()[i].deployment();
+        let mut target = None;
+        let mut left = times - 1;
+        if !slash(b, i, &mut target) || left == 0 {
+            return;
+        }
+        b.every_owned_effect(i, GAP, false, move |b| {
+            let a = &b.actors()[i];
+            if !a.alive || a.deployment() != deployment || a.cannot_use_abilities() {
+                return false;
+            }
+            left -= 1;
+            slash(b, i, &mut target) && left > 0
+        });
     });
 }

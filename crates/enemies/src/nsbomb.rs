@@ -1,12 +1,12 @@
-// The bread drops a bomb at its own
-// position every 2.5 s while unblocked.
-// The first drop waits one full interval.
-// Silence and stun do not suppress the passive.
-// The bomb lands after 0.5 s and hits every
-// opposing ground unit within one tile
-// for physical damage equal to twice ATK.
-// The simulation uses ATK at launch and lets a
-// falling bomb land even if its source dies in flight.
+// The bread drops a bomb at its own position
+// every 2.5 s while unblocked. The first
+// drop waits one full interval. Silence and
+// stun do not suppress the passive. The bomb
+// lands after 0.5 s and hits every opposing
+// ground unit within one tile for physical
+// damage equal to twice ATK. The simulation
+// uses ATK at launch and lets a falling bomb
+// land even if its source dies in flight.
 use super::*;
 
 const FLIGHT: f64 = 0.5; // Delay between dropping the bomb and impact.

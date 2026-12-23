@@ -122,7 +122,7 @@ fn aura(b: &mut Battle, i: usize, atk: f64, def: f64) {
         });
         if !stronger {
             let mut buff = Buff::new(AURA, json!({"atkPct": atk, "defPct": def}));
-            buff.left = 0.6; // tier1.js installAura: default 0.5 s plus 0.1 s.
+            buff.left = 0.6; // 0.5 s refresh period plus 0.1 s
             buff.source = Some(i);
             b.actor_mut(target).put(buff);
         }
@@ -147,8 +147,8 @@ fn toggle_block(b: &mut Battle, i: usize) {
     }
 }
 
-// tier1.js toggleBuff: her own tick, battleStart and deploy listeners (installed with her kit,
-// so after the listeners every kit registers globally).
+// Her own tick, battle start and deploy listeners. They are installed with her kit, so they run after
+// the listeners every kit registers globally.
 fn install_block(b: &mut Battle, owner: usize) {
     let h = b.hooks_mut();
     h.on_tick.on_owned(owner, 0, false, |b, _| {

@@ -27,6 +27,7 @@ struct Mudrok {
     shield_heal: f64,
     shield_sp: f64,
     sarkaz_scale: f64,
+    non_sarkaz_damage: f64,
     blocked_scale: f64,
     lonely: Option<Value>,
 }
@@ -66,8 +67,6 @@ pub(super) fn configure(
     }
     let atk = n(tb, "atk", 0.);
     let def = n(tb, "def", 0.);
-    // tier4.js batFlat: divide the flat change by the loaded base interval.
-    let bat = if u.stats.bat == 0. { 1. } else { u.stats.bat };
     u.install_owned_hooks = Some(install_mudrok);
     u.kit_config = Some(Rc::new(Mudrok {
         grid: range,
@@ -75,7 +74,7 @@ pub(super) fn configure(
         sleep: n(bb, "sleep", 10.),
         slow: (1. + n(bb, "move_speed", -0.6)).max(0.),
         awake: json!({"atkPct":n(bb, "atk", 0.),"defPct":n(bb, "def", 0.),
-                     "batPct":(n(bb, "base_attack_time", 0.) / bat).max(-0.9)}),
+                     "batPct":n(bb, "base_attack_time", 0.)}),
         skill_heal: n(bb, "hp_ratio", 0.04),
         stun_chance: n(bb, "buff_prob", 0.3),
         max_layers: n(t0, "max_times", 3.) as i32,
@@ -83,6 +82,7 @@ pub(super) fn configure(
         interval: n(t0, "interval", 9.),
         shield_heal: n(t0, "hp_ratio", 0.2),
         shield_sp: n(t0, "sp", 0.),
+        non_sarkaz_damage: n(t1, "damage_scale", 1.),
         sarkaz_scale: 1. - n(t1, "damage_resistance", 0.3),
         blocked_scale: n(tb, "damage_scale", 0.),
         lonely: (atk != 0. || def != 0.).then(|| json!({"atkPct":atk,"defPct":def})),
@@ -119,6 +119,7 @@ fn targets_in_grid(b: &Battle, i: usize, grid: &[[i32; 2]]) -> Vec<usize> {
 
 fn install_mudrok(b: &mut Battle, owner: usize) {
     let config = b.actors()[owner].unit_config::<Mudrok>().unwrap();
+    let non_sarkaz = config.non_sarkaz_damage;
     let blocked_scale = config.blocked_scale;
     let lonely = config.lonely.clone();
     let h = b.hooks_mut();
@@ -187,6 +188,19 @@ fn install_mudrok(b: &mut Battle, owner: usize) {
             hit.multiplier *= b.actors()[i].unit_config::<Mudrok>().unwrap().sarkaz_scale;
         }
     });
+    if non_sarkaz != 1. {
+        h.on_damage_output.on_owned(owner, 0, false, |b, j, hit, damage| {
+            let Some(i) = b.hook_owner() else { return };
+            if hit.source == Some(i)
+                && matches!(hit.kind, DamageType::Phys | DamageType::Arts)
+                && b.actors()[j].enemy_definition().is_some_and(|e| {
+                    !e.tags.iter().any(|tag| tag == "sarkaz")
+                })
+            {
+                *damage *= b.actors()[i].unit_config::<Mudrok>().unwrap().non_sarkaz_damage;
+            }
+        });
+    }
     if blocked_scale > 0. {
         h.on_damage_hit.on_owned(owner, 0, false, |b, i, hit| {
             if b.hook_owner() == Some(i)
@@ -198,7 +212,7 @@ fn install_mudrok(b: &mut Battle, owner: usize) {
     }
     if let Some(mods) = lonely {
         let i = owner;
-        // tier4.js AURA and lonely: inspect the eight neighbouring tiles.
+        // The solo bonus applies while no ally stands on the eight neighbouring tiles.
         b.every_owned_effect(owner, 0.2, false, move |b| {
             let a = &b.actors()[i];
             if a.alive && !a.hidden {
@@ -226,21 +240,22 @@ fn install_mudrok(b: &mut Battle, owner: usize) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    h.on_skill_spell.on(0, false, |b, i, skill| {
+        if skill.id == S2 && let Some(c) = b.actors()[i].unit_config::<Mudrok>() {
+            heal_self(b, i, c.skill_heal);
+        }
+    });
     h.on_skill_open.on(0, false, |b, i, skill| {
         let Some(c) = b.actors()[i].unit_config::<Mudrok>() else {
             return;
         };
-        match skill.id.as_str() {
-            S2 => heal_self(b, i, c.skill_heal),
-            S3 => {
-                let mut buff = Buff::new(DORMANT, Value::Null);
-                buff.left = c.sleep + 1.;
-                buff.flags = json!({"invulnerable":true,"disarm":true,"noBlock":true});
-                let a = b.actor_mut(i);
-                a.content_mut().get_or_default::<Memory>().asleep = Some(0.);
-                a.put(buff);
-            }
-            _ => {}
+        if skill.id == S3 {
+            let mut buff = Buff::new(DORMANT, Value::Null);
+            buff.left = c.sleep + 1.;
+            buff.flags = json!({"invulnerable":true,"disarm":true,"noBlock":true});
+            let a = b.actor_mut(i);
+            a.content_mut().get_or_default::<Memory>().asleep = Some(0.);
+            a.put(buff);
         }
     });
     h.on_attack_hit.on(0, false, |b, i, j, impact| {
@@ -258,7 +273,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_skill_tick.on(0, false, |b, i, s| {
+    h.on_skill_tick.on_kit::<Mudrok>(|b, i, s| {
         if s.id != S3 {
             return;
         }
@@ -274,7 +289,7 @@ pub(super) fn install(h: &mut Hooks) {
         let key = format!("mudrok:slow:{}", i + 1);
         for &j in &targets {
             let mut buff = Buff::new(&key, json!({"moveMul":slow}));
-            buff.left = 0.25; // tier4.js AURA_DUR
+            buff.left = 0.25; // how long the aura lasts after its last refresh
             b.actor_mut(j).put(buff);
         }
         let a = b.actor_mut(i);

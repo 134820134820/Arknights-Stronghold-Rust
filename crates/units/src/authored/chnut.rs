@@ -38,6 +38,9 @@ pub(super) fn configure(
     }));
     Ok(())
 }
+/// S1's patient: the ally with the most injury in a single element, then the lowest HP ratio. An element in
+/// burst recovery counts as uninjured. Allies with full HP and no element injury are skipped,
+/// unless everyone is full: then the first of the whole order takes the heal. She may pick herself.
 fn patient(b: &Battle, i: usize) -> Option<usize> {
     let mut list: Vec<_> = b
         .actors()
@@ -53,13 +56,14 @@ fn patient(b: &Battle, i: usize) -> Option<usize> {
         })
         .map(|(j, _)| j)
         .collect();
-    if list.iter().any(|&j| j != i) {
-        list.retain(|&j| j != i);
+    let needs = |j: usize| b.needs_ally_heal(i, j) || b.needs_element_heal(i, j);
+    if list.iter().any(|&j| needs(j)) {
+        list.retain(|&j| needs(j));
     }
     list.into_iter().min_by(|&j, &k| {
         let (a, z) = (&b.actors()[j], &b.actors()[k]);
-        z.element_total()
-            .total_cmp(&a.element_total())
+        z.healable_element_injury()
+            .total_cmp(&a.healable_element_injury())
             .then_with(|| a.hp_ratio().total_cmp(&z.hp_ratio()))
     })
 }
@@ -73,7 +77,20 @@ pub(super) fn install(h: &mut Hooks) {
                 .content_mut()
                 .get_or_default::<Treatment>()
                 .previous = None;
-        } else if let Some(j) = patient(b, i) {
+        } else {
+            // S1 takes its patient at the start of the cast.
+            let patient = patient(b, i).into_iter().collect();
+            b.set_spell_targets(i, patient);
+        }
+    });
+    h.on_skill_spell.on(0, false, |b, i, _| {
+        let Some(c) = b.actors()[i].unit_config::<Chestnut>().copied() else {
+            return;
+        };
+        if c.second {
+            return;
+        }
+        if let Some(j) = b.spell_targets(i).first().copied().filter(|&j| b.actors()[j].alive) {
             let atk = b.actors()[i].attack();
             let ground = if b.actors()[j].is_flying() {
                 1.
@@ -82,6 +99,8 @@ pub(super) fn install(h: &mut Hooks) {
             };
             b.actor_mut(i).content_mut().get_or_default::<Treatment>().direct = true;
             b.heal(i, j, atk, false);
+            // Scale the trait's elemental recovery after calculating
+            // its base amount from ATK and the recovery ratio.
             b.heal_element(j, atk * c.ratio * c.direct * ground, None);
             b.actor_mut(i).content_mut().get_or_default::<Treatment>().direct = false;
         }

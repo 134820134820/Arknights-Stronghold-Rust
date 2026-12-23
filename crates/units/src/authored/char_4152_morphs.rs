@@ -12,10 +12,27 @@ use std::{
 
 pub(super) const SKILLS: &[&str] = &["skchr_morphs_1", "skchr_morphs_2", "skchr_morphs_3"];
 const TOKEN: &str = "token_10073_morphs_ghost";
-const UPGRADE: &str = "morphs_t_1[upgrade]";
+const UPGRADE: &str = "morphs:upgrade";
+const COMBO: &str = "morphs:combo";
 const NIGHTMARE: &str = "nightmare";
-const HAZARD: &str = "morphs_t_2[damage]";
-const OVERLAP: &str = "morphs_s_3[token]";
+const HAZARD: &str = "morphs:hazard";
+const OVERLAP: &str = "morphs:overlap";
+/// The 13 tiles within Manhattan distance 2 of the Carlton's own tile.
+const X1: &[[i32; 2]] = &[
+    [2, 0],
+    [1, -1],
+    [1, 0],
+    [1, 1],
+    [0, -2],
+    [0, -1],
+    [0, 0],
+    [0, 1],
+    [0, 2],
+    [-1, -1],
+    [-1, 0],
+    [-1, 1],
+    [-2, 0],
+];
 
 #[derive(Clone, Copy, Debug)]
 struct Morphs {
@@ -27,7 +44,6 @@ struct Morphs {
     self_revive: f64,
     extra_revive: f64,
     backlash: f64,
-    backlash_radius: f64,
     backlash_duration: f64,
     backlash_interval: f64,
     pen: f64,
@@ -54,7 +70,6 @@ struct Host {
     next_spawn: f64,
     stacks: usize,
     strike_scale: f64,
-    nightmares: BTreeMap<usize, Nightmare>,
     next_check: f64,
 }
 
@@ -66,13 +81,24 @@ struct Marks {
 #[derive(Debug, Default)]
 struct Carlton(usize);
 
+/// The 噩梦 a sleeper carries. It counts the damage taken and wakes the sleeper on reaching the threshold.
+/// The wake damage uses the stored ATK and lives on the victim, so it works after 莫菲丝 has fallen.
 #[derive(Debug)]
 struct Nightmare {
+    source: usize,
     attack: f64,
+    wake: f64,
     damage: f64,
     threshold: f64,
     wake_at: Option<f64>,
 }
+
+#[derive(Debug, Default)]
+struct NightmareSlot(Option<Nightmare>);
+
+/// The battle-wide listeners for 噩梦, installed once.
+#[derive(Debug)]
+struct NightmareListeners;
 
 fn host(b: &mut Battle, i: usize) -> &mut Host {
     b.actor_mut(i).content_mut().get_or_default::<Host>()
@@ -108,7 +134,6 @@ pub(super) fn configure(
         self_revive: n(first, "spawn_prob_morphs", 1.),
         extra_revive: n(bb, "talent@skill_spawn_prob", 0.),
         backlash: n(second, "damage_scale", 0.),
-        backlash_radius: n(second, "range_radius", 1.5),
         backlash_duration: n(second, "damage_duration", 0.5),
         backlash_interval: n(second, "interval", 0.1),
         pen: n(second, "pen_per_stack", 0.),
@@ -300,6 +325,11 @@ fn spawn_request(b: &mut Battle, i: usize, trigger: Option<Tile>, ignore_range: 
         && let Some(token) = b.spawn_kit_token(i, TOKEN, tile, |token, _| {
             token.init_actor_state = Some(|state| state.insert(Carlton::default()));
             token.profile.hit_sleep = true;
+            // The token cannot be healed for its whole life; only its own upgrade refill ignores this.
+            token
+                .initial_token_flags
+                .after
+                .push((COMBO, json!({"noHeal":true,"healFree":true})));
         })
     {
         if mode(b, i) == Some(2) {
@@ -311,8 +341,9 @@ fn spawn_request(b: &mut Battle, i: usize, trigger: Option<Tile>, ignore_range: 
         let near = trigger.map_or(2, |tile| tile_distance(tile, b.actors()[j].tile()).min(2));
         (layers(b, j), near, j)
     });
+    // The upgrade has a single layer: upgrading an upgraded Carlton again only refills its HP.
     if let Some(j) = selected {
-        set_layers(b, j, layers(b, j) + 1, c.block);
+        set_layers(b, j, (layers(b, j) + 1).min(1), c.block);
     }
 }
 
@@ -327,12 +358,13 @@ fn arts(
     source: usize,
     target: usize,
     amount: f64,
-    kind: AttackType,
+    (kind, off_target): (AttackType, bool),
     path: Option<AttackPath>,
     skill: bool,
 ) {
     let mut hit = DamageEvent::new(Some(source), DamageType::Arts, amount);
     hit.attack_type = kind;
+    hit.off_target = off_target;
     hit.path = path;
     hit.is_attack = path.is_some();
     hit.is_skill = skill;
@@ -350,7 +382,7 @@ fn strike(b: &mut Battle, i: usize, targets: &[usize], skill: bool) {
                 i,
                 j,
                 b.actors()[i].attack() * strength,
-                AttackType::Normal,
+                (AttackType::Normal, false),
                 Some(AttackPath::Melee),
                 true,
             );
@@ -369,14 +401,14 @@ fn strike(b: &mut Battle, i: usize, targets: &[usize], skill: bool) {
                         i,
                         target,
                         atk * if s3 { c.scale } else { 1. },
-                        AttackType::Normal,
+                        (AttackType::Normal, false),
                         Some(AttackPath::Ranged),
                         skill,
                     );
                 }
             }
             if s3 {
-                for j in ring(b, (x, y), 1.5)
+                for j in b.foes_in_collider_radius((x, y), 1.5)
                     .into_iter()
                     .filter(|&j| Some(j) != target)
                 {
@@ -385,13 +417,13 @@ fn strike(b: &mut Battle, i: usize, targets: &[usize], skill: bool) {
                         i,
                         j,
                         atk * c.splash,
-                        AttackType::Splash,
+                        (AttackType::Normal, true),
                         Some(AttackPath::Ranged),
                         true,
                     );
                 }
                 let nearby: Vec<_> = tokens(b, i)
-                    .filter(|&j| b.actors()[j].body_near(x, y, 1.5))
+                    .filter(|&j| b.actors()[j].overlaps_circle(x, y, 1.5))
                     .collect();
                 for j in nearby {
                     arts(
@@ -399,7 +431,7 @@ fn strike(b: &mut Battle, i: usize, targets: &[usize], skill: bool) {
                         i,
                         j,
                         atk * c.splash,
-                        AttackType::Splash,
+                        (AttackType::Normal, true),
                         Some(AttackPath::Ranged),
                         true,
                     );
@@ -407,6 +439,14 @@ fn strike(b: &mut Battle, i: usize, targets: &[usize], skill: bool) {
             }
         });
     }
+}
+
+/// The crash picks one enemy at random, flying or ground, sleepers included, among those on the 13 tiles
+/// around the Carlton. The talent's `range_radius` plays no part.
+fn crash_targets(b: &Battle, token: usize, at: (f64, f64)) -> Vec<usize> {
+    let mut foes = b.foes_in_collider_radius(at, 3.5);
+    foes.retain(|&j| b.inside_range(token, j, X1));
+    foes
 }
 
 fn loss(b: &mut Battle, i: usize, token: usize, count: usize, killer: Option<usize>, died: bool) {
@@ -429,7 +469,7 @@ fn loss(b: &mut Battle, i: usize, token: usize, count: usize, killer: Option<usi
         if b.rng_draw() < revive {
             request(b, i, died.then_some(tile), false);
         }
-        let enemies = ring(b, at, c.backlash_radius);
+        let enemies = crash_targets(b, token, at);
         if !enemies.is_empty() {
             let target = enemies[(b.rng_draw() * enemies.len() as f64) as usize];
             b.projectile_from(token, at, target, 3., false, move |b, target, _, _| {
@@ -486,14 +526,9 @@ fn transfer(b: &mut Battle, i: usize, _: &DamageEvent, damage: &mut f64) -> Opti
     });
     if let Some(j) = chosen {
         let c = config(b, i);
-        b.lose_hp_credited(
-            j,
-            *damage * c.transfer,
-            DamageType::True,
-            Some(i),
-            Some(i),
-            &[],
-        );
+        // Transferred damage has no source: a Carlton it fells was not felled by 莫菲丝, so it rolls
+        // spawn_prob, not spawn_prob_morphs.
+        b.lose_hp_credited(j, *damage * c.transfer, DamageType::True, None, None, &[]);
         *damage *= c.retain;
     }
     None
@@ -516,6 +551,72 @@ fn tick(b: &mut Battle, i: usize, now: f64) {
     }
 }
 
+fn nightmare_mut(b: &mut Battle, j: usize) -> &mut Option<Nightmare> {
+    &mut b.actor_mut(j).content_mut().get_or_default::<NightmareSlot>().0
+}
+
+/// Every 噩梦 on the field: wakes that are due explode, finished ones are dropped.
+fn nightmare_wakes(b: &mut Battle, now: f64) {
+    for j in 0..b.actors().len() {
+        let Some(state) = b.actors()[j].content().get::<NightmareSlot>().and_then(|s| s.0.as_ref()) else {
+            continue;
+        };
+        if let Some(at) = state.wake_at {
+            if now + 1e-9 < at {
+                continue;
+            }
+            let (source, amount) = (state.source, state.attack * state.wake);
+            *nightmare_mut(b, j) = None;
+            let point = b.actors()[j].position();
+            for target in ring(b, point, 1.) {
+                if b.actors()[target].flag(Flag::Sleep) {
+                    continue;
+                }
+                arts(b, source, target, amount, (AttackType::Buff, false), None, true);
+            }
+        } else if !b.actors()[j].alive || !b.actors()[j].buffs().iter().any(|buff| buff.key == NIGHTMARE) {
+            *nightmare_mut(b, j) = None;
+        }
+    }
+}
+
+fn install_nightmare_listeners(b: &mut Battle) {
+    if b.content().get::<NightmareListeners>().is_some() {
+        return;
+    }
+    b.content_mut().insert(NightmareListeners);
+    let h = b.hooks_mut();
+    h.on_tick.on(0, false, nightmare_wakes);
+    h.on_damage_landing.on(0, false, |b, j, _, amount| {
+        if amount <= 0. {
+            return;
+        }
+        let counted = if b.actors()[j].flag(Flag::HitCount)
+            || b.actors()[j].flag(Flag::HitCountArts)
+            || b.is_fixed_device_enemy(j)
+        {
+            1.
+        } else {
+            amount
+        };
+        let now = b.time();
+        let Some(state) = b
+            .actor_mut(j)
+            .content_mut()
+            .get_mut::<NightmareSlot>()
+            .and_then(|slot| slot.0.as_mut())
+            .filter(|state| state.wake_at.is_none())
+        else {
+            return;
+        };
+        state.damage += counted;
+        if state.damage >= state.threshold {
+            state.wake_at = Some(now + 0.01);
+            b.actor_mut(j).remove(NIGHTMARE);
+        }
+    });
+}
+
 fn nightmares(b: &mut Battle, i: usize, now: f64) {
     let active = mode(b, i) == Some(1);
     let c = config(b, i);
@@ -525,38 +626,19 @@ fn nightmares(b: &mut Battle, i: usize, now: f64) {
     if check {
         h.next_check = now + 0.1;
     }
-    let mut states = std::mem::take(&mut h.nightmares);
-    states.retain(|&j, state| {
-        let a = &b.actors()[j];
-        if state.wake_at.is_some_and(|at| now + 1e-9 >= at) {
-            let point = a.position();
-            for target in ring(b, point, 1.) {
-                if b.actors()[target].flag(Flag::Sleep) {
-                    continue;
-                }
-                arts(
-                    b,
-                    i,
-                    target,
-                    state.attack * c.wake,
-                    AttackType::Buff,
-                    None,
-                    true,
-                );
+    if active && check {
+        for j in 0..b.actors().len() {
+            if let Some(state) = b
+                .actor_mut(j)
+                .content_mut()
+                .get_mut::<NightmareSlot>()
+                .and_then(|s| s.0.as_mut())
+                .filter(|state| state.source == i && state.wake_at.is_none())
+            {
+                state.attack = attack;
             }
-            return false;
         }
-        if state.wake_at.is_some() {
-            return true;
-        }
-        if !a.alive || !a.buffs().iter().any(|buff| buff.key == NIGHTMARE) {
-            return false;
-        }
-        if active && check {
-            state.attack = attack;
-        }
-        true
-    });
+    }
     if active && check {
         let sleeping: Vec<_> = b
             .actors()
@@ -574,24 +656,25 @@ fn nightmares(b: &mut Battle, i: usize, now: f64) {
             .collect();
         for j in sleeping {
             let tile = b.actors()[j].tile();
+            // Under nightmare the enemy cannot act, but it is not invulnerable and can be selected and
+            // blocked. The sleep it came from ends, and no new one takes hold while the nightmare lasts.
             let mut buff = Buff::new(NIGHTMARE, Value::Null);
-            buff.flags = json!({"sleep":true,"noBlock":true});
+            buff.flags = json!({"stun":true,"sleepImmune":true});
             buff.left = 6.;
-            buff.on_expire = Some(|b, j, _| b.actor_mut(j).remove("sleep"));
+            b.actor_mut(j).remove("sleep");
             b.actor_mut(j).put(buff);
-            states.insert(
-                j,
-                Nightmare {
-                    attack,
-                    damage: 0.,
-                    threshold: 0.4 * b.actors()[j].max_hp(),
-                    wake_at: None,
-                },
-            );
+            let threshold = 0.4 * b.actors()[j].max_hp();
+            *nightmare_mut(b, j) = Some(Nightmare {
+                source: i,
+                attack,
+                wake: c.wake,
+                damage: 0.,
+                threshold,
+                wake_at: None,
+            });
             request(b, i, Some(tile), true);
         }
     }
-    host(b, i).nightmares = states;
 }
 
 fn install(b: &mut Battle, owner: usize) {
@@ -643,7 +726,7 @@ fn install(b: &mut Battle, owner: usize) {
                 for _ in 0..c.spawn {
                     request(b, i, None, false);
                 }
-                let mut buff = Buff::new("morphs_s_3[transfer]", Value::Null);
+                let mut buff = Buff::new("morphs:transfer", Value::Null);
                 buff.injury.reaction = Some(InjuryReaction {
                     ready: |_, _, damage| {
                         matches!(damage.kind, DamageType::Phys | DamageType::Arts)
@@ -657,7 +740,7 @@ fn install(b: &mut Battle, owner: usize) {
     });
     h.on_before_skill_cleanup.on_owned(owner, 0, false, |b, i| {
         if Some(i) == b.hook_owner() && config(b, i).skill == 2 {
-            b.actor_mut(i).remove("morphs_s_3[transfer]");
+            b.actor_mut(i).remove("morphs:transfer");
             let owned: Vec<_> = tokens(b, i).collect();
             for token in owned {
                 overlap(b, token, false);
@@ -729,29 +812,8 @@ fn install(b: &mut Battle, owner: usize) {
             {
                 b.status(owner, j, Status::Sleep, c.sleep);
             }
-            if c.skill != 1 {
-                return;
-            }
-            let now = b.time();
-            let counted = if b.actors()[j].flag(Flag::HitCount)
-                || b.actors()[j].flag(Flag::HitCountArts)
-                || b.is_fixed_device_enemy(j)
-            {
-                1.
-            } else {
-                amount
-            };
-            if let Some(state) = host(b, owner)
-                .nightmares
-                .get_mut(&j)
-                .filter(|state| state.wake_at.is_none())
-            {
-                state.damage += counted;
-                if state.damage >= state.threshold {
-                    state.wake_at = Some(now + 0.01);
-                    b.actor_mut(j).remove("sleep");
-                    b.actor_mut(j).remove(NIGHTMARE);
-                }
-            }
         });
+    if config(b, owner).skill == 1 {
+        install_nightmare_listeners(b);
+    }
 }

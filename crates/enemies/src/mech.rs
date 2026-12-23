@@ -1,3 +1,4 @@
+// A leader with armor plates and summoned gears.
 use super::helpers::{area_allies, hurt};
 use super::*;
 use simcore_model::{grid::Tile, math::hypot};
@@ -5,14 +6,16 @@ use std::collections::HashSet;
 
 const ARMOR: &str = "enemy_9027_acfnca";
 const GEAR: &str = "enemy_9028_acfncb";
-/// Squad summon skill timing: 3.466667 s cast duration with the summon event at 2.0 s.
-/// The attack interval exceeds the cast length, so the cast plays unscaled.
+/// The squad summon is a 3.466667 s cast with its event at 2.0 s, the same with or without plates.
+/// The leader's attack interval is longer than the clip, so the clip plays unscaled.
 const SQUAD_CAST: f64 = 3.466667;
 const SQUAD_EVENT: f64 = 2.;
 // Fallback edges when a plate has no assigned destination.
 const PLATE_LEFT_EDGE: f64 = 0.2;
 const PLATE_RIGHT_EDGE: f64 = simcore_engine::engine::stage::COLS as f64 - 1.2;
+// Reach of each chain hop from the previous target.
 const CHAIN_RANGE: f64 = 2.5;
+// Collision half extents, and the order in which neighbouring tiles are tried.
 const PLATE_HALF: f64 = 1.475;
 const SLAM_HALF: f64 = 0.45;
 const BOUND_HALF: f64 = 1.45;
@@ -109,8 +112,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 
 #[derive(Debug)]
 struct Leader {
-    first: bool,
-    armed: bool,
+    armor_check: Option<f64>,
     launch: f64,
     replace: f64,
     squad: f64,
@@ -132,7 +134,6 @@ struct Plate {
     launch: f64,
     passed: HashSet<usize>,
     damage: f64,
-    drift_stacks: u32,
     pending: f64,
 }
 #[derive(Debug, Default)]
@@ -151,8 +152,8 @@ fn part(
     position: Option<(f64, f64)>,
 ) -> Option<usize> {
     let input = b.actors()[parent].spawn_input();
-    // Summoned parts inherit the round's full health and attack multipliers
-    // (only the leader itself uses the boss HP pool).
+    // Parts carry the round's health and attack multipliers like any other enemy. The leader's own spawn
+    // mods leave the health multiplier out, because its health comes from the leader pool.
     let mods = b.boss_summon_mods_for(parent, 1.);
     b.spawn_boss_enemy(
         json!({
@@ -169,9 +170,9 @@ fn gear(b: &mut Battle, i: usize, key: &str, tile: Tile, target: Tile) -> bool {
     if !grid.ground_passable(tile) {
         return false;
     }
-    // Prepend a MOVE checkpoint on the targeted operator's tile when reachable on ground.
-    let via =
-        (grid.ground_passable(target) && grid.ground_reachable(tile, target)).then_some(target);
+    // The part first walks to the targeted operator's tile, then follows its branch route.
+    // If it cannot walk there, the route stays as it was.
+    let via = (grid.ground_passable(target) && grid.ground_reachable(tile, target)).then_some(target);
     let left = f64::from(tile.1) < b.actors()[i].x.round();
     let branch = b.boss_branch_route(if left { "left_acfncb" } else { "right_acfncb" });
     let route = match branch {
@@ -293,30 +294,45 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
     };
     let can_cast = castable(b, i) && b.actors()[i].can_cast_enemy_skill(b.time(), false);
     let has_plates = plates(b, i).next().is_some();
-    let low = *half > 0. && b.actors()[i].hp_ratio() < *half;
-    // Squad summon casts in place of a basic attack on the frame the basic attack would begin.
+    let armored = plates(b, i).any(|j| b.actors()[j].content().get::<Plate>().is_some_and(|p| !p.launched));
+    let low = *half > 0. && b.actors()[i].hp_ratio() <= *half + 1e-9;
+    // A ready squad summon is cast in place of the basic attack, at the moment that attack would begin:
+    // the frame before its wind-up starts.
     let (cooldown, wind) = {
         let a = &b.actors()[i];
         let wind = if a.attack_cycle() {
             0.
         } else {
             a.enemy_definition()
-                .and_then(|d| d.attack_swing(a.interval()))
+                .and_then(|d| d.attack_swing(a.interval(), a.slow_down()))
                 .map_or(0., |(wind, _)| wind)
         };
         (a.attack_cooldown(), wind)
     };
-    let attack_due = cooldown <= 1e-9 || (cooldown > wind + 1e-9 && cooldown - DT <= wind + 1e-9);
+    let attack_due =
+        cooldown <= 1e-9 || (cooldown > wind + 1e-9 && cooldown - DT <= wind + 1e-9);
+    let rate = b.actors()[i].slow_down();
     let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() else {
         return;
     };
-    let summon = s.first && *hidden || low && !s.armed;
-    s.first = false;
-    s.armed |= low;
+    // Checked at the start and every 0.5 s until the plates are summoned.
+    // The hidden leader always starts with plates.
+    let mut summon = false;
+    if let Some(left) = &mut s.armor_check {
+        if *left <= 1e-9 {
+            summon = *hidden || low;
+            *left += 0.5;
+        }
+        *left -= DT;
+        if summon {
+            s.armor_check = None;
+        }
+    }
     let mut launch = false;
     let mut replace = false;
     let mut squad = false;
-    // Casting pauses squad cooldown recovery and restarts the basic attack interval when finished.
+    // The cooldown is spent as the cast begins and does not recover while it runs. The basic attack's
+    // interval restarts when the cast ends.
     let mut fire = None;
     let mut cast_end = false;
     if let Some(cast) = s.cast.as_mut() {
@@ -333,8 +349,12 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
         s.squad -= DT;
         squad = s.squad <= 1e-9 && attack_due;
     }
+    // The launch timer runs only while the armor is on, at the slowed rate. A stun or another hold on
+    // casting does not stop the timer; only the cast waits.
+    if armored {
+        s.launch -= DT * rate;
+    }
     if can_cast {
-        s.launch -= DT;
         s.replace -= DT;
         launch = s.launch <= 1e-9 && (has_plates || summon);
         replace = s.replace <= 1e-9;
@@ -363,22 +383,19 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
     if cast_end {
         // The next basic attack begins one full interval after the cast ends and lands its wind-up later.
         let a = b.actor_mut(i);
-        a.set_attack_timing(a.interval() + wind, None);
+        a.set_attack_timing(a.attack_period() + wind, None);
     }
     if squad {
         let targets = [highest_block(b, i, -1), highest_block(b, i, 1)];
         if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() {
             if targets.iter().any(Option::is_some) {
-                s.cast = Some(SquadCast {
-                    clip: Default::default(),
-                    targets,
-                });
+                s.cast = Some(SquadCast { clip: Default::default(), targets });
             } else if *squad_sp {
                 s.squad = *squad_period;
             }
         }
     }
-    // Parts spawn at the cast's summon event around the tiles locked at cast start.
+    // The parts come out at the clip's attack event, around the tiles locked as the cast began.
     for (r, c) in fire.into_iter().flatten().flatten() {
         for &(dr, dc) in &AROUND[1..=(*squad_count).min(4)] {
             gear(b, i, key, (r + dr, c + dc), (r, c));
@@ -419,6 +436,28 @@ fn apply_bound(b: &mut Battle, i: usize, parent: usize, aspd: f64) {
     }
 }
 
+// Counts the HP actually removed. The quotient is a fixed-point value, not a stack count,
+// and the remainder carries into the next damage calculation.
+fn plate_damage(b: &mut Battle, j: usize, removed: f64) {
+    if b.hook_owner() != Some(j) {
+        return;
+    }
+    let Some(Params::Armor { threshold, step, .. }) =
+        b.actors()[j].enemy_ability().and_then(|a| a.config::<Params>())
+    else {
+        return;
+    };
+    let (threshold, step) = (*threshold, *step);
+    if threshold > 0.
+        && step > 0.
+        && let Some(s) = b.actor_mut(j).content_mut().get_mut::<Plate>()
+    {
+        s.damage += removed;
+        s.pending += (s.damage / threshold) * step;
+        s.damage %= threshold;
+    }
+}
+
 fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
     let Params::Armor {
         speed,
@@ -432,10 +471,7 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
         return;
     };
     let can_cast = castable(b, i);
-    let born = b.actors()[i]
-        .buffs()
-        .iter()
-        .any(|buff| buff.key == simcore_engine::engine::BORN_STATE);
+    let born = b.actors()[i].buffs().iter().any(|buff| buff.key == simcore_engine::engine::BORN_STATE);
     let (x, y) = b.actors()[i].position();
     let Some(s) = b.actor_mut(i).content_mut().get_mut::<Plate>() else {
         return;
@@ -443,10 +479,15 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
     let parent = s.parent;
     let mut next = x;
     let mut slammed = false;
-    if s.launched && !s.stopped && !born {
-        let amount = s.pending.abs().min(drift * DT) * s.pending.signum();
+    // The end of the fall stops the outward flight and removes invincibility.
+    // The separate inverse movement continues afterwards.
+    if s.launched && !born && s.pending > 0. {
+        let amount = s.pending.min(drift * DT);
         s.pending -= amount;
-        next += s.dir * speed * DT + amount;
+        next -= s.dir * amount;
+    }
+    if s.launched && !s.stopped && !born {
+        next += s.dir * speed * DT;
         let centre = next - s.dir * 0.5;
         let mut passed = std::mem::take(&mut s.passed);
         let edge = s
@@ -472,6 +513,8 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
             s.passed = passed;
             s.stopped = slammed;
         }
+    }
+    if next != x {
         b.reposition_enemy(i, (next, y));
     }
     if slammed {
@@ -498,16 +541,24 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
         }
     }
     if let Some(parent) = parent {
-        if b.actors()[parent].alive
-            && hypot(next - b.actors()[parent].x, y - b.actors()[parent].y) < 0.7
+        // Only the hidden leader destroys plates by contact. Its trigger, a 2.95-tile square,
+        // is centred one row above the origin; plates are 1 x 2.95.
+        let host = &b.actors()[parent];
+        if host.alive
+            && host.key() == "enemy_9029_acfnc_2"
+            && (next - host.x).abs() <= PLATE_HALF + 0.5
+            && (y - (host.y + 1.)).abs() <= 2. * PLATE_HALF
         {
             kill_plates(b, parent);
+            return;
         }
         apply_bound(b, i, parent, *bound);
     }
+    // The launch does not start while the plate is silenced.
+    let can_launch = can_cast_skill(&b.actors()[i], b.time(), "Launch");
     if can_cast && let Some(s) = b.actor_mut(i).content_mut().get_mut::<Plate>() {
         s.launch -= DT;
-        if s.launch <= 1e-9 {
+        if s.launch <= 1e-9 && can_launch {
             s.launched = true;
         }
     }
@@ -520,15 +571,22 @@ pub(super) const HOOKS: Hooks = Hooks {
             armor_sp,
             squad_clock,
             ..
-        }) => b.actor_mut(i).content_mut().insert(Leader {
-            first: true,
-            armed: false,
-            launch: *armor_launch,
-            replace: *armor_sp,
-            squad: *squad_clock,
-            cast: None,
-        }),
+        }) => {
+            // The leader is self-bound (自缚), unblockable and immune to displacement.
+            let mut bound = Buff::new("reg:selfBound", Value::Null);
+            bound.persist = true;
+            bound.flags = json!({"selfBound":true,"unblockable":true,"noDisplace":true});
+            b.actor_mut(i).put(bound);
+            b.actor_mut(i).content_mut().insert(Leader {
+                armor_check: Some(0.),
+                launch: *armor_launch,
+                replace: *armor_sp,
+                squad: *squad_clock,
+                cast: None,
+            })
+        }
         Some(Params::Armor { launch_sp, .. }) => {
+            b.hooks_mut().on_hp_removed.on_owned(i, 0, false, plate_damage);
             let a = b.actor_mut(i);
             let mut hold = Buff::new("reg:hold", Value::Null);
             hold.flags = json!({"untargetable":true,"noMove":true});
@@ -543,23 +601,18 @@ pub(super) const HOOKS: Hooks = Hooks {
                 launch: *launch_sp,
                 passed: HashSet::new(),
                 damage: 0.,
-                drift_stacks: 0,
                 pending: 0.,
             });
         }
-        // Parts inherit their 1 s born delay from EnemyDef::born_delay.
+        // The part's 1 s birth delay is handled by the engine, as for every enemy that has one.
         Some(Params::Gear(_)) => b.actor_mut(i).content_mut().insert(GearUsed::default()),
         None => {}
     }),
     attack_profile: Some(|a, ability| EnemyAttackProfile {
-        projectile_speed: matches!(ability.config::<Params>(), Some(Params::Leader { .. }))
-            .then_some(4.),
+        projectile_speed: matches!(ability.config::<Params>(), Some(Params::Leader { .. })).then_some(4.),
         radius: matches!(ability.config::<Params>(), Some(Params::Leader { .. })).then_some(30.),
         // No basic attack begins while the squad cast runs.
-        suppress: a
-            .content()
-            .get::<Leader>()
-            .is_some_and(|s| s.cast.is_some()),
+        suppress: a.content().get::<Leader>().is_some_and(|s| s.cast.is_some()),
         ..Default::default()
     }),
     tick: Some(|b, i, ability| match ability.config::<Params>() {
@@ -573,11 +626,14 @@ pub(super) const HOOKS: Hooks = Hooks {
             && *cut < 1.
             && let Some(src) = event.source
         {
-            let x = b.actors()[i].x;
-            let side = (b.actors()[src].x - x).partial_cmp(&0.);
-            if b.actors()[src].x != x
-                && plates(b, i).any(|j| (b.actors()[j].x - x).partial_cmp(&0.) == side)
-            {
+            // A plate cuts the damage when the attacker is not on the leader's side of it.
+            // Sides compare grid columns; the plate's own column counts as a third side.
+            let leader = b.actors()[i].tile().1;
+            let attacker = b.actors()[src].tile().1;
+            if plates(b, i).any(|j| {
+                let armor = b.actors()[j].tile().1;
+                leader.cmp(&armor) != attacker.cmp(&armor)
+            }) {
                 event.multiplier *= cut;
             }
         }
@@ -645,25 +701,5 @@ pub(super) const HOOKS: Hooks = Hooks {
             _ => {}
         },
     ),
-    taken: Some(|b, i, ability, _, amount| {
-        if let Some(Params::Armor {
-            threshold,
-            limit,
-            step,
-            ..
-        }) = ability.config::<Params>()
-            && *threshold > 0.
-            && amount > 0.
-            && let Some(s) = b.actor_mut(i).content_mut().get_mut::<Plate>()
-            && s.launched
-        {
-            s.damage += amount;
-            while s.drift_stacks < *limit && s.damage + 1e-9 >= *threshold {
-                s.damage -= threshold;
-                s.drift_stacks += 1;
-                s.pending -= s.dir * step;
-            }
-        }
-    }),
     ..Hooks::EMPTY
 };

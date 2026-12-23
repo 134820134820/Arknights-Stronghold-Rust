@@ -9,36 +9,21 @@ use serde_json::{Value, json};
 
 impl Match {
     pub fn pick_reward(&mut self, player: usize, idx: usize) -> MoveResult {
-        self.apply_pick_reward(player, idx)
-    }
-
-    pub(crate) fn reward_terms(
-        &self,
-        player: usize,
-        idx: usize,
-    ) -> Result<(PieceKind, f64), MoveError> {
         self.gate(player)?;
         let ps = &self.players[player];
         let offer = ps
             .offers
             .first()
             .ok_or(MoveError("BAD_TARGET", Some("no reward")))?;
-        let slot = array(&offer["slots"]).get(idx).ok_or(BAD_TARGET)?;
+        let slot = array(&offer["slots"]).get(idx).ok_or(BAD_TARGET)?.clone();
         if slot.is_null() || truthy(&slot["sold"]) {
             return Err(SOLD_OUT);
         }
-        let kind = self.validate_offered_piece(player, slot)?;
+        let kind = self.validate_offered_piece(player, &slot)?;
         let price = slot["price"].as_f64().unwrap_or(0.).trunc().max(0.);
         if ps.funds < price {
             return Err(NO_FUNDS);
         }
-        Ok((kind, price))
-    }
-    fn apply_pick_reward(&mut self, player: usize, idx: usize) -> MoveResult {
-        let (kind, price) = self.reward_terms(player, idx)?;
-        let offer = &self.players[player].offers[0];
-        let slot = offer["slots"][idx].clone();
-        let cathy = offer["source"] == "band:band_cathy";
         let ps = &mut self.players[player];
         let offer = &mut ps.offers[0];
         offer["slots"][idx]["sold"] = json!(true);
@@ -56,47 +41,25 @@ impl Match {
         }
         let id = slot["id"].as_str().unwrap();
         if kind == PieceKind::Item {
-            if self
-                .acquire_item(
-                    player,
-                    id,
-                    ItemGain {
-                        source: "reward",
-                        displayed: true,
-                        ..Default::default()
-                    },
-                )
-                .is_some()
-                && cathy
-                && crate::builtin_meta::is_mutation_cell(&self.gd, id)
-            {
-                let ps = &mut self.players[player];
-                ps.counters.insert("band:cathy:cellTaken".into(), json!(1));
-                for offer in ps
-                    .offers
-                    .iter_mut()
-                    .filter(|o| o["source"] == "band:band_cathy")
-                {
-                    if let Some(a) = offer["slots"].as_array_mut() {
-                        a.retain(|s| s["id"] != id);
-                    }
-                }
-                ps.offers.retain(|o| !array(&o["slots"]).is_empty());
-            }
+            self.acquire_item(
+                player,
+                id,
+                ItemGain {
+                    source: "reward",
+                    displayed: true,
+                    ..Default::default()
+                },
+            );
         } else {
-            self.acquire_chess(player, id, true, false, "reward", false);
+            self.acquire_chess(player, id, true, "reward");
         }
-        self.after_spend(player, price, "reward");
+        self.sync_command(player);
         self.recompute_player(player);
         Ok(())
     }
 
-    pub fn set_ready(&mut self, player: usize, on: bool) -> MoveResult {
-        self.apply_set_ready(player, on)
-    }
-
-    fn apply_set_ready(&mut self, player: usize, on: bool) -> MoveResult {
-        let ps = self.players.get_mut(player).ok_or(BAD_TARGET)?;
+    pub(crate) fn ready_gate(&self, player: usize, on: bool) -> MoveResult {
+        let ps = self.players.get(player).ok_or(BAD_TARGET)?;
         if !ps.alive {
             return Err(MoveError("ELIMINATED", None));
         }
@@ -109,18 +72,22 @@ impl Match {
         if on && !ps.command_drafts.is_empty() {
             return Err(MoveError("BAD_TARGET", Some("command choice pending")));
         }
-        if on && !ps.temp_empty(&self.gd) {
-            return Err(MoveError("TEMP_NOT_EMPTY", None));
-        }
+        // An overflowing equipment bar does not block ready; what is still there is destroyed when the
+        // battle starts (`end_player_prep` -> `resolve_temp`).
+        Ok(())
+    }
+
+    pub fn set_ready(&mut self, player: usize, on: bool) -> MoveResult {
+        self.ready_gate(player, on)?;
+        let ps = &mut self.players[player];
         if ps.ready == on {
             return Ok(());
         }
         ps.ready = on;
         if !on {
             let due: Vec<_> = ps
-                .temp_pieces(&self.gd)
-                .into_iter()
-                .filter(|p| ps.temp_due(&self.gd, p.uid) > f64::from(ps.preps_ended))
+                .temp_pieces()
+                .filter(|p| ps.temp_due(p.uid) > f64::from(ps.preps_ended))
                 .map(|p| p.uid)
                 .collect();
             for uid in due {
@@ -134,33 +101,16 @@ impl Match {
                 }
             }
         }
-        if on
-            && !self
-                .state
-                .deferred
-                .get("_prepEndQueued")
-                .is_some_and(truthy)
-            && self.players.iter().filter(|p| p.alive).all(|p| p.ready)
-        {
-            self.state
-                .deferred
-                .insert("_prepEndQueued".into(), json!(true));
-            self.later(0., crate::match_state::MatchEvent::PrepReady);
-        }
         Ok(())
     }
 
     pub fn resolve_temp(&mut self, player: usize) {
         let ps = &self.players[player];
-        let due: Vec<_> = if ps.equip_hand(&self.gd) {
-            ps.temp_pieces(&self.gd)
-        } else {
-            ps.temp.iter().flatten().collect()
-        }
-        .into_iter()
-        .filter(|p| ps.temp_due(&self.gd, p.uid) <= f64::from(ps.preps_ended))
-        .map(|p| p.uid)
-        .collect();
+        let due: Vec<_> = ps
+            .temp_pieces()
+            .filter(|p| ps.temp_due(p.uid) <= f64::from(ps.preps_ended))
+            .map(|p| p.uid)
+            .collect();
         for uid in &due {
             let ps = &mut self.players[player];
             let Some(loc) = ps.find(*uid).filter(|l| matches!(l.area, Area::Temp(_))) else {
@@ -170,11 +120,6 @@ impl Match {
             if piece.kind == PieceKind::Chess {
                 ps.remove_tokens_of(*uid);
                 ps.return_copies(&self.gd, &mut self.pool, &mut piece);
-                for item in piece.items.iter().flatten() {
-                    self.release_item_stock(item);
-                }
-            } else {
-                self.release_item_stock(&piece);
             }
         }
         if !due.is_empty() {
@@ -183,87 +128,72 @@ impl Match {
     }
 }
 
-pub(crate) fn action_index(v: &Value) -> Result<usize, MoveError> {
-    int(v)
+fn action_index(v: &Value) -> Result<usize, MoveError> {
+    v.as_u64()
         .and_then(|n| usize::try_from(n).ok())
         .ok_or(BAD_TARGET)
 }
 
 impl Match {
+    /// Parse one seat-local player action. There is no action that forces the
+    /// whole phase to end: Flow advances once every living seat is ready.
     pub fn step_preparation(&mut self, seat: usize, action: &Value) -> MoveResult {
-        let uid = || action[1].as_u64().ok_or(BAD_TARGET);
-        let idx = || action_index(&action[1]);
-        let text = |i: usize| action[i].as_str().ok_or(BAD_TARGET);
-        match text(0)? {
-            "buy" | "buyItem" => {
-                self.buy(seat, idx()?)?;
+        self.gate(seat)?;
+        let args = action.as_array().ok_or(BAD_TARGET)?;
+        let command = args.first().and_then(Value::as_str).ok_or(BAD_TARGET)?;
+        // The same modal order as the visible action list. Only rewards may be
+        // left unclaimed via an explicit end. No action resolves another choice.
+        let ps = &self.players[seat];
+        if !ps.personal_choice.is_null() {
+            if command != "pickPersonalChoice" {
+                return Err(MoveError("BAD_TARGET", Some("personal choice pending")));
             }
-            "sell" => {
-                self.sell(seat, uid()?)?;
+        } else if !ps.command_drafts.is_empty() {
+            if command != "pickCommand" {
+                return Err(MoveError("BAD_TARGET", Some("command choice pending")));
             }
-            "refresh" => {
-                self.refresh(seat)?;
-            }
-            "freeze" => {
-                self.freeze(seat)?;
-            }
-            "levelUp" => {
-                self.level_up(seat)?;
-            }
-            "pickReward" => {
-                self.pick_reward(seat, idx()?)?;
-            }
-            "useCommand" => {
-                let target = match action[2].as_str() {
-                    None if action[2].is_object() => action[2].clone(),
-                    Some("uid") => json!({"uid":action[3]}),
-                    Some("slot") => json!({"slot":action[3]}),
-                    Some("tile") => json!({"row":action[3],"col":action[4]}),
-                    None if action.get(2).is_none() => json!({}),
-                    Some(_) | None => return Err(BAD_TARGET),
-                };
-                self.use_command(seat, text(1)?, &target)?;
-            }
-            "pickCard" if self.state.phase != crate::match_state::Phase::SpDraft => {
-                let ps = self.players.get(seat).ok_or(BAD_TARGET)?;
-                if let Some(id) = ps
-                    .command_drafts
-                    .first()
-                    .and_then(|d| d["id"].as_str())
-                    .map(str::to_owned)
-                {
-                    self.pick_command(seat, &id, idx()?)?;
-                } else if let Some(id) = ps.personal_choice["id"].as_str().map(str::to_owned) {
-                    self.pick_personal_choice(seat, idx()?, &id)?;
-                } else {
-                    return Err(BAD_TARGET);
-                }
-            }
-            "pickCard" => self.pick_sp_card(seat, idx()?)?,
-            "pickCommand" => self.pick_command(seat, text(1)?, action_index(&action[2])?)?,
-            "pickPersonalChoice" => self.pick_personal_choice(seat, idx()?, text(2)?)?,
-            "equip" => self.equip(
-                seat,
-                uid()?,
-                action[2].as_u64().ok_or(BAD_TARGET)?,
-                action[3].as_u64(),
-            )?,
-            "useArt" => self.use_art(
-                seat,
-                uid()?,
-                (
-                    int(&action[2]).ok_or(BAD_TARGET)?,
-                    int(&action[3]).ok_or(BAD_TARGET)?,
-                ),
-                &action[4],
-            )?,
-            "destroy" => self.destroy_item(seat, uid()?)?,
-            "unequip" => self.unequip(seat, uid()?)?,
-            "move" => self.move_piece(seat, uid()?, &action[2], action.get(3))?,
-            "end" => self.set_ready(seat, true)?,
-            "setReady" => self.set_ready(seat, action[1].as_bool().ok_or(BAD_TARGET)?)?,
-            _ => return Err(BAD_TARGET),
+        } else if !ps.offers.is_empty() && !matches!(command, "pickReward" | "end") {
+            return Err(MoveError("BAD_TARGET", Some("reward pending")));
         }
-        Ok(())
+        let uid = |i: usize| action[i].as_u64().ok_or(BAD_TARGET);
+        let text = |i: usize| action[i].as_str().ok_or(BAD_TARGET);
+        let index = |i: usize| action_index(&action[i]);
+        match (command, args.len()) {
+            ("buy", 2) => self.buy(seat, index(1)?),
+            ("sell", 2) => self.sell(seat, uid(1)?),
+            ("refresh", 1) => self.refresh(seat),
+            ("freeze", 1) => self.freeze(seat),
+            ("levelUp", 1) => self.level_up(seat),
+            ("pickReward", 2) => self.pick_reward(seat, index(1)?),
+            ("useCommand", 3) if action[2].is_object() => {
+                self.use_command(seat, text(1)?, &action[2])
+            }
+            ("pickPersonalChoice", 3) => self.pick_personal_choice(seat, index(1)?, text(2)?),
+            ("pickCommand", 3) => self.pick_command(seat, text(1)?, index(2)?),
+            ("equip", 3) => self.equip(seat, uid(1)?, uid(2)?, None),
+            ("equip", 4) => self.equip(seat, uid(1)?, uid(2)?, Some(uid(3)?)),
+            ("destroy", 2) => self.destroy_item(seat, uid(1)?),
+            ("move", 4)
+                if action[2].as_object().is_some_and(|t| t.len() == 3)
+                    && action[2]["area"] == "board"
+                    && action[2]["row"].is_i64()
+                    && action[2]["col"].is_i64()
+                    && action[3].is_string() =>
+            {
+                self.move_piece(seat, uid(1)?, &action[2], Some(&action[3]))
+            }
+            ("move", 3)
+                if action[2].as_object().is_some_and(|t| t.len() == 2)
+                    && matches!(action[2]["area"].as_str(), Some("hand" | "temp"))
+                    && action[2]["idx"].is_u64() =>
+            {
+                self.move_piece(seat, uid(1)?, &action[2], None)
+            }
+            ("end", 1) => self.set_ready(seat, true),
+            _ => Err(MoveError(
+                "BAD_TARGET",
+                Some("unknown or malformed preparation action"),
+            )),
+        }
     }
 }

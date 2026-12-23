@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/chess_char_6_16-halo2.js: halo2.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, StatusEvent};
@@ -33,10 +32,23 @@ struct Halo {
 #[derive(Debug, Default)]
 struct State {
     stacks: usize,
-    dwell: BTreeMap<usize, f64>,
+    /// The fragility check on each enemy (see `fragile`).
+    checks: BTreeMap<usize, Check>,
     locked: Vec<usize>,
     linking: bool,
 }
+
+/// The check on an enemy: when it next looks for her aura, since when it runs, whether the fragility has
+/// reached damage_scale_max.
+#[derive(Clone, Copy, Debug)]
+struct Check {
+    next: f64,
+    since: f64,
+    maxed: bool,
+}
+
+/// Seconds between two talent checks.
+const CHECK_EVERY: f64 = 0.1;
 
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -100,31 +112,66 @@ pub(super) fn configure(
     Ok(())
 }
 
-fn aura(b: &mut Battle, i: usize) {
+/// 星图测绘 (talent 2), one frame. An enemy becomes Fragile the frame her range first covers it, and
+/// the Fragile is raised once, up to its maximum, after `interval` (7 s).
+/// A check every 0.1 s, the first 0.1 s after the start, ends it when the enemy is no longer covered or
+/// she is gone. An enemy back in range before that check keeps its Fragile and its elapsed time.
+/// Several sources do not stack: the strongest counts.
+fn fragile(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    let on = a.alive && !a.hidden;
+    let c = a.unit_config::<Halo>().unwrap();
+    let (base, max, dwell) = (c.fragile, c.fragile_max, c.dwell);
+    let now = b.time();
+    let covered = if on { b.aura_enemies_in_range(i, true) } else { Vec::new() };
+    let mut checks = std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<State>().checks);
+    let mut ended = Vec::new();
+    checks.retain(|&j, check| {
+        if !b.actors()[j].alive {
+            return false;
+        }
+        if on && now + 1e-9 < check.next {
+            return true;
+        }
+        if on && covered.contains(&j) {
+            check.next += CHECK_EVERY;
+            return true;
+        }
+        ended.push(j);
+        false
+    });
+    for j in ended {
+        b.withdraw_strongest(j, Status::Fragile.key(), i);
+    }
+    let grant = |b: &mut Battle, j: usize, scale: f64| {
+        if scale > 1. {
+            let mut event = StatusEvent::new(Status::Fragile, f64::INFINITY);
+            event.value = Some(scale - 1.);
+            b.apply_status(Some(i), j, event);
+        }
+    };
+    for &j in &covered {
+        if let std::collections::btree_map::Entry::Vacant(new) = checks.entry(j) {
+            new.insert(Check { next: now + CHECK_EVERY, since: now, maxed: false });
+            grant(b, j, base);
+        }
+    }
+    for (&j, check) in checks.iter_mut() {
+        if !check.maxed && now - check.since > dwell + 1e-9 {
+            check.maxed = true;
+            grant(b, j, max);
+        }
+    }
+    b.actor_mut(i).content_mut().get_or_default::<State>().checks = checks;
+}
+
+/// The module's arcane aura on her and the allies in the cross around her.
+fn arcane(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
     if !a.alive || a.hidden {
         return;
     }
-    let c = a.unit_config::<Halo>().unwrap();
-    let (base, max, dwell, arcane) = (c.fragile, c.fragile_max, c.dwell, c.arcane);
-    let targets = b.range_targets_in_index_order(i, false);
-    let state = b.actor_mut(i).content_mut().get_or_default::<State>();
-    state.dwell.retain(|j, _| targets.contains(j));
-    let grants: Vec<_> = targets
-        .into_iter()
-        .map(|j| {
-            let elapsed = state.dwell.entry(j).or_default();
-            *elapsed += 0.25;
-            (j, if *elapsed > dwell { max } else { base })
-        })
-        .collect();
-    for (j, scale) in grants {
-        if scale > 1. {
-            let mut event = StatusEvent::new(Status::Fragile, 0.4);
-            event.value = Some(scale - 1.);
-            b.apply_status(Some(i), j, event);
-        }
-    }
+    let arcane = a.unit_config::<Halo>().unwrap().arcane;
     if arcane > 0. {
         for j in 0..b.operator_count() {
             let a = &b.actors()[j];
@@ -147,7 +194,7 @@ fn aura(b: &mut Battle, i: usize) {
 
 fn candidates(b: &Battle, prev: usize, radius: f64) -> impl Iterator<Item = (usize, f64)> + '_ {
     let (x, y) = b.actors()[prev].position();
-    b.foes_in_radius((x, y), radius).into_iter().filter_map(move |j| {
+    b.foes_overlapping_circle((x, y), radius).into_iter().filter_map(move |j| {
         let actor = &b.actors()[j];
         (j != prev && !actor.flag(Flag::Sleep)).then(|| (j, actor.body_distance(x, y)))
     })
@@ -278,8 +325,9 @@ fn install_halo(b: &mut Battle, i: usize) {
             ));
             }
         });
+    b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| fragile(b, i));
     b.every_owned_effect(i, 0.25, false, move |b| {
-        aura(b, i);
+        arcane(b, i);
         true
     });
     super::tier1::sp_time_bonus(b, i, sp, super::tier1::enemy_in_range);

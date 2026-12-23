@@ -15,7 +15,7 @@ struct Goldenglow {
     blast_scale: f64,
     sluggish: f64,
     max_stack: usize,
-    priority: Option<TargetPriority>,
+    autonomous: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -48,7 +48,13 @@ pub(super) fn configure(
         skill.kind = SkillKind::Duration;
         skill.range = Some(whole_field_grid());
     }
-    skill.attack.no_attack = true;
+    // S1/S2 emit a speed-10 body projectile. The kit already drives
+    // both funnels, so do not attach the profession's default drone.
+    skill.attack.no_attack = skill.id == S3;
+    if skill.id != S3 {
+        skill.attack.suppress_funnel = true;
+        skill.attack.projectile = Some(Projectile::Orb);
+    }
     let talent = &d["namedTalents"];
     unit.talents.push(Talent::Permanent {
         key: "talent:gdglow:pen".into(),
@@ -69,15 +75,9 @@ pub(super) fn configure(
         blast_scale: n(t, "attack@atk_scale_2", 0.),
         sluggish: n(bb, "attack@sluggish", 0.),
         max_stack: n(t, "attack@max_stack_cnt", 40.).max(1.) as usize,
-        priority: unit.profile.priority,
+        autonomous: skill.id == S3,
     }));
     Ok(())
-}
-
-fn first_target(b: &Battle, unit: usize, priority: Option<TargetPriority>) -> Option<usize> {
-    b.attack_candidates(unit, priority)
-        .into_iter()
-        .find(|&j| !b.actors()[j].flag(Flag::Sleep))
 }
 
 fn drone_hit(
@@ -88,42 +88,46 @@ fn drone_hit(
     target: usize,
     c: &Goldenglow,
 ) {
-    let ramp = c.funnel.next_scale(drone.ramp);
-    drone.ramp = Some(ramp);
-    let actor = &b.actors()[unit];
-    let mut hit = DamageEvent::new(
-        Some(unit),
-        DamageType::Arts,
-        actor.s.atk * actor.mul(Attr::AtkScaleMul) * ramp,
-    );
-    hit.is_skill = true;
-    hit.tags = vec!["skill", "drone", "gdglow:drone"];
-    b.deal_damage(target, hit);
-    if c.sluggish > 0. && b.actors()[target].alive {
-        b.status(unit, target, Status::Sluggish, c.sluggish);
-    }
-    if c.probability <= 0. || c.blast_scale <= 0. || !b.actors()[unit].alive {
-        return;
-    }
-    let k = b
-        .actor_mut(unit)
-        .content_mut()
-        .get_or_default::<Drones>()
-        .stacks[slot];
-    // chance consumes a draw even when the scaled probability reaches one.
-    let blast = k > c.max_stack || b.rng_draw() < (c.probability * k as f64).min(1.);
-    b.actor_mut(unit)
-        .content_mut()
-        .get_or_default::<Drones>()
-        .stacks[slot] = if blast { 1 } else { k + 1 };
+    // A successful roll makes this drone's shot explode, which ends the shot.
+    let blast = if c.probability > 0. && c.blast_scale > 0. {
+        let k = b
+            .actor_mut(unit)
+            .content_mut()
+            .get_or_default::<Drones>()
+            .stacks[slot];
+        // chance consumes a draw even when the scaled probability reaches one.
+        let blast = k > c.max_stack || b.rng_draw() < (c.probability * k as f64).min(1.);
+        b.actor_mut(unit)
+            .content_mut()
+            .get_or_default::<Drones>()
+            .stacks[slot] = if blast { 1 } else { k + 1 };
+        blast
+    } else {
+        false
+    };
     if !blast {
+        let ramp = c.funnel.next_scale(drone.ramp);
+        drone.ramp = Some(ramp);
+        let actor = &b.actors()[unit];
+        let mut hit = DamageEvent::new(
+            Some(unit),
+            DamageType::Arts,
+            actor.s.atk * actor.mul(Attr::AtkScaleMul) * ramp,
+        );
+        hit.is_skill = true;
+        hit.tags = vec!["skill", "drone", "gdglow:drone"];
+        b.deal_damage(target, hit);
+        if c.sluggish > 0. && b.actors()[target].alive {
+            b.status(unit, target, Status::Sluggish, c.sluggish);
+        }
         return;
     }
     drone.lock = None;
-    let mut victims = b.centre_foes_in_radius(b.actors()[target].position(), 1.1);
+    // The exploding funnel hits a 1.1-tile circle. Keep enemy insertion order.
+    let mut victims = b.foes_overlapping_circle(b.actors()[target].position(), 1.1);
     victims.retain(|&j| !b.actors()[j].stealthed());
     for j in victims {
-        // foesInRadius keeps sleeping enemies: the damage is refused by the sleep, the 停顿 still lands.
+        // Sleeping enemies stay among the victims: the damage is refused by the sleep, the 停顿 still lands.
         if b.actors()[j].alive {
             let mut hit = DamageEvent::new(
                 Some(unit),
@@ -163,11 +167,14 @@ fn tick(b: &mut Battle, unit: usize) {
             drone.lock = None;
         }
         if drone.lock.is_none() {
-            drone.lock = first_target(b, unit, c.priority);
+            // S3 has no body shot and selects independently even between shots.
+            if c.autonomous || drone.cooldown <= 1e-9 {
+                drone.lock = idle_funnel_target(b, unit, c.autonomous);
+            }
             drone.ramp = None;
         }
         if let Some(j) = drone.lock.filter(|_| drone.cooldown <= 1e-9) {
-            drone.cooldown = b.actors()[unit].interval();
+            drone.cooldown = b.actors()[unit].attack_period();
             drone_hit(b, unit, drone, slot, j, &c);
         }
     }
@@ -196,6 +203,19 @@ pub(super) fn install(h: &mut Hooks) {
                 .content_mut()
                 .get_or_default::<Drones>()
                 .active = vec![Drone::default(); count];
+        }
+    });
+    // When the main shot is fired, idle drones lock on to its target.
+    h.on_skill_attack_performed.on(0, false, |b, i, targets| {
+        if let Some(&target) = targets.first()
+            && let Some(state) = b.actor_mut(i).content_mut().get_mut::<Drones>()
+        {
+            for drone in &mut state.active {
+                if drone.lock.is_none() {
+                    drone.lock = Some(target);
+                    drone.ramp = None;
+                }
+            }
         }
     });
     h.on_skill_tick.on_kit::<Goldenglow>(|b, i, _| tick(b, i));

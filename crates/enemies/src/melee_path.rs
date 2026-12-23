@@ -1,3 +1,4 @@
+// The attack counts as melee damage, but its shots still travel normally.
 use super::*;
 
 pub(super) fn read(_: AbilityInput<'_>) {}

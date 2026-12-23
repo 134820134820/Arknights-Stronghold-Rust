@@ -20,6 +20,7 @@ struct Gavial {
     heal_low: f64,
     blocked_scale: f64,
     module_hp: f64,
+    blocked_vulnerability: f64,
     module_resist: f64,
     heal_on_hit: Option<f64>,
     pull: Option<f64>,
@@ -42,6 +43,7 @@ pub(super) fn configure(
     let tb = &d["traitBb"];
     let s2 = skill.id == S2;
     let s3 = skill.id == S3;
+    // S2 always uses the tier-5 kit and S3 the tier-4 one; S1 follows the piece's tier.
     let tier5 = s2 || (!s3 && n(d, "tier", 0.) == 5.);
     attack_bonus(skill, bb);
     if s2 {
@@ -56,7 +58,7 @@ pub(super) fn configure(
         push_mod(&mut skill.mods, "aspd", n(bb, "attack_speed", 0.));
         push_mod(&mut skill.mods, "blockCnt", n(bb, "block_cnt", 2.));
     }
-    // Defaults from chess_char_4_23-gvial2.js and chess_char_5_18-gvial2.js.
+    // The talent defaults differ between the two tiers' kits.
     unit.install_owned_hooks = Some(install_gavial);
     unit.kit_config = Some(Rc::new(Gavial {
         tier5,
@@ -68,6 +70,7 @@ pub(super) fn configure(
         heal_normal: n(t1, "heal_scale_1", if tier5 { 1. } else { 1.2 }),
         heal_low: n(t1, "heal_scale_2", if tier5 { 1. } else { 1.4 }),
         blocked_scale: n(tb, "atk_scale", 0.),
+        blocked_vulnerability: n(t1, "damage_scale", 1.),
         module_hp: n(tb, "hp_ratio", 0.),
         module_resist: n(tb, "damage_resistance", 0.),
         heal_on_hit: (skill.id == S1).then(|| n(bb, "heal_scale", 0.3)),
@@ -102,7 +105,7 @@ fn axe(b: &mut Battle, i: usize, c: Gavial) {
 
 fn bleed(b: &mut Battle, i: usize, buff: &Buff) {
     if let Some(ticker) = buff.ticker {
-        b.lose_hp(i, ticker.data, None, &[]);
+        b.apply_skipped_loss(i, ticker.data, None, &[]);
     }
 }
 
@@ -136,6 +139,9 @@ fn install_gavial(b: &mut Battle, i: usize) {
     if c.blocked_scale > if c.tier5 { 1. } else { 0. } {
         h.on_damage_hit.on_owned(i, 0, false, |b, j, d| {
             let i = b.hook_owner().unwrap();
+            // Scale damage against a blocked enemy before
+            // defence, including when another ally blocks it.
+            // The bonus can also apply outside normal attacks.
             if d.source == Some(i) && d.kind != DamageType::Element {
                 let c = b.actors()[i].unit_config::<Gavial>().unwrap();
                 if b.actors()[j].blocker().is_some() {
@@ -144,12 +150,22 @@ fn install_gavial(b: &mut Battle, i: usize) {
             }
         });
     }
-    if !c.tier5 && c.module_hp > 0. && c.module_resist > 0. {
+    if c.blocked_vulnerability > 1. {
+        // Enemies she blocks take more physical damage from any source, not only from her.
+        h.on_damage_hit.on_owned(i, 0, false, |b, j, hit| {
+            let Some(i) = b.hook_owner() else { return };
+            if hit.kind == DamageType::Phys && b.actors()[j].blocker() == Some(i) {
+                hit.multiplier *= b.actors()[i].unit_config::<Gavial>().unwrap().blocked_vulnerability;
+            }
+        });
+    }
+    if c.module_hp > 0. && c.module_resist > 0. {
         h.on_damage_hit.on_owned(i, 0, false, |b, j, d| {
             if b.hook_owner() == Some(j) && d.kind == DamageType::Phys {
                 let target = &b.actors()[j];
                 let c = target.unit_config::<Gavial>().unwrap();
-                if target.hp_ratio() > c.module_hp {
+                // Strictly above the lower bound, with a tolerance of 1e-5.
+                if target.hp_ratio() > c.module_hp - 1e-5 {
                     d.multiplier *= 1. - c.module_resist;
                 }
             }

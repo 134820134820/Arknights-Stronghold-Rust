@@ -13,6 +13,7 @@ impl Actor {
 }
 
 impl Battle {
+    /// Adds bond layers for one player. Extra layers granted by a hook do not consume the source's cap.
     pub fn gain_layers(
         &mut self,
         bond: &str,
@@ -52,12 +53,16 @@ impl Battle {
         let Some(player) = self.field.players.get(seat) else {
             return 0.;
         };
+        // The blow that empties the leaders' health ends the battle and adds no layers.
+        if self.boss_pool().is_some_and(|pool| pool.hp() <= 0.) {
+            return 0.;
+        }
         let effects = self.field_effects(seat);
         let requested = effects.layers.request(bond, amount, require_active, cap);
         if requested <= 0. {
             return 0.;
         }
-        // JS captures the bond's current layers before calling potentially reentrant hooks.
+        // Read the bond's current layers before calling hooks, which may add layers themselves.
         let room = effects.layers.room(bond);
         let mut adjusted = requested;
         let tile = tile.or_else(|| {
@@ -78,6 +83,11 @@ impl Battle {
             .settle(bond, requested, adjusted, room, cap)
     }
 
+    /// Temporary layers count in battle and are reported
+    /// separately at settlement. Only conversion effects
+    /// retain them. Before refreshing bond effects,
+    /// apply the source unit's extra gain to every
+    /// positive increment, including a temporary one.
     pub fn gain_temp_layers_at(
         &mut self,
         seat: usize,
@@ -101,13 +111,9 @@ impl Battle {
     }
 
     /// When an Ursus member knocks out another unit, grant
-    /// temp_bond_stack_cnt temporary layers plus any garrison_23 bonus.
+    /// temporary layers, plus any bonus from traits.
     pub(crate) fn gain_kill_temp_layers(&mut self, killer: usize, victim: usize) {
-        let unit = self.actors[killer]
-            .token
-            .as_ref()
-            .map(|token| token.owner)
-            .unwrap_or(killer);
+        let unit = self.actors[killer].summon_owner().unwrap_or(killer);
         if unit == victim || self.actors[unit].is_enemy() {
             return;
         }
@@ -133,7 +139,7 @@ pub(super) fn install(h: &mut hooks::Hooks) {
         .on(0, false, |b, _, bond, src, _, reason, n| {
             b.on_layer_gain(bond, src, reason, n)
         });
-    // Enemy hitOut can change the kind. Apply these native cuts to the resulting type.
+    // An enemy's own hit effect can change the damage type. These reductions use the resulting type.
     h.on_damage_hit.on(199, false, |b, target, event| {
         let actor = &b.actors[target];
         if let Some(unit) = &actor.op {
@@ -175,17 +181,13 @@ pub(super) fn install(h: &mut hooks::Hooks) {
             d.normal_or_splash(),
         )
     });
-    h.on_hp_damage.on(0, false, |b, j, d, hp| {
-        if d.tags.contains(&"bleed") {
-            hp.amount = hp.amount.min((b.actors[j].hp.get() - 1.).max(0.));
-        }
-    });
     h.on_hp_damage.on(-2000, false, Battle::apply_damage_share);
+    // Weakness retyping runs after the source's ordinary damage modifiers.
     h.on_damage_calculate.on(-10, false, |b, target, hit| {
         if b.actors[target].is_enemy()
             && hit
                 .source
-                .is_some_and(|source| b.effects.hit_modifiers(source).weak_enemy_calculation)
+                .is_some_and(|source| b.unit_hit_modifiers(source).weak_enemy_calculation)
         {
             b.retype_weakness(target, hit, true);
         }
@@ -194,7 +196,7 @@ pub(super) fn install(h: &mut hooks::Hooks) {
         // The strategy and equipment see hit before the default-priority damage listeners.
         b.hooks_mut().on_damage_hit.on(5, false, |b, target, hit| {
             let Some(source) = hit.source else { return };
-            let mods = b.effects.hit_modifiers(source);
+            let mods = b.unit_hit_modifiers(source);
             if (mods.weak_enemy_hit && b.actors[target].is_enemy())
                 || (mods.weak_hit && hit.calculation == Calculation::Base)
             {

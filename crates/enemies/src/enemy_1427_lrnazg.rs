@@ -14,7 +14,7 @@ pub(super) const HOOKS: Hooks = Hooks {
                 let a = &battle.actors()[i];
                 !a.is_device()
                     && battle.enemy_can_target(enemy, i, true)
-                    && (a.body_near(x, y, radius)
+                    && (a.overlaps_circle(x, y, radius)
                         || (infected && battle.terrain_at_actor(i) == Some("infection")))
             })
             .collect();

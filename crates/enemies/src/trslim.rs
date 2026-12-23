@@ -1,4 +1,6 @@
 use super::*;
+
+const RUN: &str = "ab:run";
 pub(super) fn read(input: AbilityInput<'_>) -> Value {
     input.skill("StartRun").clone()
 }
@@ -9,27 +11,51 @@ pub(super) const HOOKS: Hooks = Hooks {
         if skill.is_null() {
             return;
         }
-        let now = b.time();
         let a = b.actor_mut(i);
-        if tick_cooldown(a, num(skill, "initCooldown", 0.))
-            && a.can_cast_enemy_skill(now, true)
-            && a.effective_hp_ratio() < 0.5
+        // Running is permanent and has no skills of its own, so the run starts only once.
+        let running = running(a);
+        tick_mode_skill(a, "StartRun", num(skill, "initCooldown", 0.), !running, true);
+    }),
+    // Unblocked, the slime has no real attack, so the run can start as soon as its own conditions hold.
+    attack_turn: Some(|b, i, ability, _| {
+        let skill = ability.config::<Value>().unwrap();
+        let a = &b.actors()[i];
+        if skill.is_null()
+            || running(a)
+            || !skill_turn::ready(a, "StartRun", num(skill, "initCooldown", 0.))
+            || !can_cast_skill(a, b.time(), "StartRun")
+            || a.effective_hp_ratio() >= 0.5
         {
-            a.content_mut()
-                .insert(SkillCooldown(num(skill, "cooldown", 0.).max(DT)));
+            return None;
+        }
+        {
+            let a = b.actor_mut(i);
+            // A 1 s wind-up; the run starts as the cast ends.
+            let cast = Cast::Clip(1.);
+            let seconds = cast.seconds(a);
+            begin_skill(a, "StartRun", num(skill, "cooldown", 0.), seconds);
             let bb = &skill["bb"];
-            // Running multiplies movement speed by 1.5.
-            let mut buff = Buff::new(
-                "ab:run",
-                json!({"moveMul": helpers::final_scaler(num(bb, "move_speed", 0.))}),
-            );
-            buff.left = num(bb, "block_free_time", 0.);
-            buff.flags = json!({"unblockable":true});
-            a.put(buff);
-            // Once the run starts, the slime skips
-            // the remaining waits on its route.
-            super::helpers::ignore_route_waits(b, i);
+            let (speed, free) = (num(bb, "move_speed", 0.), num(bb, "block_free_time", 0.));
+            on_skill_event(b, i, "StartRun", cast.seconds(&b.actors()[i]), move |b| {
+                // The run also multiplies move speed by `move_speed` for as long as it lasts.
+                let mut run = Buff::new(RUN, json!({"moveMul": helpers::final_scaler(speed)}));
+                run.persist = true;
+                b.actor_mut(i).put(run);
+                // Starting the run releases the slime from its blocker and keeps it unblockable for `block_free_time`.
+                let mut free_buff = Buff::new("ab:run:free", Value::Null);
+                free_buff.left = free;
+                free_buff.flags = json!({"unblockable": true});
+                b.actor_mut(i).put(free_buff);
+                // The slime skips the remaining waits on its route.
+                super::helpers::ignore_route_waits(b, i);
+            });
+            Some(seconds)
         }
     }),
     ..Hooks::EMPTY
 };
+
+/// Whether the slime has started its run.
+fn running(a: &Actor) -> bool {
+    a.buffs().iter().any(|buff| buff.key == RUN)
+}

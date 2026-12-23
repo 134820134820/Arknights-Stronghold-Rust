@@ -1,44 +1,36 @@
 use super::*;
 use simcore_engine::engine::EnemyShotTarget;
+/// Whether the bomber has cast its one bomb and whether it has started running since.
 #[derive(Debug, Default)]
 struct Bomb {
-    pending: Option<u32>,
-    landed: bool,
-    waited: bool,
+    cast: bool,
+    running: bool,
 }
 pub(super) fn read(input: AbilityInput<'_>) -> Value {
     input.skill("boomb").clone()
 }
+/// The 1 s clip speeds up with attack speed but never slows below normal; the bomb leaves at 0.267 s.
+/// The cast does not wait for the bomb to land.
+const CAST: Cast = Cast::AttackSpeed { clip: 1., max_scale: Some(1.) };
 const RELEASE: f64 = 8. / 30.;
-const POST: f64 = 0.667;
-fn interrupt(b: &mut Battle, i: usize, cd: f64) {
-    let now = b.time();
+
+/// As soon as the bomb's cast ends, finished or interrupted, the bomber's movement speed is multiplied by
+/// `move_speed` for the rest of the battle.
+fn run_after_cast(b: &mut Battle, i: usize, speed: f64) {
     let e = b.actor_mut(i);
-    e.content_mut().get_or_default::<Bomb>().pending = None;
-    e.content_mut().insert(SkillCooldown(cd.max(DT)));
-    e.pause_until(now);
-}
-fn finish(b: &mut Battle, i: usize, speed: f64, landed: bool) {
-    let now = b.time();
-    let e = b.actor_mut(i);
-    if !e.alive {
+    let casting = skill_casting(e, "boomb");
+    let bomb = e.content_mut().get_or_default::<Bomb>();
+    if !bomb.cast || bomb.running || casting {
         return;
     }
-    let bomb = e.content_mut().get_or_default::<Bomb>();
-    if landed {
-        bomb.landed = true;
-    } else {
-        bomb.waited = true;
-    }
-    if bomb.landed && bomb.waited {
-        e.pause_until(now);
-        if speed > 0. {
-            let mut buff = Buff::new("ab:bombRun", json!({"moveMul":speed}));
-            buff.persist = true;
-            e.put(buff);
-        }
+    bomb.running = true;
+    if speed > 0. {
+        let mut buff = Buff::new("ab:bombRun", json!({"moveMul":speed}));
+        buff.persist = true;
+        e.put(buff);
     }
 }
+
 pub(super) const HOOKS: Hooks = Hooks {
     attack_profile: Some(|_, _| EnemyAttackProfile {
         suppress: true,
@@ -50,55 +42,29 @@ pub(super) const HOOKS: Hooks = Hooks {
         if sk.is_null() {
             return;
         }
-        let cd = num(sk, "cooldown", 0.);
-        let now = b.time();
+        tick_skill(b.actor_mut(i), "boomb", num(sk, "initCooldown", 0.));
+        run_after_cast(b, i, num(&sk["bb"], "move_speed", 0.));
+    }),
+    // The bomb picks its own target. The bomber has no ordinary attack.
+    attack_turn: Some(|b, i, a, _| {
+        let sk = a.config::<Value>().unwrap();
         let e = &b.actors()[i];
-        if e.flag(Flag::Stun)
-            && e.content()
-                .get::<Bomb>()
-                .is_some_and(|s| s.pending.is_some())
+        if sk.is_null()
+            || !skill_turn::ready(e, "boomb", num(sk, "initCooldown", 0.))
+            || e.content().get::<Bomb>().is_some_and(|bomb| bomb.cast)
+            || !can_cast_skill(e, b.time(), "boomb")
         {
-            interrupt(b, i, cd);
-        }
-        let e = b.actor_mut(i);
-        if !tick_cooldown(e, num(sk, "initCooldown", 0.)) || !e.can_cast_enemy_skill(now, false) {
-            return;
+            return None;
         }
         let r = e.enemy_definition().unwrap().range_radius;
-        let Some(t) = b
-            .enemy_skill_targets(i, if r == 0. { 2. } else { r })
-            .first()
-            .copied()
-        else {
-            return;
-        };
-        let speed = num(&sk["bb"], "move_speed", 0.);
-        let cast_tick = b.tick;
+        let t = b.enemy_skill_targets(i, if r == 0. { 2. } else { r }).first().copied()?;
         let e = b.actor_mut(i);
-        e.content_mut().insert(SkillCooldown(f64::INFINITY));
-        e.content_mut().insert(Bomb {
-            pending: Some(cast_tick),
-            ..Default::default()
-        });
-        e.extend_pause(now + RELEASE + 10. + POST);
-        b.after_effect(RELEASE, false, move |b| {
-            let e = &b.actors()[i];
-            if !e.alive
-                || !e
-                    .content()
-                    .get::<Bomb>()
-                    .is_some_and(|s| s.pending == Some(cast_tick))
-            {
-                return;
-            }
-            if e.flag(Flag::Stun) {
-                interrupt(b, i, cd);
-                return;
-            }
-            b.actor_mut(i)
-                .content_mut()
-                .get_or_default::<Bomb>()
-                .pending = None;
+        // One bomb per battle: the cast counts as it starts, interrupted or not.
+        let seconds = CAST.seconds(e);
+        begin_skill(e, "boomb", f64::INFINITY, seconds);
+        e.content_mut().get_or_default::<Bomb>().cast = true;
+        let release = CAST.at(e, RELEASE);
+        on_skill_event(b, i, "boomb", release, move |b| {
             let atk = b.actors()[i].attack();
             b.enemy_projectile(
                 i,
@@ -122,11 +88,10 @@ pub(super) const HOOKS: Hooks = Hooks {
                             helpers::enemy_hit(b, Some(i), j, atk, DamageType::Phys, &["splash"]);
                         }
                     }
-                    finish(b, i, speed, true);
                 },
             );
-            b.after_effect(POST, false, move |b| finish(b, i, speed, false));
         });
+        Some(seconds)
     }),
     ..Hooks::EMPTY
 };

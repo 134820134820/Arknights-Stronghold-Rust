@@ -151,7 +151,8 @@ pub(super) fn install(hooks: &mut Hooks) {
                 .find(|buff| buff.key == old_key)
                 .cloned()
             {
-                // JS names the buff by battlefield actor ID, preserving install order.
+                // The key carries the unit's number, so each hammer bearer has its own buff; install order is
+                // preserved.
                 buff.key = format!("item:hammer#{}:aspd", unit + 1);
                 actor.put(buff);
             }
@@ -172,9 +173,15 @@ pub(super) fn install(hooks: &mut Hooks) {
         for (unit, proc) in damage {
             proc.register(battle, unit);
         }
-        let hooks = battle.hooks_mut();
-        hooks.on_damage_taken.on(0, false, pegasus);
-        hooks.on_damage_taken.on(0, false, silence_from_summon);
+        if may_have_item::<Pegasus>(battle) {
+            battle.hooks_mut().on_damage_taken.on(0, false, pegasus);
+        }
+        if may_have_item::<Silence>(battle) {
+            battle
+                .hooks_mut()
+                .on_damage_taken
+                .on(0, false, silence_from_summon);
+        }
         let ultimates: Vec<_> = battle
             .player_effect_rosters()
             .flat_map(|(effects, roster)| {
@@ -675,7 +682,9 @@ fn start_undying(battle: &mut Battle, unit: usize, _: &DamageEvent, _: f64, prev
     if h.lock.is_some_and(|(seq, _)| seq == deployment) {
         return;
     }
-    h.lock = Some((deployment, now + grant.window * grant.undying as f64));
+    // Several copies all answer the same fatal hit, and their identical
+    // survival windows run concurrently, so one lock stands for all.
+    h.lock = Some((deployment, now + grant.window));
     *prevented = true;
 }
 
@@ -753,6 +762,7 @@ struct Silence {
 mod tests {
     use super::*;
 
+    // The ultimate hammer counts itself, so it alone already gives +20% ATK.
     #[test]
     fn ultimate_hammer_counts_itself() {
         assert!((ultimate_atk(0.2, 0, 1) - 0.2).abs() < 1e-12);

@@ -1,3 +1,4 @@
+// 风丸 and her paper doll.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag};
@@ -83,6 +84,7 @@ fn burst(b: &mut Battle, i: usize, scale: f64) {
             let (r, c) = a.tile();
             (r - point.0).abs().max((c - point.1).abs())
         };
+        // The stand-in's arrival burst hits only ground enemies in the surrounding tiles.
         if a.is_enemy()
             && a.alive
             && !a.hidden
@@ -141,7 +143,7 @@ fn install_owned(b: &mut Battle, unit: usize) {
             if let Some(c) = b.actors()[i].unit_config::<Kazemaru>().filter(|c| c.s1) {
                 let loss = b.actors()[i].max_hp() * c.loss;
                 if loss > 0. && b.actors()[i].alive {
-                    b.lose_hp(i, loss, Some(i), &["skill"]);
+                    b.apply_skipped_loss(i, loss, Some(i), &["skill"]);
                 }
             }
         });
@@ -157,10 +159,7 @@ fn install_owned(b: &mut Battle, unit: usize) {
             return;
         };
         let hp = b.actors()[i].hp();
-        let loss = hp * c.loss;
-        if loss > 0. && hp - loss >= 1. {
-            b.lose_hp(i, loss, Some(i), &[]);
-        }
+        b.pay_nonlethal_hp_cost(i, hp * c.loss);
         if let Some(p) = doll_tile(b, i) {
             if let Some(j) = b.spawn_kit_token(i, DOLL, p, |_, _| {}) {
                 b.actor_mut(i)

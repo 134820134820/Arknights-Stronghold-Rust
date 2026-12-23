@@ -1,10 +1,50 @@
 use super::*;
 use crate::grid::rotate_offset;
-use std::{borrow::Cow, cmp::Ordering};
+use simcore_model::attack_selectors;
+use std::{borrow::Cow, cell::OnceCell, cmp::Ordering};
 
 pub(super) const ROWS: i32 = 19;
 pub(super) const COLS: i32 = 21;
-const COLLIDER: f64 = 0.1;
+use simcore_model::colliders;
+/// Only occupied tiles belong to the current snapshot. The same mask rules
+/// out empty attack ranges without visiting every cell in the attack pattern.
+#[derive(Debug)]
+pub(super) struct TileIndex {
+    occupied: RangeMask,
+    cells: Vec<Vec<usize>>,
+}
+
+impl TileIndex {
+    pub(super) fn new() -> Self {
+        Self {
+            occupied: RangeMask::default(),
+            cells: vec![Vec::new(); ALL_TILES.len()],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.occupied = RangeMask::default();
+    }
+
+    #[inline]
+    fn insert(&mut self, k: u16, j: usize) {
+        let members = &mut self.cells[k as usize];
+        if self.occupied.insert(k) {
+            members.clear();
+        }
+        members.push(j);
+    }
+
+    #[inline]
+    fn get(&self, k: u16) -> &[usize] {
+        if self.occupied.contains(k) {
+            &self.cells[k as usize]
+        } else {
+            &[]
+        }
+    }
+}
+
 const ALL_TILES: [u16; (ROWS * COLS) as usize] = {
     let mut tiles = [0; (ROWS * COLS) as usize];
     let mut i = 0;
@@ -15,7 +55,59 @@ const ALL_TILES: [u16; (ROWS * COLS) as usize] = {
     tiles
 };
 
-/// Comparator with the reference semantics of `a - b || next`: a zero or NaN difference falls through.
+/// Membership only. Target selection still walks the original ordered keys.
+#[derive(Debug, Default)]
+pub(super) struct RangeMask([u64; ALL_TILES.len().div_ceil(64)]);
+
+impl RangeMask {
+    #[inline]
+    fn overlaps(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).any(|(a, b)| a & b != 0)
+    }
+
+    pub(super) fn insert_tile(&mut self, tile: Tile) {
+        if Grid::on_stage(tile) {
+            self.insert((tile.0 * COLS + tile.1) as u16);
+        }
+    }
+
+    pub(super) fn contains_tile(&self, tile: Tile) -> bool {
+        Grid::on_stage(tile) && self.contains((tile.0 * COLS + tile.1) as u16)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u16) -> bool {
+        let word = &mut self.0[usize::from(key) / 64];
+        let bit = 1_u64 << (key % 64);
+        let new = *word & bit == 0;
+        *word |= bit;
+        new
+    }
+
+    #[inline]
+    fn contains(&self, key: u16) -> bool {
+        self.0[usize::from(key) / 64] & (1_u64 << (key % 64)) != 0
+    }
+}
+
+/// Reuse the exact cells inserted into the collider buckets. Enemies with larger
+/// footprints take the geometric path, as do enemies moved since that snapshot.
+#[derive(Debug, Default)]
+pub(super) struct IndexedBody {
+    keys: [u16; 4],
+    len: usize,
+}
+
+impl IndexedBody {
+    fn record(&mut self, key: u16) {
+        if let Some(slot) = self.keys.get_mut(self.len) {
+            *slot = key;
+        }
+        self.len += 1;
+    }
+}
+
+/// Orders by `a - b`. A zero or NaN difference counts as equal, so the next criterion decides.
 pub(super) fn diff(a: f64, b: f64) -> Ordering {
     let d = a - b;
     if d < 0. {
@@ -35,16 +127,16 @@ struct TriggerAreas {
     sources: fn(&Battle, usize) -> Vec<usize>,
     can_hit_fly: bool,
     grid: Option<&'static [[i32; 2]]>,
+    /// A summon's area can extend its owner's trigger coverage.
+    /// Ordinary attack range checks exclude that extension.
     summon_rule: bool,
 }
 
 #[derive(Debug)]
 struct DynamicSkillGrid(fn(&Battle, usize) -> Range);
 
-#[derive(Debug)]
-struct SkillTriggerOverride(SkillTrigger, Option<Range>);
-
 impl Actor {
+    /// One tile along the actor's current facing.
     pub fn front_tile(&self) -> Tile {
         let (row, col) = self.tile();
         let (dr, dc) = rotate_offset((0, 1), &self.dir);
@@ -55,8 +147,8 @@ impl Actor {
         &'a self,
         skill: &'a SkillContent,
     ) -> (SkillTrigger, Option<&'a Range>) {
-        self.content
-            .get::<SkillTriggerOverride>()
+        self.trigger_override
+            .as_deref()
             .map_or((skill.rule, skill.trigger_range.as_ref()), |state| {
                 (state.0, state.1.as_ref())
             })
@@ -81,6 +173,21 @@ pub enum RadiusOrder {
     Body,
     /// Area targets, including sleeping enemies, ordered by center distance.
     Center,
+}
+
+/// How a heal selector orders its patients. Priority weight is compared exactly, then floor(weight /
+/// gap), then creation order. Taunt plays no part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealFilter {
+    /// Lowest HP ratio, in steps of 0.001.
+    HpRatio,
+    /// Lowest HP ratio, compared exactly; an equal ratio goes to the ally with the heaviest
+    /// single-element injury.
+    HpRatioThenElement,
+    /// Lowest HP ratio, compared exactly, then the most recently deployed.
+    HpRatioNewestFirst,
+    /// Flying allies first, then the lowest HP ratio in steps of 0.1.
+    FlyFirst,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,46 +217,64 @@ impl<'a, T: AsRef<[Tile]> + ?Sized> From<&'a T> for EnemyTiles<'a> {
 /// Absolute tile keys of a facing-right grid: cells in listed order, then the forward extension per row in
 /// first-seen row order, without duplicates.
 pub(super) fn range_keys(grid: &[[i32; 2]], r: i32, c: i32, dir: &str, extend: i32) -> Vec<u16> {
-    let mut keys = vec![];
+    ordered_range(grid, r, c, dir, extend).0
+}
+
+fn ordered_range(
+    grid: &[[i32; 2]],
+    r: i32,
+    c: i32,
+    dir: &str,
+    extend: i32,
+) -> (Vec<u16>, RangeMask) {
+    let mut keys = Vec::with_capacity(grid.len().min(ALL_TILES.len()));
+    let mut mask = RangeMask::default();
     let mut add = |dr: i32, dc: i32| {
         let (ar, ac) = rotate_offset((dr, dc), dir);
         let (rr, cc) = (r + ar, c + ac);
-        if rr < 0 || rr >= ROWS || cc < 0 || cc >= COLS {
+        if !(0..ROWS).contains(&rr) || !(0..COLS).contains(&cc) {
             return;
         }
         let k = (rr * COLS + cc) as u16;
-        if !keys.contains(&k) {
+        if mask.insert(k) {
             keys.push(k);
         }
     };
     for &[dr, dc] in grid {
         add(dr, dc);
     }
-    if extend > 0 {
-        let mut rows: Vec<(i32, i32)> = vec![];
-        for &[dr, dc] in grid {
-            if let Some(slot) = rows.iter_mut().find(|v| v.0 == dr) {
-                slot.1 = slot.1.max(dc);
-            } else {
-                rows.push((dr, dc));
-            }
-        }
-        for (dr, mx) in rows {
-            for k in 1..=extend.min(COLS) {
-                add(dr, mx + k);
-            }
-        }
-    }
-    keys
+    simcore_model::grid::forward_extension(grid, extend.min(COLS), add);
+    (keys, mask)
 }
 
-/// Tiles touched by an enemy collider at (x, y): the tile rectangle test of the reference index.
-fn collider_keys(x: f64, y: f64) -> impl Iterator<Item = u16> {
-    let rho2 = COLLIDER * COLLIDER;
-    let r0 = crate::math::floor_to_i32(y - COLLIDER + 0.5 + 1e-9).max(0);
-    let r1 = crate::math::ceil_to_i32(y + COLLIDER - 0.5 - 1e-9).min(ROWS - 1);
-    let c0 = crate::math::floor_to_i32(x - COLLIDER + 0.5 + 1e-9).max(0);
-    let c1 = crate::math::ceil_to_i32(x + COLLIDER - 0.5 - 1e-9).min(COLS - 1);
+/// Only membership matters here. Transform one world tile back into the
+/// facing-right grid instead of allocating and deduplicating every tile for
+/// each target. Keep range_keys for callers that need traversal order.
+fn grid_contains(grid: &[[i32; 2]], origin: Tile, dir: &str, (r, c): Tile) -> bool {
+    if !(0..ROWS).contains(&r) || !(0..COLS).contains(&c) {
+        return false;
+    }
+    let inverse = match dir {
+        "UP" => "DOWN",
+        "DOWN" => "UP",
+        other => other,
+    };
+    let (dr, dc) = rotate_offset((r - origin.0, c - origin.1), inverse);
+    grid.contains(&[dr, dc])
+}
+
+/// Tiles touched by an enemy collider at (x, y).
+fn collider_keys(x: f64, y: f64, radius: f64) -> impl Iterator<Item = u16> {
+    // At most two rows and two columns can meet a sub-tile diameter.
+    assert!(
+        (0.0..0.5).contains(&radius),
+        "collider radius {radius} cannot use the four-cell index"
+    );
+    let rho2 = radius * radius;
+    let r0 = crate::math::floor_to_i32(y - radius + 0.5 + 1e-9).max(0);
+    let r1 = crate::math::ceil_to_i32(y + radius - 0.5 - 1e-9).min(ROWS - 1);
+    let c0 = crate::math::floor_to_i32(x - radius + 0.5 + 1e-9).max(0);
+    let c1 = crate::math::ceil_to_i32(x + radius - 0.5 - 1e-9).min(COLS - 1);
     let mut keys = [0; 4];
     let mut count = 0;
     for r in r0..=r1 {
@@ -185,6 +310,12 @@ impl Actor {
         self.stealth_active()
     }
 
+    /// An unblocked enemy is invisible while any
+    /// stealth source is active and its recovery delay
+    /// has elapsed. Blocking suppresses stealth.
+    /// Reveal makes the unit visible to all target
+    /// checks while leaving the underlying source in
+    /// place, so stealth can resume when reveal expires.
     pub fn stealth_active(&self) -> bool {
         if !self.flag(Flag::Stealth) || self.blocker.is_some() || self.flag(Flag::Reveal) {
             return false;
@@ -226,7 +357,7 @@ impl Actor {
     }
 
     pub fn elite_or_boss(&self) -> bool {
-        self.input["tag"] == "boss"
+        self.is_boss()
             || self
                 .enemy
                 .as_ref()
@@ -241,7 +372,7 @@ impl Actor {
         }
     }
 
-    /// Allied summons that use the enemy-class movement/targeting tier (e.g. Leithanien/Yan summons).
+    /// An allied summon that behaves as an enemy unit: the bond summons 一个小节, 一个乐部 and 炎佑.
     pub fn enemy_class_ally(&self) -> bool {
         self.enemy.is_none()
             && self
@@ -249,12 +380,13 @@ impl Actor {
                 .is_some_and(|u| u.id.starts_with("enemy_"))
     }
 
-    /// Enemy target priority: taunt first, then aggro order (larger first).
-    /// Operators and tokens always rank ahead of enemy-class allied summons at equal taunt,
-    /// while enemy-class allies rank by negated remaining pursuit distance.
+    /// Taunt, then the order in which enemies sort allied candidates, larger first. Operators and tokens
+    /// rank by creation time, newest first. Allied summons that are enemy units rank by minus their
+    /// distance to the exit, never positive, so at equal taunt every operator and token ranks ahead of all
+    /// of them.
     pub fn enemy_target_priority(&self) -> (f64, (bool, i64)) {
         let order = if self.enemy_class_ally() {
-            // Fixed-point conversion with 32 fractional bits.
+            // Fixed point with 32 fractional bits, converted from a 32-bit float.
             let distance = self.pursuit_distance() as f32;
             (false, -(distance * (1_u64 << 32) as f32) as i64)
         } else {
@@ -278,10 +410,22 @@ impl Actor {
         self.enemy.is_some() && self.alive && !self.hidden && !self.flag(Flag::Untargetable)
     }
 
+    /// Area effects that require targetable enemies skip
+    /// active stealth. A second active source preserves stealth
+    /// while the first recovers. Reveal suppresses both.
     pub fn is_area_target(&self) -> bool {
         self.is_exposed_enemy() && !self.stealth_active()
     }
 
+    /// Targeting requires a living enemy
+    /// on the field that can be selected.
+    /// Invulnerable, sleeping, untargetable
+    /// and invisible enemies are excluded.
+    /// Blocking suppresses stealth, and
+    /// reveal exposes an otherwise hidden
+    /// enemy. Bond effects, equipment and
+    /// operator skills share this rule when
+    /// they require a selectable target.
     pub fn is_selectable_foe(&self) -> bool {
         self.is_area_target() && !self.flag(Flag::Invulnerable) && !self.flag(Flag::Sleep)
     }
@@ -299,6 +443,59 @@ impl Actor {
         }
     }
 
+    fn trigger_box(&self) -> Option<HitArea> {
+        let def = self.enemy_definition()?;
+        def.hit_area.or(def.own_box)
+    }
+
+    fn trigger_radius(&self) -> f64 {
+        if let Some(def) = self.enemy_definition() {
+            def.trigger_radius
+        } else if self.enemy_class_ally() {
+            colliders::enemy_radius(&self.unit_content().unwrap().id)
+        } else {
+            colliders::ALLY
+        }
+    }
+
+    /// Whether a circle overlaps the target's body.
+    /// Keep body_near for selectors which measure distance rather than overlap.
+    pub fn overlaps_circle(&self, x: f64, y: f64, radius: f64) -> bool {
+        if radius < 0. {
+            return false;
+        }
+        let (dx, dy, reach) = if let Some(area) = self.trigger_box() {
+            let [x0, x1, y0, y1] = area.bounds(self.x, self.y);
+            (
+                (x0 - x).max(x - x1).max(0.),
+                (y0 - y).max(y - y1).max(0.),
+                radius,
+            )
+        } else {
+            (self.x - x, self.y - y, radius + self.trigger_radius())
+        };
+        dx * dx + dy * dy <= reach * reach + 1e-9
+    }
+
+    /// Whether an axis-aligned box, given by its half extents, overlaps the body. A circle touching
+    /// a corner uses its distance to the corner, not two independent margins.
+    pub fn overlaps_box(&self, x: f64, y: f64, half_w: f64, half_h: f64) -> bool {
+        if let Some(area) = self.trigger_box() {
+            let [x0, x1, y0, y1] = area.bounds(self.x, self.y);
+            return x0 <= x + half_w && x1 >= x - half_w && y0 <= y + half_h && y1 >= y - half_h;
+        }
+        let dx = ((self.x - x).abs() - half_w).max(0.);
+        let dy = ((self.y - y).abs() - half_h).max(0.);
+        let r = self.trigger_radius();
+        dx * dx + dy * dy <= r * r + 1e-9
+    }
+
+    /// Measures the unit's centre, even for one with a rectangular body.
+    pub fn centre_in_circle(&self, x: f64, y: f64, radius: f64) -> bool {
+        let (dx, dy) = (self.x - x, self.y - y);
+        radius >= 0. && dx * dx + dy * dy <= radius * radius + 1e-9
+    }
+
     pub fn body_near(&self, x: f64, y: f64, radius: f64) -> bool {
         if self.hit_area().is_some() {
             self.body_distance(x, y) <= radius + 1e-9
@@ -308,6 +505,7 @@ impl Actor {
         }
     }
 
+    /// Centre tile for ordinary actors, footprint for a rectangular body.
     pub fn body_tiles(&self) -> impl Iterator<Item = Tile> {
         let area = self.hit_area();
         let point = || {
@@ -359,16 +557,53 @@ impl Actor {
         }
     }
 
+    pub(super) fn grid_root(&self) -> Tile {
+        (
+            self.y.round_ties_even() as i32,
+            self.x.round_ties_even() as i32,
+        )
+    }
+
+    /// Explicit skill grids check the root first, then the footprint anchored
+    /// to that tile. Sub-tile movement only changes the continuous collider.
+    fn grid_tiles(&self) -> impl Iterator<Item = u16> {
+        let (r, c) = self.grid_root();
+        let root =
+            ((0..ROWS).contains(&r) && (0..COLS).contains(&c)).then(|| (r * COLS + c) as u16);
+        root.into_iter().chain(
+            self.hit_area()
+                .into_iter()
+                .flat_map(move |area| area.keys(f64::from(c), f64::from(r), ROWS, COLS))
+                .filter(move |key| Some(*key) != root),
+        )
+    }
+
     fn range_tiles(&self, x: f64, y: f64) -> impl Iterator<Item = u16> {
-        let area = self.hit_area();
+        let area = self.trigger_box();
         area.into_iter()
             .flat_map(move |a| a.keys(x, y, ROWS, COLS))
             .chain(
                 area.is_none()
-                    .then(|| collider_keys(x, y))
+                    .then(|| collider_keys(x, y, self.trigger_radius()))
                     .into_iter()
                     .flatten(),
             )
+    }
+
+    #[inline]
+    fn body_touches(&self, mut contains: impl FnMut(u16) -> bool) -> bool {
+        if !self.is_enemy() {
+            let (r, c) = self.tile();
+            return (0..ROWS).contains(&r)
+                && (0..COLS).contains(&c)
+                && contains((r * COLS + c) as u16);
+        }
+        if self.indexed == Some(self.position())
+            && let Some(keys) = self.indexed_body.keys.get(..self.indexed_body.len)
+        {
+            return keys.iter().copied().any(contains);
+        }
+        self.range_tiles(self.x, self.y).any(contains)
     }
 }
 
@@ -378,10 +613,8 @@ struct BaseAttackRange(Option<Cow<'static, [[i32; 2]]>>);
 #[derive(Debug, Default)]
 struct ExtraRange(Vec<Tile>);
 
-#[derive(Debug, Default)]
-struct AllyTargets(Vec<usize>);
-
 impl Battle {
+    // Refresh attack range after a change of facing.
     pub fn face_direction(&mut self, i: usize, dir: &str) {
         let a = &mut self.actors[i];
         if a.dir != dir {
@@ -392,9 +625,11 @@ impl Battle {
         }
     }
 
+    /// Replace the active and base range tiles of a hovering ally with a circle around it.
     pub fn set_radius_range(&mut self, unit: usize, radius: f64) {
         let a = &mut self.actors[unit];
         a.range_keys.clear();
+        a.range_mask = RangeMask::default();
         for r in
             ((a.y - radius).floor() as i32).max(0)..=((a.y + radius).ceil() as i32).min(ROWS - 1)
         {
@@ -402,13 +637,16 @@ impl Battle {
                 ..=((a.x + radius).ceil() as i32).min(COLS - 1)
             {
                 if hypot(f64::from(c) - a.x, f64::from(r) - a.y) <= radius + 1e-9 {
-                    a.range_keys.push((r * COLS + c) as u16);
+                    let key = (r * COLS + c) as u16;
+                    a.range_mask.insert(key);
+                    a.range_keys.push(key);
                 }
             }
         }
         a.base_keys.clone_from(&a.range_keys);
     }
 
+    // A trigger area uses the ally's attack range or its own tile pattern.
     pub fn set_skill_trigger_areas(
         &mut self,
         owner: usize,
@@ -423,6 +661,7 @@ impl Battle {
             summon_rule: false,
         });
     }
+    /// Mark this area as belonging to a summon for checks that exclude summon coverage.
     pub fn set_summon_trigger_areas(
         &mut self,
         owner: usize,
@@ -438,6 +677,7 @@ impl Battle {
         });
     }
 
+    /// A terrain-dependent relative grid for the current skill.
     pub fn set_dynamic_skill_grid(&mut self, unit: usize, grid: fn(&Battle, usize) -> Range) {
         self.actors[unit]
             .fields
@@ -445,6 +685,7 @@ impl Battle {
             .insert(DynamicSkillGrid(grid));
     }
 
+    // Check the additional skill trigger conditions.
     fn extra_trigger_satisfied(&self, i: usize, skill: &SkillContent) -> bool {
         self.extra_trigger_satisfied_with(i, skill, true)
     }
@@ -464,7 +705,7 @@ impl Battle {
                 can_hit_fly: true,
                 ..Default::default()
             };
-            if !self.enemies_in_keys(&keys, aim).is_empty()
+            if self.has_target_in_keys(&keys, aim)
                 || (self.skill_can_target_registered_ally(i, skill)
                     && !self.ally_targets_in_keys(i, &keys).is_empty())
             {
@@ -486,7 +727,7 @@ impl Battle {
                     coverage: base_aim.coverage,
                     ..Default::default()
                 };
-                if !self.enemies_in_keys(&keys, aim).is_empty()
+                if self.has_target_in_keys(&keys, aim)
                     || (self.skill_can_target_registered_ally(i, skill)
                         && !self.ally_targets_in_keys(i, &keys).is_empty())
                 {
@@ -516,17 +757,19 @@ impl Battle {
                             can_hit_fly: area.can_hit_fly,
                             ..Default::default()
                         };
-                        !self.enemies_in_keys(range, aim).is_empty()
+                        self.has_target_in_keys(range, aim)
                             || (self.skill_can_target_registered_ally(i, skill)
                                 && !self.ally_targets_in_keys(i, range).is_empty())
                     })
             })
     }
 
+    /// A temporary base grid affects both the attack and skill triggers that use the attack range.
     pub fn set_base_attack_range(&mut self, unit: usize, grid: Option<&'static [[i32; 2]]>) {
         self.replace_base_attack_grid(unit, grid.map(Cow::Borrowed));
     }
 
+    /// A live, redirected range replaces the operator's base grid.
     pub fn set_base_attack_grid(&mut self, unit: usize, grid: Range) {
         self.replace_base_attack_grid(unit, Some(Cow::Owned(grid)));
     }
@@ -544,18 +787,15 @@ impl Battle {
         }
     }
 
+    /// Tiles under the enemies currently blocked by this unit's own summons.
     pub fn owned_summon_blocked_tiles(&self, owner: usize) -> Vec<Tile> {
         let actor = &self.actors[owner];
         if !actor.alive || actor.hidden {
             return Vec::new();
         }
         let mut tiles: Vec<_> = self
-            .actors
-            .iter()
-            .filter_map(|enemy| {
-                if !enemy.is_enemy() || !enemy.alive {
-                    return None;
-                }
+            .field_foes()
+            .filter_map(|(_, enemy)| {
                 let summon = &self.actors[enemy.blocker?];
                 (summon.alive && !summon.hidden && summon.summon_owner() == Some(owner)).then(
                     || {
@@ -592,15 +832,6 @@ impl Battle {
             .is_some_and(|range| !range.0.is_empty())
     }
 
-    pub fn base_attack_offsets(&self, i: usize) -> Vec<Tile> {
-        let actor = &self.actors[i];
-        let (extend, _) = Self::extend_now(actor);
-        Self::extended_grid(self.unextended_attack_grid(i), extend.min(COLS))
-            .iter()
-            .map(|&[r, c]| rotate_offset((r, c), &actor.dir))
-            .collect()
-    }
-
     pub fn range_tiles_of(&self, i: usize) -> impl Iterator<Item = Tile> + '_ {
         self.actors[i]
             .range_keys
@@ -631,20 +862,16 @@ impl Battle {
     }
 
     pub fn in_current_range(&self, i: usize, j: usize) -> bool {
-        self.body_in_keys(j, &self.actors[i].range_keys)
+        self.body_in_current_range(i, j)
     }
 
+    /// Allies whose centre tile is in the unit's range, in field order. Isolated allies are left out.
     pub fn allies_in_grid(&self, source: usize) -> Vec<usize> {
         let keys = &self.actors[source].range_keys;
-        self.actors
-            .iter()
-            .enumerate()
+        self.deployed_units()
             .filter_map(|(i, a)| {
                 let (r, c) = a.tile();
-                (a.alive
-                    && !a.hidden
-                    && !a.is_enemy()
-                    && !a.is_device()
+                (!a.hidden
                     && keys.contains(&((r * COLS + c) as u16))
                     && (i == source || !a.is_isolated()))
                 .then_some(i)
@@ -682,18 +909,14 @@ impl Battle {
         target: &Actor,
     ) -> bool {
         let a = &self.actors[source];
-        let (r, c) = a.tile();
-        let keys = range_keys(grid, r, c, &a.dir, 0);
+        let origin = a.tile();
+        let contains = |tile| grid_contains(grid, origin, &a.dir, tile);
         if target.enemy.is_some() {
-            return target.range_tiles(x, y).any(|k| keys.contains(&k));
+            return target
+                .range_tiles(x, y)
+                .any(|k| contains((i32::from(k) / COLS, i32::from(k) % COLS)));
         }
-        let (tr, tc) = ((y + 0.5).floor() as i32, (x + 0.5).floor() as i32);
-        tr >= 0 && tr < ROWS && tc >= 0 && tc < COLS && keys.contains(&((tr * COLS + tc) as u16))
-    }
-    pub(super) fn indexed_range(&self, i: usize, j: usize, grid: &[[i32; 2]]) -> bool {
-        self.actors[j]
-            .indexed
-            .is_some_and(|pos| self.in_grid_at(i, grid, pos, &self.actors[j]))
+        contains(((y + 0.5).floor() as i32, (x + 0.5).floor() as i32))
     }
     pub fn unit_range(&self, i: usize) -> std::borrow::Cow<'_, [[i32; 2]]> {
         let a = &self.actors[i];
@@ -716,23 +939,11 @@ impl Battle {
             return std::borrow::Cow::Borrowed(range);
         }
         let mut extended = range.to_vec();
-        let mut max: Vec<(i32, i32)> = vec![];
-        for &[r, c] in range {
-            if let Some(slot) = max.iter_mut().find(|v| v.0 == r) {
-                slot.1 = slot.1.max(c);
-            } else {
-                max.push((r, c));
-            }
-        }
-        for (r, c) in max {
-            for delta in 1..=extension {
-                extended.push([r, c + delta]);
-            }
-        }
+        simcore_model::grid::forward_extension(range, extension, |r, c| extended.push([r, c]));
         std::borrow::Cow::Owned(extended)
     }
 
-    // ---- range keys (cached on the unit; rebuilt at the same moments as the reference) ----
+    // ---- range keys (cached on the unit; rebuilt when its range changes) ----
 
     fn extend_now(a: &Actor) -> (i32, i32) {
         let live = (a.add(Attr::RangeExtend) + 0.5).floor().max(0.) as i32;
@@ -740,6 +951,7 @@ impl Battle {
         (live, (perm + 0.5).floor().max(0.) as i32)
     }
     pub(super) fn refresh_range(&mut self, i: usize) {
+        // Read the current unit state before rebuilding its attack tiles.
         let a = &self.actors[i];
         let Some(c) = a.op.as_ref() else { return };
         let sk = c.skill.as_ref().filter(|_| a.active);
@@ -758,11 +970,11 @@ impl Battle {
             live
         } + sk.and_then(|k| k.range_extend).unwrap_or(0);
         let (r, col) = a.tile();
-        let mut keys = range_keys(grid, r, col, &a.dir, ext);
+        let (mut keys, mut mask) = ordered_range(grid, r, col, &a.dir, ext);
         if let Some(extra) = a.content.get::<ExtraRange>() {
             for &(r, c) in &extra.0 {
                 let key = (r * COLS + c) as u16;
-                if (0..ROWS).contains(&r) && (0..COLS).contains(&c) && !keys.contains(&key) {
+                if (0..ROWS).contains(&r) && (0..COLS).contains(&c) && mask.insert(key) {
                     keys.push(key);
                 }
             }
@@ -770,8 +982,10 @@ impl Battle {
         let base_keys = range_keys(base_grid, r, col, &a.dir, base);
         let a = &mut self.actors[i];
         a.range_keys = keys;
+        a.range_mask = mask;
         a.base_keys = base_keys;
         a.seen_extend = Some((live, base));
+        a.range_dirty = false;
     }
     /// Extra attack and skill-trigger tiles are absolute, outside the base range.
     pub fn set_skill_range_targets(&mut self, i: usize, targets: &[usize]) {
@@ -810,7 +1024,12 @@ impl Battle {
     }
 
     pub(super) fn sync_range(&mut self, i: usize) {
-        let a = &self.actors[i];
+        let a = &mut self.actors[i];
+        // Only recomputing the modifiers can change the effective extension.
+        if !a.range_dirty {
+            return;
+        }
+        a.range_dirty = false;
         if a.seen_extend
             .is_some_and(|seen| seen != Self::extend_now(a))
         {
@@ -838,9 +1057,9 @@ impl Battle {
             .unwrap_or(&[[0, 0]]);
         let keys = range_keys(grid, r, c, &actor.dir, extend);
         let enemy_side = enemy_side.unwrap_or(!actor.is_enemy());
-        self.actors
+        self.frame_order
             .iter()
-            .enumerate()
+            .map(|&i| (i, &self.actors[i]))
             .filter(|&(_, unit)| {
                 if !unit.alive || unit.hidden || unit.is_enemy() != enemy_side {
                     return false;
@@ -860,48 +1079,97 @@ impl Battle {
             .collect()
     }
 
+    /// Live arena entries in encounter order, including hidden enemies. This is
+    /// independent of the tile snapshot and includes spawns between two rebuilds.
+    #[inline]
+    pub fn field_foes(&self) -> impl DoubleEndedIterator<Item = (usize, &Actor)> {
+        self.frame_order[self.n_ops..]
+            .iter()
+            .copied()
+            .filter_map(|j| {
+                let a = &self.actors[j];
+                (a.is_enemy() && a.alive).then_some((j, a))
+            })
+    }
+
     // ---- enemy index: built once per tick after the enemy phase ----
 
     pub(super) fn build_enemy_index(&mut self) {
-        for k in self.occupied.drain(..) {
-            self.buckets[k as usize].clear();
-        }
-        for j in 0..self.actors.len() {
-            let e = &self.actors[j];
-            if e.enemy.is_none() || !e.alive || e.hidden {
+        self.buckets.clear();
+        self.enemy_grid.clear();
+        // Drop dead late arrivals from the per-frame list only. Their actor slots stay valid
+        // for shots, callbacks and results.
+        let mut keep = self.n_ops;
+        for at in self.n_ops..self.frame_order.len() {
+            let j = self.frame_order[at];
+            let actor = &mut self.actors[j];
+            if actor.is_enemy() {
+                actor.enemy_list_exit = None;
+                actor.indexed = (actor.alive && !actor.hidden).then_some((actor.x, actor.y));
+            }
+            if !actor.alive {
                 continue;
             }
-            let mut count = 0;
-            for k in e.range_tiles(e.x, e.y) {
-                count += 1;
-                let bucket = &mut self.buckets[k as usize];
-                if bucket.is_empty() {
-                    self.occupied.push(k);
-                }
-                bucket.push(j);
+            self.frame_order[keep] = j;
+            keep += 1;
+            if !actor.is_enemy() {
+                continue;
             }
-            self.actors[j].multi = count > 1;
+            let (r, c) = actor.grid_root();
+            // A circular trigger wholly inside its root cell has identical
+            // physics and grid footprints. Near a boundary use exact overlap.
+            if (0..ROWS).contains(&r) && (0..COLS).contains(&c) && actor.trigger_box().is_none() {
+                let margin = 0.5 - actor.trigger_radius();
+                let root = (r * COLS + c) as u16;
+                self.enemy_grid.insert(root, j);
+                if actor.hidden {
+                    continue;
+                }
+                if (actor.x - f64::from(c)).abs() < margin
+                    && (actor.y - f64::from(r)).abs() < margin
+                {
+                    self.buckets.insert(root, j);
+                    actor.indexed_body.keys[0] = root;
+                    actor.indexed_body.len = 1;
+                    continue;
+                }
+            } else {
+                for k in actor.grid_tiles() {
+                    self.enemy_grid.insert(k, j);
+                }
+                if actor.hidden {
+                    continue;
+                }
+            }
+            let mut body = IndexedBody::default();
+            for k in actor.range_tiles(actor.x, actor.y) {
+                body.record(k);
+                self.buckets.insert(k, j);
+            }
+            actor.indexed_body = body;
+        }
+        self.frame_order.truncate(keep);
+    }
+    pub(super) fn index_enemy_grid(&mut self, j: usize) {
+        for k in self.actors[j].grid_tiles() {
+            self.enemy_grid.insert(k, j);
         }
     }
+
     /// Test current range against the target's body without attack eligibility filters.
     pub fn body_in_current_range(&self, source: usize, target: usize) -> bool {
-        self.body_in_keys(target, &self.actors[source].range_keys)
+        let mask = &self.actors[source].range_mask;
+        self.actors[target].body_touches(|key| mask.contains(key))
     }
     /// Whether a unit's body touches any of the keys: an enemy by its collider, an ally by its tile.
     pub fn body_in_keys(&self, j: usize, keys: &[u16]) -> bool {
-        let u = &self.actors[j];
-        if u.enemy.is_some() {
-            return u.range_tiles(u.x, u.y).any(|k| keys.contains(&k));
-        }
-        let (r, c) = u.tile();
-        r >= 0 && r < ROWS && c >= 0 && c < COLS && keys.contains(&((r * COLS + c) as u16))
+        self.actors[j].body_touches(|key| keys.contains(&key))
     }
     pub(super) fn can_target_enemy(&self, j: usize, aim: Aim) -> bool {
         let e = &self.actors[j];
         if !e.is_enemy() || !e.alive || e.hidden {
             return false;
         }
-        // JS canTargetEnemy reads e.s.flags, resolving any pending HP rescale.
         if e.flag(Flag::Untargetable) || (e.flag(Flag::Sleep) && !aim.hit_sleep) {
             return false;
         }
@@ -921,6 +1189,7 @@ impl Battle {
         self.can_target_enemy(enemy, self.base_aim(operator))
     }
 
+    /// All enemies whose collider touches the circle, sleepers and flyers included, in encounter order.
     pub fn foes_in_collider_radius(&self, point: (f64, f64), radius: f64) -> Vec<usize> {
         self.collider_targets(
             point,
@@ -934,16 +1203,9 @@ impl Battle {
     }
 
     pub(super) fn collider_targets(&self, (x, y): (f64, f64), radius: f64, aim: Aim) -> Vec<usize> {
-        self.actors
-            .iter()
-            .enumerate()
+        self.field_foes()
             .filter(|&(j, actor)| {
-                let padding = if actor.enemy_shape().is_some() {
-                    0.
-                } else {
-                    0.1
-                };
-                actor.body_near(x, y, radius + padding) && self.can_target_enemy(j, aim)
+                actor.overlaps_circle(x, y, radius) && self.can_target_enemy(j, aim)
             })
             .map(|(j, _)| j)
             .collect()
@@ -952,22 +1214,42 @@ impl Battle {
     /// Foes whose bodies intersect the radius, ordered by distance and then spawn sequence.
     pub fn ordered_foes_in_radius(
         &self,
+        point: (f64, f64),
+        radius: f64,
+        skip: &[usize],
+        order: RadiusOrder,
+    ) -> Vec<usize> {
+        self.ordered_foes(point, radius, skip, order, Actor::body_near)
+    }
+
+    /// Enemies overlapping the circle, in the selector's distance order.
+    pub fn ordered_overlapping_foes(
+        &self,
+        point: (f64, f64),
+        radius: f64,
+        skip: &[usize],
+        order: RadiusOrder,
+    ) -> Vec<usize> {
+        self.ordered_foes(point, radius, skip, order, Actor::overlaps_circle)
+    }
+
+    fn ordered_foes(
+        &self,
         (x, y): (f64, f64),
         radius: f64,
         skip: &[usize],
         order: RadiusOrder,
+        includes: fn(&Actor, f64, f64, f64) -> bool,
     ) -> Vec<usize> {
         let aim = Aim {
             can_hit_fly: true,
             ..Default::default()
         };
         let mut hits: Vec<_> = self
-            .actors
-            .iter()
-            .enumerate()
+            .field_foes()
             .filter(|&(j, actor)| {
                 !skip.contains(&j)
-                    && actor.body_near(x, y, radius)
+                    && includes(actor, x, y, radius)
                     && match order {
                         RadiusOrder::Body => self.can_target_enemy(j, aim),
                         RadiusOrder::Center => actor.is_area_target(),
@@ -991,6 +1273,7 @@ impl Battle {
         hits.into_iter().map(|(j, _, _)| j).collect()
     }
 
+    /// Enemies on the given tiles, in tile order and then arrival order.
     pub fn enemies_on_tiles<'a>(
         &self,
         tiles: impl Into<EnemyTiles<'a>>,
@@ -1024,67 +1307,114 @@ impl Battle {
     }
 
     pub(super) fn enemies_in_keys(&self, keys: &[u16], aim: Aim) -> Vec<usize> {
-        self.indexed_enemies(keys, aim, aim.coverage)
+        self.indexed_enemies(keys, aim).collect()
     }
 
-    fn indexed_enemies(&self, keys: &[u16], aim: Aim, coverage: TileCoverage) -> Vec<usize> {
-        let mut out = vec![];
-        let mut seen: Option<Vec<usize>> = None;
-        for &k in keys {
-            let tile = (i32::from(k) / COLS, i32::from(k) % COLS);
-            for &j in &self.buckets[k as usize] {
+    /// Skill triggers need the first selectable enemy, not the full target list.
+    fn has_target_in_keys(&self, keys: &[u16], aim: Aim) -> bool {
+        self.indexed_enemies(keys, aim).next().is_some()
+    }
+
+    /// Retain tile order and the first occupied cell of each multi-tile actor.
+    fn indexed_enemies(&self, keys: &[u16], aim: Aim) -> impl Iterator<Item = usize> {
+        let mut seen = 0_u128;
+        let mut extra = Vec::new();
+        keys.iter()
+            .flat_map(move |&k| self.buckets.get(k).iter().map(move |&j| (k, j)))
+            .filter_map(move |(k, j)| {
                 let actor = &self.actors[j];
-                let multi = match coverage {
-                    TileCoverage::Collider => actor.multi,
+                let multi = match aim.coverage {
+                    TileCoverage::Collider => actor.indexed_body.len > 1,
                     TileCoverage::Occupied => {
+                        let tile = (i32::from(k) / COLS, i32::from(k) % COLS);
                         if actor
                             .indexed
                             .is_none_or(|pos| actor.body_tile_reach_at(tile, pos) != 0)
                         {
-                            continue;
+                            return None;
                         }
                         actor.hit_area().is_some()
                     }
                 };
                 if multi {
-                    match &mut seen {
-                        None => seen = Some(vec![j]),
-                        Some(list) => {
-                            if list.contains(&j) {
-                                continue;
-                            }
-                            list.push(j);
+                    if j < u128::BITS as usize {
+                        let bit = 1_u128 << j;
+                        if seen & bit != 0 {
+                            return None;
                         }
+                        seen |= bit;
+                    } else {
+                        if extra.contains(&j) {
+                            return None;
+                        }
+                        extra.push(j);
                     }
                 }
-                if self.can_target_enemy(j, aim) {
-                    out.push(j);
-                }
-            }
-        }
-        out
+                self.can_target_enemy(j, aim).then_some(j)
+            })
     }
     /// Enemies in attack range in tile and arrival order, before target sorting.
     pub fn unsorted_range_targets(&self, source: usize) -> Vec<usize> {
         self.enemies_in_keys(&self.actors[source].range_keys, self.base_aim(source))
     }
 
-    /// Sorted attack candidates before any target limit, including enemies held outside the grid.
-    pub fn attack_candidates(&self, i: usize, priority: Option<TargetPriority>) -> Vec<usize> {
-        let aim = self.base_aim(i);
-        let mut candidates = self.enemies_in_keys(&self.actors[i].range_keys, aim);
-        for target in self.blocked_targets(i, aim) {
-            if !candidates.contains(&target) {
-                candidates.push(target);
+    /// As `unsorted_range_targets`, using the unit's own attack restrictions.
+    pub fn attack_range_has(&self, source: usize, needed: usize) -> bool {
+        self.indexed_enemies(&self.actors[source].range_keys, self.base_aim(source))
+            .take(needed)
+            .count()
+            == needed
+    }
+
+    fn blocked_first(&self, i: usize) -> bool {
+        let a = &self.actors[i];
+        attack_selectors::blocked_first(a.character_id().unwrap_or_default(), a.attack_mode)
+    }
+
+    // For units that attack blocked enemies first, those take the first slots in contact order.
+    // Only the remaining targets in range are sorted by the target priority.
+    fn attack_pool(&self, i: usize, aim: Aim, mut range: Vec<usize>) -> (Vec<usize>, usize) {
+        let a = &self.actors[i];
+        if !a.held.is_empty() {
+            if self.blocked_first(i) {
+                let mut held: Vec<_> = self.blocked_targets(i, aim).collect();
+                let prefix = held.len();
+                range.retain(|j| !held.contains(j));
+                held.extend(range);
+                return (held, prefix);
+            }
+            // Summons also reach the enemies they block, after those in range.
+            if a.is_summon() {
+                for j in self.blocked_targets(i, aim) {
+                    if !range.contains(&j) {
+                        range.push(j);
+                    }
+                }
             }
         }
-        self.sort_enemy_targets(i, &mut candidates, priority);
+        (range, 0)
+    }
+
+    /// Candidates of the current Attack selector before its target limit.
+    pub fn attack_candidates(&self, i: usize, priority: Option<TargetPriority>) -> Vec<usize> {
+        let (mut candidates, prefix) =
+            self.attack_pool(i, self.base_aim(i), self.unsorted_range_targets(i));
+        self.sort_enemy_targets(i, &mut candidates[prefix..], priority);
         candidates
     }
 
     /// Targetable enemies in the current range in tile-index order.
     pub fn range_targets_in_index_order(&self, i: usize, ground_only: bool) -> Vec<usize> {
-        self.enemies_in_keys(
+        self.range_enemies(i, ground_only).collect()
+    }
+
+    /// Kit check for a minimum crowd, independent of the unit's attack profile.
+    pub fn range_has(&self, i: usize, ground_only: bool, needed: usize) -> bool {
+        self.range_enemies(i, ground_only).take(needed).count() == needed
+    }
+
+    fn range_enemies(&self, i: usize, ground_only: bool) -> impl Iterator<Item = usize> {
+        self.indexed_enemies(
             &self.actors[i].range_keys,
             Aim {
                 can_hit_fly: !ground_only,
@@ -1130,16 +1460,10 @@ impl Battle {
         targets
     }
 
-    /// Unsorted enemy candidates in cached range order, followed by off-range blockers.
+    /// Attack candidates before the range filter, including any reserved contacts.
     pub fn attack_range_candidates(&self, i: usize) -> Vec<usize> {
-        let aim = self.base_aim(i);
-        let mut candidates = self.enemies_in_keys(&self.actors[i].range_keys, aim);
-        for target in self.blocked_targets(i, aim) {
-            if !candidates.contains(&target) {
-                candidates.push(target);
-            }
-        }
-        candidates
+        self.attack_pool(i, self.base_aim(i), self.unsorted_range_targets(i))
+            .0
     }
 
     pub fn grid_targets(&self, i: usize, grid: &[[i32; 2]], ground_only: bool) -> Vec<usize> {
@@ -1203,48 +1527,42 @@ impl Battle {
         aim: Aim,
     ) -> Vec<usize> {
         let a = &self.actors[i];
-        let (r, c) = a.tile();
-        let keys = match grid {
-            Some(g) => range_keys(g, r, c, &a.dir, 0),
-            None => a.range_keys.clone(),
+        let Some(grid) = grid else {
+            return self.enemies_in_keys(&a.range_keys, aim);
         };
-        self.enemies_in_keys(&keys, aim)
+        let (r, c) = a.tile();
+        self.enemies_in_keys(&range_keys(grid, r, c, &a.dir, 0), aim)
     }
     pub(super) fn any_enemy_in_keys(&self, keys: &[u16]) -> bool {
-        keys.iter().any(|&k| {
-            self.buckets[k as usize]
-                .iter()
-                .any(|&j| self.actors[j].alive)
-        })
+        keys.iter()
+            .any(|&k| self.buckets.get(k).iter().any(|&j| self.actors[j].alive))
     }
-    pub(super) fn blocked_targets(&self, i: usize, aim: Aim) -> Vec<usize> {
+    pub(super) fn blocked_targets(&self, i: usize, aim: Aim) -> impl Iterator<Item = usize> {
         self.actors[i]
             .held
             .iter()
             .copied()
-            .filter(|&j| self.actors[j].blocker == Some(i) && self.can_target_enemy(j, aim))
-            .collect()
+            .filter(move |&j| self.actors[j].blocker == Some(i) && self.can_target_enemy(j, aim))
     }
+    #[inline]
     pub fn needs_ally_heal(&self, healer: usize, target: usize) -> bool {
         let a = &self.actors[target];
-        if a.is_enemy() || !a.alive || a.hidden || a.device {
-            return false;
-        }
-        if target != healer {
-            if (a.flag(Flag::NoHeal) && !a.heals_through(healer))
-                || a.op.as_ref().is_some_and(|c| c.profile.no_heal)
-            {
-                return false;
-            }
-        }
-        a.hp.get() < a.s.hp - 1e-6
+        a.alive
+            && !a.hidden
+            && !a.device
+            && !a.is_enemy()
+            && a.hp.get() < a.s.hp - 1e-6
+            && (target == healer
+                || !((a.flag(Flag::NoHeal) && !a.heals_through(healer))
+                    || a.op.as_ref().is_some_and(|c| c.profile.no_heal)))
     }
 
+    /// Register or unregister a unit that allies may attack. Registration order is kept.
     pub fn set_ally_target(&mut self, unit: usize, on: bool) {
         if self.actors[unit].is_enemy() {
             return;
         }
-        let registered = &mut self.content.get_or_default::<AllyTargets>().0;
+        let registered = &mut self.registered_ally_targets;
         if on {
             if !registered.contains(&unit) {
                 registered.push(unit);
@@ -1255,14 +1573,10 @@ impl Battle {
     }
 
     fn ally_targets(&self, source: usize, matches: impl Fn(&Actor) -> bool) -> Vec<usize> {
-        let Some(registered) = self.content.get::<AllyTargets>() else {
-            return Vec::new();
-        };
-        if registered.0.contains(&source) {
+        if self.registered_ally_targets.contains(&source) {
             return Vec::new();
         }
-        registered
-            .0
+        self.registered_ally_targets
             .iter()
             .copied()
             .filter(|&j| {
@@ -1273,9 +1587,7 @@ impl Battle {
     }
 
     pub(super) fn is_registered_ally_target(&self, target: usize) -> bool {
-        self.content
-            .get::<AllyTargets>()
-            .is_some_and(|targets| targets.0.contains(&target))
+        self.registered_ally_targets.contains(&target)
     }
 
     pub fn ally_targets_in_keys(&self, source: usize, keys: &[u16]) -> Vec<usize> {
@@ -1294,105 +1606,142 @@ impl Battle {
         self.ally_targets_in_keys(source, &range_keys(grid, r, c, &actor.dir, 0))
     }
 
+    /// Registered allied targets in a physical projectile area.
     pub fn ally_targets_in_radius(
         &self,
         source: usize,
         (x, y): (f64, f64),
         radius: f64,
     ) -> Vec<usize> {
-        let limit = radius * radius + 1e-9;
-        self.ally_targets(source, |a| {
-            let dx = a.x - x;
-            let dy = a.y - y;
-            dx * dx + dy * dy <= limit
-        })
+        self.ally_targets(source, |a| a.overlaps_circle(x, y, radius))
     }
 
+    /// Non-isolated allies whose body overlaps the circle, in field order.
     pub fn allies_in_radius(&self, source: usize, (x, y): (f64, f64), radius: f64) -> Vec<usize> {
-        let limit = radius * radius + 1e-9;
-        self.actors
-            .iter()
-            .enumerate()
+        self.deployed_units()
             .filter_map(|(j, a)| {
-                let dx = a.x - x;
-                let dy = a.y - y;
-                (a.alive
-                    && !a.hidden
-                    && !a.is_enemy()
-                    && !a.device
+                (!a.hidden
                     && (j == source || !a.flag(Flag::Isolated))
-                    && dx * dx + dy * dy <= limit)
-                    .then_some(j)
+                    && a.overlaps_circle(x, y, radius))
+                .then_some(j)
             })
             .collect()
     }
 
+    /// Enemies whose body overlaps the circle, with the same exposure and stealth rules as foes_in_radius.
+    pub fn foes_overlapping_circle(&self, (x, y): (f64, f64), radius: f64) -> Vec<usize> {
+        self.field_foes()
+            .filter(|(_, a)| {
+                a.is_exposed_enemy() && !a.stealthed() && a.overlaps_circle(x, y, radius)
+            })
+            .map(|(j, _)| j)
+            .collect()
+    }
+
+    /// Exposed enemies by body distance, in encounter order.
     pub fn foes_in_radius(&self, (x, y): (f64, f64), radius: f64) -> Vec<usize> {
-        self.actors
-            .iter()
-            .enumerate()
+        self.field_foes()
             .filter(|(_, a)| a.is_exposed_enemy() && !a.stealthed() && a.body_near(x, y, radius))
             .map(|(j, _)| j)
             .collect()
     }
 
+    /// Exposed enemies by centre distance, in encounter order.
     pub fn centre_foes_in_radius(&self, (x, y): (f64, f64), radius: f64) -> Vec<usize> {
-        let limit = radius * radius + 1e-9;
-        self.actors
-            .iter()
-            .enumerate()
+        self.field_foes()
             .filter_map(|(j, a)| {
-                let dx = a.x - x;
-                let dy = a.y - y;
-                (a.is_exposed_enemy() && !a.stealthed() && dx * dx + dy * dy <= limit).then_some(j)
+                (a.is_exposed_enemy() && !a.stealthed() && a.centre_in_circle(x, y, radius))
+                    .then_some(j)
             })
             .collect()
     }
 
-    /// Battle.lowestHpAllyInRange: the first injured ally of the unit's current range.
+    /// The injured ally with the lowest HP ratio in the unit's current range.
     pub fn lowest_hp_ally_in_range(&self, unit: usize) -> Option<usize> {
-        self.injured_allies_in_range(unit).first().copied()
+        let mask = &self.actors[unit].range_mask;
+        self.patients(unit, false, |key| mask.contains(key))
+            .min_by(|&j, &k| self.heal_order(HealFilter::HpRatio, j, k))
     }
 
+    /// Injured allies in the healer's current range, lowest HP ratio first.
     pub fn injured_allies_in_range(&self, unit: usize) -> Vec<usize> {
-        self.injured_allies_in_keys(&self.actors[unit].range_keys, unit, false)
+        self.injured_allies_in_range_by(unit, HealFilter::HpRatio)
     }
 
+    /// Injured allies in a fixed skill grid, without range extensions.
     pub fn injured_allies_in_grid(&self, healer: usize, grid: &[[i32; 2]]) -> Vec<usize> {
         let actor = &self.actors[healer];
         let (r, c) = actor.tile();
-        self.injured_allies_in_keys(&range_keys(grid, r, c, &actor.dir, 0), healer, false)
+        let (_, mask) = ordered_range(grid, r, c, &actor.dir, 0);
+        self.ordered_patients(healer, HealFilter::HpRatio, &mask)
     }
 
-    /// Injured allies standing on the keys, least healthy first, then by deployment order.
-    pub(super) fn injured_allies_in_keys(
+    /// Read live HP and position on each query. Most ordinary healers see a full
+    /// roster, and skill triggers need only the first qualifying patient.
+    fn patients(
         &self,
-        keys: &[u16],
         healer: usize,
         include_element: bool,
-    ) -> Vec<usize> {
-        let mut out = vec![];
-        for (j, a) in self.allies() {
-            if !a.alive || a.hidden || a.device {
-                continue;
+        contains: impl Fn(u16) -> bool,
+    ) -> impl Iterator<Item = usize> {
+        self.deployed_units().filter_map(move |(j, a)| {
+            let needs_hp = self.needs_ally_heal(healer, j);
+            if !needs_hp && !include_element {
+                return None;
             }
             let (r, c) = a.tile();
-            if (0..ROWS).contains(&r)
+            ((0..ROWS).contains(&r)
                 && (0..COLS).contains(&c)
-                && keys.contains(&((r * COLS + c) as u16))
-                && (self.needs_ally_heal(healer, j)
-                    || include_element && self.needs_element_heal(healer, j))
-            {
-                out.push(j);
-            }
-        }
+                && contains((r * COLS + c) as u16)
+                && (needs_hp || self.needs_element_heal(healer, j)))
+            .then_some(j)
+        })
+    }
+
+    /// HP-injured allies only. The ordinary HP order breaks any ties in the kit's filter.
+    fn ordered_patients(&self, healer: usize, filter: HealFilter, mask: &RangeMask) -> Vec<usize> {
+        let mut out: Vec<_> = self
+            .patients(healer, false, |key| mask.contains(key))
+            .collect();
         out.sort_by(|&j, &k| {
-            let (a, b) = (&self.actors[j], &self.actors[k]);
-            a.hp_ratio()
-                .total_cmp(&b.hp_ratio())
-                .then(a.seq.cmp(&b.seq))
+            self.heal_order(filter, j, k)
+                .then_with(|| self.heal_order(HealFilter::HpRatio, j, k))
         });
         out
+    }
+
+    /// The injured allies of the healer's current range, in the order of `filter`.
+    pub fn injured_allies_in_range_by(&self, unit: usize, filter: HealFilter) -> Vec<usize> {
+        self.ordered_patients(unit, filter, &self.actors[unit].range_mask)
+    }
+
+    /// Sort a kit's own candidates in the order of `filter`; see [`HealFilter`].
+    pub fn sort_patients(&self, filter: HealFilter, patients: &mut [usize]) {
+        patients.sort_by(|&j, &k| self.heal_order(filter, j, k));
+    }
+
+    pub fn heal_order(&self, filter: HealFilter, j: usize, k: usize) -> Ordering {
+        let (a, b) = (&self.actors[j], &self.actors[k]);
+        let bucket = |x: &Actor, per_unit: f64| (x.hp_ratio() * per_unit + 1e-9).floor();
+        match filter {
+            HealFilter::HpRatio => bucket(a, 1000.).total_cmp(&bucket(b, 1000.)),
+            HealFilter::HpRatioThenElement => {
+                a.hp_ratio().total_cmp(&b.hp_ratio()).then_with(|| {
+                    b.healable_element_injury()
+                        .total_cmp(&a.healable_element_injury())
+                })
+            }
+            HealFilter::HpRatioNewestFirst => a
+                .hp_ratio()
+                .clamp(0., 1.)
+                .total_cmp(&b.hp_ratio().clamp(0., 1.))
+                .then_with(|| b.deployed_at().total_cmp(&a.deployed_at())),
+            HealFilter::FlyFirst => b
+                .flag(Flag::BlockFly)
+                .cmp(&a.flag(Flag::BlockFly))
+                .then_with(|| bucket(a, 10.).total_cmp(&bucket(b, 10.))),
+        }
+        .then(a.birth_order().cmp(&b.birth_order()))
     }
 
     // ---- profiles ----
@@ -1435,7 +1784,8 @@ impl Battle {
         let a = &self.actors[i];
         let c = a.op.as_ref().unwrap();
         let sk = c.skill.as_ref().filter(|_| a.active);
-        c.profile.no_attack
+        a.mode_blocks_attack
+            || c.profile.no_attack
             || (c.profile.no_attack_unless_skill && sk.is_none())
             || sk.is_some_and(|k| k.attack.no_attack)
     }
@@ -1469,6 +1819,46 @@ impl Battle {
             .0
     }
 
+    /// Keep eligibility separate from ordering. A single shot (including a repeated
+    /// heal) needs just the best eligible patient, not a sorted list.
+    pub(super) fn heal_candidates(
+        &self,
+        i: usize,
+        range_only: bool,
+    ) -> (HealFilter, impl Iterator<Item = usize>) {
+        let a = &self.actors[i];
+        let c = a.op.as_ref().unwrap();
+        let include_element = c.profile.element_heal_ratio != 0.;
+        let sk = c.skill.as_ref().filter(|_| a.active);
+        let limit = sk.and_then(|k| k.attack.heal_hp_at_most);
+        // 行医 healers compare the HP ratio first, then the heaviest single-element injury.
+        let filter = if include_element {
+            HealFilter::HpRatioThenElement
+        } else {
+            HealFilter::HpRatio
+        };
+        let eligible = self
+            .patients(i, include_element, |key| a.range_mask.contains(key))
+            .filter(move |&j| {
+                (range_only || self.attack_allowed(i, AttackCheck::Target(j)))
+                    && limit.is_none_or(|max| self.actors[j].hp_ratio() <= max + 1e-9)
+            });
+        (filter, eligible)
+    }
+
+    #[inline]
+    pub(super) fn empty_attack_grid(&self, a: &Actor, range_only: bool) -> bool {
+        let p = &a.op.as_ref().unwrap().profile;
+        // Blocked enemies, nearby melee fallback and friendly targets can all
+        // supply a target outside the indexed footprint of the normal attack.
+        p.radius.is_none()
+            && (range_only
+                || (!matches!(p.trait_behavior, Some(TraitBehavior::CloseMelee))
+                    && a.held.is_empty()
+                    && self.registered_ally_targets.is_empty()))
+            && !self.buckets.occupied.overlaps(&a.range_mask)
+    }
+
     fn targets_with_mode(
         &self,
         i: usize,
@@ -1484,24 +1874,26 @@ impl Battle {
             return (vec![], false);
         }
         if self.heals(i) {
-            let mut cands =
-                self.injured_allies_in_keys(&a.range_keys, i, p.element_heal_ratio != 0.);
-            if !range_only && c.attack_condition.is_some() {
-                cands.retain(|&j| self.attack_allowed(i, AttackCheck::Target(j)));
-            }
-            if let Some(limit) = sk.and_then(|k| k.attack.heal_hp_at_most) {
-                cands.retain(|&j| self.actors[j].hp_ratio() <= limit + 1e-9);
-            }
-            let mut n = sk
+            let n = sk
                 .and_then(|k| k.attack.heal_count)
                 .unwrap_or(p.heal_count)
-                .max(1);
-            let m = sk.and_then(|k| k.max_targets).unwrap_or(p.max_targets);
-            if m > n {
-                n = m;
+                .max(1)
+                .max(sk.and_then(|k| k.max_targets).unwrap_or(p.max_targets))
+                .saturating_add(a.add(Attr::MaxTargets).floor().max(0.) as usize);
+            let (filter, eligible) = self.heal_candidates(i, range_only);
+            if n == 1 {
+                let best = eligible.min_by(|&j, &k| self.heal_order(filter, j, k));
+                return (best.into_iter().collect(), false);
             }
-            cands.truncate(n.saturating_add(a.add(Attr::MaxTargets).floor().max(0.) as usize));
+            let mut cands: Vec<_> = eligible.collect();
+            self.sort_patients(filter, &mut cands);
+            cands.truncate(n);
             return (cands, false);
+        }
+        let close_melee =
+            !range_only && matches!(p.trait_behavior, Some(TraitBehavior::CloseMelee));
+        if self.empty_attack_grid(a, range_only) {
+            return (Vec::new(), false);
         }
         let aim = Aim {
             can_hit_fly: range_only || self.attack_aim(i).can_hit_fly,
@@ -1511,30 +1903,38 @@ impl Battle {
             skip_buff: if range_only { None } else { p.skip_enemy_buff },
             coverage: self.base_aim(i).coverage,
         };
-        let close_melee =
-            !range_only && matches!(p.trait_behavior, Some(TraitBehavior::CloseMelee));
-        if close_melee && !a.held.is_empty() {
-            let targets = a.held.iter().copied().find(|&j| {
-                self.can_target_enemy(j, aim) && self.attack_allowed(i, AttackCheck::Target(j))
-            });
-            return (targets.into_iter().collect(), true);
+        // A unit with a separate attack against blocked enemies uses it first: it takes the first valid
+        // blocked enemy in contact order, even if its normal attack is ranged.
+        if !range_only
+            && !a.held.is_empty()
+            && (close_melee || attack_selectors::direct_combat(&c.character_id, a.attack_mode))
+            && let Some(target) = a.held.iter().copied().find(|&j| {
+                !self.actors[j].flag(Flag::Invulnerable)
+                    && self.can_target_enemy(j, aim)
+                    && self.attack_allowed(i, AttackCheck::Target(j))
+            })
+        {
+            return (vec![target], close_melee);
         }
-        let mut cands = p.radius.map_or_else(
+        let range = p.radius.map_or_else(
             || self.enemies_in_keys(&a.range_keys, aim),
             |radius| self.collider_targets(a.position(), radius, aim),
         );
-        if !range_only && !a.held.is_empty() {
-            for j in self.blocked_targets(i, aim) {
-                if !cands.contains(&j) {
-                    cands.push(j);
-                }
-            }
-        }
+        let (mut cands, prefix) = if range_only {
+            (range, 0)
+        } else {
+            self.attack_pool(i, aim, range)
+        };
         let mut extra = if range_only {
             Vec::new()
         } else {
             self.ally_targets_in_keys(i, &a.range_keys)
         };
+        let priority = sk.and_then(|k| k.target_priority).or(p.priority);
+        let all = p.all_in_range || sk.is_some_and(|k| k.attack.all_in_range);
+        if !all {
+            self.sort_enemy_targets(i, &mut cands[prefix..], priority);
+        }
         if !range_only && c.attack_condition.is_some() {
             cands.retain(|&j| self.attack_allowed(i, AttackCheck::Target(j)));
             extra.retain(|&j| self.attack_allowed(i, AttackCheck::Target(j)));
@@ -1557,7 +1957,7 @@ impl Battle {
             let melee = !near.is_empty();
             return (near, melee);
         }
-        if p.all_in_range || sk.is_some_and(|k| k.attack.all_in_range) {
+        if all {
             cands.extend(extra);
             return (cands, false);
         }
@@ -1575,8 +1975,6 @@ impl Battle {
                 .unwrap_or(p.max_targets)
                 .max(1)
         };
-        let priority = sk.and_then(|k| k.target_priority).or(p.priority);
-        self.sort_enemy_targets(i, &mut cands, priority);
         cands.extend(extra);
         cands.truncate((base as f64 + a.add(Attr::MaxTargets)).floor().max(1.) as usize);
         (cands, false)
@@ -1584,7 +1982,7 @@ impl Battle {
     pub fn sort_enemy_targets(
         &self,
         i: usize,
-        cands: &mut Vec<usize>,
+        cands: &mut [usize],
         priority: Option<TargetPriority>,
     ) {
         if cands.len() <= 1 {
@@ -1600,13 +1998,14 @@ impl Battle {
                     1.
                 }
             }
-            TargetPriority::Elite => f64::from(!e.elite_or_boss()),
+            TargetPriority::Elite => f64::from(!e.elite_or_boss()), // elites and bosses first
             TargetPriority::LowDef => e.s.def,
-            TargetPriority::HighDef => -e.s.def,
+            TargetPriority::HighDef => -e.s.def, // highest DEF first
             TargetPriority::LowHp => e.hp.get(),
             TargetPriority::Nearest => e.body_distance(a.x, a.y),
             TargetPriority::Farthest => -e.body_distance(a.x, a.y),
             TargetPriority::Heaviest => -e.mass(),
+            // Targets currently in an elemental burst come after the rest.
             TargetPriority::NotBurst => f64::from(e.flag(Flag::BurstLock)),
             TargetPriority::Ranged => {
                 if e.enemy.as_ref().unwrap().melee {
@@ -1617,15 +2016,30 @@ impl Battle {
             }
         };
         let air = priority == Some(TargetPriority::Fly);
-        let mut keyed = vec![];
+        // These priorities compare taunt and aggro in 0.1 buckets.
+        // Taunt tiers are integral multiples of 1e8.
+        let hatred = matches!(
+            priority.unwrap_or_default(),
+            TargetPriority::Default
+                | TargetPriority::Fly
+                | TargetPriority::Ranged
+                | TargetPriority::NotBurst
+        );
+        let distance = |j| {
+            let d = self.remaining(j);
+            if hatred { (d * 10.).floor() } else { d }
+        };
+        // Remaining route length may walk several paths. Compute it at most once
+        // per candidate, and only for ties that reach this comparison.
+        let mut keyed = Vec::with_capacity(cands.len());
         for &j in cands.iter() {
             let t = &self.actors[j];
             keyed.push((
                 j,
-                if t.blocker == Some(i) { 0. } else { 1. },
+                f64::from(a.is_summon() && t.blocker != Some(i)),
                 pv(t),
                 -t.s.taunt,
-                self.remaining(j),
+                OnceCell::new(),
             ));
         }
         keyed.sort_by(|a, b| {
@@ -1633,10 +2047,17 @@ impl Battle {
                 .then(diff(a.1, b.1))
                 .then(diff(a.2, b.2))
                 .then(diff(a.3, b.3))
-                .then(diff(a.4, b.4))
+                .then_with(|| {
+                    diff(
+                        *a.4.get_or_init(|| distance(a.0)),
+                        *b.4.get_or_init(|| distance(b.0)),
+                    )
+                })
                 .then(a.0.cmp(&b.0))
         });
-        *cands = keyed.iter().map(|k| k.0).collect();
+        for (dest, key) in cands.iter_mut().zip(keyed) {
+            *dest = key.0;
+        }
     }
 
     // ---- skill trigger conditions ----
@@ -1645,6 +2066,7 @@ impl Battle {
         k.trigger_heal
             .unwrap_or(self.actors[i].op.as_ref().unwrap().profile.damage == DamageType::Heal)
     }
+    // A skill's explicit setting overrides the default, which depends on whether it uses ordinary attacks.
     fn skill_can_target_registered_ally(&self, i: usize, k: &SkillContent) -> bool {
         if k.kind == SkillKind::Passive || self.heal_skill(i, k) {
             return false;
@@ -1670,6 +2092,7 @@ impl Battle {
     ) -> bool {
         self.default_condition_with(i, k, range, true)
     }
+    /// A basic range check can exclude the extra coverage provided by summons.
     pub(super) fn default_condition_with(
         &self,
         i: usize,
@@ -1682,16 +2105,25 @@ impl Battle {
         if self.heal_skill(i, k) {
             let include_element = a.op.as_ref().unwrap().profile.element_heal_ratio != 0.;
             if !summon_areas {
+                // Only allies eligible for healing count toward this trigger.
                 let limit = k.attack.heal_hp_at_most.unwrap_or(1.) + 1e-9;
                 return self
-                    .injured_allies_in_keys(keys, i, include_element)
-                    .iter()
-                    .any(|&j| self.actors[j].hp_ratio() <= limit && self.official_can_heal(j));
+                    .patients(i, include_element, |key| keys.contains(&key))
+                    .any(|j| self.actors[j].hp_ratio() <= limit && self.official_can_heal(j));
             }
             return self.heal_trigger_in_keys(keys, i, k, include_element);
         }
         let aim = self.base_aim(i);
-        !self.enemies_in_keys(keys, aim).is_empty()
+        // For a skill-only attack the trigger and the strike share the attack selector.
+        if a.op
+            .as_ref()
+            .is_some_and(|c| c.profile.no_attack_unless_skill && c.attack_condition.is_some())
+        {
+            return self
+                .indexed_enemies(keys, aim)
+                .any(|j| self.attack_allowed(i, AttackCheck::Target(j)));
+        }
+        self.has_target_in_keys(keys, aim)
             || (self.skill_can_target_registered_ally(i, k)
                 && !self.ally_targets_in_keys(i, keys).is_empty())
             || (matches!(
@@ -1700,11 +2132,22 @@ impl Battle {
             ) && {
                 let (r, c) = a.tile();
                 let here = range_keys(&[[0, 0]], r, c, &a.dir, 0);
-                !self.enemies_in_keys(&here, aim).is_empty()
+                self.has_target_in_keys(&here, aim)
                     || (self.skill_can_target_registered_ally(i, k)
                         && !self.ally_targets_in_keys(i, &here).is_empty())
             })
-            || (!a.held.is_empty() && !self.blocked_targets(i, aim).is_empty())
+            || (!a.held.is_empty()
+                && (a.is_summon()
+                    || matches!(
+                        a.op.as_ref().unwrap().profile.trait_behavior,
+                        Some(TraitBehavior::CloseMelee)
+                    )
+                    || self.blocked_first(i)
+                    || attack_selectors::direct_combat(
+                        a.character_id().unwrap_or_default(),
+                        a.attack_mode,
+                    ))
+                && self.blocked_targets(i, aim).next().is_some())
             || (matches!(
                 a.op.as_ref().unwrap().profile.trait_behavior,
                 Some(TraitBehavior::OwnedSummonBlockRange { .. })
@@ -1715,21 +2158,19 @@ impl Battle {
                     .filter(|&(r, c)| (0..ROWS).contains(&r) && (0..COLS).contains(&c))
                     .map(|(r, c)| (r * COLS + c) as u16)
                     .collect();
-                !self.enemies_in_keys(&blocked_keys, aim).is_empty()
+                self.has_target_in_keys(&blocked_keys, aim)
                     || (self.skill_can_target_registered_ally(i, k)
                         && !self.ally_targets_in_keys(i, &blocked_keys).is_empty())
             })
             || self.extra_trigger_satisfied_with(i, k, summon_areas)
             || a.content
                 .get::<ExtraSkillRange>()
-                .is_some_and(|extra| !self.enemies_in_keys(&extra.0, aim).is_empty())
+                .is_some_and(|extra| self.has_target_in_keys(&extra.0, aim))
     }
+    /// Replace the automatic skill trigger of this actor.
     pub fn set_skill_trigger(&mut self, i: usize, rule: SkillTrigger, grid: Option<&[[i32; 2]]>) {
         let grid = grid.filter(|grid| !grid.is_empty()).map(<[_]>::to_vec);
-        self.actors[i]
-            .fields
-            .content
-            .insert(SkillTriggerOverride(rule, grid));
+        self.actors[i].trigger_override = Some(Box::new((rule, grid)));
     }
 
     fn trigger_keys(&self, i: usize, k: &SkillContent) -> Option<Vec<u16>> {
@@ -1756,21 +2197,26 @@ impl Battle {
         include_element: bool,
     ) -> bool {
         let limit = k.attack.heal_hp_at_most.unwrap_or(1.) + 1e-9;
-        self.injured_allies_in_keys(keys, i, include_element)
-            .iter()
-            .any(|&j| self.actors[j].hp_ratio() <= limit)
+        self.patients(i, include_element, |key| keys.contains(&key))
+            .any(|j| self.actors[j].hp_ratio() <= limit)
     }
+    /// Any listed condition can trigger the cast. Check the appropriate
+    /// attack or skill tiles for an enemy or an injured healable
+    /// ally. A global enemy condition covers the whole field.
     pub(super) fn official_trigger_satisfied(&self, i: usize, k: &SkillContent) -> bool {
         k.trigger_conditions
             .iter()
             .any(|&cond| self.official_condition(i, k, cond))
     }
+    /// Check healing eligibility for every candidate, including the
+    /// caster. An injured ally under healing prohibition does not qualify.
     pub(super) fn official_can_heal(&self, j: usize) -> bool {
         let a = &self.actors[j];
         !(a.flag(Flag::NoHeal)
             || a.flag(Flag::HealFree)
             || a.op.as_ref().is_some_and(|c| c.profile.no_heal))
     }
+    /// Whether the condition depends on the attack range, which must then be refreshed first.
     pub(super) fn official_needs_attack(k: &SkillContent, cond: TriggerCondition) -> bool {
         match cond {
             TriggerCondition::AttackRangeEnemy
@@ -1792,7 +2238,10 @@ impl Battle {
         cond: TriggerCondition,
     ) -> bool {
         if Self::official_needs_attack(k, cond) {
+            // The normal attack search, without the owner's summon-area rule.
             let attack = self.default_condition_with(i, k, None, false);
+            // Blocking meets the combat condition. An
+            // ongoing timed attack also counts as attacking.
             let in_attack = cond == TriggerCondition::CombatOrAttack
                 && self.actors[i].in_attack_state(self.time());
             return attack
@@ -1804,14 +2253,15 @@ impl Battle {
         let grid = |g: &[[i32; 2]], ally: bool| {
             let keys = range_keys(g, r, c, &a.dir, 0);
             if ally {
-                self.injured_allies_in_keys(&keys, i, false)
-                    .iter()
-                    .any(|&j| self.official_can_heal(j))
+                self.patients(i, false, |key| keys.contains(&key))
+                    .any(|j| self.official_can_heal(j))
             } else {
+                // Enemy-side devices count as enemies in explicit skill grids.
                 keys.iter().any(|&key| {
-                    self.buckets[key as usize]
-                        .iter()
-                        .any(|&j| self.actors[j].alive)
+                    self.enemy_grid.get(key).iter().any(|&j| {
+                        let enemy = &self.actors[j];
+                        enemy.alive && !enemy.hidden && enemy.grid_tiles().any(|tile| tile == key)
+                    })
                 }) || (self.skill_can_target_registered_ally(i, k)
                     && !self.ally_targets_in_keys(i, &keys).is_empty())
             }
@@ -1826,10 +2276,162 @@ impl Battle {
                 .trigger_custom_range
                 .as_deref()
                 .is_some_and(|g| grid(g, cond == TriggerCondition::CustomRangeAlly)),
-            TriggerCondition::GlobalRangeEnemy => {
-                self.actors.iter().any(|e| e.is_enemy() && e.alive)
-            }
+            // Global enemy checks include enemy-side devices such as the salt cannon.
+            TriggerCondition::GlobalRangeEnemy => self.field_foes().next().is_some(),
             _ => false,
+        }
+    }
+    /// The skill's own trigger, checked before an auto cast: it must find a minimum number of targets
+    /// over its range.
+    pub(super) fn cast_trigger_found(&self, i: usize, k: &SkillContent) -> Result<bool, String> {
+        use simcore_model::skill_cast_trigger::cast_trigger;
+        let Some(trigger) = cast_trigger(&k.id) else {
+            return Err(format!("skill {} is not one of this season's skills", k.id));
+        };
+        let Some(trigger) = trigger else {
+            return Ok(true);
+        };
+        let needed = trigger.min as usize;
+        Ok(self.cast_target_count(i, k, &trigger.target, needed)? >= needed)
+    }
+    /// Stop searching as soon as the selector's minimum has been met.
+    fn cast_target_count(
+        &self,
+        i: usize,
+        k: &SkillContent,
+        target: &simcore_model::skill_cast_trigger::CastTarget,
+        needed: usize,
+    ) -> Result<usize, String> {
+        use simcore_model::skill_cast_trigger::{CastTarget, Motion};
+        let a = &self.actors[i];
+        let motion_ok = |j: usize, motion: Motion| match motion {
+            Motion::Any => true,
+            Motion::Ground => !self.actors[j].is_flying(),
+            Motion::Air => self.actors[j].is_flying(),
+        };
+        let kit = |what: &str| -> Result<bool, String> {
+            let found = a.unit_content().and_then(|c| c.kit_trigger)
+                .ok_or_else(|| format!("skill {}: its automatic cast needs {what}, which the operator does not provide", k.id))?;
+            Ok(found(self, i))
+        };
+        Ok(match *target {
+            CastTarget::Owner => 1,
+            CastTarget::OwnerWithout(keys) => {
+                usize::from(!a.buffs.iter().any(|buff| keys.contains(&buff.key.as_str())))
+            }
+            CastTarget::Enemies {
+                range,
+                motion,
+                blocked,
+            } => {
+                let aim = Aim {
+                    can_hit_fly: motion != Motion::Ground,
+                    ground_only: motion == Motion::Ground,
+                    ..Default::default()
+                };
+                let keys = self.cast_trigger_keys(i, k, range);
+                let matches = self
+                    .indexed_enemies(&keys, aim)
+                    .filter(|&j| motion_ok(j, motion));
+                if blocked && !a.held.is_empty() {
+                    let mut found: Vec<_> = matches.take(needed).collect();
+                    for j in self.blocked_targets(i, aim) {
+                        if motion_ok(j, motion) && !found.contains(&j) {
+                            found.push(j);
+                        }
+                    }
+                    found.len()
+                } else {
+                    matches.take(needed).count()
+                }
+            }
+            CastTarget::Allies {
+                range,
+                motion,
+                operators,
+                hp_at_most,
+                exclude_owner,
+                injured,
+                without,
+                without_own,
+            } => {
+                let keys = self.cast_trigger_keys(i, k, range);
+                self.deployed_units()
+                    .filter(|&(j, b)| {
+                        let (r, c) = b.tile();
+                        !b.hidden
+                            && (0..ROWS).contains(&r)
+                            && (0..COLS).contains(&c)
+                            && !(exclude_owner && j == i)
+                            && (!operators || b.is_operator())
+                            && (!injured || b.hp_ratio() < 1.)
+                            && b.hp_ratio() <= hp_at_most + 1e-9
+                            && motion_ok(j, motion)
+                            && keys.contains(&((r * COLS + c) as u16))
+                            && !b.buffs.iter().any(|buff| {
+                                without.contains(&buff.key.as_str())
+                                    || buff.source == Some(i)
+                                        && without_own.contains(&buff.key.as_str())
+                            })
+                    })
+                    .take(needed)
+                    .count()
+            }
+            CastTarget::FreeTiles => self.free_summon_tiles(i).take(needed).count(),
+            CastTarget::Kit => usize::from(kit("its tokens")?),
+            CastTarget::KitAnd(then) => {
+                if kit("a loaded bullet")? {
+                    self.cast_target_count(i, k, then, needed)?
+                } else {
+                    0
+                }
+            }
+            CastTarget::Unsupported => {
+                return Err(format!(
+                    "skill {}: casting it automatically is not supported",
+                    k.id
+                ));
+            }
+        })
+    }
+    /// The skill's own range, else the attack range. Live range extensions count only when `extendable`.
+    fn cast_trigger_keys(
+        &self,
+        i: usize,
+        k: &SkillContent,
+        range: simcore_model::skill_cast_trigger::CastRange,
+    ) -> Cow<'_, [u16]> {
+        use simcore_model::skill_cast_trigger::CastRange;
+        let a = &self.actors[i];
+        match range {
+            CastRange::Global => Cow::Borrowed(&ALL_TILES),
+            CastRange::Ability { extendable } => match k.trigger_skill_range.as_deref() {
+                Some(grid) => {
+                    let (r, c) = a.tile();
+                    Cow::Owned(range_keys(
+                        grid,
+                        r,
+                        c,
+                        &a.dir,
+                        if extendable { Self::extend_now(a).0 } else { 0 },
+                    ))
+                }
+                None if extendable => Cow::Borrowed(&a.range_keys),
+                None => Cow::Borrowed(&a.base_keys),
+            },
+            CastRange::HostOrToken { extendable } => {
+                let mut keys = self.cast_trigger_keys(i, k, CastRange::Ability { extendable });
+                for (j, t) in self.deployed_units() {
+                    if j != i && !t.hidden && t.token.is_some_and(|token| token.owner == Some(i)) {
+                        for &key in &t.range_keys {
+                            if !keys.contains(&key) {
+                                keys.to_mut().push(key);
+                            }
+                        }
+                    }
+                }
+                keys
+            }
         }
     }
     pub(super) fn tick_rule_satisfied(&self, i: usize, k: &SkillContent) -> Option<bool> {
@@ -1839,17 +2441,14 @@ impl Battle {
             SkillTrigger::CustomRange => match self.trigger_keys(i, k) {
                 None => self.default_condition(i, k, None),
                 Some(keys) => {
-                    !self
-                        .enemies_in_keys(
-                            &keys,
-                            Aim {
-                                can_hit_fly: true,
-                                ..Default::default()
-                            },
-                        )
-                        .is_empty()
-                        || (self.skill_can_target_registered_ally(i, k)
-                            && !self.ally_targets_in_keys(i, &keys).is_empty())
+                    self.has_target_in_keys(
+                        &keys,
+                        Aim {
+                            can_hit_fly: true,
+                            ..Default::default()
+                        },
+                    ) || (self.skill_can_target_registered_ally(i, k)
+                        && !self.ally_targets_in_keys(i, &keys).is_empty())
                 }
             },
             SkillTrigger::SkillRange => {
@@ -1866,20 +2465,19 @@ impl Battle {
                     }
                 }
             }
+            // Check for a target anywhere on the field.
             SkillTrigger::WholeField => {
                 if self.heal_skill(i, k) {
                     let profile = &self.actors[i].op.as_ref().unwrap().profile;
-                    !self
-                        .injured_allies_in_keys(&ALL_TILES, i, profile.element_heal_ratio != 0.)
-                        .is_empty()
+                    self.patients(i, profile.element_heal_ratio != 0., |_| true)
+                        .next()
+                        .is_some()
                 } else {
                     let aim = Aim {
                         can_hit_fly: true,
                         ..Default::default()
                     };
-                    self.actors
-                        .iter()
-                        .enumerate()
+                    self.field_foes()
                         .any(|(j, a)| self.can_target_enemy(j, aim) && !a.flag(Flag::Sleep))
                         || (self.skill_can_target_registered_ally(i, k)
                             && !self.ally_targets_in_keys(i, &ALL_TILES).is_empty())
@@ -1889,15 +2487,13 @@ impl Battle {
                 let keys = self.trigger_keys(i, k);
                 if k.attack.can_hit_fly == Some(true)
                     && keys.as_ref().is_some_and(|keys| {
-                        !self
-                            .enemies_in_keys(
-                                keys,
-                                Aim {
-                                    can_hit_fly: true,
-                                    ..Default::default()
-                                },
-                            )
-                            .is_empty()
+                        self.has_target_in_keys(
+                            keys,
+                            Aim {
+                                can_hit_fly: true,
+                                ..Default::default()
+                            },
+                        )
                     })
                 {
                     return Some(true);
@@ -1920,6 +2516,81 @@ impl Battle {
 #[cfg(test)]
 mod hit_area_tests {
     use super::*;
+
+    #[test]
+    fn range_mask_preserves_first_visit_and_extension_order() {
+        let grid = [[1, 0], [0, 1], [1, 0], [0, -1], [-1, 0]];
+        let (keys, mask) = ordered_range(&grid, 0, 1, "RIGHT", 2);
+        assert_eq!(keys, [22, 2, 0, 23, 24, 3, 4]);
+        for key in ALL_TILES {
+            assert_eq!(mask.contains(key), keys.contains(&key));
+        }
+        assert!(!mask.contains_tile((-1, COLS)));
+        assert!(!mask.contains_tile((0, COLS)));
+    }
+
+    #[test]
+    fn body_hits_follow_live_positions_and_large_shapes_after_indexing() {
+        let mut enemy = enemy_for_spawn(
+            &json!({"test": null}),
+            &Value::Null,
+            &json!({"enemyKey": "test"}),
+            false,
+            |_, _, _, _| None,
+        )
+        .unwrap();
+        enemy.trigger_radius = 0.25;
+        let mut a = Actor::default();
+        for shape in [
+            None,
+            Some(HitArea {
+                w: 3.,
+                h: 2.,
+                dx: 0.,
+                dy: 0.,
+            }),
+        ] {
+            enemy.hit_area = shape;
+            a.enemy = Some(Rc::new(enemy.clone()));
+            a.fields.x = 10.5;
+            a.fields.y = 9.5;
+            a.indexed = Some(a.position());
+            let mut body = IndexedBody::default();
+            for key in a.range_tiles(a.x, a.y) {
+                body.record(key);
+            }
+            assert_eq!(body.len > 4, shape.is_some());
+            a.indexed_body = body;
+            // Moving within one root tile may still change a collider's overlap.
+            for x in [10.5, 10.1, -0.75, 10.5] {
+                a.fields.x = x;
+                let live: Vec<_> = a.range_tiles(a.x, a.y).collect();
+                for key in ALL_TILES {
+                    assert_eq!(a.body_touches(|k| k == key), live.contains(&key));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_grid_membership_matches_clipped_rotated_keys() {
+        let grid = [[-1, 2], [0, 0], [2, 1], [1, -1], [-1, 2], [0, 4]];
+        for dir in ["RIGHT", "UP", "LEFT", "DOWN", ""] {
+            for (r, c) in [(0, 0), (9, 10), (ROWS - 1, COLS - 1), (-1, 2)] {
+                let keys = range_keys(&grid, r, c, dir, 0);
+                for y in -1..=ROWS {
+                    for x in -1..=COLS {
+                        let expected = keys
+                            .iter()
+                            .any(|&k| (i32::from(k) / COLS, i32::from(k) % COLS) == (y, x));
+                        assert_eq!(grid_contains(&grid, (r, c), dir, (y, x)), expected);
+                    }
+                }
+            }
+        }
+        assert!(!grid_contains(&[], (0, 0), "RIGHT", (0, 0)));
+    }
+
     #[test]
     fn release_suppresses_stealth_sources_in_buff_order() {
         let mut actor = Actor::default();
@@ -1943,6 +2614,41 @@ mod hit_area_tests {
     }
 
     #[test]
+    fn spatial_buckets_expire_together_and_keep_insertion_order() {
+        let mut grid = TileIndex::new();
+        for key in [7, 9, 7, 7] {
+            grid.insert(key, key as usize + grid.get(key).len());
+        }
+        assert_eq!(grid.get(7), &[7, 8, 9]);
+        assert_eq!(grid.get(9), &[9]);
+        grid.clear();
+        assert!(grid.get(7).is_empty() && grid.get(9).is_empty());
+        grid.insert(7, 178);
+        assert_eq!(grid.get(7), &[178]);
+        let mut range = RangeMask::default();
+        range.insert(9);
+        assert!(!grid.occupied.overlaps(&range));
+        let edge = *ALL_TILES.last().unwrap();
+        range.insert(edge);
+        grid.insert(edge, 182);
+        assert!(grid.occupied.overlaps(&range));
+        grid.clear();
+        assert!(!grid.occupied.overlaps(&range));
+        assert!(grid.get(9).is_empty());
+    }
+
+    #[test]
+    fn collider_keys_fit_four_cells_near_a_corner() {
+        assert_eq!(collider_keys(10.5, 9.5, 0.499).count(), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "collider radius")]
+    fn collider_keys_reject_unsupported_radius_before_indexing() {
+        let _ = collider_keys(10., 9., 0.5).count();
+    }
+
+    #[test]
     fn offset_rectangle_and_tangent_edges() {
         let area = HitArea {
             w: 4.95,
@@ -1961,7 +2667,7 @@ mod hit_area_tests {
             dy: 0.,
         };
         assert_eq!(single.keys(0., 0., ROWS, COLS).collect::<Vec<_>>(), [0]);
-        assert_eq!(collider_keys(10.5, 9.).count(), 2);
+        assert_eq!(collider_keys(10.5, 9., colliders::ENEMY).count(), 2);
         assert_eq!(single.keys(-2., 0., ROWS, COLS).count(), 0);
     }
 }

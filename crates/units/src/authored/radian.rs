@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, DeathReason, Flag, StatusEvent};
+use simcore_engine::engine::{Attr, AuraClock, Battle, Buff, DT, DamageEvent, DeathReason, Flag, LEASE_HOLD, StatusEvent};
 use simcore_model::math::hypot;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -138,28 +138,35 @@ fn standing(b: &Battle, o: usize) -> Vec<usize> {
 #[derive(Debug)]
 pub(super) struct NoInspire;
 
-pub(super) fn inspire(b: &mut Battle, j: usize, val: f64, o: usize, stat: usize, duration: f64) {
+/// 鼓舞 keys by stat (ATK, DEF, max HP).
+const INSPIRE: [(&str, Attr, Attr, &str); 3] = [
+    ("inspire", Attr::AtkPct, Attr::AtkMul, "atkFlat"),
+    ("inspire:def", Attr::DefPct, Attr::DefMul, "defFlat"),
+    ("inspire:hp", Attr::HpPct, Attr::HpMul, "hpFlat"),
+];
+
+/// One 鼓舞 grant: `amount` (= the source's stat × `ratio`) of `stat` on `j` from `o`, held for `duration`.
+/// Each stat has one slot whoever gives it, with the ratio as its priority: a live grant of a larger or
+/// equal ratio from another source keeps the slot. The flat amount is divided by the recipient's own
+/// multipliers so it lands as a final addition.
+pub(super) fn inspire(b: &mut Battle, j: usize, ratio: f64, amount: f64, o: usize, stat: usize, duration: f64) {
     let a = &b.actors()[j];
-    if !(val > 0.) || !a.alive || a.hidden || a.content().get::<NoInspire>().is_some() {
+    if !(amount > 0.) || !a.alive || a.hidden || a.content().get::<NoInspire>().is_some() {
         return;
     }
-    let (key, pct, mul, flat) = [
-        ("inspire", Attr::AtkPct, Attr::AtkMul, "atkFlat"),
-        ("inspire:def", Attr::DefPct, Attr::DefMul, "defFlat"),
-        ("inspire:hp", Attr::HpPct, Attr::HpMul, "hpFlat"),
-    ][stat];
+    let (key, pct, mul, flat) = INSPIRE[stat];
     if let Some(old) = a.buffs().iter().find(|v| v.key == key)
         && old.source != Some(o)
-        && old.left > 0.1
+        && old.left > 1e-9
         && a.content
             .get::<Grants>()
             .and_then(|g| g.0.get(key))
-            .is_some_and(|&(seq, n)| seq == old.seq && n > val)
+            .is_some_and(|&(seq, r)| seq == old.seq && r >= ratio)
     {
         return;
     }
     let f = (1. + a.add(pct)).max(0.) * a.mul(mul);
-    let mut v = Buff::new(key, json!({(flat):if f>1e-6{val/f}else{val}}));
+    let mut v = Buff::new(key, json!({(flat):if f>1e-6{amount/f}else{amount}}));
     v.source = Some(o);
     v.left = duration;
     let seq = b.actors()[j].assign_buff_seq(&mut v);
@@ -168,18 +175,61 @@ pub(super) fn inspire(b: &mut Battle, j: usize, val: f64, o: usize, stat: usize,
         .content_mut()
         .get_or_default::<Grants>()
         .0
-        .insert(key, (seq, val));
+        .insert(key, (seq, ratio));
 }
-fn inspire_one(b: &mut Battle, j: usize, o: usize, c: Summoner) {
+
+/// Each target's 鼓舞 amounts (by grant) from its last 1 s check, per aura of an owner.
+#[derive(Debug, Default)]
+struct Encouraged(BTreeMap<&'static str, BTreeMap<usize, Vec<f64>>>);
+
+/// One frame of a 鼓舞 aura `aura` of `o`: `inside` its targets this frame (None while off), `grants` its
+/// (stat, ratio, source stat value). Each target is granted on entry and again every 1 s, with the source's
+/// stat at that moment. The amount stays fixed between those checks, and the grant is dropped the frame
+/// the target leaves or the aura stops.
+pub(super) fn encourage(
+    b: &mut Battle,
+    o: usize,
+    aura: &'static str,
+    inside: Option<Vec<usize>>,
+    grants: &[(usize, f64, f64)],
+) {
+    let pairs: Option<Vec<(usize, usize)>> = inside.as_ref().map(|v| v.iter().map(|&j| (o, j)).collect());
+    let now = b.time();
+    let due = b.pulse_aura(o, aura, now, pairs.as_deref(), |_| AuraClock { first: 0., interval: 1. });
+    let mut all = std::mem::take(&mut b.actor_mut(o).content_mut().get_or_default::<Encouraged>().0);
+    let held = all.entry(aura).or_default();
+    held.retain(|j, _| inside.as_ref().is_some_and(|v| v.contains(j)));
+    for (_, j) in due {
+        held.insert(j, grants.iter().map(|&(_, r, x)| r * x).collect());
+    }
+    for j in 0..b.actors().len() {
+        if let Some(amounts) = held.get(&j).cloned() {
+            for (&(stat, ratio, _), amount) in grants.iter().zip(amounts) {
+                inspire(b, j, ratio, amount, o, stat, LEASE_HOLD);
+            }
+        } else {
+            for &(stat, _, _) in grants {
+                let key = INSPIRE[stat].0;
+                if let Some(seq) = b.actors()[j].buffs().iter().find(|v| v.key == key && v.source == Some(o)).map(|v| v.seq) {
+                    b.actor_mut(j).remove_by_seq(seq);
+                }
+            }
+        }
+    }
+    b.actor_mut(o).content_mut().get_or_default::<Encouraged>().0 = all;
+}
+
+/// Talent 2: while she is on the field, her standing towers gain a share of her ATK, DEF and max HP.
+fn encourage_towers(b: &mut Battle, o: usize, c: Summoner) {
     let a = &b.actors()[o];
-    if !a.alive {
-        return;
-    }
+    let on = a.alive && !a.hidden;
     let stats = [a.attack(), a.defense(), a.max_hp()];
-    for (stat, x) in stats.into_iter().enumerate() {
-        inspire(b, j, x * c.ratios[stat], o, stat, 1.25);
-    }
+    let grants: Vec<(usize, f64, f64)> =
+        (0..3).filter(|&k| c.ratios[k] > 0.).map(|k| (k, c.ratios[k], stats[k])).collect();
+    let inside = on.then(|| standing(b, o));
+    encourage(b, o, "radian:encourage", inside, &grants);
 }
+// While her skill runs, her towers hold its buff: DEF for S1, ATK for S2 and S3.
 fn sync(b: &mut Battle, j: usize, o: usize, c: Summoner) {
     if !b.actors()[j].alive {
         return;
@@ -198,6 +248,7 @@ fn sync(b: &mut Battle, j: usize, o: usize, c: Summoner) {
         b.actor_mut(j).remove(key);
     }
 }
+// A barrier for the rest of the skill; it absorbs physical, arts and true damage.
 fn barrier(b: &mut Battle, j: usize, o: usize, ratio: f64) {
     let a = &b.actors()[o];
     if ratio <= 0. || !a.active || a.time_left <= 0. || !b.actors()[j].alive {
@@ -209,6 +260,7 @@ fn barrier(b: &mut Battle, j: usize, o: usize, ratio: f64) {
     v.set_absorption(b.actors()[j].max_hp() * ratio);
     b.actor_mut(j).put(v);
 }
+// Passes the link on through relay towers; `seen` keeps a tower from being used twice.
 fn relay_link(b: &mut Battle, asker: usize, target: usize, seen: &mut BTreeSet<usize>) {
     for j in 0..b.operator_count() {
         let a = &b.actors()[j];
@@ -276,7 +328,7 @@ fn bullet_hit(b: &mut Battle, j: usize, shot: &Bullet) -> bool {
             a.is_area_target()
                 && !a.stealthed()
                 && !a.is_flying()
-                && a.body_near(shot.x, shot.y, 0.5)
+                && a.overlaps_circle(shot.x, shot.y, 0.5)
         })
         .min_by(|(i, a), (j, b)| {
             hypot(a.x - shot.x, a.y - shot.y)
@@ -317,7 +369,7 @@ fn fly_bullets(b: &mut Battle, j: usize) {
         .get_or_default::<Battery>()
         .bullets = shots;
 }
-// towerKit.install: 赛柯's tick listener is its own (owner: the tower), installed with its kit.
+// The tower 赛柯 owns this tick listener, which is installed along with it.
 fn install_battery(b: &mut Battle, tower: usize) {
     b.hooks_mut().on_tick.on_owned(tower, 0, false, |b, _| {
         let j = b.hook_owner().unwrap();
@@ -335,7 +387,7 @@ fn install_battery(b: &mut Battle, tower: usize) {
         }
         let Some(o) = a.summon_owner() else { return };
         let disarmed = a.flag(Flag::Disarm);
-        let cd = a.interval();
+        let cd = a.attack_period();
         let battery = b.actor_mut(j).content_mut().get_or_default::<Battery>();
         battery.cd = (battery.cd - DT).max(0.);
         if !disarmed && battery.cd <= 1e-9 {
@@ -348,24 +400,20 @@ fn skill_change(b: &mut Battle, o: usize) {
     if let Some(c) = b.actors()[o].unit_config::<Summoner>().copied() {
         for j in standing(b, o) {
             sync(b, j, o, c);
-            inspire_one(b, j, o, c);
         }
     }
 }
 pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, o| {
         if let Some(c) = b.actors()[o].unit_config::<Summoner>().copied() {
-            b.set_device_stock(o, c.cap, 0., true);
+            let limit = c.limit;
+            b.set_device_stock(o, c.cap, 0.);
+            b.set_summon_deploy_limit(o, limit);
             if c.mode != 0 {
                 b.set_summon_trigger_areas(o, standing, c.mode == 2, None);
             }
             if c.ratios.iter().any(|&v| v > 0.) {
-                b.every_owned_effect(o, 1., false, move |b| {
-                    for j in standing(b, o) {
-                        inspire_one(b, j, o, c);
-                    }
-                    true
-                });
+                b.hooks_mut().on_tick.on_owned(o, 0, false, move |b, _| encourage_towers(b, o, c));
             }
         }
     });
@@ -383,7 +431,6 @@ pub(super) fn install(h: &mut Hooks) {
         };
         b.actor_mut(j).content_mut().get_or_default::<Battery>().cd = 0.;
         sync(b, j, o, c);
-        inspire_one(b, j, o, c);
         if c.mode == 0 {
             barrier(b, j, o, c.barrier);
         }
@@ -397,6 +444,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_death.on(50, false, |b, o| {
+        // Her standing towers retreat when she goes down.
         if b.actors()[o].unit_config::<Summoner>().is_some() {
             for j in standing(b, o) {
                 b.retreat(j, DeathReason::Retreat, false, false);

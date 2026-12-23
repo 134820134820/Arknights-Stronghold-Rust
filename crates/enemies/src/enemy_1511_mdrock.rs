@@ -2,6 +2,7 @@ use super::*;
 
 const POWER: &str = "ab:rockPower";
 const CHARGE: &str = "ab:rockCharge";
+/// Charge stacks up to 6 times.
 const MAX_STACKS: usize = 6;
 
 #[derive(Debug)]
@@ -30,14 +31,15 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
             "attack_speed",
             input.talent_or("shield.attack_speed", 0.),
         ),
-        atk_per_stack: input.talent_or("charge.attack@enemy_mdrock_s_1[charge].atk", 0.)
-            / MAX_STACKS as f64,
+        // An ATK multiplier: every stack adds the whole value.
+        atk_per_stack: input.talent_need("charge.attack@enemy_mdrock_s_1[charge].atk"),
         refresh,
     }
 }
 
-#[derive(Debug)]
-struct Refresh(f64);
+/// RefreshShield is a 1.333333 s cast; the shield comes back 0.733333 s in.
+const REFRESH_CAST: Cast = Cast::Clip(40. / 30.);
+const REFRESH_AT: f64 = 22. / 30.;
 
 fn raise(actor: &mut Actor, params: &Params) {
     let mut barrier = Buff::new(POWER, json!({"hpPct":params.hp, "aspd":params.aspd}));
@@ -53,38 +55,44 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(params) = ability.config::<Params>() else {
             return;
         };
-        let actor = battle.actor_mut(i);
         if params.amount > 0. {
-            raise(actor, params);
-        }
-        if let Some((initial, _)) = params.refresh {
-            actor.content_mut().insert(Refresh(initial));
+            raise(battle.actor_mut(i), params);
         }
     }),
     tick_hidden: true,
     tick: Some(|battle, i, ability| {
-        let Some(params) = ability.config::<Params>() else {
-            return;
-        };
-        let Some((_, cooldown)) = params.refresh else {
-            return;
-        };
-        let now = battle.time();
-        let actor = battle.actor_mut(i);
-        let can_cast = actor.can_cast_enemy_skill(now, false);
-        let Some(left) = actor.content_mut().get_mut::<Refresh>() else {
-            return;
-        };
-        left.0 -= DT;
-        if left.0 <= 1e-9 && can_cast {
-            left.0 = cooldown.max(DT);
-            raise(actor, params);
+        if let Some((initial, _)) = ability.config::<Params>().and_then(|params| params.refresh) {
+            tick_skill(battle.actor_mut(i), "RefreshShield", initial);
         }
     }),
-    after_attack: Some(|battle, i, ability, _| {
+    // RefreshShield takes the place of a ready attack and needs no target. The shield comes back partway through
+    // the cast.
+    attack_turn: Some(|battle, i, ability, _| {
+        let params = ability.config::<Params>()?;
+        let (initial, cooldown) = params.refresh?;
+        let actor = &battle.actors()[i];
+        if !skill_turn::ready(actor, "RefreshShield", initial) || !can_cast_skill(actor, battle.time(), "RefreshShield") {
+            return None;
+        }
+        let actor = battle.actor_mut(i);
+        let seconds = REFRESH_CAST.seconds(actor);
+        begin_skill(actor, "RefreshShield", cooldown, seconds);
+        let at = REFRESH_CAST.at(actor, REFRESH_AT);
+        on_skill_event(battle, i, "RefreshShield", at, move |battle| {
+            let ability = battle.actors()[i].enemy_ability().cloned().unwrap();
+            raise(battle.actor_mut(i), ability.config::<Params>().unwrap());
+        });
+        Some(seconds)
+    }),
+    // Each attack adds its stack on the hit frame before the damage, so the hit that earns a stack already benefits
+    // from it. An attack cut off in its wind-up adds nothing.
+    prepare_strike: Some(|battle, i, ability, targets, _| {
         let Some(params) = ability.config::<Params>() else {
             return;
         };
+        if targets.is_empty() {
+            return;
+        }
         let actor = battle.actor_mut(i);
         let mut charge = actor
             .buffs()

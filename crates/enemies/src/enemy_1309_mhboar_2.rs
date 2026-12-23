@@ -78,7 +78,7 @@ fn listen(actor: &mut Actor, p: &Params) {
     if s.layers != before {
         let mut buff = Buff::new(
             "reg:boarRush",
-            json!({"movePct": p.speed * f64::from(s.layers)}), // mhboar_t[core] MULTIPLIER
+            json!({"movePct": p.speed * f64::from(s.layers)}), // Each stack adds to percentage movement speed.
         );
         buff.persist = true;
         actor.put(buff);

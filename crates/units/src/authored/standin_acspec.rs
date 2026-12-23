@@ -1,3 +1,4 @@
+// Misery with S3, as a 补位 stand-in.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent};
@@ -78,7 +79,7 @@ fn refresh(b: &mut Battle, i: usize) {
         return;
     };
     let (r, col) = a.tile();
-    // shared/tier4.js lonely includes occupying allied summons.
+    // Allied summons that occupy a tile also break the solo bonus.
     let lonely = c.module_atk > 0.
         && !b.actors().iter().any(|ally| {
             let (y, x) = ally.rest_tile();

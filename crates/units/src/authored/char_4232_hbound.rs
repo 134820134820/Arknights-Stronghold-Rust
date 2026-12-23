@@ -82,7 +82,7 @@ pub(super) fn configure(
 
 fn enemies(battle: &Battle, zone: Zone) -> Vec<usize> {
     battle
-        .centre_foes_in_radius((zone.x, zone.y), zone.config.radius)
+        .foes_overlapping_circle((zone.x, zone.y), zone.config.radius)
         .into_iter()
         .filter(|&i| !battle.actors()[i].is_flying())
         .collect()
@@ -120,8 +120,17 @@ fn throw_zone(battle: &mut Battle, i: usize, config: Hbound) {
     };
     battle.content_mut().get_or_default::<Zones>().0.push(zone);
 
+    // An enemy entering the zone gets its own timer: the first tick comes after a random 0 to 1 s, then
+    // one every interval. Leaving ends it, and entering again draws anew. Draws come from the battle's
+    // random stream at the entry tick, in actor order. The zone keeps running after its caster leaves.
     let until = zone.until;
-    let mut timers: Vec<(usize, f64)> = Vec::new();
+    struct Exposure {
+        target: usize,
+        normal: f64,
+        heavy: Option<f64>,
+        check_mass: f64,
+    }
+    let mut timers: Vec<Exposure> = Vec::new();
     battle.every_effect(DT, true, move |battle| {
         let now = battle.time();
         if now > until + 1e-9 {
@@ -129,36 +138,50 @@ fn throw_zone(battle: &mut Battle, i: usize, config: Hbound) {
         }
         let mut inside = enemies(battle, zone);
         inside.sort_unstable();
-        timers.retain(|(j, _)| inside.contains(j));
-        for &j in &inside {
-            if !timers.iter().any(|(t, _)| *t == j) {
-                let first = battle.rng_draw();
-                timers.push((j, now + first));
+        timers.retain(|clock| inside.contains(&clock.target));
+        for target in inside {
+            if !timers.iter().any(|clock| clock.target == target) {
+                timers.push(Exposure {
+                    target,
+                    normal: now + battle.rng_draw(),
+                    heavy: None,
+                    check_mass: now,
+                });
             }
         }
-        for (target, next) in timers.iter_mut() {
-            if now + 1e-9 < *next || !battle.actors()[*target].alive {
-                continue;
-            }
-            *next += config.interval;
-            let target = *target;
-            let heavy = config.heavy_skill && battle.actors()[target].mass() >= config.heavy_at;
-            let amount = attack * config.damage
-                + if heavy {
-                    attack * config.heavy_damage
+        for clock in &mut timers {
+            let target = clock.target;
+            // The weight is checked on entry and every 0.1 s. Dropping
+            // below the threshold ends only the derived heavy_damage buff.
+            if config.heavy_skill && now + 1e-9 >= clock.check_mass {
+                clock.check_mass += 0.1;
+                if battle.actors()[target].mass() >= config.heavy_at {
+                    clock.heavy.get_or_insert_with(|| now + battle.rng_draw());
                 } else {
-                    0.
-                };
-            let mut hit = DamageEvent::new(None, DamageType::Arts, amount);
-            hit.credit = Some(i);
-            hit.attack_type = AttackType::Buff;
-            hit.calculation = Calculation::Precomputed;
-            hit.is_skill = true;
-            hit.tags = vec!["dot", "zone"];
-            battle.deal_damage(target, hit);
+                    clock.heavy = None;
+                }
+            }
+            let mut pulse = |next: &mut f64, scale: f64| {
+                if now + 1e-9 < *next || !battle.actors()[target].alive {
+                    return;
+                }
+                *next += config.interval;
+                let mut hit = DamageEvent::new(None, DamageType::Arts, attack * scale);
+                hit.credit = Some(i);
+                hit.attack_type = AttackType::Buff;
+                hit.calculation = Calculation::Precomputed;
+                hit.is_skill = true;
+                hit.tags = vec!["dot", "zone"];
+                battle.deal_damage(target, hit);
+            };
+            pulse(&mut clock.normal, config.damage);
+            if let Some(next) = &mut clock.heavy {
+                pulse(next, config.heavy_damage);
+            }
         }
         true
     });
+    // The slow is checked every three frames and lasts slightly longer than that, so it does not lapse in between.
     const SLOW_CHECK: f64 = 0.1;
     if config.slow > 0. {
         let key = format!("hbound:slow:{}:{serial}", i + 1);
@@ -210,10 +233,9 @@ fn zone_miss(battle: &mut Battle, _: usize, hit: &mut DamageEvent) {
         .0
         .iter()
         .filter_map(|zone| {
-            let (dx, dy) = (enemy.x - zone.x, enemy.y - zone.y);
             let config = zone.config;
             (battle.time() <= zone.until + 1e-9
-                && dx * dx + dy * dy <= config.radius * config.radius + 1e-9)
+                && enemy.overlaps_circle(zone.x, zone.y, config.radius))
                 .then(|| {
                     if enemy.mass() >= config.heavy_miss_at {
                         config.heavy_miss
@@ -227,7 +249,7 @@ fn zone_miss(battle: &mut Battle, _: usize, hit: &mut DamageEvent) {
         return;
     }
 
-    // zonesOf shares the most recent roll across all targets of the same enemy attack.
+    // All targets of the same enemy attack share one roll.
     let prior = enemy
         .content()
         .get::<MissRoll>()
@@ -249,7 +271,7 @@ fn zone_miss(battle: &mut Battle, _: usize, hit: &mut DamageEvent) {
 
 fn install_hbound(battle: &mut Battle, unit: usize) {
     let config = *battle.actors()[unit].unit_config::<Hbound>().unwrap();
-    // zonesOf installs one field listener, which remains after the caster leaves.
+    // One listener serves the whole field and remains after the caster leaves.
     if battle.content().get::<Zones>().is_none() {
         battle.content_mut().insert(Zones::default());
         battle.hooks_mut().on_damage_hit.on(300, false, zone_miss);
@@ -261,7 +283,8 @@ fn install_hbound(battle: &mut Battle, unit: usize) {
             .is_some_and(|count| count.active > 0)
     });
     let h = battle.hooks_mut();
-    h.on_skill_open.on_owned(unit, 0, false, |battle, i, _| {
+    // The zone is aimed when the cast fires.
+    h.on_skill_spell.on_owned(unit, 0, false, |battle, i, _| {
         if battle.hook_owner() == Some(i) {
             let config = *battle.actors()[i].unit_config::<Hbound>().unwrap();
             throw_zone(battle, i, config);

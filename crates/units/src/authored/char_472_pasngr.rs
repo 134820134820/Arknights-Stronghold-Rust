@@ -8,7 +8,7 @@ const N4: [[i32; 2]; 5] = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]];
 const ROWS: i32 = simcore_engine::engine::stage::ROWS;
 const COLS: i32 = simcore_engine::engine::stage::COLS;
 
-/// tier6.js bv: exact key, else the first key ending with `.key` / `]key`.
+/// The exact key, else the first key ending with `.key` or `]key`.
 fn bv(bb: &Value, key: &str, default: f64) -> f64 {
     if let Some(v) = bb[key].as_f64() {
         return v;
@@ -73,7 +73,10 @@ pub(super) fn configure(
             raw["skillText"]["genericRuntime"] = Value::Bool(false);
             *skill = generic_skill(&raw)?.ok_or("pasngr S3")?;
             skill.kind = instant_kind(skill.charges);
-            skill.rule = SkillTrigger::Default;
+            // An official trigger rule in the data stays; any other falls back to the default.
+            if skill.rule != SkillTrigger::Official {
+                skill.rule = SkillTrigger::Default;
+            }
             skill.attack.enabled = false;
             let area = grid(&d["skill"]["rangeGrid"]);
             skill.trigger_range = area.or_else(|| skill.range.clone());
@@ -144,16 +147,21 @@ fn keys_around(r: i32, c: i32, offsets: &[[i32; 2]]) -> Vec<u16> {
     offsets
         .iter()
         .map(|&[dr, dc]| (r + dr, c + dc))
-        .filter(|&(rr, cc)| rr >= 0 && rr < ROWS && cc >= 0 && cc < COLS)
+        .filter(|&(rr, cc)| (0..ROWS).contains(&rr) && (0..COLS).contains(&cc))
         .map(|(rr, cc)| (rr * COLS + cc) as u16)
         .collect()
 }
 
+// The storm requires an eligible enemy
+// for its centre. Every strike and
+// chain hop also skips invisible and
+// otherwise untargetable enemies.
 fn foe(b: &Battle, t: usize) -> bool {
     targetable_foe(&b.actors()[t])
 }
 
-// Choose the highest-HP enemy in skill range, breaking ties by earlier index.
+// Choose the highest-HP enemy in skill range, breaking ties by earlier index. The target is taken at the
+// start of the cast; the storm forms where it stands when the cast fires.
 fn open_storm(b: &mut Battle, i: usize) {
     let Some(st) = b.actors()[i]
         .unit_config::<Config>()
@@ -168,7 +176,19 @@ fn open_storm(b: &mut Battle, i: usize) {
             best = Some((t, hp));
         }
     }
-    let Some((t, _)) = best else { return };
+    b.set_spell_targets(i, best.map(|(t, _)| t).into_iter().collect());
+}
+
+fn spell_storm(b: &mut Battle, i: usize) {
+    let Some(st) = b.actors()[i]
+        .unit_config::<Config>()
+        .and_then(|c| c.storm.clone())
+    else {
+        return;
+    };
+    let Some(t) = b.spell_targets(i).first().copied().filter(|&t| b.actors()[t].alive) else {
+        return;
+    };
     let cloud = Cloud {
         centre: b.actors()[t].tile(),
         atk: b.actors()[i].attack(),
@@ -333,6 +353,11 @@ fn install_owned(b: &mut Battle, owner: usize) {
         h.on_skill_open.on_owned(owner, 0, false, |b, i, k| {
             if k.id == S3 && b.hook_owner() == Some(i) {
                 open_storm(b, i);
+            }
+        });
+        h.on_skill_spell.on_owned(owner, 0, false, |b, i, k| {
+            if k.id == S3 && b.hook_owner() == Some(i) {
+                spell_storm(b, i);
             }
         });
         h.on_tick.on_owned(owner, 0, false, |b, _| {

@@ -9,19 +9,20 @@ pub(super) fn read(input: AbilityInput<'_>) -> burn_hit::Params {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    // kitDsflys grants displacement immunity on arrival.
+    // Immune to displacement from arrival.
     spawn: Some(|battle, enemy, _| {
         let mut buff = Buff::new("reg:steady", Value::Null);
         buff.persist = true;
         buff.flags = json!({"noDisplace": true});
         battle.actor_mut(enemy).put(buff);
     }),
-    // The factory's ep rider uses the shared post-damage callback.
+    // The elemental damage added to its hits uses the shared after-damage hook.
     dealt: burn_hit::HOOKS.dealt,
     prepare_strike: Some(prefer_high_ground),
     ..Hooks::EMPTY
 };
 
+// High-ground operators in reach are attacked before the default target.
 fn prefer_high_ground(
     battle: &mut Battle,
     enemy: usize,
@@ -32,7 +33,7 @@ fn prefer_high_ground(
     let Some(definition) = battle.actors()[enemy].enemy_definition() else {
         return;
     };
-    let radius = definition.range_radius + 0.25;
+    let radius = definition.range_radius;
     if let Some(target) = battle
         .enemy_skill_targets(enemy, radius)
         .into_iter()

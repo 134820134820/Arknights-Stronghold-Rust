@@ -1,3 +1,4 @@
+// 号角.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{AttackType, Battle, Buff, DT, DamageEvent, HealOptions, UnitImpact};
@@ -8,12 +9,13 @@ const S2: &str = "skchr_horn_2";
 const S3: &str = "skchr_horn_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const OVERLOAD: &str = "horn:overload";
-// kits/shared/tier5.js AURA_IV and AURA_DUR.
+// Seconds between aura refreshes, and the lifetime of each refreshed buff.
 const AURA_INTERVAL: f64 = 0.25;
 const AURA_DURATION: f64 = 0.5;
 // Each application of S1 reveals
 // the target for one second.
 const FLARE_REVEAL: f64 = 1.0;
+// S2 overloads once half of its ammo is used. Then the module's refresh interval and buff lifetime.
 const AMMO_OVERLOAD: f64 = 0.5;
 const MODULE_INTERVAL: f64 = 0.2;
 const MODULE_DURATION: f64 = 0.3;
@@ -28,6 +30,8 @@ struct Horn {
     blood_def: f64,
     blocked_scale: f64,
     module_speed: f64,
+    initial_speed: f64,
+    initial_def: f64,
     flare_radius: f64,
     flare_duration: f64,
     ammo: usize,
@@ -101,6 +105,8 @@ pub(super) fn configure(
         blood_speed: n(t1, "attack_speed", 0.),
         blood_def: n(t1, "def", 0.),
         blocked_scale: n(&d["traitBb"], "atk_scale", 1.),
+        initial_speed: n(&d["moduleTalents"], "horn_e_003_t[attr].attack_speed", 0.),
+        initial_def: n(&d["moduleTalents"], "horn_e_003_t[attr].def", 0.),
         module_speed: n(&d["moduleTalents"], "attack_speed", 0.),
         flare_radius: n(bb, "projectile_range", 1.7),
         flare_duration: n(bb, "projectile_delay_time", 6.),
@@ -127,7 +133,7 @@ fn reveal(b: &mut Battle, i: usize, radius: f64) {
             if a.is_enemy()
                 && a.is_alive()
                 && !a.is_hidden()
-                && a.body_near(flare.position.0, flare.position.1, radius)
+                && a.overlaps_circle(flare.position.0, flare.position.1, radius)
             {
                 b.status(i, j, Status::Reveal, FLARE_REVEAL);
             }
@@ -165,7 +171,7 @@ fn burn(b: &mut Battle, i: usize, c: Horn) {
         state.accumulated -= c.overload_interval;
         let rate = c.overload_peak * ((state.elapsed - c.overload_start) / c.overload_ramp).min(1.);
         if rate > 0. {
-            b.lose_hp(
+            b.apply_skipped_loss(
                 i,
                 b.actors()[i].max_hp() * rate * c.overload_interval,
                 Some(i),
@@ -186,6 +192,7 @@ fn arts(b: &mut Battle, i: usize, j: usize, impact: UnitImpact) {
         b.actors()[i].attack() * impact.bonus_arts_scale,
     );
     hit.attack_type = AttackType::Splash;
+    hit.off_target = true;
     hit.is_skill = true;
     hit.tags = vec!["skill", "hornOverload"];
     b.deal_damage(j, hit);
@@ -211,6 +218,13 @@ fn install_owned(b: &mut Battle, i: usize) {
     b.hooks_mut().on_deploy.on_owned(i, 0, false, |b, i, _| {
         if b.hook_owner() == Some(i) {
             b.actor_mut(i).content_mut().get_or_default::<State>().blood = false;
+            let c = *b.actors()[i].unit_config::<Horn>().unwrap();
+            if c.initial_speed != 0. || c.initial_def != 0. {
+                b.actor_mut(i).put(Buff::new(
+                    "horn:beforeRevival",
+                    json!({"aspd": c.initial_speed, "defPct": c.initial_def}),
+                ));
+            }
         }
     });
     b.hooks_mut()
@@ -228,7 +242,9 @@ fn install_owned(b: &mut Battle, i: usize) {
                 return;
             }
             state.blood = true;
+            a.remove("horn:beforeRevival");
             *prevented = true;
+            // The buff comes first, since its max-HP cut rescales current HP at once; then HP is kept at 1 or more.
             a.put(Buff::new(
                 "horn:bloodBattle",
                 json!({
@@ -317,7 +333,7 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_damage_hit.on(0, false, |b, j, hit| {
         let Some(i) = hit
             .source
-            .filter(|_| hit.is_attack && hit.attack_type != AttackType::Splash)
+            .filter(|_| hit.is_attack && !hit.off_target)
         else {
             return;
         };

@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Battle, Buff};
+use simcore_engine::engine::{AttackType, Battle, Buff, Calculation, DamageEvent};
 use simcore_model::combat::{DamageType, DeathReason};
 use std::collections::BTreeSet;
 
@@ -12,7 +12,6 @@ struct Egir {
     members: Vec<usize>,
     following: Vec<usize>,
     mirrored: bool,
-    versioned: bool,
     damage: f64,
     base_hp: f64,
     hp_per_layer: f64,
@@ -38,6 +37,10 @@ impl Egir {
     }
 }
 
+pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
+    Some(&mut effects.seat_state.get_mut::<Egir>()?.members)
+}
+
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
     let replacement = ctx.effect_id == "bondeffect_egir_2";
     let p = match ctx.effect_id {
@@ -58,7 +61,6 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
         members,
         following,
         mirrored: ctx.player["side"] == "R",
-        versioned: ctx.versioned,
         damage: n(&p["damage_value"]),
         base_hp: n(&p["base_max_hp"]),
         hp_per_layer: n(&p["max_hp_per_stack"]),
@@ -83,6 +85,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
     Ok(())
 }
 
+// Generate all marks and stat inheritance before resolving any HP loss.
 fn devour(b: &mut Battle, egir: &Egir, first: usize) {
     let available = |b: &Battle, i: usize| {
         let a = &b.actors()[i];
@@ -100,11 +103,7 @@ fn devour(b: &mut Battle, egir: &Egir, first: usize) {
     order.sort_by_key(|&i| {
         let (r, c) = b.actors()[i].tile();
         let col = if egir.mirrored { -c } else { c };
-        if egir.versioned {
-            (r, col, i)
-        } else {
-            (col, -r, i)
-        }
+        (r, col, i)
     });
     let mut marked_by = vec![Vec::new(); b.operator_count()];
     let mut marks = Vec::new();
@@ -161,14 +160,15 @@ fn devour(b: &mut Battle, egir: &Egir, first: usize) {
         }
         let tier = actor.unit_content().map_or(1, |u| u.tier.max(1));
         if egir.damage > 0. && !actor.has_carried_health() {
-            b.lose_hp_credited(
-                target,
-                egir.damage,
-                DamageType::Phys,
-                Some(target),
-                Some(marker),
-                &[MARK],
-            );
+            // The mark's damage has the victim itself as its source: DEF applies,
+            // but no source calculation or modifier events.
+            let mut hit = DamageEvent::new(Some(target), DamageType::Phys, egir.damage);
+            hit.credit = Some(marker);
+            hit.attack_type = AttackType::Buff;
+            hit.calculation = Calculation::Precomputed;
+            hit.no_sp = true;
+            hit.tags.extend(["hpLoss", MARK]);
+            b.deal_skipped_damage(target, hit);
         }
         if layered.insert(target) {
             b.gain_layers(BOND, f64::from(tier), true, Some(marker), "bond", None);
@@ -177,6 +177,7 @@ fn devour(b: &mut Battle, egir: &Egir, first: usize) {
 }
 
 pub(super) fn install_hooks(h: &mut Hooks) {
+    // Add the passive after roster talents and before the initial deployment.
     h.on_roster_setup.on(-100, false, |b| {
         for (seat, first) in egir_seats(b) {
             let effects = b.field_effects(seat);
@@ -222,6 +223,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
             hand_switch(b, unit, reason);
         });
     });
+    // Refresh the persistent max-HP multiplier after the gain settles.
     h.on_bond_layer_gain
         .on(-100, false, |b, player, id, _, _, _, _| {
             if id != BOND {
@@ -252,6 +254,7 @@ fn egir_seats(b: &Battle) -> Vec<(usize, usize)> {
         .collect()
 }
 
+// Finish every player's opening devour before scanning for revives.
 fn start(b: &mut Battle) {
     let seats = egir_seats(b);
     for &(seat, _) in &seats {
@@ -293,10 +296,11 @@ fn start(b: &mut Battle) {
     }
 }
 
-// Earlier revive listeners have already put the unit back on the field.
+// Earlier revive listeners have already put the unit back on the field or handed it a revive card.
 fn knock_out(b: &mut Battle, i: usize, reason: DeathReason) {
     if reason != DeathReason::Killed
         || !b.actors()[i].is_waiting_operator()
+        || b.actors()[i].has_reborn_card()
         || !b.owner_effects(i).is_some_and(|(effects, local)| {
             effects
                 .seat_state
@@ -320,16 +324,19 @@ fn knock_out(b: &mut Battle, i: usize, reason: DeathReason) {
     }
 }
 
+// A member that 不屈 already revived through its card is skipped and keeps the seat's free revives.
 fn revive(b: &mut Battle, i: usize) {
     let seat = b.field_slot(i);
-    if b.field_effects(seat)
-        .seat_state
-        .get::<Revives>()
-        .is_some_and(|state| state.remaining > 0)
-        && b.redeploy_operator(i, None, false)
-        && let Some(revives) = b.field_effects_mut(seat).seat_state.get_mut::<Revives>()
+    if b.actors()[i].has_reborn_card() {
+        return;
+    }
+    // The revive is a free card with no redeploy time, which the seat's deployment poll brings back.
+    // The free revive is spent as the card is handed out.
+    if let Some(revives) = b.field_effects_mut(seat).seat_state.get_mut::<Revives>()
+        && revives.remaining > 0
     {
-        revives.remaining = revives.remaining.saturating_sub(1);
+        revives.remaining -= 1;
+        b.grant_reborn_card(i);
     }
 }
 
@@ -337,6 +344,7 @@ fn hand_switch(b: &mut Battle, unit: usize, reason: DeathReason) {
     let actor = &b.actors()[unit];
     if reason != DeathReason::Killed
         || !actor.is_waiting_operator()
+        || actor.has_reborn_card()
         || !b.owner_effects(unit).is_some_and(|(effects, local)| {
             effects
                 .seat_state
@@ -363,6 +371,14 @@ fn hand_switch(b: &mut Battle, unit: usize, reason: DeathReason) {
             }
             break;
         }
+    }
+}
+
+/// The health passive is applied after roster setup, so a late member needs a refresh of its own.
+pub(super) fn install_late(b: &mut Battle, seat: usize, local: usize) {
+    if members(b.field_effects_mut(seat)).is_some_and(|members| members.contains(&local)) {
+        let first = b.player_effect_roster(seat).1.start;
+        refresh(b, seat, first);
     }
 }
 

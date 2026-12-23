@@ -2,7 +2,7 @@ use super::*;
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Attr, Battle, Buff, DT, DamageEvent, DeathReason, hooks::Hooks,
+    Attr, Battle, Buff, DT, DamageEvent, DeathReason, hooks::Hooks,
 };
 use std::rc::Rc;
 
@@ -179,7 +179,7 @@ fn skill_damage(
     damage.is_attack = attack;
     damage.tags.push("skill");
     if splash {
-        damage.attack_type = AttackType::Splash;
+        damage.off_target = true;
     }
     b.deal_damage(target, damage);
 }
@@ -198,13 +198,13 @@ pub(super) fn install(hooks: &mut Hooks) {
             sword_bonus(b, i);
         }
     });
-    on_kit_tick::<Irene>(hooks, |b, _| {
-        for i in 0..b.actors().len() {
+    on_kit_tick::<Irene>(hooks, |b, _, slots| {
+        for &i in slots {
             sword_bonus(b, i);
         }
     });
     hooks.on_damage_hit.on(0, false, |b, target, damage| {
-        // tier1.js onHitBy only runs for enemy targets, even when we attack a registered ally.
+        // Her attacks can also hit allies, but this effect works on enemies only.
         if !b.actors()[target].is_enemy() {
             return;
         }
@@ -313,12 +313,38 @@ pub(super) fn install(hooks: &mut Hooks) {
                     .any(|target| !b.actors()[target].is_flying());
             }
         });
+    // S2 and the opening strike of S3 choose their targets at the start of the cast. The strike lands at the
+    // spell point on those still alive.
     hooks.on_skill_open.on(0, false, |b, unit, skill| {
+        let Some(c) = b.actors()[unit].unit_config::<Irene>() else {
+            return;
+        };
+        if skill.id == S2 {
+            let targets = b.grid_targets(unit, &c.grid, true).into_iter().take(c.cut_targets).collect();
+            b.set_spell_targets(unit, targets);
+        } else if skill.id == S3 {
+            // The opening strike of S3 also hits allied targets, after the enemies.
+            let mut targets = b.grid_targets_unsorted(unit, &c.grid, true);
+            targets.extend(b.ally_targets_in_grid(unit, &c.grid));
+            b.set_spell_targets(unit, targets);
+            let state = b
+                .actor_mut(unit)
+                .content_mut()
+                .get_or_default::<Deployment>();
+            state.cast_elapsed = 0.;
+            state.bombards = 0;
+        }
+    });
+    hooks.on_skill_spell.on(0, false, |b, unit, skill| {
+        let targets = b.spell_targets(unit);
         if skill.id == S2
             && let Some(c) = b.actors()[unit].unit_config::<Irene>()
         {
-            let (scale, span, max_mass, count) = (c.scale, c.levitate, c.cut_mass, c.cut_targets);
-            for target in b.grid_targets(unit, &c.grid, true).into_iter().take(count) {
+            let (scale, span, max_mass) = (c.scale, c.levitate, c.cut_mass);
+            for target in targets {
+                if !b.actors()[target].alive {
+                    continue;
+                }
                 skill_damage(
                     b,
                     unit,
@@ -340,15 +366,10 @@ pub(super) fn install(hooks: &mut Hooks) {
             return;
         };
         let (scale, span) = (c.scale, c.levitate);
-        let mut targets = b.grid_targets_unsorted(unit, &c.grid, true);
-        targets.extend(b.ally_targets_in_grid(unit, &c.grid));
-        let state = b
-            .actor_mut(unit)
-            .content_mut()
-            .get_or_default::<Deployment>();
-        state.cast_elapsed = 0.;
-        state.bombards = 0;
         for target in targets {
+            if !b.actors()[target].alive {
+                continue;
+            }
             skill_damage(
                 b,
                 unit,
@@ -391,7 +412,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             }
             let centre = candidates[(b.rng_draw() * candidates.len() as f64).floor() as usize];
             let (cx, cy) = b.actors()[centre].position();
-            let mut foes = b.centre_foes_in_radius((cx, cy), 1.1);
+            let mut foes = b.foes_overlapping_circle((cx, cy), 1.1); // S3 splash radius 1.1
             foes.extend(b.ally_targets_in_radius(unit, (cx, cy), 1.1));
             for target in foes {
                 skill_damage(

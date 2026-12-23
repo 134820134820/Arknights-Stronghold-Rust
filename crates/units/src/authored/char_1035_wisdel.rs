@@ -9,12 +9,13 @@ use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_wisdel_1", "skchr_wisdel_2", "skchr_wisdel_3"];
 const SHADOW: &str = "token_10035_wisdel_wward";
+// Splash radii in tiles (normal attack, S1, S3), seconds between shocks, the most shadows at once,
+// and a default grid.
 const SPLASH: f64 = 0.9;
 const S1_SPLASH: f64 = 1.1;
 const S3_SPLASH: f64 = 2.5;
 const SHOCK_GAP: f64 = 0.3;
 const SHADOW_CAP: usize = 3;
-const OVERLOAD_SHOTS: usize = 4;
 const X5: &[[i32; 2]] = &[[1, 0], [0, -1], [0, 0], [0, 1], [-1, 0]];
 
 #[derive(Debug, Clone, Copy)]
@@ -171,6 +172,7 @@ fn mark(b: &mut Battle, host: usize, target: usize) {
 fn blast(b: &mut Battle, host: usize, target: usize, kit: Kit) {
     b.actor_mut(target).remove(&mark_key(host));
     let centre = b.actors()[target].position();
+    // The shock hits enemies whose centre lies within the radius.
     let foes = b.centre_foes_in_radius(centre, kit.bomb_radius);
     for enemy in foes {
         let a = &b.actors()[host];
@@ -179,7 +181,7 @@ fn blast(b: &mut Battle, host: usize, target: usize, kit: Kit) {
             DamageType::Phys,
             a.s.atk * kit.bomb_scale * a.mul(Attr::AtkScaleMul),
         );
-        event.attack_type = AttackType::Splash;
+        event.off_target = true;
         event.tags.push("wisdel:bomb");
         b.deal_damage(enemy, event);
         if kit.bomb_stun > 0. && has_hp(b, enemy) {
@@ -232,7 +234,7 @@ fn summon(b: &mut Battle, host: usize, count: usize, sp: f64) {
             b.gain_skill_points(token, sp, SpSource::Init, SpGainOptions::IGNORE_LOCK);
         }
         if live(b, host)
-            // grantCamo's allySelectable reads host.s, which syncs her current HP.
+            // An isolated owner gets no camouflage.
             && !b.actors()[host].is_isolated()
             && b.tiles_in_grid(token, X5)
                 .any(|tile| tile == b.actors()[host].tile())
@@ -245,8 +247,8 @@ fn summon(b: &mut Battle, host: usize, count: usize, sp: f64) {
     }
 }
 
-// shadowKit.install: its tick listener is owned by the shadow and installed when it is made, so it
-// runs after the listeners installed with the roster (a 共振装置's trigger in the same tick, say).
+// The shadow owns its tick listener, installed when the shadow is made, so it runs after the listeners
+// installed with the roster (a 共振装置's trigger in the same tick, say).
 fn install_shadow(b: &mut Battle, token: usize) {
     b.hooks_mut().on_tick.on_owned(token, 0, false, |b, _| {
         let Some(token) = b.hook_owner() else { return };
@@ -315,6 +317,8 @@ fn shadow_hit(b: &mut Battle, token: usize, host: usize, kit: Shadow) {
     }
 }
 
+/// Grant the summon's SP at skill end,
+/// after the cast spends its initial SP.
 fn shadow_refill(b: &mut Battle, token: usize, kit: Shadow) {
     let sp = kit.sp_min + (b.rng_draw() * (kit.sp_max - kit.sp_min).max(1.)).floor();
     if sp > 0. {
@@ -352,7 +356,7 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_death.on(0, false, |b, unit| {
         if cfg(b, unit).is_some() {
             let key = mark_key(unit);
-            // battle.enemies, which still holds an enemy fallen this tick.
+            // Includes enemies fallen this tick.
             for i in 0..b.actors().len() {
                 if b.in_enemy_list(i) {
                     b.actor_mut(i).remove(&key);
@@ -387,16 +391,18 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_skill_tick.on_kit::<Kit>(|b, unit, skill| {
         if cfg(b, unit).is_some_and(|c| matches!(c.mode, Mode::Overload { .. }))
+            && !overloaded(b, unit)
             && b.actors()[unit].time_left <= skill.duration * 0.5 + 1e-9
         {
+            b.switch_attack_mode(unit, 2);
             b.actor_mut(unit)
                 .content_mut()
                 .get_or_default::<Overloaded>()
                 .0 = true;
         }
     });
-    // The overload attack rolls for targets at cast start and
-    // again at the strike. Its damage scale stays with the attack.
+    // The overload attack selects one target before each spell
+    // (modeVolley). Its damage scale stays with the attack.
     h.on_before_attack
         .on(-100, false, |b, unit, _, is_skill, profile| {
             if let Some(Kit {
@@ -435,14 +441,15 @@ pub(super) fn install(h: &mut Hooks) {
             }
             if !pool.is_empty() {
                 targets.clear();
-                for _ in 0..OVERLOAD_SHOTS {
-                    targets.push(pool[(b.rng_draw() * pool.len() as f64).floor() as usize]);
-                }
+                targets.push(pool[(b.rng_draw() * pool.len() as f64).floor() as usize]);
             }
         });
+    // attack@main_atk_scale: the attack's main target only. The engine's splash hits are attacks of NORMAL type too
+    // now, marked off_target.
     h.on_damage_hit.on(0, false, |b, _, hit| {
         if hit.is_attack
             && hit.attack_type == AttackType::Normal
+            && !hit.off_target
             && let Some(c) = hit.source.and_then(|i| cfg(b, i))
         {
             hit.amount *= c.main;
@@ -470,7 +477,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         for k in 1..=count {
             b.after_effect(SHOCK_GAP * k as f64, false, move |b| {
-                let foes = b.centre_foes_in_radius(point, radius);
+                let foes = b.foes_overlapping_circle(point, radius);
                 for target in foes {
                     if b.actors()[target].is_flying() {
                         continue;
@@ -484,7 +491,7 @@ pub(super) fn install(h: &mut Hooks) {
                     let amount =
                         a.s.atk * hit.attack_scale() * shock * boost * a.mul(Attr::AtkScaleMul);
                     let mut event = DamageEvent::new(Some(host), DamageType::Phys, amount);
-                    event.attack_type = AttackType::Splash;
+                    event.off_target = true;
                     event.is_skill = hit.is_skill();
                     event.tags = vec!["aftershock", "wisdel:shock"];
                     b.deal_damage(target, event);

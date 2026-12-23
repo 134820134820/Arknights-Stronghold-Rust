@@ -1,3 +1,4 @@
+// Airflow terrain, acting on allies and enemies.
 use super::*;
 use simcore_model::{json::tile, math::hypot};
 
@@ -18,9 +19,14 @@ struct Blower([Option<Flow>; TILES]);
 struct BlowerState {
     air_atk: f64,
     air_mul: Option<f64>,
-    /// The held multiplier comes from the equal-direction branch (MOVE_SPEED MULTIPLIER, not FINAL_SCALER).
+    /// The held multiplier comes from moving with the wind: it adds up with other speed multipliers instead of scaling the result.
     air_equal: bool,
     air_xy: Option<(f64, f64)>,
+}
+
+fn facing(value: &str) -> Option<(f64, f64)> {
+    let d = value.trim();
+    direction(d).or_else(|| direction(&d.to_ascii_uppercase()))
 }
 
 fn direction(value: &str) -> Option<(f64, f64)> {
@@ -87,15 +93,18 @@ pub(super) fn build(owners: DeviceOwners, data: &Value, grid: &Grid) -> Option<B
         .then(|| Box::new(Blower(flow)) as Box<dyn Rule>)
 }
 
-fn atk_layer(flow: Option<Flow>, actor: &Actor, atk: f64) -> Value {
+/// Facing the wind adds to percentage ATK bonuses. The
+/// opposite direction applies a final factor. Perpendicular
+/// wind applies that factor only for a penalty.
+fn atk_layer(flow: Option<Flow>, actor: &Actor, atk: f64) -> (Attr, f64) {
     let equal = flow.is_some_and(|f| {
-        let dir = direction(&actor.dir.trim().to_ascii_uppercase()).unwrap_or((1., 0.));
+        let dir = facing(&actor.dir).unwrap_or((1., 0.));
         dir.0 * f.direction.0 + dir.1 * f.direction.1 > 0.
     });
     if equal {
-        json!({"atkPct": atk})
+        (Attr::AtkPct,atk)
     } else {
-        json!({"atkMul": if atk < 0. { 1. + atk } else { atk }})
+        (Attr::AtkMul, if atk < 0. { 1. + atk } else { atk })
     }
 }
 
@@ -110,7 +119,7 @@ impl Rule for Blower {
         let flow = tile.and_then(|i| self.0[i]);
         if !actor.is_enemy() {
             let atk = flow.filter(|_| !actor.is_flying()).map_or(0., |f| {
-                let dir = direction(&actor.dir.trim().to_ascii_uppercase()).unwrap_or((1., 0.));
+                let dir = facing(&actor.dir).unwrap_or((1., 0.));
                 let dot = dir.0 * f.direction.0 + dir.1 * f.direction.1;
                 if dot > 0. {
                     f.atk[0]
@@ -128,7 +137,7 @@ impl Rule for Blower {
             {
                 actor.content_mut().get_or_default::<BlowerState>().air_atk = atk;
                 if atk != 0. {
-                    actor.put(Buff::new(AIRFLOW, atk_layer(flow, actor, atk)));
+                    actor.put(Buff::stats(AIRFLOW, [atk_layer(flow, actor, atk)]));
                 } else {
                     actor.remove(AIRFLOW);
                 }
@@ -166,11 +175,11 @@ impl Rule for Blower {
                 // Moving with the airflow adds to other movement-speed percentages. Against
                 // the airflow, a negative value multiplies final speed by one plus that value.
                 let mods = if equal {
-                    json!({"movePct": movement - 1.})
+                    (Attr::MovePct,movement - 1.)
                 } else {
-                    json!({"moveMul": movement})
+                    (Attr::MoveMul,movement)
                 };
-                actor.put(Buff::new(AIRFLOW, mods));
+                actor.put(Buff::stats(AIRFLOW, [mods]));
             } else {
                 actor.remove(AIRFLOW);
             }

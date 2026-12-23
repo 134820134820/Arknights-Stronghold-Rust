@@ -1,3 +1,5 @@
+// Faction membership includes nation, group, team and secondary affiliations. A combat bond alone does not
+// confer it. The list supplements the nation in the unit data for the affiliations these talents check.
 use simcore_engine::engine::Actor;
 
 const EXTRA_TAGS: &[(&str, &str)] = &[

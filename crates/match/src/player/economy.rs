@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     array,
-    bonds_meta::{LAYER_CAP, compute_bonds},
+    bonds_meta::LAYER_CAP,
     map_piece,
     match_state::Match,
     number,
@@ -57,15 +57,17 @@ impl Match {
             .prep_gate(self.players.get(player).ok_or(BAD_TARGET)?)
     }
 
-    pub fn after_spend(&mut self, player: usize, amount: f64, reason: &str) {
-        self.sync_command(player);
-        if amount > 0. {
-            self.emit_effect(
-                player,
-                "onSpend",
-                json!({"amount":amount,"reason":reason,"total":self.players[player].stats["gold"]}),
-            );
+    /// A pending reward's page covers the shop: until it is taken, the player can only take it or end the
+    /// preparation. No buying, selling, refreshing, freezing, levelling up, equipping, arts or commands.
+    pub(crate) fn reward_page(&self, player: usize) -> MoveResult {
+        if self
+            .players
+            .get(player)
+            .is_some_and(|ps| !ps.offers.is_empty())
+        {
+            return Err(MoveError("BAD_TARGET", Some("reward pending")));
         }
+        Ok(())
     }
 
     pub fn add_layers(
@@ -76,11 +78,9 @@ impl Match {
         require_active: bool,
         reason: &str,
     ) -> f64 {
-        if self.bond_disabled_in_draw(bond) {
-            return 0.;
-        }
+        // A core bond left out of the match still takes grants that need no activation.
         let ps = &mut self.players[player];
-        // A noStack bond never holds layers: every grant to it is lost (bondInfoDict noStack).
+        // Some bonds never hold layers: every grant to them is lost.
         if self.gd.bond(bond).is_none()
             || self.gd.no_stack(bond)
             || !n.is_finite()
@@ -90,7 +90,7 @@ impl Match {
             return 0.;
         }
         let before = ps.layers.get(bond).copied().unwrap_or(0.);
-        let add = n.floor().min(f64::from(LAYER_CAP) - before);
+        let add = n.floor().min(LAYER_CAP - before);
         if add <= 0. {
             return 0.;
         }
@@ -104,16 +104,32 @@ impl Match {
         add
     }
 
+    pub(crate) fn simple_price(&self, player: usize, slot: &Value) -> Option<f64> {
+        if let Some(price) = slot["pinnedPrice"].as_f64() {
+            return Some(price);
+        }
+        (!crate::builtin_meta::needs_price_hook(self, player, slot))
+            .then(|| Self::rounded_price(slot, &slot["basePrice"]))
+    }
+
     pub fn price_of(&mut self, player: usize, slot: &Value) -> f64 {
         if slot.is_null() {
             return 0.;
+        }
+        // The price tag read from outside.
+        if let Some(price) = slot["pinnedPrice"].as_f64() {
+            return price;
         }
         let event = self.emit_effect(
             player,
             "onPrice",
             json!({"slot":slot,"kind":slot["kind"],"id":slot["id"],"price":slot["basePrice"]}),
         );
-        let price = number(&event["price"]);
+        Self::rounded_price(slot, &event["price"])
+    }
+
+    fn rounded_price(slot: &Value, value: &Value) -> f64 {
+        let price = number(value);
         if price.is_finite() {
             (price + 0.5).floor().max(0.)
         } else {
@@ -121,90 +137,67 @@ impl Match {
         }
     }
 
-    fn roll_chess_slot(&mut self, player: usize) -> Value {
-        let ps = &self.players[player];
-        let extra = diy_entries(ps, true);
-        self.pool
-            .roll(
-                &mut self.rng.shop,
-                &RollOptions {
-                    max_tier: ps.shop.level,
-                    extra: &extra,
-                    ..Default::default()
-                },
-            )
-            .map_or(Value::Null, |id| {
-                shop_slot("chess", id, self.gd.chess_price(id))
-            })
-    }
-
-    fn roll_item_slot(&mut self, player: usize) -> Value {
-        let ps = &self.players[player];
-        let owned = self.owned_stock();
-        let bonds = (self.state.rules["shopBias"] == "bondBias")
-            .then(|| compute_bonds(&self.gd, ps, &self.state.rules));
-        let bias = bonds
-            .iter()
-            .flat_map(|b| b.iter())
-            .filter(|(_, b)| b.active)
-            .map(|(id, _)| id.as_str())
-            .collect();
-        self.pool
-            .roll_item(
-                &mut self.rng.shop,
-                ps.shop.level,
-                Some(&self.item_pool),
-                &owned.iter().collect::<Vec<_>>(),
-                &bias,
-            )
-            .map_or(Value::Null, |id| {
-                shop_slot("item", id, self.gd.item_price(id))
-            })
-    }
-
     pub fn roll_shop(&mut self, player: usize, keep_frozen: bool) {
-        let shop = &self.players[player].shop;
-        let layout = self.gd.shop_slots(shop.level);
+        let shop = &mut self.players[player].shop;
+        let level = shop.level;
+        let layout = self.gd.shop_slots(level);
         let (n_chess, n_item) = layout_counts(&layout, 0);
         let (old_chess, _) = layout_counts(
             shop.extra.get("layout").unwrap_or(&Value::Null),
             shop.slots.len(),
         );
-        let old = shop.slots.clone();
-        let keep = |index: usize, kind: &str| {
-            old.get(index)
+        let mut old = std::mem::take(&mut shop.slots);
+        let mut keep = |index: usize, kind: &str| {
+            old.get_mut(index)
                 .filter(|s| {
                     keep_frozen && s["kind"] == kind && !truthy(&s["sold"]) && truthy(&s["frozen"])
                 })
-                .cloned()
+                .map(Value::take)
         };
-        let mut fresh = Vec::new();
-        let mut slots = Vec::new();
+        let extra = diy_entries(&self.players[player], true);
+        let draw = self.pool.chess_draw(&RollOptions {
+            max_tier: level,
+            extra: &extra,
+            ..Default::default()
+        });
+        let mut slots = Vec::with_capacity(n_chess + n_item);
         for i in 0..n_chess {
             slots.push(
                 if let Some(kept) = (i < old_chess).then(|| keep(i, "chess")).flatten() {
                     kept
                 } else {
-                    fresh.push(i);
-                    self.roll_chess_slot(player)
+                    draw(&mut self.rng.shop).map_or(Value::Null, |id| {
+                        shop_slot("chess", id, self.gd.chess_price(id))
+                    })
                 },
             );
         }
-        for i in 0..n_item {
-            slots.push(keep(old_chess + i, "item").unwrap_or_else(|| self.roll_item_slot(player)));
+        drop(draw);
+        if n_item != 0 {
+            let stock = self.owned_stock();
+            let owned: Vec<_> = stock.iter().collect();
+            for i in 0..n_item {
+                slots.push(keep(old_chess + i, "item").unwrap_or_else(|| {
+                    self.pool
+                        .roll_item(&mut self.rng.shop, level, Some(&self.item_pool), &owned)
+                        .map_or(Value::Null, |id| {
+                            shop_slot("item", id, self.gd.item_price(id))
+                        })
+                }));
+            }
         }
         let shop = &mut self.players[player].shop;
         shop.slots = slots;
         shop.extra.insert("layout".into(), layout);
-        self.apply_bond_refresh(player, &fresh, n_chess);
-        let shop = &mut self.players[player].shop;
         for slot in shop.slots.iter_mut().filter(|s| !s.is_null()) {
             slot["frozen"] = json!(shop.frozen);
         }
     }
 
-    fn apply_bond_refresh(&mut self, player: usize, fresh: &[usize], n_chess: usize) {
+    /// A special refresh from a trait waits for the player's next refresh; a new round's goods leave it pending.
+    fn apply_bond_refresh(&mut self, player: usize) {
         let ps = &mut self.players[player];
+        let (n_chess, _) = layout_counts(&self.gd.shop_slots(ps.shop.level), 0);
         let Some(jobs) = ps
             .shop
             .extra
@@ -234,18 +227,18 @@ impl Match {
             .filter(|s| s["id"].as_str().is_some_and(has_bond))
             .count();
         let extra = diy_entries(ps, true);
-        for &i in fresh.iter().rev() {
+        for i in (0..n_chess).rev() {
             if found >= need {
                 break;
             }
-            if truthy(&slots[i]["frozen"]) || slots[i]["id"].as_str().is_some_and(has_bond) {
+            if slots[i]["id"].as_str().is_some_and(has_bond) {
                 continue;
             }
-            let filter = |id: &str, _: &_| has_bond(id);
+            let in_bond = |id: &str, _: &_| has_bond(id);
             let opts = RollOptions {
                 max_tier: ps.shop.level,
                 extra: &extra,
-                filter: Some(&filter),
+                filter: Some(&in_bond),
                 ..Default::default()
             };
             if let Some(id) = self.pool.roll(&mut self.rng.shop, &opts) {
@@ -303,33 +296,15 @@ impl Match {
             Some("item") if self.gd.item(id).is_some() => PieceKind::Item,
             _ => return Err(BAD_TARGET),
         };
-        if ps.hand_slot(&self.gd, kind).is_none() {
+        if ps.hand_slot(kind).is_none() {
             return Err(HAND_FULL);
         }
         Ok(kind)
     }
 
     pub fn buy(&mut self, player: usize, idx: usize) -> MoveResult {
-        if self.restrict_shop_during_offers
-            && self.players.get(player).is_some_and(|ps| {
-                !ps.offers.is_empty()
-                    && ps
-                        .shop
-                        .slots
-                        .get(idx)
-                        .is_some_and(|slot| slot["kind"] != "item")
-            })
-        {
-            return Err(crate::player::placement::MoveError(
-                "BAD_TARGET",
-                Some("reward pending"),
-            ));
-        }
-        self.apply_buy(player, idx)
-    }
-
-    fn apply_buy(&mut self, player: usize, idx: usize) -> MoveResult {
         self.gate(player)?;
+        self.reward_page(player)?;
         let mut slot = self.players[player]
             .shop
             .slots
@@ -340,7 +315,9 @@ impl Match {
         if truthy(&slot["sold"]) {
             return Err(SOLD_OUT);
         }
-        let price = self.price_of(player, &slot);
+        let price = self
+            .simple_price(player, &slot)
+            .unwrap_or_else(|| self.price_of(player, &slot));
         if self.players[player].funds < price {
             return Err(NO_FUNDS);
         }
@@ -351,7 +328,7 @@ impl Match {
         ps.shop.slots[idx] = slot.clone();
         let id = slot["id"].as_str().unwrap();
         let uid = match kind {
-            PieceKind::Chess => self.acquire_chess(player, id, true, false, "buy", false),
+            PieceKind::Chess => self.acquire_chess(player, id, true, "buy"),
             _ => self.acquire_item(
                 player,
                 id,
@@ -370,32 +347,16 @@ impl Match {
             player,
             "onBuy",
             piece,
-            None,
             json!({"slot":slot,"price":price,"kind":kind}),
-            None,
         );
-        self.after_spend(player, price, "buy");
+        self.sync_command(player);
         self.recompute_player(player);
         Ok(())
     }
 
     pub fn refresh(&mut self, player: usize) -> MoveResult {
-        if self.restrict_shop_during_offers
-            && self
-                .players
-                .get(player)
-                .is_some_and(|ps| !ps.offers.is_empty())
-        {
-            return Err(crate::player::placement::MoveError(
-                "BAD_TARGET",
-                Some("reward pending"),
-            ));
-        }
-        self.apply_refresh(player)
-    }
-
-    fn apply_refresh(&mut self, player: usize) -> MoveResult {
         self.gate(player)?;
+        self.reward_page(player)?;
         let ps = &mut self.players[player];
         let free = ps.shop.free_refreshes > 0;
         let price = if free { 0. } else { self.gd.refresh_price() };
@@ -406,32 +367,24 @@ impl Match {
         }
         ps.shop.frozen = false;
         self.roll_shop(player, false);
+        self.apply_bond_refresh(player);
+        self.after_refresh(player, free, price);
+        self.sync_command(player);
+        Ok(())
+    }
+
+    /// Count a refresh the player caused, by the button or by an item, and fire its effects.
+    pub(crate) fn after_refresh(&mut self, player: usize, free: bool, price: f64) {
         let ps = &mut self.players[player];
         bump(&mut ps.stats, "refreshes", 1.);
         bump(&mut ps.round, "refreshes", 1.);
         let ev = json!({"slots":ps.shop.slots,"free":free,"price":price});
         self.emit_effect(player, "onRefresh", ev);
-        self.after_spend(player, price, "refresh");
-        Ok(())
     }
 
     pub fn freeze(&mut self, player: usize) -> MoveResult {
-        if self.restrict_shop_during_offers
-            && self
-                .players
-                .get(player)
-                .is_some_and(|ps| !ps.offers.is_empty())
-        {
-            return Err(crate::player::placement::MoveError(
-                "BAD_TARGET",
-                Some("reward pending"),
-            ));
-        }
-        self.apply_freeze(player)
-    }
-
-    fn apply_freeze(&mut self, player: usize) -> MoveResult {
         self.gate(player)?;
+        self.reward_page(player)?;
         let shop = &mut self.players[player].shop;
         shop.frozen = !shop.frozen;
         for s in shop
@@ -445,11 +398,8 @@ impl Match {
     }
 
     pub fn level_up(&mut self, player: usize) -> MoveResult {
-        self.apply_level_up(player)
-    }
-
-    fn apply_level_up(&mut self, player: usize) -> MoveResult {
         self.gate(player)?;
+        self.reward_page(player)?;
         let ps = &mut self.players[player];
         if ps.shop.level >= self.gd.max_shop_level() {
             return Err(MoveError("MAX_LEVEL", None));
@@ -463,15 +413,17 @@ impl Match {
         ps.shop.upgrade_price = json!(self.gd.upgrade_base(level).unwrap_or(0.));
         self.open_level_slots(player);
         self.emit_effect(player, "onLevelUp", json!({"level":level,"price":price}));
-        self.after_spend(player, price, "levelUp");
+        self.sync_command(player);
         Ok(())
     }
 
     pub fn sell(&mut self, player: usize, uid: u64) -> MoveResult {
-        self.apply_sell(player, uid)
+        self.reward_page(player)?;
+        self.sell_by_effect(player, uid)
     }
 
-    fn apply_sell(&mut self, player: usize, uid: u64) -> MoveResult {
+    /// Only a command or another rule effect may bypass the reward page.
+    pub(crate) fn sell_by_effect(&mut self, player: usize, uid: u64) -> MoveResult {
         self.gate(player)?;
         let ps = &mut self.players[player];
         let loc = ps.find(uid).ok_or(BAD_TARGET)?;
@@ -483,18 +435,11 @@ impl Match {
         let mut piece = ps.detach(loc).unwrap();
         ps.remove_tokens_of(uid);
         for item in piece.items.replace(Vec::new()).into_iter().flatten() {
-            let _ = ps.stow(&self.gd, item, true, Stow::default());
+            let _ = ps.stow(item, true, Stow::default());
         }
         ps.return_copies(&self.gd, &mut self.pool, &mut piece);
         let gain = ps.sell_price_of(&self.gd, &piece);
-        let ev = self.dispatch_effect(
-            player,
-            "onSold",
-            Some(piece),
-            None,
-            json!({"gain":gain}),
-            None,
-        );
+        let ev = self.dispatch_effect(player, "onSold", Some(piece), json!({"gain":gain}));
         let ps = &mut self.players[player];
         ps.add_funds(ev["gain"].as_f64().map_or(1., |n| n.max(0.)));
         bump(&mut ps.stats, "sells", 1.);
@@ -513,4 +458,46 @@ fn layout_counts(layout: &Value, fallback: usize) -> (usize, usize) {
 }
 fn shop_slot(kind: &str, id: &str, price: f64) -> Value {
     json!({"kind":kind,"id":id,"basePrice":price,"frozen":false,"sold":false})
+}
+
+#[test]
+fn frozen_slots_survive_layout_growth_and_only_fresh_slots_draw() {
+    use crate::{gamedata::GameData, match_state::MatchOptions};
+    use std::sync::Arc;
+
+    let gd = Arc::new(GameData::new(
+        Arc::new(json!({
+            "config":{"modes":{"test":{"shopSlots":{"1":{"chess":3,"item":2}}}},
+                "economy":{"itemPoolCopies":{"1":1}}},
+            "chess":{"unit":{"visible":true,"tier":1}},
+            "items":{"owned":{"itemType":"EQUIP","tier":1},"free":{"itemType":"EQUIP","tier":1}}
+        })),
+        "test",
+    ));
+    let seat = serde_json::from_value(json!({"playerId":"p","seat":0})).unwrap();
+    let mut m = Match::new(gd, MatchOptions::default(), vec![seat]).unwrap();
+    m.players[0].temp[0] = Some(m.state.new_piece(PieceKind::Item, "owned"));
+    let shop = &mut m.players[0].shop;
+    shop.level = 1;
+    shop.extra
+        .insert("layout".into(), json!({"chess":2,"item":1}));
+    shop.slots = vec![
+        json!({"kind":"chess","id":"kept","frozen":true}),
+        json!({"kind":"chess","id":"sold","frozen":true,"sold":true}),
+        json!({"kind":"item","id":"moved","frozen":true}),
+    ];
+    let mut expected = m.rng.shop;
+    // Two fresh chess slots, one item tier and one available item.
+    for _ in 0..4 {
+        expected.draw();
+    }
+    m.roll_shop(0, true);
+    let ids: Vec<_> = m.players[0]
+        .shop
+        .slots
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["kept", "unit", "unit", "moved", "free"]);
+    assert_eq!(m.rng.shop.draw(), expected.draw());
 }

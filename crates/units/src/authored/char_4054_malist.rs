@@ -11,12 +11,15 @@ pub(super) fn configure(
 ) -> Result<(), String> {
     let bb = &d["skill"]["bb"];
     let talent = &d["namedTalents"][0]["bb"];
+    // Roll the attack bonus separately for every damage instance before defence.
+    // The body and drone can therefore get different results in the same volley.
     unit.kit_config = Some(std::rc::Rc::new(Insight {
         chance: n(talent, "prob", 0.),
         scale: n(talent, "atk_scale", 1.),
     }));
     unit.install_owned_hooks = Some(install_owned);
     if skill.id == S2 {
+        // S2 hits twice.
         const HITS: usize = 2;
         skill.kind = instant_kind(skill.charges);
         skill.attack.enabled = true;
@@ -26,7 +29,7 @@ pub(super) fn configure(
         skill.attack.funnel_attack =
             NonZeroUsize::new(HITS).map_or(FunnelAttack::Standard, FunnelAttack::BodyHits);
     } else {
-        // tier3.js statSkill leaves the normal funnel attack in place.
+        // S1 keeps the normal drone attack.
         skill.kind = SkillKind::Duration;
         attack_bonus(skill, bb);
         push_mod(&mut skill.mods, "aspd", n(bb, "attack_speed", 0.));

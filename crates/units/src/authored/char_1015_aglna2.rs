@@ -1,7 +1,7 @@
-// server/sim/content/kits/ops/op-aglna2.js — char_1015_aglna2, glide and markerKit.
+// The operator's kit, her glide and her marker summon.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, DeathReason, Flag};
+use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, DeathReason, Flag, MASS_LOSS};
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use std::{collections::BTreeSet, rc::Rc};
 
@@ -10,7 +10,10 @@ const MARKER: &str = "token_10071_aglna2_agairp";
 const CHANT: &str = "aglna2:chant";
 const MOVE: &str = "aglna2:move";
 const EXTRA: &str = "aglna2:extra";
-// op-aglna2.js X4, MOVE_CHECK and DANCE_IV.
+const TAKEOFF: &str = "aglna2:takeoff";
+/// S1 and S3 open with a take-off that takes the place of an attack: a 1.0 s clip, not scaled by
+/// attack speed. When it ends she switches to the attack mode, whose attack is ready at once.
+const TAKEOFF_TIME: f64 = 1.0;
 const X4: &[[i32; 2]] = &[
     [1, -1],
     [1, 0],
@@ -34,7 +37,6 @@ struct Angelina {
     light: f64,
     dance_atk: f64,
     dance_heal: f64,
-    chant: f64,
     levitate: f64,
     groundbind: f64,
     air_guard: f64,
@@ -44,6 +46,10 @@ struct Angelina {
     block_aspd: f64,
     free_aspd: f64,
 }
+
+/// Pending until the take-off attack is allowed to start.
+#[derive(Debug, Default)]
+struct Takeoff(bool);
 
 #[derive(Debug, Default)]
 struct Flight {
@@ -89,6 +95,7 @@ pub(super) fn configure(
             let mut expanded = range.clone();
             expanded.extend(X4.iter().filter(|p| !range.contains(p)).copied());
             s.range = Some(expanded.clone());
+            // Use the configured skill trigger grid when available, otherwise use the owner's active range.
             if s.rule != SkillTrigger::Official {
                 s.trigger_range = Some(expanded);
                 s.rule = SkillTrigger::ActiveRange;
@@ -108,7 +115,6 @@ pub(super) fn configure(
         light: n(t0, "mass_level", 3.),
         dance_atk: n(t1, "atk", 0.),
         dance_heal: n(t1, "hp_recovery_per_sec_by_max_hp_ratio", 0.),
-        chant: n(bb, "chant_duration", 0.),
         levitate: n(bb, "buff_duration_levitate", 0.),
         groundbind: n(bb, "buff_duration_ground_bound", 0.),
         air_guard: n(bb, "damage_resistance", 0.),
@@ -123,7 +129,7 @@ pub(super) fn configure(
 }
 
 fn glide(b: &mut Battle, unit: usize, levitate: f64, groundbind: f64) {
-    // op-aglna2.js glide: the sweep advances at speed 6 for 4 tiles, with a 3 × 1.3 head.
+    // The sweep advances at 6 tiles per second for 4 tiles, with a 3 × 1.3 head.
     let a = &b.actors()[unit];
     let (r, c) = a.tile();
     let (fr, fc) = a.front_tile();
@@ -165,6 +171,26 @@ fn glide(b: &mut Battle, unit: usize, levitate: f64, groundbind: f64) {
     }
 }
 
+/// The S1 and S3 take-off needs no target, so it can play on an empty lane. The mode that follows
+/// starts with its attack cooldown cleared.
+fn take_off(b: &mut Battle, unit: usize) {
+    let a = &b.actors()[unit];
+    if !a.alive
+        || !a.active
+        || !a.content().get::<Takeoff>().is_some_and(|t| t.0)
+        || a.flag(Flag::Disarm)
+    {
+        return;
+    }
+    let a = b.actor_mut(unit);
+    a.content_mut().get_or_default::<Takeoff>().0 = false;
+    a.reset_attack_cooldown();
+    let mut f = Buff::new(TAKEOFF, Value::Null);
+    f.left = TAKEOFF_TIME;
+    f.flags = json!({"disarm":true});
+    a.put(f);
+}
+
 fn extra_damage(b: &mut Battle, target: usize, hit: &DamageEvent) {
     let Some(unit) = hit.source else { return };
     let a = &b.actors()[unit];
@@ -177,6 +203,10 @@ fn extra_damage(b: &mut Battle, target: usize, hit: &DamageEvent) {
         || !e.is_enemy()
         || !e.alive
         || e.hp() <= 0.
+        // Ordinary damage triggers the bonus, including
+        // splash and periodic damage. Additional hits
+        // cannot trigger another bonus hit. Elemental
+        // buildup and direct HP loss do not qualify.
         || hit.kind == DamageType::Element
         || hit.attack_type == AttackType::Addition
         || hit.tags.iter().any(|tag| matches!(*tag, EXTRA | "addition"))
@@ -193,6 +223,8 @@ fn extra_damage(b: &mut Battle, target: usize, hit: &DamageEvent) {
     }
 }
 
+/// 失重 on each enemy in range while she is aloft, gone when the enemy leaves. An enemy has a single
+/// 失重 state whoever gives it (aura.rs MASS_LOSS).
 fn tick_weightless(b: &mut Battle, unit: usize) {
     let a = &b.actors()[unit];
     let key = format!("aglna2:weightless:{}", unit + 1);
@@ -201,26 +233,22 @@ fn tick_weightless(b: &mut Battle, unit: usize) {
     } else {
         Vec::new()
     };
-    // `for (const e of battle.enemies)`: a knocked-out enemy keeps the 失重 it held.
-    for j in 0..b.actors().len() {
-        if !b.in_enemy_list(j) {
-            continue;
-        }
-        let e = &b.actors()[j];
-        let present = e.buffs().iter().any(|buff| buff.key == key);
-        let want = in_range.contains(&j)
-            && !e.buffs().iter().any(|buff| {
-                buff.key != key
-                    && (buff.key.ends_with(":weightless") || buff.key.contains(":weightless:"))
-            });
-        if want && !present {
+    // Includes enemies knocked out this tick: they keep the 失重 they held.
+    let enemies: Vec<usize> = (0..b.actors().len())
+        .filter(|&j| b.in_enemy_list(j))
+        .collect();
+    b.lease_aura(
+        enemies,
+        &key,
+        Some(MASS_LOSS),
+        None,
+        |_, j| in_range.contains(&j),
+        || {
             let mut buff = Buff::new(&key, json!({"massFlat":-1}));
             buff.source = Some(unit);
-            b.actor_mut(j).put(buff);
-        } else if !want && present {
-            b.actor_mut(j).remove(&key);
-        }
-    }
+            buff
+        },
+    );
 }
 
 fn dance(b: &mut Battle, unit: usize, atk: f64, regen: f64) {
@@ -300,7 +328,8 @@ fn move_target(b: &Battle, unit: usize) -> Option<(i32, i32)> {
                 .is_some_and(|enemy| enemy.block_cnt <= a.block_capacity())
             && tile != a.tile()
             && b.battlefield().fly_destination(tile)
-            // tileOk: `downOn` or a living `unitAt` other than her marker; a piece waiting to return does not count.
+            // The tile must hold no downed unit and no living unit other than her marker; a piece waiting to
+            // return does not count.
             && !match flight.marker.filter(|&m| b.actors()[m].tile() == tile) {
                 Some(m) => b.reserved(tile, Some(m)),
                 None => b.occupied_or_down(tile),
@@ -378,7 +407,6 @@ fn check_flight(b: &mut Battle, unit: usize) {
         || !a.active
         || flight.moving
         || a.is_blocking()
-        // `!unit.canAct` (alive, deployed, not hidden, not stunned)
         || a.flag(Flag::Stun)
     {
         return;
@@ -387,7 +415,7 @@ fn check_flight(b: &mut Battle, unit: usize) {
         return;
     };
     let (ar, ac) = a.tile();
-    // op-aglna2.js MOVE_SPEED (2 tiles per second).
+    // She moves at 2 tiles per second.
     let span = simcore_engine::math::hypot(f64::from(r - ar), f64::from(c - ac)) / 2.;
     let activation = flight.activation;
     b.actor_mut(unit)
@@ -464,6 +492,18 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = b.actors()[unit].unit_config::<Angelina>().cloned() else {
             return;
         };
+        // The default attack and all three skills are ranged, with homing projectiles at 10 tiles/s.
+        b.hooks_mut().on_before_attack.on_owned(
+            unit,
+            0,
+            false,
+            |b, i, _, _, profile| {
+                if b.hook_owner() == Some(i) {
+                    profile.ranged = true;
+                    profile.projectile = Projectile::Orb;
+                }
+            },
+        );
         if c.mode == 2 {
             b.set_dynamic_skill_grid(unit, anchored_grid);
         }
@@ -482,6 +522,29 @@ pub(super) fn install(h: &mut Hooks) {
         b.hooks_mut().on_tick.on_owned(unit, 0, false, |b, _| {
             let Some(unit) = b.hook_owner() else { return };
             tick_weightless(b, unit);
+            take_off(b, unit);
+            // The chant starts before the skill opens; the engine has already reserved this window through
+            // begin_left.
+            let a = &b.actors()[unit];
+            if a.skill_begin_left() > 0.
+                && a.alive
+                && !a.hidden
+                && let Some(c) = a.unit_config::<Angelina>().filter(|c| c.mode == 1)
+                && !a.buffs().iter().any(|f| f.key == CHANT)
+            {
+                let (levitate, groundbind) = (c.levitate, c.groundbind);
+                let mut f = Buff::new(CHANT, Value::Null);
+                f.left = a.skill_begin_left() + simcore_engine::engine::DT;
+                f.flags = json!({"disarm":true,"invulnerable":true});
+                b.actor_mut(unit).put(f);
+                // Take off (10 frames), then emit the sweep during the chant.
+                b.after_effect(10. * simcore_engine::engine::DT, false, move |b| {
+                    let a = &b.actors()[unit];
+                    if a.alive && !a.hidden && a.skill_begin_left() > 0. {
+                        glide(b, unit, levitate, groundbind);
+                    }
+                });
+            }
             if let Some(c) = b.actors()[unit]
                 .unit_config::<Angelina>()
                 .filter(|c| c.mode == 2)
@@ -511,7 +574,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_before_status.on(0, false, |b, source, target, event| {
         if !source.is_some_and(|src| !b.actors()[src].is_enemy())
-            && event.status.is_status_resistible()
+            && event.resistible
             && b.actors()[target]
                 .buffs()
                 .iter()
@@ -566,14 +629,14 @@ pub(super) fn install(h: &mut Hooks) {
         f.flags = json!({"liftoff":true,"blockFly":true});
         b.actor_mut(unit).put(f);
         b.release(unit);
+        if c.mode != 1 {
+            b.actor_mut(unit)
+                .content_mut()
+                .get_or_default::<Takeoff>()
+                .0 = true;
+        }
         if c.mode == 1 {
-            if c.chant > 0. {
-                let mut f = Buff::new(CHANT, Value::Null);
-                f.left = c.chant;
-                f.flags = json!({"disarm":true,"invulnerable":true});
-                b.actor_mut(unit).put(f);
-            }
-            glide(b, unit, c.levitate, c.groundbind);
+            b.actor_mut(unit).remove(CHANT);
         } else if c.mode == 2 {
             let a = b.actor_mut(unit);
             let origin = (a.tile(), a.dir.clone());
@@ -582,7 +645,7 @@ pub(super) fn install(h: &mut Hooks) {
             flight.activation += 1;
         }
     });
-    // The skills' onEnd: before the skill's mods and range are removed.
+    // Skill end: before the skill's mods and range are removed.
     h.on_before_skill_cleanup.on(0, false, |b, unit| {
         let a = &b.actors()[unit];
         let Some(c) = a.unit_config::<Angelina>() else {
@@ -590,6 +653,11 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let mode = c.mode;
         b.actor_mut(unit).remove(CHANT);
+        b.actor_mut(unit).remove(TAKEOFF);
+        b.actor_mut(unit)
+            .content_mut()
+            .get_or_default::<Takeoff>()
+            .0 = false;
         if mode == 2 {
             b.actor_mut(unit).remove(MOVE);
             drop_marker(b, unit);

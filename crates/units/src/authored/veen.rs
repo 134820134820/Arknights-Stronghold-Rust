@@ -234,7 +234,7 @@ fn release(b: &mut Battle, i: usize, targets: &[usize], c: Veen) {
 }
 
 fn war_tick(b: &mut Battle, j: usize, buff: &Buff) {
-    let mut d = DamageEvent::legacy(
+    let mut d = DamageEvent::from_tags(
         buff.source,
         DamageType::Arts,
         buff.ticker.unwrap().data * buff.stacks as f64,
@@ -298,7 +298,7 @@ fn bounce(
     b.after_effect(0.5, false, move |b| {
         let (x, y) = b.actors()[from].position();
         let next = b
-            .foes_in_radius((x, y), 1.7) // BOUNCE_R checks body reach, then bounces sorts by centre.
+            .foes_overlapping_circle((x, y), 1.7) // Check the trigger, then sort by centre.
             .into_iter()
             .filter(|&j| !b.actors()[j].flag(Flag::Sleep))
             .map(|j| {
@@ -338,6 +338,7 @@ fn install_owned(b: &mut Battle, unit: usize) {
     h.on_tick.on_owned(unit, 0, false, |b, _| {
         update_talents(b, b.hook_owner().unwrap())
     });
+    // The locked targets are kept until the attack, and chosen again only if one may no longer be attacked.
     h.on_before_attack
         .on_owned(unit, 0, false, |b, i, targets, _, profile| {
             let legal = |j| attack_allowed(b, i, AttackCheck::LockedTarget(j));
@@ -352,7 +353,7 @@ fn install_owned(b: &mut Battle, unit: usize) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    // tier1.js toggleBuff is installed by the kit before the bond aura.
+    // The talent buff goes on before the bond aura.
     h.on_battle_start.on(1, false, |b| {
         for i in 0..b.operator_count() {
             update_talents(b, i);

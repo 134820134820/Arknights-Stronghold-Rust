@@ -1,4 +1,5 @@
 use super::*;
+use simcore_model::math::hypot;
 use simcore_engine::engine::DamageEvent;
 
 const CHANNEL: &str = "ab:channel";
@@ -36,7 +37,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         // The normal attack profile retains this tick-end value through the next attack phase.
         let stealthed = actor.stealthed();
         actor.content_mut().insert(NoAttack(stealthed));
-        tick_cooldown(actor, num(skill, "initCooldown", 0.));
+        // The jazzman attacks only while visible; being blocked reveals it. Once it has first been seen, the timer
+        // of `fire` runs only while it is visible.
+        tick_mode_skill(actor, "fire", num(skill, "initCooldown", 0.), !stealthed, false);
     }),
     attack_profile: Some(|actor, _| EnemyAttackProfile {
         melee: true,
@@ -50,48 +53,99 @@ pub(super) const HOOKS: Hooks = Hooks {
     ..Hooks::EMPTY
 };
 
+/// Flight speed of the lasso, in tiles per second.
+const LASSO_SPEED: f64 = 10.;
+
+/// When the ability's own cooldown, set as the lasso ends, is over. A cast needs both this and the skill's timer.
+#[derive(Debug, Default)]
+struct AbilityReady(f64);
+
 fn cast(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bool) -> Option<f64> {
     let p = ability.config::<Params>().unwrap();
+    let now = battle.time();
     let actor = &battle.actors()[source];
     if p.skill.is_null()
         || actor.stealthed()
-        || !actor.can_cast_enemy_skill(battle.time(), true)
+        || !can_cast_skill(actor, now, "fire")
         || actor.buffs().iter().any(|buff| buff.key == CHANNEL)
-        || actor
-            .content()
-            .get::<SkillCooldown>()
-            .map_or(num(&p.skill, "initCooldown", 0.), |c| c.0)
+        || actor.content().get::<AbilityReady>().is_some_and(|ready| now + 1e-9 < ready.0)
+        || skill_timer(actor, "fire").unwrap_or(num(&p.skill, "initCooldown", 0.))
             > 1e-9
     {
         return None;
     }
-    let target = battle
-        .enemy_skill_targets(source, p.range)
-        .into_iter()
-        .next()?;
+    // A target in range is needed to start, but the lasso picks its own target when it is thrown.
+    battle.enemy_skill_targets(source, p.range).into_iter().next()?;
+    let range = p.range;
     let bb = &p.skill["bb"];
     let duration = num(bb, "enemy_cnvsax[cd].duration", 0.);
     let interval = num(bb, "hit_interval", 0.5);
     if duration <= 0. || interval <= 0. {
         return None;
     }
-    let mut left = (duration / interval + 1e-9).floor().max(1.) as u32;
     let scale = num(bb, "atk_scale", 0.);
     let burn = num(bb, "ep_damage_ratio", 0.);
-    let cooldown = num(&p.skill, "cooldown", 0.).max(DT);
+    let cooldown = num(&p.skill, "cooldown", 0.);
+    let actor = battle.actor_mut(source);
+    // The lasso is thrown one attack interval after the cast starts. The cast lasts as long as the lasso does, so
+    // it is ended explicitly.
+    let throw = now + actor.interval();
+    begin_skill(actor, "fire", cooldown, f64::INFINITY);
+    let serial = cast_serial(actor, "fire");
     let mut buff = Buff::new(CHANNEL, Value::Null);
+    // Channelling stops its walk without counting as an immobilizing effect.
     buff.hold_route_movement = true;
     buff.flags = json!({"disarm": true});
-    buff.left = duration;
-    battle.actor_mut(source).put(buff);
-    battle.every_enemy_effect(source, interval, move |b| {
+    buff.persist = true;
+    actor.put(buff);
+    // The cooldown lasts `duration` from the throw and interrupts the cast as it ends.
+    let (mut connect, mut cd_end, mut pulses) = (f64::INFINITY, f64::INFINITY, 0.);
+    let mut target = usize::MAX;
+    let mut missed = false;
+    battle.every_effect(DT, false, move |b| {
+        let now = b.time();
         let e = &b.actors()[source];
-        if e.is_alive()
-            && !e.flag(Flag::Silence)
-            && !e.flag(Flag::Stun)
-            && b.actors()[target].is_alive()
-        {
-            let atk = e.attack();
+        let stopped = !cast_live(e, "fire", serial);
+        // Silence and stun break the lasso, and the ability's cooldown then runs from that moment.
+        let broken = e.flag(Flag::Silence) || e.flag(Flag::Stun);
+        if !stopped && !broken && cd_end.is_infinite() && now + 1e-9 >= throw {
+            match b.enemy_skill_targets(source, range).into_iter().next() {
+                Some(j) => {
+                    target = j;
+                    let from = b.actors()[source].position();
+                    let to = b.actors()[target].position();
+                    connect = now + hypot(to.0 - from.0, to.1 - from.1) / LASSO_SPEED;
+                    cd_end = now + duration;
+                }
+                // nobody to throw at: the ability ends before its spell, its cooldown untouched
+                None => missed = true,
+            }
+        }
+        let done = stopped
+            || missed
+            || broken
+            || (cd_end.is_finite() && !b.actors()[target].is_alive())
+            || now + 1e-9 >= cd_end;
+        if done {
+            let ready = if cd_end.is_infinite() {
+                f64::NEG_INFINITY
+            } else if broken {
+                now + cooldown
+            } else {
+                cd_end + cooldown
+            };
+            let e = b.actor_mut(source);
+            e.remove(CHANNEL);
+            e.content_mut().insert(AbilityReady(ready));
+            if !stopped {
+                finish_skill_cast(e, "fire");
+            }
+            return false;
+        }
+        // The lasso strikes as it connects and every `hit_interval` after that.
+        if now + 1e-9 >= connect + pulses * interval {
+            pulses += 1.;
+            let atk = b.actors()[source].attack();
             helpers::hurt(b, Some(source), target, atk * scale, DamageType::Arts);
             if burn > 0. && b.actors()[target].is_alive() {
                 let mut event = DamageEvent::new(
@@ -103,15 +157,8 @@ fn cast(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bool) -> 
                 event.tags.push("enemyAbility");
                 b.deal_damage(target, event);
             }
-            left -= 1;
-            if left > 0 {
-                return true;
-            }
         }
-        let e = b.actor_mut(source);
-        e.remove(CHANNEL);
-        e.content_mut().insert(SkillCooldown(cooldown));
-        false
+        true
     });
     Some(0.)
 }

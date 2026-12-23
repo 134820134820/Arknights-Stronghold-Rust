@@ -5,6 +5,8 @@ pub(super) fn read(input: AbilityInput<'_>) -> f64 {
     input.talent_or("Aura.range_radius", 1.5)
 }
 
+// Each parasite adds a layer to the same effect. When the
+// host is killed the combined effect summons only once.
 #[derive(Debug)]
 struct Replaced;
 

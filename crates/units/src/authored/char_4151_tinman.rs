@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Battle, Buff, Calculation, DT, DamageEvent, StatusEvent};
+use simcore_engine::engine::{
+    AttackType, Battle, Buff, Calculation, DT, DamageEvent, EnemyShotTarget, StatusEvent,
+};
+use simcore_model::math::hypot;
 use std::{collections::BTreeMap, rc::Rc};
 
 pub(super) const SKILLS: &[&str] = &["skchr_tinman_1", "skchr_tinman_2"];
@@ -88,7 +91,7 @@ fn sync(b: &mut Battle, index: usize) {
     let point = (zone.x, zone.y);
     let mut targets = Vec::new();
     if kind.wither > 1. {
-        targets = b.foes_in_radius(point, kind.radius);
+        targets = b.foes_overlapping_circle(point, kind.radius);
         targets.retain(|&j| !b.actors()[j].is_flying());
     }
     if kind.regen > 0. {
@@ -105,7 +108,7 @@ fn sync(b: &mut Battle, index: usize) {
             continue;
         }
         let mut f = if a.is_enemy() {
-            // refreshTinmanWither uses independent instances and selects the strongest at injury.
+            // Each zone adds an independent instance; the strongest one applies when damage is taken.
             let mut buff = Buff::new(WITHER, json!({"buffDamageMul": kind.wither}));
             buff.independent_limit = Some(usize::MAX);
             buff
@@ -125,28 +128,23 @@ fn sync(b: &mut Battle, index: usize) {
     b.content_mut().get_or_default::<Zones>().0[index] = Some(zone);
 }
 
-fn pulse(b: &mut Battle, i: usize, x: f64, y: f64, c: Tinman, attack: f64, damage: bool) {
-    for j in b.foes_in_radius((x, y), c.radius) {
+fn weaken(b: &mut Battle, i: usize, x: f64, y: f64, c: Tinman) {
+    if c.weak <= 0. {
+        return;
+    }
+    for j in b.foes_overlapping_circle((x, y), c.radius) {
         if b.actors()[j].is_flying() {
             continue;
         }
-        if c.weak > 0. {
-            let mut event = StatusEvent::new(Status::Weaken, 0.25 + 0.05);
-            event.value = Some(c.weak);
-            b.apply_status(Some(i), j, event);
-        }
-        if damage && c.damage > 0. {
-            let mut hit = DamageEvent::new(None, DamageType::Arts, attack * c.damage);
-            hit.credit = Some(i);
-            hit.attack_type = AttackType::Buff;
-            hit.calculation = Calculation::Precomputed;
-            hit.is_skill = true;
-            hit.tags = vec!["dot", "zone"];
-            b.deal_damage(j, hit);
-        }
+        let mut event = StatusEvent::new(Status::Weaken, 0.25 + 0.05);
+        event.value = Some(c.weak);
+        b.apply_status(Some(i), j, event);
     }
 }
 
+// An enemy entering the zone gets its own damage timer: the first tick comes after a random
+// 0 to 1 s, then one every 1 s. Leaving ends it, and entering again draws anew. Draws come from the
+// battle's random stream at the entry tick, in actor order.
 fn zone_damage(b: &mut Battle, i: usize, x: f64, y: f64, c: Tinman, attack: f64) {
     let until = b.time() + c.duration;
     let mut timers: Vec<(usize, f64)> = Vec::new();
@@ -156,13 +154,15 @@ fn zone_damage(b: &mut Battle, i: usize, x: f64, y: f64, c: Tinman, attack: f64)
             return false;
         }
         let mut inside: Vec<_> = b
-            .foes_in_radius((x, y), c.radius)
+            .foes_overlapping_circle((x, y), c.radius)
             .into_iter()
             .filter(|&j| !b.actors()[j].is_flying())
             .collect();
         inside.sort_unstable();
         timers.retain(|(j, _)| inside.contains(j));
-        for &j in &inside {
+        // the zone ends at `until` (its cleanup), and with it any enemy's dot; an enemy only now inside gets none
+        let open = now + 1e-9 < until;
+        for &j in inside.iter().filter(|_| open) {
             if !timers.iter().any(|(t, _)| *t == j) {
                 let first = b.rng_draw();
                 timers.push((j, now + first));
@@ -193,87 +193,162 @@ fn install_tinman(b: &mut Battle, i: usize) {
             .get::<Count>()
             .is_some_and(|s| s.running > 0)
     });
+    // The aim is chosen as the skill opens: a ground enemy in range, else a tile (S2 only; S1 cannot
+    // open without an enemy).
     b.hooks_mut()
         .on_skill_open
         .on_owned(i, 0, false, |b, i, _| {
             if b.hook_owner() != Some(i) {
                 return;
             }
+            let aim = match b.current_range_targets(i, true, true, None, 1).first() {
+                Some(&j) => Aim::Enemy(j),
+                None => Aim::Tile(front_first_tile(b, i)),
+            };
+            b.actor_mut(i).content_mut().insert(Input(Some(aim)));
+        });
+    // The bottle leaves when the cast fires. The enemy-aimed skill picks its ground target at that moment, or with
+    // none throws where the opening target is; the tile-aimed skill throws at its tile.
+    b.hooks_mut()
+        .on_skill_spell
+        .on_owned(i, 0, false, |b, i, _| {
+            if b.hook_owner() != Some(i) {
+                return;
+            }
+            let aim = b
+                .actor_mut(i)
+                .content_mut()
+                .get_or_default::<Input>()
+                .0
+                .take();
             let a = &b.actors()[i];
             let c = *a.unit_config::<Tinman>().unwrap();
             let attack = a.attack();
-            let (x, y) = b
-                .current_range_targets(i, true, true, None, 1)
-                .into_iter()
-                .next()
-                .or_else(|| {
-                    b.current_range_targets(i, true, false, None, 1)
-                        .into_iter()
-                        .next()
-                })
-                .map_or_else(
-                    || {
-                        let (x, y) = a.position();
-                        match a.dir.as_str() {
-                            "UP" => (x, y + 1.),
-                            "DOWN" => (x, y - 1.),
-                            "LEFT" => (x - 1., y),
-                            _ => (x + 1., y),
-                        }
-                    },
-                    |j| b.actors()[j].position(),
-                );
+            let from = a.position();
+            let (x, y) = match aim {
+                Some(Aim::Tile(point)) => point,
+                Some(Aim::Enemy(input)) => {
+                    let target = b
+                        .current_range_targets(i, true, true, None, 1)
+                        .first()
+                        .copied();
+                    b.actors()[target.unwrap_or(input)].position()
+                }
+                None => front_first_tile(b, i),
+            };
+            // The bottle counts as running from the throw. It flies to where the target stood, at BOTTLE_SPEED
+            // over the
+            // ground distance, does nothing on the way, and its zone lasts projectile_delay_time from the landing.
             let count = b.actor_mut(i).content_mut().get_or_default::<Count>();
             count.serial += 1;
             count.running += 1;
             let id = count.serial;
-            let zones = &mut b.content_mut().get_or_default::<Zones>().0;
-            let index = zones.len();
-            zones.push(Some(Zone {
-                source: i,
-                id,
-                x,
-                y,
-                config: c,
-                attack,
-                held: BTreeMap::new(),
-            }));
-            // startTinmanCoverage subscribes at landing, and the zone can outlive its caster.
-            let coverage = (c.wither > 1. || c.regen > 0.).then(|| {
-                let hooks = b.hooks_mut();
-                let tick = hooks.on_tick.on(0, false, move |b, _| sync(b, index));
-                let hit = hooks
-                    .on_damage_hit
-                    .on(0, false, move |b, _, _| sync(b, index));
-                (tick, hit)
-            });
-            b.after_effect(c.duration, false, move |b| {
-                if let Some((tick, hit)) = coverage {
-                    tick.remove();
-                    hit.remove();
-                }
-                if let Some(zone) = take_zone(b, index) {
-                    for (j, seq) in zone.held {
-                        b.actor_mut(j).remove_by_seq(seq);
-                    }
-                    b.actor_mut(i)
-                        .content_mut()
-                        .get_or_default::<Count>()
-                        .running -= 1;
-                }
-            });
-            sync(b, index);
-            let step = if c.alternate { 0.25 } else { 1. };
-            let total = (c.duration / step).round().max(1.) as usize;
-            let mut elapsed = 0;
-            if !c.alternate && c.damage > 0. {
-                zone_damage(b, i, x, y, c, attack);
-            }
-            b.every_effect(step, true, move |b| {
-                sync(b, index);
-                pulse(b, i, x, y, c, attack, c.alternate && elapsed % 4 == 0);
-                elapsed += 1;
-                elapsed < total
-            });
+            b.projectile_from(
+                i,
+                from,
+                EnemyShotTarget::Point(x, y),
+                BOTTLE_SPEED,
+                true,
+                move |b, _, _, _| land(b, i, id, (x, y), c, attack),
+            );
         });
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Aim {
+    Enemy(usize),
+    Tile((f64, f64)),
+}
+
+/// The ability the cast opened with and its input.
+#[derive(Debug, Default)]
+struct Input(Option<Aim>);
+
+/// Target tile of S2: of the tiles in range, the least turned from Tin Man's facing, then the farthest,
+/// then range order. Returns the tile's centre.
+fn front_first_tile(b: &Battle, i: usize) -> (f64, f64) {
+    let a = &b.actors()[i];
+    let (x, y) = a.position();
+    let facing = match a.dir.as_str() {
+        "UP" => (0., 1.),
+        "DOWN" => (0., -1.),
+        "LEFT" => (-1., 0.),
+        _ => (1., 0.),
+    };
+    let angle = |(dx, dy): (f64, f64)| {
+        let length = hypot(dx, dy);
+        if length < 1e-9 {
+            0.
+        } else {
+            ((dx * facing.0 + dy * facing.1) / length)
+                .clamp(-1., 1.)
+                .acos()
+        }
+    };
+    let mut best: Option<((f64, f64), f64, f64)> = None;
+    for (row, col) in b.range_tiles_of(i) {
+        let tile = (f64::from(col), f64::from(row));
+        let offset = (tile.0 - x, tile.1 - y);
+        let (turn, far) = (angle(offset), hypot(offset.0, offset.1));
+        let better =
+            best.is_none_or(|(_, t, f)| turn < t - 1e-6 || (turn <= t + 1e-6 && far > f + 1e-6));
+        if better {
+            best = Some((tile, turn, far));
+        }
+    }
+    best.map_or((x + facing.0, y + facing.1), |(tile, _, _)| tile)
+}
+
+/// Tiles per second.
+const BOTTLE_SPEED: f64 = 3.;
+
+fn land(b: &mut Battle, i: usize, id: usize, (x, y): (f64, f64), c: Tinman, attack: f64) {
+    let zones = &mut b.content_mut().get_or_default::<Zones>().0;
+    let index = zones.len();
+    zones.push(Some(Zone {
+        source: i,
+        id,
+        x,
+        y,
+        config: c,
+        attack,
+        held: BTreeMap::new(),
+    }));
+    // Coverage is tracked from landing on, and the zone can outlive its caster.
+    let coverage = (c.wither > 1. || c.regen > 0.).then(|| {
+        let hooks = b.hooks_mut();
+        let tick = hooks.on_tick.on(0, false, move |b, _| sync(b, index));
+        let hit = hooks
+            .on_damage_hit
+            .on(0, false, move |b, _, _| sync(b, index));
+        (tick, hit)
+    });
+    b.after_effect(c.duration, false, move |b| {
+        if let Some((tick, hit)) = coverage {
+            tick.remove();
+            hit.remove();
+        }
+        if let Some(zone) = take_zone(b, index) {
+            for (j, seq) in zone.held {
+                b.actor_mut(j).remove_by_seq(seq);
+            }
+            b.actor_mut(i)
+                .content_mut()
+                .get_or_default::<Count>()
+                .running -= 1;
+        }
+    });
+    sync(b, index);
+    let step = if c.alternate { 0.25 } else { 1. };
+    let total = (c.duration / step).round().max(1.) as usize;
+    let mut elapsed = 0;
+    if c.damage > 0. {
+        zone_damage(b, i, x, y, c, attack);
+    }
+    b.every_effect(step, true, move |b| {
+        sync(b, index);
+        weaken(b, i, x, y, c);
+        elapsed += 1;
+        elapsed < total
+    });
 }

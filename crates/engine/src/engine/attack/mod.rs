@@ -1,5 +1,5 @@
-//! Damage and healing stages follow `server/sim/attack/`. Attack turns and target
-//! selection enter from the sibling `attacks` and `targeting` modules.
+//! Damage and healing stages. Attack turns and target selection enter from the
+//! sibling `attacks` and `targeting` modules.
 
 mod calculation;
 mod effects;
@@ -8,5 +8,5 @@ pub(super) mod heal;
 mod health;
 pub(super) mod helpers;
 mod hit;
-mod legacy;
+mod recovery;
 mod transfer;

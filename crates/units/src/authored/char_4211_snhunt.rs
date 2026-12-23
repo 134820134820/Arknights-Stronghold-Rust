@@ -20,7 +20,6 @@ struct Magazine {
     reload: f64,
     reloaded_from_empty: bool,
     last_attack: Option<f64>,
-    special_target: Option<usize>,
 }
 
 pub(super) fn configure(
@@ -47,6 +46,8 @@ pub(super) fn configure(
         beast_scale: n(talent, "atk_scale", 1.0),
         cold: n(talent, "cold", 3.0),
     }));
+    // The skill needs at least one bullet in the magazine; so does an attack.
+    unit.kit_trigger = Some(|b, i| b.actors()[i].content.get::<Magazine>().is_some_and(|m| m.rounds > 0));
     unit.attack_condition = Some(|b, i, check| {
         matches!(check, AttackCheck::Target(_))
             || b.actors()[i]
@@ -94,7 +95,6 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 magazine.rounds = config.max;
                 magazine.reloaded_from_empty = false;
                 magazine.last_attack = None;
-                magazine.special_target = None;
             }
         });
     hooks
@@ -120,7 +120,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
             }
         });
     hooks
-        .on_skill_open
+        .on_skill_spell
         .on_owned(owner, 0, false, |battle, unit, skill| {
             if battle.hook_owner() != Some(unit) || skill.id != SKILLS[1] {
                 return;
@@ -129,66 +129,69 @@ fn install_owner(b: &mut Battle, owner: usize) {
             let Some(special) = actor.unit_config::<Hunter>().and_then(|c| c.special) else {
                 return;
             };
-            let from = actor.position();
-            let target = battle
-                .current_range_targets(unit, true, false, None, 1)
-                .first()
-                .copied();
-            battle
-                .actor_mut(unit)
-                .content_mut()
-                .get_or_default::<Magazine>()
-                .special_target = target;
-            if let Some(target) = target {
-                battle.projectile_from(
-                    unit,
-                    from,
-                    target,
-                    16.,
-                    false,
-                    move |battle, target, _, _| {
-                        let Some(target) = target else { return };
-                        let actor = &battle.actors()[target];
-                        let still = actor.blocker().is_some()
-                            || actor.flag(Flag::Stun)
-                            || actor.flag(Flag::NoMove)
-                            || !actor.is_moving();
-                        // Both versions of the season skill fire a double shot.
-                        for _ in 0..2 {
-                            if !battle.actors()[target].alive {
-                                break;
-                            }
+            let cast = actor.skill_casts();
+            let deployment = actor.deployment();
+            // The cast has no target of its own: the first bolt picks one, and the second keeps it unless it died.
+            let mut target: Option<usize> = None;
+            let mut fire = move |battle: &mut Battle| {
+                let a = &battle.actors()[unit];
+                // A due timer may run before the skill handles this frame's stun.
+                if !a.alive
+                    || !a.active
+                    || a.cannot_use_abilities()
+                    || a.deployment() != deployment
+                    || a.skill_casts() != cast
+                {
+                    return;
+                }
+                target = target.filter(|&j| battle.actors()[j].alive).or_else(|| {
+                    battle
+                        .current_range_targets(unit, true, false, None, 1)
+                        .first()
+                        .copied()
+                });
+                if let Some(target) = target {
+                    battle.projectile_from(
+                        unit,
+                        battle.actors()[unit].position(),
+                        target,
+                        16.,
+                        false,
+                        move |battle, target, _, _| {
+                            let Some(target) = target else { return };
+                            let actor = &battle.actors()[target];
+                            let still = actor.blocker().is_some()
+                                || actor.flag(Flag::Stun)
+                                || actor.flag(Flag::NoMove)
+                                || !actor.is_moving();
                             let amount =
                                 battle.actors()[unit].attack() * special[usize::from(still)];
                             let mut event = DamageEvent::new(Some(unit), DamageType::Phys, amount);
                             event.is_skill = true;
                             event.tags = vec!["skill", "snhunt"];
                             battle.deal_damage(target, event);
-                        }
-                    },
-                );
-            }
+                        },
+                    );
+                } else {
+                    battle.spell_found_no_target(unit);
+                }
+            };
+            fire(battle);
+            battle.after_effect(0.18, false, fire);
         });
     hooks
         .on_skill_start
-        .on_owned(owner, 0, false, |battle, unit, skill| {
+        .on_owned(owner, 0, false, |battle, unit, _| {
             if battle.hook_owner() != Some(unit) {
                 return;
             }
             let Some(config) = battle.actors()[unit].unit_config::<Hunter>().copied() else {
                 return;
             };
-            let target = if skill.id == SKILLS[1] {
-                battle.actors()[unit]
-                    .content
-                    .get::<Magazine>()
-                    .and_then(|m| m.special_target)
-            } else {
-                battle
-                    .current_range_targets(unit, true, false, None, 1)
-                    .first()
-                    .copied()
-            };
+            let target = battle
+                .current_range_targets(unit, true, false, None, 1)
+                .first()
+                .copied();
             let Some(target) = target else {
                 return;
             };
@@ -210,10 +213,11 @@ fn install_owner(b: &mut Battle, owner: usize) {
             let actor = &battle.actors()[unit];
             if actor.can_act()
                 && battle.auto_skill_ready(unit)
-                && actor.content.get::<Magazine>().is_some_and(|m| m.rounds == 0)
-                && !battle
-                    .current_range_targets(unit, true, false, None, 1)
-                    .is_empty()
+                && actor
+                    .content
+                    .get::<Magazine>()
+                    .is_some_and(|m| m.rounds == 0)
+                && battle.range_has(unit, false, 1)
             {
                 battle.activate_ready_skill(
                     unit,

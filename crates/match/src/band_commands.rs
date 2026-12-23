@@ -35,7 +35,15 @@ pub fn skill_rows(gd: &GameData) -> impl Iterator<Item = &Value> {
 
 pub fn command_skill<'a>(gd: &'a GameData, ps: &PlayerState) -> Option<&'a Value> {
     let id = ps.command["currentEffectId"].as_str()?;
-    skill_rows(gd).find(|s| s["effectId"] == id)
+    gd.command_skill(id)
+}
+
+fn limit_counter(skill: &Value) -> Option<&'static str> {
+    match skill["availType"].as_str() {
+        Some("ALL_LIMIT") => Some("totalUsed"),
+        Some("ROUND_RESET") => Some("used"),
+        _ => None,
+    }
 }
 
 pub fn command_bond_overrides(gd: &GameData, ps: &PlayerState) -> Map<String, Value> {
@@ -73,12 +81,6 @@ fn command_unlocked(skill: &Value, ps: &PlayerState, round: i32) -> bool {
         Some("band_skill_load_by_round") => f64::from(round) >= number(a),
         Some("band_skill_load_by_shop_lv") => f64::from(ps.shop.level) >= number(a),
         Some("band_skill_load_by_coin_cost") => number(&ps.stats["gold"]) >= number(a),
-        Some("band_skill_load_by_bond_act_count") => {
-            a.as_str()
-                .and_then(|id| ps.bonds.get(id))
-                .map_or(0., |b| f64::from(b.count))
-                >= unlock.get(1).map_or(f64::NAN, number)
-        }
         _ => false,
     }
 }
@@ -101,13 +103,14 @@ impl Match {
                 json!({"bandId":ps.band_id,"currentEffectId":null,"records":{},"swapped":false});
             activate(ps, first, round);
         }
+        // Bounds malformed chains.
         for _ in 0..74 {
             let Some(skill) = command_skill(&self.gd, ps) else {
                 break;
             };
             let Some(next) = skill["next"]
                 .as_str()
-                .and_then(|id| skill_rows(&self.gd).find(|s| s["effectId"] == id))
+                .and_then(|id| self.gd.command_skill(id))
             else {
                 break;
             };
@@ -241,6 +244,8 @@ impl Match {
                 for row in r0..=r1 {
                     for col in c0..=c1 {
                         let tile = board::stage_tile(stage, board::field_tile(field, (row, col)));
+                        // Exclude route entrances and exits before
+                        // applying the skill's tile selection rule.
                         if tile["passable"] != "ALL"
                             || matches!(tile["tileKey"].as_str(), Some("tile_start" | "tile_end"))
                         {
@@ -271,6 +276,24 @@ impl Match {
         }
     }
 
+    /// Restore the uses already spent from the number of uses left.
+    pub fn restore_command_counter(&mut self, seat: usize, left: f64) -> Result<(), String> {
+        let ps = &mut self.players[seat];
+        let skill = command_skill(&self.gd, ps).ok_or("no command for counter")?;
+        let key = limit_counter(skill).ok_or("command has no use counter")?;
+        let limit = number(&skill["availCount"]);
+        if left.fract() != 0. || left < 0. || left > limit {
+            return Err("invalid remaining command uses".into());
+        }
+        let id = skill["effectId"].as_str().ok_or("missing command ID")?;
+        let record = &mut ps.command["records"][id];
+        if key == "used" {
+            record["round"] = json!(self.state.round);
+        }
+        record[key] = json!(limit - left);
+        Ok(())
+    }
+
     pub fn command_view(&self, seat: usize) -> Value {
         let ps = &self.players[seat];
         let Some(s) = command_skill(&self.gd, ps) else {
@@ -278,18 +301,14 @@ impl Match {
         };
         let id = s["effectId"].as_str().unwrap();
         let st = &ps.command["records"][id];
-        let used = if st["round"] == self.state.round {
-            number(&st["used"])
-        } else {
-            0.
-        };
-        let uses_left = match s["availType"].as_str() {
-            Some("ALL_LIMIT") => {
-                Some((number(&s["availCount"]) - number(&st["totalUsed"])).max(0.))
-            }
-            Some("ROUND_RESET") => Some((number(&s["availCount"]) - used).max(0.)),
-            _ => None,
-        };
+        let uses_left = limit_counter(s).map(|key| {
+            let used = if key == "used" && st["round"] != self.state.round {
+                0.
+            } else {
+                number(&st[key])
+            };
+            (number(&s["availCount"]) - used).max(0.)
+        });
         let cooldown = (number(&st["readyRound"]) - f64::from(self.state.round)).max(0.);
         let reason = if s["type"] == "NONE" {
             Some("locked")
@@ -340,7 +359,9 @@ impl Match {
         if !array(&view["targets"]).contains(target) {
             return Err(BAD_TARGET);
         }
-        let plan = self.command_plan(seat, &skill, target).ok_or(BAD_TARGET)?;
+        let plan = self
+            .draw_meta(|m, rng| m.command_plan(rng, seat, &skill, target))
+            .ok_or(BAD_TARGET)?;
         let ps = &mut self.players[seat];
         let cost = number(&ps.command["records"][id]["currentCost"]);
         ps.spend(cost);
@@ -370,7 +391,7 @@ impl Match {
             }
         }
         self.apply_command_plan(seat, plan);
-        self.after_spend(seat, cost, "command");
+        self.sync_command(seat);
         self.recompute_player(seat);
         Ok(())
     }
@@ -529,10 +550,47 @@ impl Match {
         out
     }
 
+    pub(crate) fn map_commands(&self) -> Vec<Value> {
+        let mut sources: Vec<_> = self
+            .alive_players()
+            .filter_map(|ps| {
+                let skill = command_skill(&self.gd, ps)?;
+                let id = skill["effectId"].as_str()?;
+                let effect = self.gd.effect(id)?;
+                if !array(&effect["buffs"])
+                    .iter()
+                    .any(simcore_model::effect_content::is_map_grant)
+                {
+                    return None;
+                }
+                let golden = ps
+                    .board
+                    .iter()
+                    .filter(|(_, piece)| {
+                        piece.kind == PieceKind::Chess && self.gd.is_golden(&piece.id)
+                    })
+                    .count();
+                Some((
+                    ps.seat,
+                    json!({"seat":ps.seat,"bandId":ps.band_id,"effectId":id,"goldenChess":golden}),
+                ))
+            })
+            .collect();
+        sources.sort_by_key(|(seat, _)| *seat);
+        sources.into_iter().map(|(_, source)| source).collect()
+    }
+
     pub fn command_battle_input(&self, seat: usize, units: &mut [Value]) -> Map<String, Value> {
         let ps = &self.players[seat];
         let Some(skill) = command_skill(&self.gd, ps) else {
-            return Map::new();
+            let mut input = Map::new();
+            if let Some(id) = ps.command["currentEffectId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+            {
+                input.insert("commandEffectId".into(), json!(id));
+            }
+            return input;
         };
         let marks: Vec<_> = ps
             .command_marks
@@ -596,7 +654,7 @@ impl Match {
                         p.kind == PieceKind::Chess
                             && ps.legal(&self.gd, &map, self.state.round, p, (row, col), None)
                     }) {
-                        let mut reserve = crate::preview::chess_input(self, ps, p);
+                        let mut reserve = crate::battle_input::chess_input(self, ps, p);
                         reserve
                             .as_object_mut()
                             .unwrap()

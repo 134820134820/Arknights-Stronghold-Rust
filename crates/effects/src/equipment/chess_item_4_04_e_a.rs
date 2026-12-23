@@ -8,9 +8,12 @@ pub(super) enum Condition {
     Chance(f64),
     Burst,
     Distant(f64),
-    HardControl,
+    ResistibleEffect,
 }
 
+/// An attack bonus scales ATK before
+/// DEF and RES. A damage bonus scales
+/// the amount left after mitigation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stage {
     /// Scale the attack before mitigation.
@@ -45,6 +48,9 @@ pub(super) fn apply(unit: usize, p: Option<&Value>, effects: &mut PlayerEffects)
 
 pub(super) fn install(hooks: &mut Hooks) {
     hooks.on_effect_setup.on(0, true, |battle| {
+        if !may_have_item::<ItemHit>(battle) {
+            return;
+        }
         battle
             .hooks_mut()
             .on_damage_hit
@@ -117,6 +123,7 @@ impl ItemHit {
                     1.0
                 }
             }
+            // Only hits on a target in elemental burst.
             Condition::Burst => {
                 if !item_proc && battle.actors()[target].flag(Flag::BurstLock) {
                     self.scale
@@ -133,14 +140,14 @@ impl ItemHit {
                     1.0
                 }
             }
-            Condition::HardControl => {
+            Condition::ResistibleEffect => {
+                // acarm144 checks the buff's resistance tag, not immobilization.
+                // The slowdown key represents the YES parent (Closure/Sargon)
+                // and its internal modifier. Pre-timed stuns also keep their tag.
                 if !item_proc
-                    && (foe.flag(Flag::Freeze)
-                        || foe.flag(Flag::Fear)
-                        || foe.flag(Flag::Cold)
-                        || foe.flag(Flag::Attract)
-                        || foe.flag(Flag::Groundbind)
-                        || foe.buffs.iter().any(|buff| buff.key == "stun"))
+                    && foe.buffs.iter().any(|buff| {
+                        buff.resistible || matches!(buff.key.as_str(), "stun" | "slowdown")
+                    })
                 {
                     self.scale
                 } else {
@@ -172,6 +179,9 @@ mod tests {
         }
     }
 
+    // The item determines the damage stage independently of
+    // how it triggers. Attack bonuses precede defence and
+    // damage bonuses follow it, including chance-based bonuses.
     #[test]
     fn class_item_hit_stage_follows_the_field_not_the_condition() {
         for (condition, stage) in [
@@ -189,6 +199,7 @@ mod tests {
         }
     }
 
+    // 卡西米尔竞技旗 stays at 1.35 until 15.5 s, then loses 0.04 every 0.5 s.
     #[test]
     fn flag_decay_waits_one_interval() {
         assert_eq!(flag_decay_steps(15.2, 15., 0.5), 0.);

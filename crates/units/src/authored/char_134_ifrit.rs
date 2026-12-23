@@ -14,8 +14,8 @@ const PYRO_DEF: &str = "ifrit:pyroDef";
 const PYRO_BURN: &str = "ifrit:pyroBurn";
 const SCORCH_RES: &str = "ifrit:scorchRes";
 const SCORCH: &str = "ifrit:scorch";
-const AURA_IV: f64 = 0.25;
-const AURA_DUR: f64 = 0.4;
+const AURA_IV: f64 = 0.25; // aura refresh interval, in seconds
+const AURA_DUR: f64 = 0.4; // aura duration, in seconds
 
 #[derive(Clone, Copy, Debug)]
 struct Ifrit {
@@ -113,7 +113,7 @@ fn res_cut(value: f64) -> Value {
 fn pyro_burn(b: &mut Battle, target: usize, buff: &Buff) {
     if let (Some(source), Some(ticker)) = (buff.source, buff.ticker) {
         // pyroclasm reads live ATK even after Ifrit leaves the field.
-        let mut hit = DamageEvent::legacy(
+        let mut hit = DamageEvent::from_tags(
             Some(source),
             DamageType::Arts,
             b.actors()[source].attack() * ticker.data,
@@ -180,6 +180,7 @@ fn scorch(b: &mut Battle, i: usize, c: Ifrit) {
 }
 
 fn tick_scorch(b: &mut Battle, i: usize, c: Ifrit) {
+    // S3 ends when she cannot act. The check reads her stats, which also syncs her HP to its maximum.
     if !b.actors()[i].can_act() {
         b.end_skill(i);
         return;
@@ -187,7 +188,7 @@ fn tick_scorch(b: &mut Battle, i: usize, c: Ifrit) {
     let state = b.actor_mut(i).content_mut().get_or_default::<Scorch>();
     state.elapsed += DT;
     let elapsed = state.elapsed;
-    // S3_CADENCE and S3_LOSS_IV are each one second, longer than DT.
+    // S3 strikes once a second and loses HP once a second, both longer than DT.
     let pulse = elapsed >= state.next - 1e-6;
     if pulse {
         state.next += 1.;
@@ -201,7 +202,7 @@ fn tick_scorch(b: &mut Battle, i: usize, c: Ifrit) {
     let state = a.content_mut().get_or_default::<Scorch>();
     if alive && c.hp_ratio > 0. && elapsed >= f64::from(state.losses + 1) - 1e-6 {
         state.losses += 1;
-        b.lose_hp(i, max_hp * c.hp_ratio, Some(i), &["skill", SCORCH]);
+        b.apply_skipped_loss(i, max_hp * c.hp_ratio, Some(i), &["skill", SCORCH]);
     }
 }
 
@@ -259,8 +260,8 @@ pub(super) fn install(h: &mut Hooks) {
             *b.actor_mut(i).content_mut().get_or_default::<Rhine>() = Rhine::default();
         }
     });
-    on_kit_tick::<Ifrit>(h, |b, _| {
-        for i in 0..b.actors().len() {
+    on_kit_tick::<Ifrit>(h, |b, _, slots| {
+        for &i in slots {
             if let Some(c) = b.actors()[i].unit_config::<Ifrit>().copied() {
                 tick_rhine(b, i, c);
             }
@@ -268,9 +269,9 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_skill_open.on(0, false, |b, i, k| {
         if k.id == S3 && b.actors()[i].unit_config::<Ifrit>().is_some() {
-            // SCORCH_FIRST uses the side clip or the UP/DOWN begin clip.
+            // The opening clip is shorter when she faces up or down.
             let next = if matches!(b.actors()[i].dir.as_str(), "UP" | "DOWN") {
-                0.333
+                10. / 30.
             } else {
                 0.4
             };
@@ -334,7 +335,7 @@ pub(super) fn install(h: &mut Hooks) {
                 && (hit.is_attack || hit.tags.contains(&SCORCH))
                 && e.in_burn_burst()
             {
-                let mut damage = DamageEvent::legacy(
+                let mut damage = DamageEvent::from_tags(
                     Some(i),
                     DamageType::Elemental,
                     a.attack() * c.burst_damage,

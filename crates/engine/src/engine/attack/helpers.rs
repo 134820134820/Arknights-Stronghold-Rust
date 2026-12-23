@@ -8,6 +8,10 @@ pub enum AttackType {
     Addition,
     None,
 }
+/// This tag identifies damage dealt without
+/// modification. Other effects can check it
+/// explicitly. Carrying the tag alone does
+/// not suppress ordinary damage handling.
 pub const DAMAGE_WITHOUT_MODIFY: &str = "damageWithoutModify";
 /// Mark damage fully absorbed by a shield. The hit settles at zero,
 /// but effects that require uncancelled damage ignore it.
@@ -20,6 +24,7 @@ pub enum Calculation {
     Resolved,
 }
 
+/// Reasons a hit can be cancelled. A hit may list some of them as ignored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DamageCancellation {
     Dodge,
@@ -40,6 +45,9 @@ pub struct DamageEvent {
     pub missed: bool,
     pub path: Option<AttackPath>,
     pub attack_type: AttackType,
+    /// A hit on a target other than the main target of the attack or area it belongs to.
+    /// Independent of attack_type: most such hits are still Normal.
+    pub off_target: bool,
     pub is_attack: bool,
     /// Volley number within this source, retained through projectile flight.
     pub source_attack: Option<u32>,
@@ -48,12 +56,15 @@ pub struct DamageEvent {
     pub element: Option<&'static str>,
     pub is_skill: bool,
     pub no_sp: bool,
+    /// Cannot kill: HP is floored after the energy shield has been spent.
+    pub nonlethal: bool,
     pub can_dodge: bool,
     pub ignored_cancellations: &'static [DamageCancellation],
     pub calculation: Calculation,
     /// Runs after successful HP settlement, including any death and skill triggers.
     pub(super) on_applied: Option<DamageApplied>,
     pub tags: Vec<&'static str>,
+    /// The hit that explicitly triggered this one.
     pub parent: Option<Box<DamageEvent>>,
     marked_by: Vec<(std::any::TypeId, usize)>,
     pub def_ignore_flat: f64,
@@ -81,6 +92,7 @@ impl DamageEvent {
         self.ignored_cancellations.contains(&reason)
     }
 
+    /// A miss is recorded even when this hit ignores misses and is not cancelled.
     pub fn cancel_for(&mut self, reason: DamageCancellation) -> bool {
         self.missed |= reason == DamageCancellation::Miss;
         if self.ignores_cancellation(reason)
@@ -103,6 +115,7 @@ impl DamageEvent {
             missed: false,
             path: None,
             attack_type: AttackType::Normal,
+            off_target: false,
             is_attack: false,
             source_attack: None,
             ignore_sleep: false,
@@ -110,6 +123,7 @@ impl DamageEvent {
             element: None,
             is_skill: false,
             no_sp: false,
+            nonlethal: false,
             can_dodge: true,
             ignored_cancellations: &[],
             calculation: Calculation::Base,
@@ -123,7 +137,8 @@ impl DamageEvent {
             res_ignore_pct: 0.,
         }
     }
-    pub fn legacy(
+    /// Infer the attack type from the tags. `new` keeps Normal whatever the tags are.
+    pub fn from_tags(
         source: Option<usize>,
         kind: DamageType,
         amount: f64,
@@ -140,8 +155,10 @@ impl DamageEvent {
         event
     }
 
+    /// One tick of damage over time: no source, so nothing reacts to an attacker, but `credit` gets the
+    /// damage.
     pub fn periodic(amount: f64, credit: Option<usize>) -> Self {
-        let mut event = Self::legacy(None, DamageType::True, amount, vec!["dot", "periodic"]);
+        let mut event = Self::from_tags(None, DamageType::True, amount, vec!["dot", "periodic"]);
         event.credit = credit;
         event.can_dodge = false;
         event
@@ -166,21 +183,31 @@ pub struct StatusEvent {
     pub point: Option<Tile>,
     pub force: bool,
     pub resist_applied: bool,
+    pub resistible: bool,
     pub status: Status,
     pub duration: f64,
     pub value: Option<f64>,
     /// Catalogue priority when it differs from the applied effect's value.
     pub stack_as: Option<f64>,
     pub cancel: bool,
+    /// Report `entered` even when the status is already held.
     pub reenter: bool,
 }
 
 impl StatusEvent {
+    /// A plain status, whose ground bind can be resisted.
+    pub fn abnormal_creator(status: Status, duration: f64) -> Self {
+        let mut event = Self::new(status, duration);
+        event.resistible |= status == Status::Groundbind;
+        event
+    }
+
     pub fn new(status: Status, duration: f64) -> Self {
         Self {
             point: None,
             force: false,
             resist_applied: false,
+            resistible: status.is_status_resistible(),
             status,
             duration,
             value: None,
@@ -230,6 +257,8 @@ impl DamageOrigin {
 }
 
 impl Battle {
+    // A sleeping target is immune unless the hit or its attacker can hit sleepers.
+    // Independent invulnerability is checked by the caller.
     pub(super) fn sleep_blocks(&self, target: usize, event: &DamageEvent) -> bool {
         self.actors[target].flag(Flag::Sleep)
             && !event.ignore_sleep
@@ -240,6 +269,7 @@ impl Battle {
             })
     }
 
+    // A lifted-off target evades ground enemies, for both HP damage and elemental injury.
     pub(super) fn liftoff_evades(&self, target: usize, event: &DamageEvent) -> bool {
         self.actors[target].flag(Flag::Liftoff)
             && !event.ignore_select
@@ -254,15 +284,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn damage_requests_and_legacy_descriptors_classify_tags_differently() {
+    fn new_and_from_tags_classify_tags_differently() {
         for tag in ["dot", "necrosis", "apoptosis"] {
             let mut request = DamageEvent::new(None, DamageType::Arts, 1.);
             request.tags.push(tag);
             assert_eq!(request.attack_type, AttackType::Normal);
-            let legacy = DamageEvent::legacy(None, DamageType::Arts, 1., vec![tag]);
+            let legacy = DamageEvent::from_tags(None, DamageType::Arts, 1., vec![tag]);
             assert_eq!(legacy.attack_type, AttackType::Buff);
         }
-        let legacy = DamageEvent::legacy(None, DamageType::Arts, 1., vec!["periodic"]);
+        let legacy = DamageEvent::from_tags(None, DamageType::Arts, 1., vec!["periodic"]);
         assert_eq!(legacy.attack_type, AttackType::Normal);
     }
 }

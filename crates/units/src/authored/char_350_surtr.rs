@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, DT, DeathReason, HealOptions, SpGainOptions, SpSource, StatusEvent,
+    Battle, Buff, DT, DeathReason, HealOptions, SpGainOptions, SpSource, StatusEvent,
     hooks::Hooks,
 };
 use std::rc::Rc;
@@ -76,6 +76,7 @@ pub(super) fn configure(
     }
     unit.kit_config = Some(Rc::new(Surtr {
         ember_wait: n(&talents[1]["bb"], "surtr_t_2[withdraw].interval", 8.),
+        // uniequip_003_surtr level 3 talent 1: "期间攻击速度+30". Absent without the module.
         ember_aspd: n(&talents[1]["bb"], "surtr_t_2[withdraw].attack_speed", 0.),
         module_aspd: n(trait_bb, "attack_speed", 0.),
         module_fragile: n(trait_bb, "damage_scale", 1.) - 1.,
@@ -104,7 +105,7 @@ fn twilight_tick(b: &mut Battle, i: usize, twilight: Twilight) {
             break;
         }
         state.twilight_acc -= twilight.interval;
-        b.lose_hp(
+        b.apply_skipped_loss(
             i,
             b.actors()[i].max_hp() * rate * twilight.interval,
             Some(i),
@@ -120,7 +121,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let (aspd, fragile) = (c.module_aspd, c.module_fragile);
         if aspd != 0. {
-            // tier5.js whileOn and the AFT-X refresh window.
+            // Module: ASPD while she is not blocking, refreshed every 0.2 s.
             b.every_owned_effect(i, 0.2, false, move |b| {
                 let a = b.actor_mut(i);
                 if a.is_alive() {
@@ -182,7 +183,7 @@ pub(super) fn install(h: &mut Hooks) {
         let state = b.actor_mut(i).content_mut().get_or_default::<State>();
         state.twilight_elapsed = 0.;
         state.twilight_acc = 0.;
-        // SURTR_S3_OPEN in the reference kit delays only the heal.
+        // Only the heal is delayed by 0.6 s; the rest of the skill starts at once.
         b.after_effect(0.6, false, move |b| {
             let a = &b.actors()[i];
             if a.is_alive() && a.deployment() == deployment && a.active {
@@ -271,7 +272,7 @@ fn install_surtr(b: &mut Battle, owner: usize) {
             }
             let a = &b.actors()[i];
             if hit.is_attack
-                && hit.attack_type != AttackType::Splash
+                && !hit.off_target
                 && a.active
                 && let Some(scale) = a.unit_config::<Surtr>().and_then(|c| c.solo_scale)
                 && a.content().get::<State>().is_some_and(|state| state.solo)

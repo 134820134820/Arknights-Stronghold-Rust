@@ -32,25 +32,30 @@ impl FirstAid {
 
     pub(super) fn start(self, battle: &mut Battle, scope: &shadow::ItemScope) {
         let kit = self;
-        let mut seen = HashSet::new();
-        scope.every(battle, kit.unit, 0.25, true, move |battle, _| {
-            if battle.actors()[kit.unit].alive {
-                let seat = battle.actors()[kit.unit].field_seat();
-                let targets: Vec<_> = battle
-                    .deployment_members(false)
-                    .map(|(index, _)| index)
-                    .collect();
-                for target in targets {
-                    let ally = &battle.actors()[target];
-                    if ally.field_seat() == seat
-                        && battle.in_current_range(kit.unit, target)
-                        && ally.hp_ratio() < kit.threshold
-                        && seen.insert(target)
-                    {
-                        battle.heal(kit.unit, target, ally.max_hp() * kit.ratio, false);
-                    }
+        let seen = std::cell::RefCell::new(HashSet::new());
+        // The recipient is checked as soon as damage or healing is applied, before the next hit.
+        let hook = battle.hooks_mut().on_modifier_applied.on(
+            0,
+            false,
+            move |battle, _, _, target, _, _| {
+                let carrier = &battle.actors()[kit.unit];
+                let ally = &battle.actors()[target];
+                if !carrier.alive
+                    || ally.hp() <= 0.
+                    || ally.hp_ratio() >= kit.threshold
+                    || ally.field_seat() != carrier.field_seat()
+                    || !battle.deployment_members(false).any(|(i, _)| i == target)
+                    || !battle.in_current_range(kit.unit, target)
+                {
+                    return;
                 }
-            }
-        });
+                // Mark the target before healing. The heal itself dispatches this event.
+                if !seen.borrow_mut().insert(target) {
+                    return;
+                }
+                battle.heal(kit.unit, target, ally.max_hp() * kit.ratio, false);
+            },
+        );
+        scope.on_dispose(move |_| hook.remove());
     }
 }

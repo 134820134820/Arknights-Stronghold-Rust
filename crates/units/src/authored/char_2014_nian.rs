@@ -17,6 +17,7 @@ const GUARD: &str = "skill:nian:ironGuard";
 const FORT: &str = "trait:nian:fortify";
 const BLOCK: &str = "trait:nian:block";
 const SEAL: &str = "nian:copperSeal";
+// S3 aura: seconds between pulses, and the lifetime of the buff each pulse gives.
 const AURA: f64 = 0.2;
 const AURA_DUR: f64 = 0.25;
 
@@ -69,8 +70,8 @@ pub(super) fn configure(
     let armor = n(t0, "max_hp", 0.);
     let val = |key| n(bb, key, 0.);
     if armor > 0. {
-        // Reserve the JS installation position ahead of static effects without
-        // applying HP to the non-Tanks that the roster setup will exclude.
+        // Reserves this buff's place in the order, ahead of the static effects. It carries no stats yet, so
+        // operators other than 重装 gain no HP from it.
         u.talents.push(Talent::RosterPermanent {
             key: ARMOR.into(),
             characters: &[],
@@ -116,6 +117,7 @@ pub(super) fn configure(
         counter: val("atk_scale"),
         silence: val("silence"),
         guard_grid: grid(&d["skill"]["rangeGrid"]).unwrap_or_else(|| {
+            // Default guard area: a five-by-five grid without its four corners.
             (-2_i32..=2)
                 .rev()
                 .flat_map(|r| {
@@ -162,6 +164,7 @@ fn refresh_fort(b: &mut Battle, i: usize) {
         return;
     }
     let count = if a.alive {
+        // Counts the 重装 on the field, herself included. Devices and isolated allies do not count.
         b.actors()
             .iter()
             .enumerate()
@@ -327,6 +330,9 @@ pub(super) fn install(h: &mut Hooks) {
             .collect::<Vec<_>>();
         fill_armor(b, &armor);
     });
+    // Apply the talent when an operator enters
+    // mid-battle as a bench summon or hand replacement,
+    // as well as during initial roster setup.
     h.install_unit.on(0, false, |b, i| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Nian>() else {
@@ -336,6 +342,7 @@ pub(super) fn install(h: &mut Hooks) {
             let armor = [(a.field_seat(), c.armor)];
             fill_armor(b, &armor);
         }
+        // Her block count and the bonus from the number of 重装 are updated every tick.
         b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
             if let Some(i) = b.hook_owner() {
                 refresh_block(b, i);

@@ -245,6 +245,8 @@ fn damaged(b: &mut Battle, holder: usize, event: &DamageEvent, amount: f64) {
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
+    // Apply the phalanx profession trait
+    // before Lin's barrier when she deploys.
     hooks.install_unit.on(0, false, |b, i| {
         if b.actors()[i].unit_config::<Lin>().is_some() {
             b.hooks_mut().on_deploy.on_owned(i, 0, false, |b, i, _| {
@@ -257,6 +259,10 @@ pub(super) fn install(hooks: &mut Hooks) {
         }
     });
     hooks.on_damage_taken.on(50, false, damaged);
+    // Every damage instance meets a full barrier, even when
+    // the first hit causes another damage event before its
+    // own settlement finishes. Refill after each instance
+    // so the nested hit cannot inherit a depleted shield.
     hooks.on_damage_hit.on(0, false, |b, target, hit| {
         if hit.tags.contains(&"hpLoss") {
             return;

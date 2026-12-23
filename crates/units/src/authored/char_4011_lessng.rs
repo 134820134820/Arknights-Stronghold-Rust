@@ -52,7 +52,11 @@ pub(super) fn configure(
             skill.attack.enabled = true;
             skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
         }
-        S2 => skill.kind = SkillKind::Passive,
+        S2 => {
+            skill.kind = SkillKind::Passive;
+            // S2 uses its own attack mode only while the duel buff lasts, even though the passive stays active.
+            unit.skill_attack_mode = Some(|a| a.buffs().iter().any(|buff| buff.key == DUEL));
+        }
         _ => {}
     }
     let rebirth = (!tb["hp_ratio"].is_null()
@@ -92,6 +96,7 @@ pub(super) fn install(h: &mut Hooks) {
                 .iter()
                 .any(|key| b.actors()[i].has_catalogue_status(key))
             {
+                // S3 deals this damage to him before it cleanses him or raises his max HP.
                 let mut hit = DamageEvent::new(Some(i), DamageType::Arts, c.oath_self_damage);
                 hit.can_dodge = false;
                 hit.is_skill = true;
@@ -117,7 +122,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         if a.buffs().iter().any(|buff| buff.key == DUEL) {
-            profile.hits = 2;
+            profile.hits = 2; // S2 hits twice
         }
         if a.flag(Flag::Silence) && a.skill_definition().is_some_and(|k| k.id == S3) {
             b.activate_ready_skill(i, SkillActivation::IgnoreSilence);

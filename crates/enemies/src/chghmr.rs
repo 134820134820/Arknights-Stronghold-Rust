@@ -1,7 +1,17 @@
+// The hammer starts charged and charges
+// again whenever blocking ends. Its
+// next empowered melee attack adds 80%
+// ATK before defence and consumes the
+// mark on completion. Silence allows
+// an ordinary attack while preserving
+// the charge. At the base interval the
+// empowered strike lands after 1.9
+// seconds of a 2.767-second cast. Higher
+// attack speed can shorten both times.
 use super::*;
 
 const POWER: &str = "enemy_chghmr_buff";
-const CLIP: f64 = 2.767; // Total duration of the heavy strike.
+const CLIP: f64 = 83. / 30.; // Total duration of the heavy strike.
 const EVENT: f64 = 1.9; // Time until the heavy strike lands.
 
 #[derive(Debug, Default)]
@@ -44,13 +54,15 @@ pub(super) const HOOKS: Hooks = Hooks {
         b.actor_mut(i).content_mut().get_or_default::<Armed>().0 = true;
     }),
     tick_hidden: true,
+    // Stun, silence or death before impact
+    // cancels the strike and preserves the mark.
     tick: Some(|b, i, _| {
         let now = b.time();
         let actor = b.actor_mut(i);
         if let Some(&Swing(cast, at)) = actor.content().get::<Swing>()
             && !cast.is_nan()
             && now < at + 1e-9
-            && !actor.can_cast_enemy_skill(now, true)
+            && !can_cast_skill(actor, now, "PowerHit")
         {
             actor.content_mut().insert(Swing(f64::NAN, 0.));
         }
@@ -60,7 +72,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let actor = &b.actors()[i];
         let j = actor.blocker()?;
         if !actor.content().get::<Armed>().is_some_and(|a| a.0)
-            || !actor.can_cast_enemy_skill(b.time(), true)
+            || !can_cast_skill(actor, b.time(), "PowerHit")
         {
             return None;
         }

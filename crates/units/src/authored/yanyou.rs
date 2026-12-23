@@ -39,9 +39,11 @@ pub(super) fn configure(
         .iter()
         .find(|s| s["prefabKey"] == "Skill_2")
         .or_else(|| skills.iter().find(|s| s["prefabKey"] == "Skill"))
-        .or_else(|| skills.first())
         .ok_or("missing channel")?;
     let bb = &selected["bb"];
+    // The flyer opens its channel in place and flame_tick applies the hits, so the skill has no cast of its own.
+    k.cast = Ok(SkillCast::without_record());
+    k.begin_anim = 0.;
     k.kind = SkillKind::Duration;
     k.sp_type = SpType::Time;
     k.cost = n(selected, "cooldown", 0.);
@@ -143,7 +145,7 @@ fn hover(b: &mut Battle, i: usize, c: Flyer) {
     if c.fragile > 1. && s.aura >= 0.2 - 1e-9 {
         s.aura = 0.;
         let (x, y) = b.actors()[i].position();
-        for j in b.foes_in_radius((x, y), 1.5) {
+        for j in b.foes_overlapping_circle((x, y), 1.5) {
             let mut v = StatusEvent::new(Status::ElementalFragile, 0.4);
             v.value = Some(c.fragile - 1.);
             b.apply_status(Some(i), j, v);

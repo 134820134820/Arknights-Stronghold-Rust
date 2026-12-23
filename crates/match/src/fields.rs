@@ -1,13 +1,11 @@
 use crate::final_assault::SharedBossPool;
 use serde_json::{Value, json};
-use simcore::field::FieldInput;
-use simcore::{engine::Battle, pack::Pack};
-
-pub(crate) type FieldOutput = Vec<FieldSettlement>;
+use simcore::{engine::Battle, field::FieldInput, pack::Pack};
 
 pub use simcore::result::{BattleResult, FieldSettlement, count_leaks};
 
-pub(crate) const HARD_CAP_TICKS: u32 = 3700 * 30;
+// A battle is cut off after 3700 s, at 30 ticks per second.
+const HARD_CAP_TICKS: u32 = 3700 * 30;
 pub(crate) const TICK: f64 = 1. / 30.;
 
 pub fn empty_per_player() -> Value {
@@ -44,11 +42,7 @@ impl FieldRunner {
         Ok(Self { ticks: 0, fields })
     }
 
-    pub fn run_instant(self) -> Result<Vec<FieldSettlement>, String> {
-        self.run_fields()
-    }
-
-    pub(crate) fn run_fields(mut self) -> Result<FieldOutput, String> {
+    pub fn run_instant(mut self) -> Result<Vec<FieldSettlement>, String> {
         while !self.done() && self.ticks < HARD_CAP_TICKS {
             self.tick(None, |_, _| {})?;
         }
@@ -58,9 +52,9 @@ impl FieldRunner {
 
     pub(crate) fn run_boss(
         mut self,
-        pool: &mut SharedBossPool<'_>,
-        mut on_event: impl FnMut(&mut SharedBossPool<'_>, Option<&Value>, f64) -> bool,
-    ) -> Result<FieldOutput, String> {
+        pool: &mut SharedBossPool,
+        mut on_event: impl FnMut(&mut SharedBossPool, Option<&Value>, f64) -> bool,
+    ) -> Result<Vec<FieldSettlement>, String> {
         while !self.done() && self.ticks < HARD_CAP_TICKS {
             let time = f64::from(self.ticks + 1) * TICK;
             self.tick(Some(pool), |pool, event| {
@@ -76,8 +70,8 @@ impl FieldRunner {
 
     fn tick(
         &mut self,
-        mut pool: Option<&mut SharedBossPool<'_>>,
-        mut event: impl FnMut(&mut SharedBossPool<'_>, &Value),
+        mut pool: Option<&mut SharedBossPool>,
+        mut event: impl FnMut(&mut SharedBossPool, &Value),
     ) -> Result<(), String> {
         self.ticks += 1;
         for field in &mut self.fields {
@@ -111,12 +105,11 @@ impl FieldRunner {
         }
     }
 
-    fn results(self) -> FieldOutput {
-        let mut results = Vec::with_capacity(self.fields.len());
-        for field in self.fields {
-            results.push(field.result.expect("finished field"));
-        }
-        results
+    fn results(self) -> Vec<FieldSettlement> {
+        self.fields
+            .into_iter()
+            .map(|field| field.result.expect("finished field"))
+            .collect()
     }
 }
 

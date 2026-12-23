@@ -1,7 +1,8 @@
+// 多萝西 and her traps.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::TileCoverage;
-use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, RedeployCost, StatusEvent};
+use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, StatusEvent};
 use simcore_model::grid::Tile;
 use std::rc::Rc;
 
@@ -9,7 +10,6 @@ pub(super) const SKILLS: &[&str] = &["skchr_doroth_1", "skchr_doroth_2", "skchr_
 const TRAP: &str = "token_10025_doroth_recttp";
 const FULL: &str = "talent:doroth:full";
 const DREAM: &str = "talent:doroth:dream";
-const WATCH: f64 = 0.25;
 const X6: &[[i32; 2]] = &[
     [2, 0],
     [1, 0],
@@ -64,8 +64,6 @@ enum Effect {
 
 #[derive(Debug, Default)]
 struct Stock {
-    held: usize,
-    ready_at: f64,
     full_dream: bool,
 }
 
@@ -123,7 +121,7 @@ fn trap_kit(u: &mut UnitContent, d: &Value) {
         Some("sktok_doroth_3") => Effect::Resonance {
             area: grid(&skill["rangeGrid"]).unwrap_or_else(|| X6.to_vec()),
             sluggish: n(bb, "sluggish", 0.),
-            delay: n(bb, "interval", 2.), // S3_DELAY.
+            delay: n(bb, "interval", 2.), // S3 delay
         },
         _ => Effect::Clear {
             defense: -n(bb, "def", 0.),
@@ -139,6 +137,7 @@ fn trap_kit(u: &mut UnitContent, d: &Value) {
     u.profile.no_attack = true;
 }
 
+// A trap summoned during battle starts its own tick when it appears.
 fn spawned_trap_kit(u: &mut UnitContent, d: &Value) {
     trap_kit(u, d);
     u.install_owned_hooks = Some(install_trap_tick);
@@ -314,7 +313,7 @@ fn fire(b: &mut Battle, i: usize, j: usize, trigger: Option<usize>) {
             alternate,
         } => {
             let victims: Vec<_> = b
-                .centre_foes_in_radius(a.position(), 1.2)
+                .foes_overlapping_circle(a.position(), 1.2)
                 .into_iter()
                 .filter(|&e| !b.actors()[e].is_flying() && b.can_target_with_profile(j, e))
                 .collect();
@@ -371,31 +370,8 @@ fn fire(b: &mut Battle, i: usize, j: usize, trigger: Option<usize>) {
     b.withdraw_token(j);
 }
 
-fn watch(b: &mut Battle, i: usize, limit: usize) {
-    let Some(c) = b.actors()[i].content().get::<Stock>() else {
-        return;
-    };
-    if !up(b, i) || c.held == 0 || b.time() + 1e-9 < c.ready_at {
-        return;
-    }
-    let pieces = traps(b, i);
-    if pieces.iter().filter(|&&j| b.actors()[j].alive).count() >= limit {
-        return;
-    }
-    let mut waiting: Vec<_> = pieces
-        .into_iter()
-        .filter(|&j| !b.actors()[j].alive && !b.actors()[j].uid().is_null())
-        .collect();
-    waiting.sort_by_key(|&j| b.actors()[j].uid().as_u64());
-    for j in waiting {
-        if ground_enemy(b, b.actors()[j].home_tile()) {
-            continue;
-        }
-        if b.redeploy_home(j, RedeployCost::BeforeDeploy) {
-            b.actor_mut(i).content_mut().get_or_default::<Stock>().held -= 1;
-            break;
-        }
-    }
+fn trap_deployment_allowed(b: &Battle, _: usize, tile: Tile) -> bool {
+    b.battlefield().can_stand(tile) && !ground_enemy(b, tile)
 }
 
 fn no_sp(b: &mut Battle, i: usize) {
@@ -403,10 +379,7 @@ fn no_sp(b: &mut Battle, i: usize) {
     let Some(c) = a.unit_config::<Dorothy>() else {
         return;
     };
-    let want = up(b, i)
-        && a.content()
-            .get::<Stock>()
-            .is_some_and(|s| s.held >= c.limit);
+    let want = up(b, i) && b.summon_stock(i) >= c.limit as f64;
     let has = a.buffs().iter().any(|f| f.key == FULL);
     if want && !has {
         let mut f = Buff::new(FULL, json!({}));
@@ -423,17 +396,16 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         let limit = c.limit;
+        b.set_device_stock(i, limit as f64, c.stock.min(limit) as f64);
+        b.set_summon_deploy_limit(i, limit);
         let placed: Vec<usize> = traps(b, i)
             .into_iter()
             .filter(|&j| !b.actors()[j].uid().is_null())
             .collect();
         for j in placed {
             install_trap_tick(b, j);
+            b.set_summon_deployment_condition(j, trap_deployment_allowed);
         }
-        b.every_owned_effect(i, WATCH, false, move |b| {
-            watch(b, i, limit);
-            true
-        });
         b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
             if let Some(i) = b.hook_owner() {
                 no_sp(b, i);
@@ -447,9 +419,8 @@ pub(super) fn install(h: &mut Hooks) {
             .filter(|_| !a.is_move_deployment())
         {
             let (held, made, limit) = (c.stock.min(c.limit), c.on_deploy, c.limit);
-            let stock = b.actor_mut(j).content_mut().get_or_default::<Stock>();
-            stock.held = held;
-            stock.full_dream = false;
+            b.set_device_stock(j, limit as f64, held as f64);
+            b.actor_mut(j).content_mut().get_or_default::<Stock>().full_dream = false;
             summon(b, j, made, limit, None);
             no_sp(b, j);
         } else if let Some(t) = a.unit_config::<Resonator>()
@@ -464,12 +435,8 @@ pub(super) fn install(h: &mut Hooks) {
                 double,
                 ..Default::default()
             });
-            let when = b.time() + respawn;
-            b.actor_mut(i)
-                .content_mut()
-                .get_or_default::<Stock>()
-                .ready_at = when;
             if placed {
+                b.set_summon_redeploy_period(j, respawn);
                 extra(b, i);
             }
         }
@@ -489,9 +456,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_skill_open.on(0, false, |b, i, _| {
         if let Some(c) = b.actors()[i].unit_config::<Dorothy>() {
-            let (gain, limit) = (c.skill_stock, c.limit);
-            let state = b.actor_mut(i).content_mut().get_or_default::<Stock>();
-            state.held = state.held.saturating_add(gain).min(limit);
+            b.recharge_devices(i, c.skill_stock as f64);
         }
     });
     h.on_battle_start.on(0, false, |b| {
@@ -501,8 +466,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
 }
 
-// trapKit tick: canTargetEnemy(t, e, GROUND) runs for every enemy (each read syncs its HP); the earliest spawned one
-// standing on the trap's tile sets it off.
+// Among the ground enemies standing on the trap's tile, the earliest spawned one sets it off.
 fn trap_tick(b: &mut Battle, j: usize) {
     let t = &b.actors()[j];
     if !t.alive || t.unit_config::<Resonator>().is_none() {

@@ -1,20 +1,20 @@
-use super::pieces::grant_tokens_for;
+use super::pieces::grant_fielded_tokens;
 use crate::{
     array,
-    bonds_meta::{BondStates, activated_layers, bond_snapshot, bonds_with_gains, compute_bonds},
+    battle_input::player_battle_input,
+    bonds_meta::{activated_layers, bond_snapshot, bonds_with_gains, piece_bonds, refresh_bonds},
     flow::infra::EffectEvent,
     gamedata::GameData,
     match_state::{Match, MatchState},
     player_state::{PieceKind, PlayerState},
-    preview::player_battle_input,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 impl Match {
     pub fn start_player_round(&mut self, seat: usize, round: i32) {
         let ps = &mut self.players[seat];
-        ps.round = ["refreshes", "buys", "sells", "spent", "gainedChess", "arts"]
+        ps.round = ["refreshes", "buys", "sells", "spent", "gainedChess"]
             .into_iter()
             .map(|k| (k.into(), json!(0)))
             .collect();
@@ -33,16 +33,12 @@ impl Match {
         let ps = &mut self.players[seat];
         ps.add_funds(nonneg(&ev["income"]) + nonneg(&ev["pending"]));
         ps.ready = false;
-        let pieces: Vec<_> = ps
-            .board
-            .iter()
-            .filter(|(_, p)| p.kind == PieceKind::Chess)
-            .map(|(_, p)| p.clone())
-            .collect();
-        for p in &pieces {
-            grant_tokens_for(&self.gd, &mut self.state, ps, p);
-        }
+        grant_fielded_tokens(&self.gd, &mut self.state, ps);
         self.roll_shop(seat, true);
+        // A frozen shop keeps its goods, so it is not a refresh.
+        if !self.players[seat].shop.frozen {
+            crate::builtin_meta::roll_next_refresh_free(self, seat);
+        }
         let ps = &mut self.players[seat];
         ps.shop.frozen = false;
         for slot in ps.shop.slots.iter_mut().filter(|s| !s.is_null()) {
@@ -54,7 +50,7 @@ impl Match {
     pub fn end_player_prep(&mut self, seat: usize) {
         self.resolve_temp(seat);
         let ps = &mut self.players[seat];
-        // Promotion rewards due at this prep lapse unpicked (mark_promotion_offer); a multi-pick one as a whole.
+        // Rewards due at this prep lapse unpicked (push_offer, mark_promotion_offer); a multi-pick one as a whole.
         let ended = ps.preps_ended;
         ps.offers
             .retain(|o| o["due"].as_i64().is_none_or(|due| due > i64::from(ended)));
@@ -85,16 +81,12 @@ impl Match {
             .collect();
         for mut p in pieces {
             self.players[seat].return_copies(&self.gd, &mut self.pool, &mut p);
-            self.release_item_stock(&p);
-            for item in p.items.iter().flatten() {
-                self.release_item_stock(item);
-            }
         }
         let ps = &mut self.players[seat];
         ps.temp_due.clear();
         ps.offers.clear();
-        ps.bounties.clear();
         ps.personal_choice = Value::Null;
+        ps.bounties.clear();
         ps.shop.slots.clear();
         ps.funds = 0.;
         ps.pending_funds = 0.;
@@ -102,10 +94,14 @@ impl Match {
     }
 
     pub fn recompute_player(&mut self, seat: usize) {
-        let start = self.effect_events.len();
-        self.players[seat].recompute(&self.gd, &self.state, &mut self.effect_events);
+        let mut events = Vec::new();
+        let ps = &mut self.players[seat];
+        ps.recompute(&self.gd, &self.state, &mut events);
+        if self.state.is_prep() {
+            grant_fielded_tokens(&self.gd, &mut self.state, ps);
+        }
         self.sync_command(seat);
-        self.run_queued_effects(start);
+        self.dispatch_queued(seat, events);
     }
 
     pub fn activated_layers(&self, seat: usize) -> f64 {
@@ -173,8 +169,8 @@ impl Match {
         }
         let extra = self.command_battle_input(seat, units);
         input.as_object_mut().unwrap().extend(extra);
-        if let Some(bench) = self.regulation_bench(seat) {
-            input["bench"] = json!(bench);
+        if self.board_needs_bench(seat) || self.bonds_need_bench(&input) {
+            input["bench"] = json!(self.regulation_bench(seat));
         }
         input
     }
@@ -198,32 +194,54 @@ impl Match {
             })
     }
 
-    fn regulation_bench(&self, seat: usize) -> Option<Vec<Value>> {
-        if !self.board_needs_bench(seat) {
-            return None;
-        }
+    /// A six-member Kazimierz or second-direction Egir effect replaces a fallen member with a hand piece.
+    fn bonds_need_bench(&self, input: &Value) -> bool {
+        input["bonds"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(bond, state)| {
+                if state["active"] != true
+                    || !(state["tier"].as_i64().is_some_and(|tier| tier >= 2)
+                        || state["count"].as_i64().is_some_and(|count| count >= 6))
+                {
+                    return false;
+                }
+                let original = self
+                    .gd
+                    .bond(bond)
+                    .and_then(|record| record["effectId"].as_str());
+                let effect = original
+                    .and_then(|id| input["bondEffectOverrides"][id].as_str())
+                    .or(original);
+                matches!(effect, Some("bondeffect_kazimierz_2" | "bondeffect_egir_2"))
+            })
+    }
+
+    fn regulation_bench(&self, seat: usize) -> Vec<Value> {
         let ps = &self.players[seat];
-        Some(
-            ps.hand
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, p)| {
-                    let piece = p.as_ref().filter(|p| p.kind == PieceKind::Chess)?;
-                    let record = ps.chess(&self.gd, &piece.id)?;
-                    let mut row = crate::preview::chess_input(self, ps, piece);
-                    row.as_object_mut().unwrap().extend(Map::from_iter([
-                        ("idx".into(), json!(idx)),
-                        ("bonds".into(), json!(array(&record["bonds"]))),
-                    ]));
-                    Some(row)
-                })
-                .collect(),
-        )
+        ps.hand
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| {
+                let piece = p.as_ref().filter(|p| p.kind == PieceKind::Chess)?;
+                ps.chess(&self.gd, &piece.id)?;
+                let mut row = crate::battle_input::chess_input(self, ps, piece);
+                row["idx"] = json!(idx);
+                row["bonds"] = json!(piece_bonds(&self.gd, ps, piece));
+                Some(row)
+            })
+            .collect()
     }
 }
 
 impl PlayerState {
-    pub fn recompute(&mut self, gd: &GameData, state: &MatchState, events: &mut Vec<EffectEvent>) {
+    pub(crate) fn recompute(
+        &mut self,
+        gd: &GameData,
+        state: &MatchState,
+        events: &mut Vec<EffectEvent>,
+    ) {
         let field = state.deploy_field_of(self);
         self.legality_stale |= self
             .deploy_field
@@ -240,38 +258,12 @@ impl PlayerState {
             self.evict_illegal(gd, &map, state.round, state.is_prep());
         }
         self.lift_out_of_range(gd, state.is_prep());
-        self.fill_hand_from_temp(gd, state.is_prep());
-        let next = compute_bonds(gd, self, &state.rules);
-        let before = std::mem::replace(&mut self.bonds, next);
-        self.report_active_bonds(gd, &before, events);
-    }
-
-    fn report_active_bonds(
-        &self,
-        gd: &GameData,
-        before: &BondStates,
-        events: &mut Vec<EffectEvent>,
-    ) {
-        let mut activated = Vec::new();
-        let mut deactivated = Vec::new();
-        if self.alive {
-            for id in &gd.bond_ids {
-                match (
-                    before.get(id).is_some_and(|b| b.active),
-                    self.bonds.get(id).is_some_and(|b| b.active),
-                ) {
-                    (false, true) => activated.push(id),
-                    (true, false) => deactivated.push(id),
-                    _ => {}
-                }
-            }
-        }
+        self.fill_hand_from_temp(state.is_prep());
+        let (activated, deactivated) = refresh_bonds(gd, self);
         if !activated.is_empty() || !deactivated.is_empty() {
             events.push(EffectEvent {
-                player_id: self.player_id.clone(),
                 hook: "onActiveBonds",
                 piece: None,
-                holder_uid: None,
                 data: json!({"activated":activated,"deactivated":deactivated}),
             });
         }

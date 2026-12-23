@@ -1,3 +1,4 @@
+// This enemy never attacks.
 use super::*;
 
 pub(super) fn read(_: AbilityInput<'_>) {}

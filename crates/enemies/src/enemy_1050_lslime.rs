@@ -26,7 +26,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 
 #[derive(Debug, Default)]
 struct Pompeii {
-    enraged: bool,
     held: f64,
 }
 
@@ -49,17 +48,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         max_targets: Some(4),
         ..Default::default()
     }),
-    taken: Some(|battle, i, ability, _, _| {
+    spawn: Some(|battle, i, ability| {
         let p = ability.config::<Params>().unwrap();
-        let actor = battle.actor_mut(i);
-        let low = actor.effective_hp_ratio() < p.threshold;
-        let state = actor.content_mut().get_or_default::<Pompeii>();
-        if low && !state.enraged {
-            state.enraged = true;
-            let mut buff = Buff::new("ab:lowhp", json!({"aspd": p.aspd}));
-            buff.persist = true;
-            actor.put(buff);
-        }
+        helpers::low_hp_buff(battle, i, p.threshold, "aspd", p.aspd);
     }),
     dealt: Some(|battle, i, j, ability, _, _| {
         let p = ability.config::<Params>().unwrap();
@@ -102,7 +93,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             .filter_map(|(j, target)| {
                 (battle.enemy_area_selectable(i, j)
                     && !target.is_flying()
-                    && target.body_near(x, y, 1.4))
+                    && target.overlaps_circle(x, y, 1.4))
                 .then_some(j)
             })
             .collect();

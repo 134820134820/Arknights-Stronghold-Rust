@@ -42,7 +42,7 @@ pub(super) fn configure(
         skill.kind = SkillKind::Instant;
         skill.attack.enabled = true;
         skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.0));
-        // textCount(desc, /连续攻击(两|\d+)次/, 2)
+        // The number of hits is given only in the skill text ("连续攻击两次"); 2 by default.
         let desc = raw["description"].as_str().unwrap_or("");
         let hits = desc
             .split("连续攻击")
@@ -93,6 +93,7 @@ fn install_highmo(b: &mut Battle, i: usize) {
                     if limit == 0 {
                         return;
                     }
+                    // Hits within 0.05 s count as one attack toward the healing limit.
                     *window = ReapWindow {
                         end: now + 0.05,
                         accepted: 0,

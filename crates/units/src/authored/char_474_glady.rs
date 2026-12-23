@@ -1,7 +1,6 @@
 use super::*;
-use serde_json::json;
 use simcore_engine::{
-    engine::{Battle, Buff, DT},
+    engine::{Attr, Battle, Buff, DT},
     math::hypot,
 };
 use std::rc::Rc;
@@ -131,11 +130,11 @@ fn tornado_tick(battle: &mut Battle, unit: usize, config: Gladiia) {
     else {
         return;
     };
-    let targets = battle.foes_in_radius(tornado.position, 1.5);
+    let targets = battle.foes_overlapping_circle(tornado.position, 1.5);
     for &target in &targets {
-        let mut slow = Buff::new(
+        let mut slow = Buff::stats(
             &format!("glady:slow:{}", unit + 1),
-            json!({"moveMul": config.slow}),
+            [(Attr::MoveMul, config.slow)],
         );
         slow.left = 0.25;
         battle.actor_mut(target).put(slow);
@@ -190,7 +189,7 @@ fn install_gladiia(battle: &mut Battle, unit: usize) {
                 .map(|(i, _)| i)
                 .collect::<Vec<_>>();
             for target in hunters {
-                let mut buff = Buff::new("glady:tide", json!({"hpRegenRatio": config.regen}));
+                let mut buff = Buff::stats("glady:tide", [(Attr::HpRegenRatio, config.regen)]);
                 buff.left = 0.25;
                 battle.actor_mut(target).put(buff);
             }
@@ -224,6 +223,9 @@ fn install_gladiia(battle: &mut Battle, unit: usize) {
                 return;
             }
             let to = &battle.actors()[target];
+            // Against enemies at or below the weight limit,
+            // scale incoming attack strength before defence or
+            // resistance. The tornado also receives the bonus.
             if let Some(config) = battle.actors()[unit].unit_config::<Gladiia>() {
                 if to.is_enemy() && to.mass() <= config.mass {
                     damage.amount *= config.light_scale;
@@ -313,7 +315,7 @@ fn install_gladiia(battle: &mut Battle, unit: usize) {
                 return;
             }
             let deployment = actor.deployment();
-            for target in battle.foes_in_radius(tornado.position, 1.0) {
+            for target in battle.foes_overlapping_circle(tornado.position, 1.0) {
                 pull_self(battle, unit, target, config);
             }
             // The last tornado pulse can occur after the skill has ended.

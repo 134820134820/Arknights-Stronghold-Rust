@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, Flag};
+use simcore_engine::engine::{Actor, Battle, Buff, Flag, HealFilter};
 use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_taraxa_1", "skchr_taraxa_2"];
@@ -17,6 +17,8 @@ struct Taraxa {
 }
 
 const S1_BAT: &str = "taraxa:s1:bat";
+/// Both the buff key and its override group: only one instance applies at a time.
+const BLOCK: &str = "taraxa:block";
 
 pub(super) fn configure(
     u: &mut UnitContent,
@@ -49,7 +51,7 @@ fn selectable(ally: &Actor, self_target: bool) -> bool {
         && (self_target || !ally.is_isolated())
 }
 
-// kits/shared/tier1.js alliesInGridOf: current keys, in ally insertion order.
+// Allies in the current range that block fliers, in the order they entered the battle.
 fn air_allies(b: &Battle, source: usize) -> impl Iterator<Item = usize> + '_ {
     let keys = b.actors()[source].range_keys();
     b.actors().iter().enumerate().filter_map(move |(j, a)| {
@@ -61,6 +63,7 @@ fn air_allies(b: &Battle, source: usize) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+// Heals up to `splash_count` allies on the eight tiles around the patient.
 fn splash_heal(b: &mut Battle, i: usize, j: usize, c: Taraxa) {
     if c.splash_scale <= 0. || c.splash_count == 0 {
         return;
@@ -76,12 +79,8 @@ fn splash_heal(b: &mut Battle, i: usize, j: usize, c: Taraxa) {
                 .then_some(k)
         })
         .collect();
-    nearby.sort_by(|&x, &y| {
-        let (a, b) = (&b.actors()[x], &b.actors()[y]);
-        a.hp_ratio()
-            .total_cmp(&b.hp_ratio())
-            .then(a.deployment().cmp(&b.deployment()))
-    });
+    // Lowest HP ratio first.
+    b.sort_patients(HealFilter::HpRatio, &mut nearby);
     let amount = b.actors()[i].attack() * c.splash_scale;
     for j in nearby.into_iter().take(c.splash_count) {
         b.heal(i, j, amount, false);
@@ -89,6 +88,7 @@ fn splash_heal(b: &mut Battle, i: usize, j: usize, c: Taraxa) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    // The skill lifts her into the air, and she lets go of the ground enemies she was blocking.
     h.on_skill_open.on(0, false, |b, i, _| {
         let Some(c) = b.actors()[i].unit_config::<Taraxa>().copied() else {
             return;
@@ -102,6 +102,12 @@ pub(super) fn install(h: &mut Hooks) {
         buff.flags = json!({"liftoff": true, "blockFly": true});
         let a = b.actor_mut(i);
         a.put(buff);
+        // The takeoff of S1 and S2 makes no attack. The heal loop starts only when the takeoff ends,
+        // after its full 30 frames.
+        let mut start = Buff::new("taraxa:takeoff", Value::Null);
+        start.flags = json!({"disarm": true});
+        start.left = 1.;
+        a.put(start);
         // S1 multiplies the base attack interval by attack@base_attack_time.
         // A value of 0.2 gives one fifth of the usual interval.
         if c.first && c.bat > 0. {
@@ -112,10 +118,12 @@ pub(super) fn install(h: &mut Hooks) {
         }
         b.release_held(i);
     });
+    // On landing she lets go of the fliers she was blocking.
     h.on_skill_end.on(0, false, |b, i, _| {
         if b.actors()[i].unit_config::<Taraxa>().is_none() {
             return;
         }
+        b.actor_mut(i).remove("taraxa:takeoff");
         b.actor_mut(i).remove(S1_BAT);
         b.release_held(i);
     });
@@ -132,6 +140,7 @@ pub(super) fn install(h: &mut Hooks) {
 }
 
 fn install_taraxa(b: &mut Battle, unit: usize) {
+    // S1 draws one target at random from the injured allies; S2 can heal a second ally.
     b.hooks_mut()
         .on_before_attack
         .on_owned(unit, 0, false, |b, i, targets, _, _| {
@@ -153,9 +162,17 @@ fn install_taraxa(b: &mut Battle, unit: usize) {
                     let pick = (b.rng_draw() * injured.len() as f64).floor() as usize;
                     targets.push(injured[pick]);
                 }
-            } else if let Some(&target) = injured.first() {
+            } else if let Some(target) = injured
+                .iter()
+                .copied()
+                // Allies blocking fliers first, then the lowest HP ratio.
+                .min_by(|&j, &k| b.heal_order(HealFilter::FlyFirst, j, k))
+            {
                 targets.clear();
                 targets.push(target);
+                // When the primary target is airborne, heal another
+                // injured ally. The simulation chooses the next lowest HP
+                // fraction regardless of whether that ally is airborne.
                 if b.actors()[target].flag(Flag::BlockFly)
                     && let Some(&extra) = injured.iter().find(|&&j| j != target)
                 {
@@ -163,6 +180,9 @@ fn install_taraxa(b: &mut Battle, unit: usize) {
                 }
             }
         });
+    // Talent: allies in range that block fliers take less damage (a 'protect' effect, only the strongest source
+    // counts) and gain block count (once, whoever gives it). Held each frame, so both end as soon as the ally
+    // leaves the range or stops blocking fliers.
     let i = unit;
     let Some(c) = b.actors()[i].unit_config::<Taraxa>().copied() else {
         return;
@@ -170,32 +190,22 @@ fn install_taraxa(b: &mut Battle, unit: usize) {
     if c.protect <= 0. && c.block <= 0. {
         return;
     }
-    b.every_owned_effect(unit, 0.25, false, move |b| {
-        if !b.actors()[i].alive || b.actors()[i].hidden {
-            return true;
+    b.hooks_mut().on_tick.on_owned(unit, 0, false, move |b, _| {
+        let on = b.actors()[i].alive && !b.actors()[i].hidden;
+        let air: Vec<usize> = if on { air_allies(b, i).collect() } else { Vec::new() };
+        let allies: Vec<usize> = b.ally_indices().collect();
+        if c.protect > 0. {
+            let m = 1. - c.protect;
+            b.lease_strongest(allies.clone(), "protect", i, c.protect, |_, j| air.contains(&j), |_, _| {
+                json!({"physTakenMul": m, "artsTakenMul": m})
+            });
         }
-        for j in air_allies(b, i).collect::<Vec<_>>() {
-            if c.protect > 0. {
-                let m = 1. - c.protect;
-                b.apply_strongest(
-                    j,
-                    "protect",
-                    0.5,
-                    c.protect,
-                    json!({"physTakenMul": m, "artsTakenMul": m}),
-                    Some(i),
-                );
-            }
-            if c.block > 0. {
-                let mut buff = Buff::new(
-                    &format!("taraxa:block:{}", i + 1),
-                    json!({"blockCnt": c.block}),
-                );
-                buff.left = 0.5;
+        if c.block > 0. {
+            b.lease_aura(allies, BLOCK, Some(BLOCK), Some(i), |_, j| air.contains(&j), || {
+                let mut buff = Buff::new(BLOCK, json!({"blockCnt": c.block}));
                 buff.source = Some(i);
-                b.actor_mut(j).put(buff);
-            }
+                buff
+            });
         }
-        true
     });
 }

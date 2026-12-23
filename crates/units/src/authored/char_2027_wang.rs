@@ -1,7 +1,8 @@
+// 望's hand stones and the followers they leave beside them.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::TileCoverage;
-use simcore_engine::engine::{Attr, Battle, Buff, BuffTicker, DamageEvent, RedeployCost};
+use simcore_engine::engine::{Attr, Battle, Buff, BuffTicker, DamageEvent};
 use simcore_model::grid::Tile;
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -52,7 +53,6 @@ struct Node {
 }
 #[derive(Debug, Default)]
 struct Board {
-    stock: usize,
     seq: u32,
     ammo: usize,
     nodes: Vec<Node>,
@@ -110,7 +110,7 @@ pub(super) fn configure(
             n(bb, "attack@duration", 0.)
         },
         slow: n(bb, "attack@move_speed", 0.),
-        line_reach: 3,
+        line_reach: 3, // 连星 reach, in tiles
         area: (skill == 2).then(|| X6.to_vec()),
         skill,
     }));
@@ -134,6 +134,8 @@ fn board_token(_: &UnitContent, unit: &mut UnitContent, _: &Value) -> Result<boo
     Ok(true)
 }
 
+// Classifies the tile by its terrain alone; a temporary obstacle changes nothing. `can_stand` also tests
+// obstacles, so for a blocked low tile the ranged-deployment test stands in for it.
 fn tile_class(b: &Battle, p: Tile) -> Option<u8> {
     let g = b.battlefield();
     let blocked = g.inside(p) && g.obstacle[(p.0 * 21 + p.1) as usize] & 1 != 0;
@@ -169,6 +171,7 @@ fn add_node(board: &mut Board, tile: Tile, actor: Option<usize>) {
 }
 
 fn available(b: &Battle, board: &Board, tile: Tile) -> Option<u8> {
+    // A spent 棋子 waiting to come back does not hold its tile.
     if b.occupied_or_down(tile) || board.nodes.iter().any(|n| n.tile == tile) {
         return None;
     }
@@ -212,70 +215,38 @@ where
     r
 }
 
-fn schedule_return(b: &mut Battle, i: usize, j: usize, delay: f64) {
-    b.keep_token_tile(j);
-    let at = b.time() + delay;
-    let seq = b.actors()[j].deployment();
-    b.every_owned_effect(i, 0.25, false, move |b| {
-        let a = &b.actors()[j];
-        if a.alive || a.deployment() != seq {
-            return false;
+fn can_deploy_stone(b: &Battle, token: usize, tile: (i32, i32)) -> bool {
+    let Some(owner) = b.actors()[token].summon_owner() else { return false };
+    let Some(c) = b.actors()[owner].unit_config::<Wang>() else { return false };
+    let active = c.skill == 2 && b.actors()[owner].active;
+    tile_class(b, tile).is_some()
+        && (!b.walk_enemy_on(tile) || active && b.range_tiles_of(owner).any(|p| p == tile))
+}
+
+fn deploy_followers(b: &mut Battle, owner: usize, tile: (i32, i32), cap: usize, active: bool) {
+    let (spent, left) = change(b, owner, |b, board| {
+        let count = if active { 3.min(board.ammo) } else { 1 };
+        let spent = drop_followers(b, owner, board, tile, count, cap);
+        if active {
+            board.ammo = board.ammo.saturating_sub(spent);
         }
-        let owner = &b.actors()[i];
-        let Some(c) = owner.unit_config::<Wang>() else {
-            return false;
-        };
-        if b.time() + 1e-9 < at
-            || !owner.alive
-            || owner.hidden
-            || !owner.content().get::<Board>().is_some_and(|w| w.stock > 0)
-        {
-            return true;
-        }
-        let cap = c.follower_cap;
-        let home = a.home_tile();
-        let active = c.skill == 2 && owner.active && b.range_tiles_of(i).any(|p| p == home);
-        if !active && foe_on(b, home, true) {
-            return true;
-        }
-        change(b, i, |_, w| {
-            w.nodes.retain(|n| n.actor.is_some() || n.tile != home)
-        });
-        if !b.redeploy_home(j, RedeployCost::BeforeDeploy) {
-            return true;
-        }
-        let (spent, left) = change(b, i, |b, w| {
-            let n = if active { 3.min(w.ammo) } else { 1 };
-            let spent = drop_followers(b, i, w, home, n, cap);
-            if active {
-                w.ammo = w.ammo.saturating_sub(spent);
-            }
-            (spent, w.ammo)
-        });
-        // S3 can deploy up to three extra pieces, spending
-        // one round per piece. Report each round spent
-        // separately so ammo-based bonds count all of them.
-        // The skill ends when ammunition runs out.
-        if active
-            && spent > 0
-            && let Some(k) = b.actors()[i].skill_definition().cloned()
-        {
-            let before = left + spent;
-            let rounds = b.actors()[i].skill_rounds();
-            if rounds >= before {
-                b.spend_skill_ammo(i, rounds - before, None);
-            } else {
-                b.actor_mut(i).add_ammo(before - rounds);
-            }
-            for _ in 0..spent {
-                b.spend_skill_ammo(i, 1, Some(&k));
-            }
-            if left == 0 {
-                b.end_skill(i);
-            }
-        }
-        false
+        (spent, board.ammo)
     });
+    if active && spent > 0 && let Some(k) = b.actors()[owner].skill_definition().cloned() {
+        let before = left + spent;
+        let rounds = b.actors()[owner].skill_rounds();
+        if rounds >= before {
+            b.spend_skill_ammo(owner, rounds - before, None);
+        } else {
+            b.actor_mut(owner).add_ammo(before - rounds);
+        }
+        for _ in 0..spent {
+            b.spend_skill_ammo(owner, 1, Some(&k));
+        }
+        if left == 0 {
+            b.end_skill(owner);
+        }
+    }
 }
 
 fn refresh_slow(b: &mut Battle, target: usize, buff: &Buff) {
@@ -314,6 +285,8 @@ fn slow(b: &mut Battle, source: usize, target: usize, value: f64, duration: f64)
             tick: refresh_slow,
         });
         a.put(f);
+        // The applications belong to the buff: when it was lost (an enemy's rebirth clears its buffs), the new one
+        // starts empty.
         a.content_mut().get_or_default::<Slows>().0.clear();
     }
     a.content_mut()
@@ -334,7 +307,7 @@ fn dot_tick(b: &mut Battle, target: usize, buff: &Buff) {
     else {
         return;
     };
-    let mut hit = DamageEvent::legacy(None, DamageType::Arts, t.data, vec!["skill", "dot", DOT]);
+    let mut hit = DamageEvent::from_tags(None, DamageType::Arts, t.data, vec!["skill", "dot", DOT]);
     hit.credit = buff.source;
     hit.can_dodge = false;
     hit.is_skill = true;
@@ -374,7 +347,7 @@ fn fire(b: &mut Battle, owner: usize, n: Node, foes: Vec<usize>) {
             let mut f = Buff::new(DOT, Value::Null);
             f.source = Some(owner);
             f.left = dur;
-            f.independent_limit = Some(999);
+            f.independent_limit = Some(999); // each 火种 has its own timer
             f.ticker = Some(BuffTicker {
                 interval: 1.,
                 acc: 0.,
@@ -483,8 +456,9 @@ fn on_tick(b: &mut Battle, owner: usize) {
 
 fn update_stock_buff(b: &mut Battle, owner: usize) {
     let cap = b.actors()[owner].unit_config::<Wang>().unwrap().cap;
+    let full = b.summon_stock(owner) >= cap as f64;
     let a = b.actor_mut(owner);
-    let full = a.alive && !a.hidden && a.content().get::<Board>().is_some_and(|w| w.stock >= cap);
+    let full = a.alive && !a.hidden && full;
     if full && a.buffs().iter().all(|f| f.key != FULL) {
         let mut f = Buff::new(FULL, Value::Null);
         f.flags = json!({"noSp":true});
@@ -518,13 +492,13 @@ pub(super) fn install(h: &mut Hooks) {
             if c.skill == 2 { k.ammo } else { 0 },
         );
         let origin = a.tile();
+        let overflow = (b.summon_stock(i) as usize + stock).saturating_sub(cap);
+        b.recharge_devices(i, stock as f64);
         change(b, i, |b, w| {
-            let total = w.stock + stock;
-            w.stock = total.min(cap);
             w.ammo = ammo;
             let open =
                 follower_cap.saturating_sub(w.nodes.iter().filter(|n| n.actor.is_none()).count());
-            let count = (total - w.stock).min(open);
+            let count = overflow.min(open);
             if ammo == 0 || count == 0 {
                 return;
             }
@@ -549,17 +523,16 @@ pub(super) fn install(h: &mut Hooks) {
         });
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {
-        let Some(c) = b.actors()[i].unit_config::<Wang>() else {
-            return;
-        };
-        let cap = c.cap;
-        let w = b.actor_mut(i).content_mut().get_or_default::<Board>();
-        w.stock = (w.stock + w.ammo).min(cap);
-        w.ammo = 0;
+        if b.actors()[i].unit_config::<Wang>().is_some() {
+            let w = b.actor_mut(i).content_mut().get_or_default::<Board>();
+            let ammo = std::mem::take(&mut w.ammo);
+            b.recharge_devices(i, ammo as f64);
+        }
     });
 }
 
 fn install_stone(b: &mut Battle, owner: usize) {
+    b.set_summon_deployment_condition(owner, can_deploy_stone);
     let h = b.hooks_mut();
     h.on_deploy.on_owned(owner, 0, false, |b, j, initial| {
         if b.hook_owner() != Some(j) {
@@ -573,14 +546,19 @@ fn install_stone(b: &mut Battle, owner: usize) {
             return;
         };
         let cap = c.follower_cap;
+        let active_skill = c.skill == 2;
         let at = a.tile();
         change(b, i, |b, w| {
-            w.stock = w.stock.saturating_sub(1);
+            w.nodes.retain(|n| n.actor.is_some() || n.tile != at);
             add_node(w, at, Some(j));
             if initial && b.actors()[i].alive {
                 drop_followers(b, i, w, at, 1, cap);
             }
         });
+        if !initial {
+            let active = active_skill && b.actors()[i].active && b.range_tiles_of(i).any(|p| p == at);
+            deploy_followers(b, i, at, cap, active);
+        }
     });
     h.on_death.on_owned(owner, -10, false, |b, j| {
         if b.hook_owner() != Some(j) {
@@ -591,26 +569,17 @@ fn install_stone(b: &mut Battle, owner: usize) {
         let Some(i) = a.summon_owner() else {
             return;
         };
-        let Some(c) = b.actors()[i].unit_config::<Wang>() else {
-            return;
-        };
-        let cap = c.cap;
-        change(b, i, |_, w| {
-            w.nodes.retain(|n| n.actor != Some(j));
-            w.stock = (w.stock + 1).min(cap);
-        });
-        schedule_return(b, i, j, delay);
+        change(b, i, |_, w| w.nodes.retain(|n| n.actor != Some(j)));
+        b.recharge_devices(i, 1.);
+        b.respawn_hand_token_after(j, delay);
     });
 }
 
 fn install_owned(b: &mut Battle, owner: usize) {
     let c = b.actors()[owner].unit_config::<Wang>().unwrap();
     let passive = c.skill != 2;
-    let state = Board {
-        stock: c.initial,
-        ..Default::default()
-    };
-    b.actor_mut(owner).content_mut().insert(state);
+    b.set_device_stock(owner, c.cap as f64, c.initial as f64);
+    b.actor_mut(owner).content_mut().insert(Board::default());
     let h = b.hooks_mut();
     h.on_deploy.on_owned(owner, 50, false, |b, j, _| {
         if b.actors()[j].is_enemy() {

@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/op-chen2.js — char_1013_chen2.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, stage::COLS};
@@ -7,7 +6,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 pub(super) const SKILLS: &[&str] = &["skchr_chen2_1", "skchr_chen2_2", "skchr_chen2_3"];
 const HOLIDAY: &str = "talent:chen2:holiday";
-// projectile_chr_chen2_s2 / _s3 and chen2_slime, as used by slimeState.
+// Slime left by S2 and S3: pulse interval and effect duration, in seconds.
 const SLIME_INTERVAL: f64 = 0.2;
 const SLIME_DURATION: f64 = 0.25;
 
@@ -343,6 +342,7 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(Shot::Charge { ammo }) = actor.unit_config::<Chen>().map(|c| c.shot) else {
             return;
         };
+        // Check for maximum charges before the skill spends SP.
         let extra = if k.charges > 1 && actor.charges() >= k.charges {
             ammo.saturating_sub(actor.skill_rounds())
         } else {
@@ -361,7 +361,7 @@ pub(super) fn install(h: &mut Hooks) {
         if let Some(slime) = c.slime {
             leave_slime(b, i, slime);
         }
-        // S3's extra ammoUsed runs after the spare roll, before normal ammo consumption.
+        // S3's extra round is spent and announced after the spare roll, before normal ammo consumption.
         if extra && let Some(skill) = b.actors()[i].unit_content().and_then(|u| u.skill.clone()) {
             b.spend_skill_ammo(i, 1, Some(&skill));
         }
@@ -378,7 +378,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_skill_end.on(0, false, |b, i, _| clear_water(b, i));
     h.on_death.on(0, false, clear_water);
-    // op-chen2.js 假日余韵: `battle.on('tick', apply, { owner: unit })` — her own listener, in install order.
+    // 假日余韵 is refreshed every tick once there has been water on the field.
     h.install_unit.on(0, false, |b, i| {
         if b.actors()[i].unit_config::<Chen>().is_some() {
             b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {

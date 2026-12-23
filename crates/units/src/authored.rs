@@ -1,6 +1,59 @@
 use super::*;
 use simcore_engine::engine::{Actor, Battle, hooks::Hooks};
 
+// While the owner cannot attack, its idle funnels can still pick a target once the attack timer is ready.
+// Otherwise the owner's own shots assign the target.
+fn idle_funnel_target(b: &Battle, unit: usize, autonomous: bool) -> Option<usize> {
+    use simcore_engine::engine::Flag;
+    let owner = &b.actors()[unit];
+    if !autonomous {
+        let disabled = owner.flag(Flag::Stun)
+            || owner.palsying_until() > b.time()
+            || (owner.flag(Flag::Disarm) && !owner.flag(Flag::Invulnerable));
+        if !disabled || owner.attack_cooldown() > 1e-9 {
+            return None;
+        }
+    }
+    b.attack_candidates(unit, owner.unit_content()?.profile.priority)
+        .into_iter()
+        .find(|&j| !b.actors()[j].flag(Flag::Sleep))
+}
+
+// Only for hosts whose tokens leave the field with them.
+fn withdraw_tokens_on_exit(b: &mut Battle, owner: usize) {
+    b.hooks_mut().on_death.on_owned(owner, 0, false, |b, i| {
+        if b.hook_owner() == Some(i) {
+            b.withdraw_owned_devices(i);
+        }
+    });
+}
+
+// Removes only the grants that came from this owner.
+fn detach_ally_aura(b: &mut Battle, owner: usize, key: &'static str) {
+    if b.hook_owner() == Some(owner) {
+        for j in 0..b.operator_count() {
+            b.withdraw_strongest(j, key, owner);
+        }
+    }
+}
+
+// The projectiles start at +Y and are spaced equally around the target.
+// A hit spends one projectile, regardless of how many bodies it touches.
+fn orbit_contact(
+    b: &Battle,
+    (x, y): (f64, f64),
+    radius: f64,
+    angle: f64,
+    hit_radius: f64,
+    ground_only: bool,
+) -> Option<usize> {
+    use simcore_engine::math::{cos, sin};
+    let point = (x - radius * sin(angle), y + radius * cos(angle));
+    b.foes_in_collider_radius(point, hit_radius)
+        .into_iter()
+        .find(|&j| !ground_only || !b.actors()[j].is_flying())
+}
+
 type Configure = fn(&mut UnitContent, &Value, &mut SkillContent) -> Result<(), String>;
 
 #[derive(Clone, Copy, Default)]
@@ -12,42 +65,47 @@ pub(super) enum ProfessionConfig {
     SplashRadius(f64),
 }
 
-fn on_kit_tick<T: 'static>(hooks: &mut Hooks, tick: impl Fn(&mut Battle, f64) + 'static) {
+// The actor list only grows, and an actor's kit type never changes after it is added, so each tick checks just
+// the new actors, at this listener's turn within the frame.
+fn on_kit_tick<T: 'static>(hooks: &mut Hooks, tick: impl Fn(&mut Battle, f64, &[usize]) + 'static) {
     on_matching_kit_tick(hooks, |a| a.unit_config::<T>().is_some(), tick);
 }
 
 fn on_matching_kit_tick(
     hooks: &mut Hooks,
     has_kit: impl Fn(&Actor) -> bool + 'static,
-    tick: impl Fn(&mut Battle, f64) + 'static,
+    tick: impl Fn(&mut Battle, f64, &[usize]) + 'static,
 ) {
     on_matching_tick(hooks, 0, has_kit, tick);
 }
 
-/// A tick listener at `priority` that does nothing until an actor matching `has_kit` has entered the battle:
-/// for a body that only ever acts on such actors (or on state only they create). The listener keeps its place
-/// in the tick order; before the first match it costs one look at the actors added since the last tick.
+/// Match only immutable kit identity. Keep every owner's slot in encounter order,
+/// including retired units whose aura may still need cleanup. Each listener sees
+/// additions up to its own turn, just like a loop over 0..battle.actors().len().
 fn on_matching_tick(
     hooks: &mut Hooks,
     priority: i32,
     has_kit: impl Fn(&Actor) -> bool + 'static,
-    tick: impl Fn(&mut Battle, f64) + 'static,
+    tick: impl Fn(&mut Battle, f64, &[usize]) + 'static,
 ) {
-    let checked = std::cell::Cell::new(Some(0));
+    let checked = std::cell::Cell::new(0);
+    let slots = std::cell::RefCell::new(Vec::new());
     hooks.on_tick.on(priority, false, move |battle, now| {
-        if let Some(start) = checked.get() {
-            let actors = battle.actors();
-            if !actors[start..].iter().any(&has_kit) {
-                checked.set(Some(actors.len()));
-                return;
-            }
-            checked.set(None);
+        let actors = battle.actors();
+        let start = checked.replace(actors.len());
+        if start != actors.len() {
+            slots
+                .borrow_mut()
+                .extend((start..actors.len()).filter(|&i| has_kit(&actors[i])));
         }
-        tick(battle, now);
+        let slots = slots.borrow();
+        if !slots.is_empty() {
+            tick(battle, now, &slots);
+        }
     });
 }
 
-// JS collision selectors break near-equal distances by spawn order.
+// Near-equal distances are decided by spawn order.
 fn nearest_by_distance(candidates: impl IntoIterator<Item = (usize, f64)>) -> Option<usize> {
     let mut best = None;
     let mut distance = f64::INFINITY;
@@ -78,7 +136,9 @@ macro_rules! register_kits {
         $(, profession $config:expr)? $(, character $character:literal => $character_config:expr)?;)+) => {
 
         pub fn install(hooks: &mut Hooks) {
-            $($($module::$install(hooks);)?)*
+            $($(if hooks.may_use_kit($key, $module::SKILLS) {
+                $module::$install(hooks);
+            })?)*
         }
 
         pub(super) fn profession_config(kit: &str, character: &str) -> ProfessionConfig {
@@ -100,7 +160,7 @@ macro_rules! register_kits {
     };
 }
 
-// Shared helpers of the kits (kits/shared/*.js).
+// Shared helpers of the kits.
 mod group_tag;
 mod tier1;
 mod tier3;
@@ -109,6 +169,7 @@ pub(super) use leto::is_student;
 
 include!(concat!(env!("OUT_DIR"), "/kits.rs"));
 
+// Allies under 孤立 are left out, except the unit itself.
 fn allies_for(b: &Battle, by: usize) -> Vec<usize> {
     b.actors()
         .iter()
@@ -120,6 +181,11 @@ fn allies_for(b: &Battle, by: usize) -> Vec<usize> {
         .collect()
 }
 
+// An ordinary attacker's targets are the enemies in range and those it blocks, then enemy-camp summons such as
+// 白铁's 铁钳号·原型机, which come after every enemy. `attack_candidates` alone stops at the enemies, so a kit
+// asking "is there anything to shoot" needs both.
+/// The target priority and target count of the unit's attack now, as the engine's StrikeProfile takes them (the active
+/// skill's, else the profile's): what an on_select_attack_targets hook (which gets no profile) works with.
 fn strike_targeting(b: &Battle, i: usize) -> (Option<TargetPriority>, usize) {
     let a = &b.actors()[i];
     let Some(u) = a.unit_content() else {
@@ -166,7 +232,7 @@ fn summon_owner_config<T: 'static>(
     Some((owner, battle.actors().get(owner)?.unit_config::<T>()?))
 }
 
-// kits/shared/tier6.js WHOLE_FIELD: all relative offsets on the stage grid.
+// Every relative offset possible on the stage grid.
 fn whole_field_grid() -> Range {
     use simcore_engine::engine::stage::{COLS, ROWS};
     (1 - ROWS..ROWS)

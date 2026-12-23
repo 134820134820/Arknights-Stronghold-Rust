@@ -1,3 +1,4 @@
+// 闪灵.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, Flag};
@@ -44,6 +45,8 @@ pub(super) fn configure(
             }
         }
     }
+    // 法典 ASPD and the module bonuses (ATK with S2, SP with S3) are added when the talents are installed,
+    // before the bonds' buffs.
     for (key, attribute, value) in [
         (
             "talent:shining:aspd",
@@ -134,7 +137,7 @@ fn range_aura(b: &mut Battle, i: usize, c: Shining, field: bool) {
             json!({"defFlat": c.def + if b.low_ground(j) { c.ground_def } else { 0. }})
         };
         let mut buff = Buff::new(key, mods);
-        buff.left = 0.25;
+        buff.left = 0.25; // lifetime of each aura refresh, in seconds
         buff.source = Some(i);
         b.actor_mut(j).put(buff);
     }
@@ -158,10 +161,12 @@ fn grant_barrier(b: &mut Battle, i: usize, j: usize, c: Shining) {
     buff.source = Some(i);
     buff.on_injury_remove = Some(sync_barrier);
     buff.on_expire = Some(sync_barrier);
-    buff.independent_limit = Some(99);
+    buff.independent_limit = Some(99); // separate barriers held at once
     let a = b.actor_mut(j);
     a.put(buff);
     let mut def = Buff::new(BARRIER_DEF, json!({"defPct": c.barrier_def}));
+    // A refreshed DEF buff keeps its first source and the longer time: a second 闪灵's barrier on the same
+    // ally only extends the DEF buff of the first.
     let held = a.buffs().iter().find(|buff| buff.key == BARRIER_DEF);
     def.left = held.map_or(duration, |buff| duration.max(buff.left));
     def.source = held.map_or(Some(i), |buff| buff.source);

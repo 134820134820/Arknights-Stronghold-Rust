@@ -13,12 +13,6 @@ struct Cover {
     s2: Option<(Range, f64)>,
 }
 
-#[derive(Debug, Default)]
-struct AuraStrength {
-    behind: f64,
-    s2: f64,
-}
-
 pub(super) fn configure(
     unit: &mut UnitContent,
     d: &Value,
@@ -87,19 +81,15 @@ fn toggle(battle: &mut Battle, i: usize) {
     }
 }
 
-fn pulse(battle: &mut Battle, i: usize, behind: bool) -> bool {
+/// One frame of the talent aura (flat DEF for Pioneers and Defenders behind him) or of the S2 aura
+/// (DEF multiplier). An ally holds the buff from the frame it is covered to the frame it is not.
+/// Several sources of the same aura do not stack: only the strongest counts.
+fn hold(battle: &mut Battle, i: usize, behind: bool) {
     let holder = &battle.actors()[i];
-    if !holder.is_alive() || (!behind && !holder.active) {
-        return true;
-    }
+    let on = holder.is_alive() && (behind || holder.active);
     let cover = holder.unit_config::<Cover>().unwrap();
     let (grid, amount, key, stat) = if behind {
-        (
-            cover.behind.as_ref().unwrap(),
-            cover.flat,
-            "bison:behind",
-            "defFlat",
-        )
+        (cover.behind.as_ref().unwrap(), cover.flat, "bison:behind", "defFlat")
     } else {
         let (grid, amount) = cover.s2.as_ref().unwrap();
         (grid, *amount, "bison:s2", "defPct")
@@ -114,54 +104,30 @@ fn pulse(battle: &mut Battle, i: usize, behind: bool) -> bool {
             _ => (r + dr, c + dc),
         })
         .collect();
-    let value = amount.abs() + 1.;
-    for (j, ally) in battle.actors_mut().iter_mut().enumerate() {
-        if !ally.is_alive() || ally.is_hidden() || ally.is_enemy() || ally.is_device() {
-            continue;
-        }
-        // alliesFor reads Isolation before the aura's own target tests.
-        if i == j
-            || ally.is_isolated()
-            || (behind
-                && (ally.is_summon() || !matches!(ally.profession(), Some("PIONEER" | "WARRIOR"))))
-        {
-            continue;
-        }
-        // JS reads tileR/tileC, not the moving ally's continuous hit position.
-        // A mobile summon keeps the tile where it was created in the JS unit record.
-        let tile = if ally.is_summon() {
-            ally.home_tile()
-        } else {
-            ally.tile()
-        };
-        if !cells.contains(&tile) {
-            continue;
-        }
-        let strength = ally.content().get::<AuraStrength>();
-        let previous = strength.map_or(0., |s| if behind { s.behind } else { s.s2 });
-        // tier1.installAura has no waiting stack: a weaker pulse can replace the
-        // buff only during its last 50 ms. A same-strength pulse refreshes it.
-        if ally.buffs().iter().any(|buff| {
-            buff.key == key && buff.source != Some(i) && previous > value && buff.left > 0.05
-        }) {
-            continue;
-        }
-        let mut buff = Buff::new(key, json!({(stat): amount}));
-        buff.source = Some(i);
-        buff.left = 0.6;
-        ally.put(buff);
-        let strength = ally.content_mut().get_or_default::<AuraStrength>();
-        if behind {
-            strength.behind = value;
-        } else {
-            strength.s2 = value;
-        }
-    }
-    true
+    let allies: Vec<usize> = battle.ally_indices().collect();
+    battle.lease_strongest(
+        allies,
+        key,
+        i,
+        amount.abs(),
+        |battle, j| {
+            let ally = &battle.actors()[j];
+            // Isolated allies are excluded before the aura's own target tests; the talent for allies behind
+            // takes Vanguards (PIONEER) and Guards (WARRIOR).
+            if !on || !ally.is_alive() || ally.is_hidden() || ally.is_device() || i == j || ally.is_isolated()
+                || (behind && (ally.is_summon() || !matches!(ally.profession(), Some("PIONEER" | "WARRIOR"))))
+            {
+                return false;
+            }
+            // A mobile summon counts at the tile where it was created.
+            cells.contains(&if ally.is_summon() { ally.home_tile() } else { ally.tile() })
+        },
+        |_, _| json!({(stat): amount}),
+    );
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    // Kits install these callbacks ahead of default-priority player effects in JS.
+    // Priority 1: ahead of the default-priority player effects.
     hooks.on_deploy.on(1, false, |b, i, _| toggle(b, i));
     hooks.on_battle_start.on(1, false, |b| {
         for i in 0..b.operator_count() {
@@ -178,17 +144,21 @@ pub(super) fn install(hooks: &mut Hooks) {
             cover.flat != 0. && cover.behind.is_some(),
             cover.s2.is_some(),
         );
-        // tier1.js toggleBuff checks after earlier units' tick listeners.
+        // Checked every tick, after the tick listeners of earlier units.
         b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
             if let Some(owner) = b.hook_owner() {
                 toggle(b, owner);
             }
         });
-        if behind {
-            b.every_owned_effect(i, 0.5, true, move |b| pulse(b, i, true));
-        }
-        if s2 {
-            b.every_owned_effect(i, 0.5, true, move |b| pulse(b, i, false));
+        if behind || s2 {
+            b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
+                if behind {
+                    hold(b, i, true);
+                }
+                if s2 {
+                    hold(b, i, false);
+                }
+            });
         }
     });
 }

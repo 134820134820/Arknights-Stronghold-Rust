@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DT, DamageEvent, Flag, SpGainOptions, SpSource, StatusEvent, hooks::Hooks,
+    Battle, Buff, DT, DamageEvent, Flag, MASS_LOSS, SpGainOptions, SpSource, StatusEvent, hooks::Hooks,
 };
 use std::rc::Rc;
 
@@ -12,13 +12,12 @@ pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 const WEIGHTLESS: &str = "heyak:weightless";
 const AWAY: &str = "heyak:away";
-const FRAGILE_EVERY: f64 = 0.2;
+const FRAGILE_EVERY: f64 = 0.2; // seconds between Fragile refreshes
 
 #[derive(Clone, Copy, Debug)]
 struct Hooleyak {
     lift: f64,
     lift_chance: f64,
-    shots: usize,
     anti_air: f64,
     silence: f64,
     weightless_above: f64,
@@ -56,6 +55,7 @@ pub(super) fn configure(
     let bb = &d["skill"]["bb"];
     let t0 = &d["namedTalents"][0]["bb"];
     let t1 = &d["namedTalents"][1]["bb"];
+    // This module (ISW-A) has no trait effect in this mode.
     let tb = if d["loadout"]["moduleId"] == "uniequip_004_heyak" {
         &Value::Null
     } else {
@@ -72,7 +72,7 @@ pub(super) fn configure(
     match k.id.as_str() {
         S1 => {
             k.kind = instant_kind(k.charges);
-            k.max_targets = Some(2);
+            k.max_targets = Some(2); // S1 hits two targets
             k.attack.enabled = true;
             k.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
         }
@@ -90,6 +90,7 @@ pub(super) fn configure(
                 );
             }
             k.range = grid(&d["skill"]["rangeGrid"]).or_else(|| {
+                // Default range: three rows, from her own column to 4 tiles ahead.
                 Some(
                     [1, 0, -1]
                         .into_iter()
@@ -101,15 +102,6 @@ pub(super) fn configure(
         }
     }
     let min = n(bb, "attack@min_atk_scale", 0.);
-    let shots = string(&d["skill"], "description", "")
-        .match_indices("连发")
-        .find_map(|(i, _)| {
-            let prefix = &string(&d["skill"], "description", "")[..i];
-            let start = prefix.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-            prefix[start..].parse::<usize>().ok()
-        })
-        .unwrap_or(9)
-        .max(1);
     unit.kit_config = Some(Rc::new(Hooleyak {
         lift: if k.id == S1 {
             n(bb, "levitate", 0.)
@@ -117,7 +109,6 @@ pub(super) fn configure(
             n(bb, "attack@levitate", 0.)
         },
         lift_chance: n(bb, "attack@prob", 0.),
-        shots,
         anti_air: n(t0, "atk_scale", 1.),
         silence: n(t0, "silence", 0.),
         weightless_above: n(t1, "hp_ratio", 1.),
@@ -137,21 +128,16 @@ fn same_deployment(b: &Battle, w: &Wind) -> bool {
 }
 
 fn wind_hit(b: &mut Battle, w: &Wind, c: Hooleyak) -> bool {
+    // The wind catches enemies overlapping a 1 x 1 box around it.
     let candidates = b.actors().iter().enumerate().filter(|&(j, a)| {
-        let (x, y) = a.position();
-        let inside = if let Some(shape) = a.enemy_shape() {
-            let [x0, x1, y0, y1] = shape.bounds(x, y);
-            x0 <= w.x + 0.5 && x1 >= w.x - 0.5 && y0 <= w.y + 0.5 && y1 >= w.y - 0.5
-        } else {
-            (x - w.x).abs() <= 0.5 + 1e-9 && (y - w.y).abs() <= 0.5 + 1e-9
-        };
-        inside && b.can_target_with_profile(w.owner, j)
+        a.overlaps_box(w.x, w.y, 0.5, 0.5) && b.can_target_with_profile(w.owner, j)
     });
     let target = nearest_by_distance(candidates.map(|(j, a)| (j, a.body_distance(w.x, w.y))));
     let Some(j) = target else { return false };
     let away = !same_deployment(b, w);
     b.status(w.owner, j, Status::Levitate, c.lift);
     if b.actors()[j].alive {
+        // A wind's damage grows during its first 1.77 s.
         let scale = c.wind_min + (c.wind_max - c.wind_min) * (w.age / 1.77).min(1.);
         let mut hit = DamageEvent::new(
             Some(w.owner),
@@ -189,9 +175,10 @@ fn start_winds(b: &mut Battle, i: usize) {
         "LEFT" => (-1., 0.),
         _ => (1., 0.),
     };
-    let interval = a.interval();
+    let interval = a.attack_period();
     b.actor_mut(i).set_attack_timing(interval, None);
     b.record_skill_attack(i);
+    // Three winds, one on her own lane and one on each side. Each lasts 5 s.
     for lane in [0., 1., -1.] {
         let wind = Wind {
             x: f64::from(col) - lane * dy,
@@ -225,6 +212,7 @@ fn fly_winds(b: &mut Battle, i: usize, c: Hooleyak) {
         return;
     };
     let mut winds = std::mem::take(&mut flights.0);
+    // Newer winds are resolved first. They travel one tile per second.
     for index in (0..winds.len()).rev() {
         let w = &mut winds[index];
         let step = DT.min(w.left);
@@ -239,6 +227,8 @@ fn fly_winds(b: &mut Battle, i: usize, c: Hooleyak) {
     b.actor_mut(i).content_mut().get_or_default::<Winds>().0 = winds;
 }
 
+/// 失重 on each enemy in range that is awake and above `weightless_above` of its HP; it goes when the enemy
+/// stops qualifying. An enemy holds only one 失重, whoever gives it.
 fn update_weightless(b: &mut Battle, i: usize, c: Hooleyak) {
     let a = &b.actors()[i];
     let in_range = if a.alive && !a.hidden {
@@ -246,27 +236,22 @@ fn update_weightless(b: &mut Battle, i: usize, c: Hooleyak) {
     } else {
         vec![]
     };
-    for j in 0..b.actors().len() {
-        let a = &b.actors()[j];
-        if !a.is_enemy() || !a.alive {
-            continue;
-        }
-        let mine = a.buffs().iter().find(|buff| buff.key == WEIGHTLESS);
-        let wants = in_range.contains(&j)
-            && !a.flag(Flag::Sleep)
-            && a.hp_ratio() > c.weightless_above + 1e-9
-            && !a
-                .buffs()
-                .iter()
-                .any(|buff| buff.key != WEIGHTLESS && buff.key.ends_with(":weightless"));
-        if wants && mine.is_none() {
+    let enemies: Vec<_> = b.field_foes().map(|(j, _)| j).collect();
+    b.lease_aura(
+        enemies,
+        WEIGHTLESS,
+        Some(MASS_LOSS),
+        Some(i),
+        |b, j| {
+            let a = &b.actors()[j];
+            in_range.contains(&j) && !a.flag(Flag::Sleep) && a.hp_ratio() > c.weightless_above + 1e-9
+        },
+        || {
             let mut buff = Buff::new(WEIGHTLESS, json!({"massFlat": -1}));
             buff.source = Some(i);
-            b.actor_mut(j).put(buff);
-        } else if !wants && mine.is_some_and(|buff| buff.source == Some(i)) {
-            b.actor_mut(j).remove(WEIGHTLESS);
-        }
-    }
+            buff
+        },
+    );
 }
 
 pub(super) fn install(h: &mut Hooks) {
@@ -325,13 +310,9 @@ pub(super) fn install(h: &mut Hooks) {
                         return;
                     }
                     let a = &b.actors()[i];
-                    let Some(c) = a
-                        .unit_config::<Hooleyak>()
-                        .filter(|_| a.active && a.skill_definition().is_some_and(|k| k.id == S2))
-                    else {
+                    if !a.active || !a.skill_definition().is_some_and(|k| k.id == S2) {
                         return;
-                    };
-                    let shots = c.shots;
+                    }
                     let mut candidates = b.unsorted_range_targets(i);
                     for &j in a.blocked_enemies() {
                         if b.can_target_with_profile(i, j) && !candidates.contains(&j) {
@@ -339,14 +320,10 @@ pub(super) fn install(h: &mut Hooks) {
                         }
                     }
                     candidates.retain(|&j| !b.actors()[j].flag(Flag::Sleep));
-                    if targets.is_empty() || candidates.is_empty() {
-                        return;
-                    }
                     targets.clear();
-                    targets
-                        .extend((0..shots).map(|_| {
-                            candidates[(b.rng_draw() * candidates.len() as f64) as usize]
-                        }));
+                    if !candidates.is_empty() {
+                        targets.push(candidates[(b.rng_draw() * candidates.len() as f64) as usize]);
+                    }
                 });
         }
         if b.actors()[i]
@@ -363,7 +340,11 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_before_attack
-        .on(-10, false, |b, i, targets, is_skill, _| {
+        .on(-10, false, |b, i, targets, is_skill, profile| {
+            if is_skill && b.actors()[i].skill_definition().is_some_and(|k| k.id == S2) {
+                // S2 fires nine shots, each with its own target.
+                profile.spell_targets = true;
+            }
             if !is_skill || !b.actors()[i].skill_definition().is_some_and(|k| k.id == S1) {
                 return;
             }
@@ -384,6 +365,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         let id = a.skill_definition().map(|k| k.id.as_str());
+        // The lift comes first, so the anti-air talent sees the lifted target.
         let lift = match id {
             Some(S1) => {
                 let target = &mut b
@@ -403,7 +385,7 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_damage_taken.on(0, false, |b, j, hit, _| {
         let Some(i) = hit.source.filter(|_| {
             hit.is_attack
-                && hit.attack_type != simcore_engine::engine::AttackType::Splash
+                && !hit.off_target
                 && !hit.tags.contains(&AWAY)
         }) else {
             return;

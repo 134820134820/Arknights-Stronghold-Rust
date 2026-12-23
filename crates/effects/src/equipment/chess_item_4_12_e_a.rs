@@ -7,7 +7,7 @@ pub(super) fn apply(unit: usize, _: &str, _: &str, p: &Value, effects: &mut Play
         effects.add_seat_hook(ItemHit {
             unit,
             scale,
-            condition: Condition::HardControl,
+            condition: Condition::ResistibleEffect,
             // This bonus applies after mitigation.
             stage: Stage::DamageScale,
         });

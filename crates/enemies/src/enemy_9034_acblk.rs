@@ -14,7 +14,20 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    spawn: Some(|battle, i, ability| spawn(battle.actor_mut(i), ability)),
+    spawn: Some(|battle, i, ability| {
+        spawn(battle.actor_mut(i), ability);
+        // Includes walking off the map, which also ends the aura.
+        battle
+            .hooks_mut()
+            .on_death
+            .on_owned(i, 0, false, |b, source| {
+                if b.hook_owner() == Some(source) {
+                    for j in 0..b.actors().len() {
+                        b.withdraw_strongest(j, "reg:blockdown", source);
+                    }
+                }
+            });
+    }),
     tick: Some(tick),
     ..Hooks::EMPTY
 };
@@ -30,11 +43,27 @@ fn spawn(actor: &mut Actor, _: &EnemyAbility) {
 fn tick(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
     let &Params { radius, block } = ability.config().unwrap();
     let (x, y) = battle.actors()[i].position();
-    for actor in battle.actors_mut() {
-        if actor.body_near(x, y, radius) && actor.is_ally_aura_target() {
-            let mut buff = Buff::new("reg:blockdown", json!({"blockCnt":block}));
-            buff.left = 0.25 + 0.1;
-            actor.put(buff);
+    for j in 0..battle.actors().len() {
+        let actor = &battle.actors()[j];
+        if actor.is_enemy() {
+            continue;
+        }
+        let inside = actor.overlaps_circle(x, y, radius) && actor.is_ally_aura_target();
+        let held = actor
+            .buffs()
+            .iter()
+            .any(|b| b.key == "reg:blockdown" && b.grants_from(i));
+        if inside && !held {
+            battle.apply_strongest(
+                j,
+                "reg:blockdown",
+                f64::INFINITY,
+                block,
+                json!({"blockCnt":block}),
+                Some(i),
+            );
+        } else if !inside && held {
+            battle.withdraw_strongest(j, "reg:blockdown", i);
         }
     }
 }

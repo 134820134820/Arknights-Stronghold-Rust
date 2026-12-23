@@ -4,9 +4,12 @@ use crate::math::powi;
 #[derive(Debug)]
 pub(super) struct HealingTimer {
     source: usize,
-    targets: Vec<usize>,
-    ticks: u32,
-    scale: f64,
+    /// The source's deployment when it applied the heal over time.
+    deployment: u32,
+    /// Each recipient (with its deployment) and the time its buff runs out.
+    targets: Vec<(usize, u32, f64)>,
+    /// Healing per pulse, fixed from the source's ATK when the heal-over-time was applied.
+    amount: f64,
 }
 
 impl Battle {
@@ -21,7 +24,10 @@ impl Battle {
     ) {
         let r = impact.splash;
         let amount = amount * self.actors[i].op.as_ref().unwrap().profile.splash_scale;
-        for j in 0..self.actors.len() {
+        // Freeze the same end as the original arena walk, but not enemy state:
+        // an earlier hit can alter the next target or create a new enemy.
+        let mut pass = FramePass::new(self.n_ops, self.actors.len());
+        while let Some(j) = pass.next(&self.frame_order) {
             let a = &self.actors[j];
             if Some(j) == main
                 || !a.is_exposed_enemy()
@@ -30,13 +36,16 @@ impl Battle {
             {
                 continue;
             }
-            let (dx, dy) = (a.x - x, a.y - y);
-            if dx * dx + dy * dy <= r * r + 1e-9 {
+            if a.overlaps_circle(x, y, r) {
                 let mut dmg = DamageEvent::new(Some(i), kind, amount);
                 dmg.is_attack = true;
                 dmg.is_skill = impact.is_skill();
                 dmg.source_attack = impact.source_attack;
-                dmg.attack_type = AttackType::Splash;
+                // Only attacks with a dynamic attack type count their secondary hits as splash.
+                if self.actors[i].op.as_ref().unwrap().profile.splash_dynamic {
+                    dmg.attack_type = AttackType::Splash;
+                }
+                dmg.off_target = true;
                 dmg.path = Some(impact.path);
                 dmg.tags.push("splash");
                 self.deal_damage(j, dmg);
@@ -56,13 +65,14 @@ impl Battle {
                 // Shock count is fixed at impact, but each delayed pulse reads the live profile radius.
                 let radius = b.actors[i].op.as_ref().unwrap().profile.splash_radius;
                 let r = if radius > 0. { radius } else { 1. };
-                for j in b.centre_foes_in_radius((x, y), r) {
+                for j in b.foes_overlapping_circle((x, y), r) {
                     if b.actors[j].is_flying() {
                         continue;
                     }
                     let mut dmg =
                         DamageEvent::new(Some(i), DamageType::Phys, b.actors[i].s.atk * scale);
-                    dmg.attack_type = AttackType::Splash;
+                    // The aftershock keeps the normal attack type.
+                    dmg.off_target = true;
                     dmg.tags.push("aftershock");
                     b.deal_damage(j, dmg);
                 }
@@ -84,13 +94,14 @@ impl Battle {
         for k in 1..c.count {
             let mut best = None;
             let mut distance = f64::INFINITY;
-            for (t, a) in self.actors.iter().enumerate() {
+            for (t, a) in self.field_foes() {
                 if visited.contains(&t) || !self.can_target_enemy(t, aim) {
                     continue;
                 }
                 let (dx, dy) = (a.x - self.actors[prev].x, a.y - self.actors[prev].y);
                 let d = hypot(dx, dy);
-                if a.body_near(self.actors[prev].x, self.actors[prev].y, 1.7) && d < distance - 1e-9
+                if a.overlaps_circle(self.actors[prev].x, self.actors[prev].y, 1.7)
+                    && d < distance - 1e-9
                 {
                     best = Some(t);
                     distance = d;
@@ -116,21 +127,14 @@ impl Battle {
             self.status(i, j, Status::Sluggish, c.sluggish);
         }
     }
+    /// Next link of a healing chain: an unvisited ally within the 3×3 around the previous link.
+    /// Targets at full health are allowed.
     pub fn next_heal(&self, i: usize, from: usize, seen: &[usize]) -> Option<usize> {
         let p = self.actors[from].tile();
-        let mut best = None;
-        let mut ratio = f64::INFINITY;
-        let mut seq = 0;
-        for (j, a) in self.actors.iter().enumerate() {
+        let mut best: Option<usize> = None;
+        for (j, a) in self.deployed_units() {
             let q = a.tile();
-            if seen.contains(&j)
-                || !a.alive
-                || a.hidden
-                || a.device
-                || a.enemy.is_some()
-                || (p.0 - q.0).abs() > 1
-                || (p.1 - q.1).abs() > 1
-            {
+            if seen.contains(&j) || a.hidden || (p.0 - q.0).abs() > 1 || (p.1 - q.1).abs() > 1 {
                 continue;
             }
             if j != i
@@ -140,99 +144,154 @@ impl Battle {
             {
                 continue;
             }
-            let hp = a.hp.get() / a.s.hp;
-            // Ties go to the later aggro order, which differs from deployment order for pieces fielded
-            // at the start.
-            if hp < ratio - 1e-12 || ((hp - ratio).abs() <= 1e-12 && a.aggro > seq) {
-                ratio = hp;
+            if best.is_none_or(|k| {
+                self.heal_order(HealFilter::HpRatioNewestFirst, j, k)
+                    .is_lt()
+            }) {
                 best = Some(j);
-                seq = a.aggro;
             }
         }
         best
     }
+    /// One scale runs down the chain. Every later link multiplies it by the falloff; a link on the healer
+    /// herself multiplies it by `self_scale` as well, and that factor stays for the rest of the chain. The
+    /// link right after her is a free jump: it keeps the scale and takes no hop slot.
     pub(super) fn heal_sequence(&mut self, i: usize, j: usize, base: f64) -> Vec<usize> {
         let chain = self.actors[i]
             .op
             .as_ref()
             .and_then(|c| c.profile.heal_chain);
-        let self_scale = chain.map_or(1., |c| c.2);
-        self.heal(i, j, base * if i == j { self_scale } else { 1. }, false);
-        let mut seen = vec![j];
-        let Some((count, falloff, _)) = chain else {
-            return seen;
+        let Some((count, falloff, self_scale)) = chain else {
+            self.heal(i, j, base, false);
+            return vec![j];
         };
         let skill = self.actors[i].op.as_ref().and_then(|c| c.skill.as_ref());
         let extra_hops = skill.and_then(|k| k.attack.heal_chain_extra_hops);
         let extra = skill.is_some_and(|k| k.attack.heal_chain_skip_self_falloff);
         let count = count + extra_hops.filter(|_| self.actors[i].active).unwrap_or(0);
+        // All targets are selected before any heal lands or heal hook runs.
+        // A free target does not consume a slot.
+        let mut seen = vec![j];
         let mut prev = j;
-        for k in 0..count {
-            let mut amount = base * powi(1. - falloff, k as i32);
-            if k > 0 {
-                let Some(next) = self.next_heal(i, prev, &seen) else {
-                    break;
-                };
-                prev = next;
-                if prev == i {
-                    amount *= self_scale;
-                }
-                self.heal(i, prev, amount, false);
-                seen.push(prev);
+        let mut used = usize::from(!(extra && j == i));
+        while used < count {
+            let Some(next) = self.next_heal(i, prev, &seen) else {
+                break;
+            };
+            seen.push(next);
+            used += usize::from(!(extra && next == i));
+            prev = next;
+        }
+
+        let mut scale = 1.;
+        for (n, &target) in seen.iter().enumerate() {
+            if n > 0 && !(extra && seen[n - 1] == i) {
+                scale *= 1. - falloff;
             }
-            if prev == i && extra {
-                if let Some(next) = self.next_heal(i, prev, &seen) {
-                    if k == 0 {
-                        amount *= self_scale;
-                    }
-                    self.heal(i, next, amount, false);
-                    seen.push(next);
-                    prev = next;
-                }
+            if target == i {
+                scale *= self_scale;
             }
+            self.heal(i, target, base * scale, false);
         }
         seen
     }
-    pub(super) fn recovery_cast(&mut self, i: usize, ratio: f64, dur: f64, scale: f64) {
+    pub(super) fn lose_hp_share(&mut self, i: usize, ratio: f64) {
         let loss = self.actors[i].hp() * ratio;
-        self.lose_hp(i, loss, None, &[]);
-        if !self.actors[i].alive {
-            return;
-        }
+        self.pay_nonlethal_hp_cost(i, loss);
+    }
+    pub(super) fn recovery_cast(&mut self, i: usize, dur: f64, scale: f64) {
         let (targets, melee) = self.target_selection(i);
-        let mut healed = Vec::new();
-        if targets.is_empty()
-            || !self.ally_attack(i, targets, melee, false, Some((dur, &mut healed)))
-        {
-            return;
+        if !targets.is_empty() {
+            self.ally_attack(i, targets, melee, false, Some((dur, scale)));
         }
-        let ticks = dur.round().max(0.) as u32;
-        if ticks > 0 && scale > 0. {
-            self.schedule(
-                1.,
-                Action::Recovery(HealingTimer {
-                    source: i,
-                    targets: healed,
-                    ticks,
-                    scale,
-                }),
-            );
+    }
+    // Camouflage only while the recipient is not blocking, checked every 0.1 s. It switches on and off
+    // without clearing camouflage from other sources.
+    pub(super) fn recovery_camouflage(&mut self, i: usize, j: usize, duration: f64) {
+        let mut buff = Buff::new("turdus:camouflage", Value::Null);
+        buff.left = duration;
+        buff.source = Some(i);
+        buff.flags = json!({"camou": !self.actors[j].is_blocking()});
+        buff.ticker = Some(BuffTicker {
+            interval: 0.1,
+            acc: 0.,
+            data: 0.,
+            tick: |b, j, buff| {
+                let enabled = !b.actors[j].is_blocking();
+                if buff.flags["camou"] != enabled {
+                    let mut updated = buff.clone();
+                    updated.flags["camou"] = json!(enabled);
+                    b.actors[j].put(updated);
+                }
+            },
+        });
+        self.actors[j].put(buff);
+    }
+
+    /// A recovery cast's heal landed on HEALED: the heal over time starts.
+    pub(super) fn recovery_over_time(
+        &mut self,
+        i: usize,
+        healed: Vec<usize>,
+        dur: f64,
+        scale: f64,
+    ) {
+        if dur.round() > 0. && scale > 0. {
+            // The healer's ATK is stored when the buff starts, so later ATK changes do not affect its pulses.
+            let amount = self.actors[i].s.atk * scale;
+            let deployment = self.actors[i].seq;
+            // Reapplying from the same source only refills the remaining time of the buff already on the
+            // recipient, keeping the larger of the new duration and the time left. The running heal keeps its
+            // pulse timing and its stored ATK, and the buff lives on after its last pulse until that time runs
+            // out.
+            let now = self.time();
+            let until = now + dur;
+            let mut fresh = vec![];
+            for j in healed {
+                let seq = self.actors[j].seq;
+                let running = self
+                    .recovery_timers_mut()
+                    .filter(|h| h.source == i && h.deployment == deployment)
+                    .find_map(|h| {
+                        h.targets
+                            .iter_mut()
+                            .find(|(k, s, end)| *k == j && *s == seq && *end >= now - 1e-6)
+                    });
+                match running {
+                    Some((_, _, end)) => *end = end.max(until),
+                    None => fresh.push((j, seq, until)),
+                }
+            }
+            if !fresh.is_empty() {
+                self.schedule(
+                    1.,
+                    Action::Recovery(HealingTimer {
+                        source: i,
+                        deployment,
+                        targets: fresh,
+                        amount,
+                    }),
+                );
+            }
         }
     }
     pub(super) fn recovery_pulse(&mut self, timer: &mut HealingTimer) -> Option<f64> {
-        if !self.actors[timer.source].alive {
-            return None;
+        // The heal belongs to the recipient's current deployment: a redeployed unit does not inherit its
+        // pulses. A pulse due at the moment the buff runs out still heals.
+        let now = self.time();
+        for &(j, seq, end) in &timer.targets {
+            if end >= now - 1e-6 && self.actors[j].alive && self.actors[j].seq == seq {
+                self.heal(timer.source, j, timer.amount, false);
+            }
         }
-        let amt = self.actors[timer.source].s.atk * timer.scale;
-        for &j in &timer.targets {
-            self.heal(timer.source, j, amt, false);
-        }
-        timer.ticks -= 1;
-        (timer.ticks > 0).then_some(1.)
+        // a buff still running until its end can be refilled; the next pulse heals it if it lasts
+        timer.targets.retain(|t| t.2 > now + 1e-6);
+        (!timer.targets.is_empty()).then_some(1.)
     }
     pub(super) fn tick_stacking_speed(&mut self) {
         let now = self.time() + DT;
-        for a in &mut self.actors[..self.n_ops] {
+        for &i in &self.stacking_speed_units {
+            let a = &mut self.actors[i];
             if !a.alive {
                 continue;
             }
@@ -254,7 +313,7 @@ impl Battle {
                         if !a
                             .buffs
                             .iter()
-                            .any(|b| b.key == "halo:stack" && b.mods["aspd"] == aspd)
+                            .any(|b| b.key == "halo:stack" && b.mods()["aspd"] == aspd)
                         {
                             a.put(Buff::new("halo:stack", json!({"aspd":aspd})));
                         }

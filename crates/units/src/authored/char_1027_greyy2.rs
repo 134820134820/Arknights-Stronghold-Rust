@@ -1,11 +1,10 @@
-// server/sim/content/kits/ops/ver-greyy2.js — greyy2
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, DamageEvent, hooks::Hooks};
+use simcore_engine::engine::{Battle, DamageEvent, hooks::Hooks};
 use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_greyy2_2"];
 const S2: &str = "skchr_greyy2_2";
-/// [ASSUMED] upstream: no radius key; 1.0 holds the aimed tile.
+/// Collision radius of the S2 ball.
 const BALL_R: f64 = 1.0;
 
 pub(super) fn configure(
@@ -58,7 +57,6 @@ struct Ball {
 }
 
 /// The first attack instance after an impact begins is its main hit.
-
 fn config(battle: &Battle, i: usize) -> Option<Greyy2> {
     battle.actors()[i].unit_config::<Greyy2>().copied()
 }
@@ -67,8 +65,11 @@ fn pulse(battle: &mut Battle, i: usize, (x, y): (f64, f64), atk: &mut f64, b: Ba
     if battle.actors()[i].alive && !battle.actors()[i].hidden {
         *atk = battle.actors()[i].s.atk;
     }
-    // [ASSUMED] upstream: 所有敌人 includes flying ones.
-    for e in battle.centre_foes_in_radius((x, y), BALL_R) {
+    // Each pulse hits ground enemies only.
+    for e in battle.foes_overlapping_circle((x, y), BALL_R) {
+        if battle.actors()[e].is_flying() {
+            continue;
+        }
         battle.damage_non_attack(i, e, DamageType::Arts, *atk * b.scale);
         if battle.actors()[e].alive && b.slow > 0.0 && battle.rng_draw() < b.chance {
             battle.status(i, e, Status::Sluggish, b.slow);
@@ -76,7 +77,8 @@ fn pulse(battle: &mut Battle, i: usize, (x, y): (f64, f64), atk: &mut f64, b: Ba
     }
 }
 
-// S2 onStart: the ball on the best ground target pulses now and every interval until the delay ends.
+// S2 picks the best ground target when its spell lands. The ball stays there, pulsing at once and
+// then every interval until its duration ends.
 fn launch_ball(battle: &mut Battle, i: usize) {
     let Some(b) = config(battle, i).and_then(|c| c.ball) else {
         return;
@@ -85,6 +87,8 @@ fn launch_ball(battle: &mut Battle, i: usize) {
         .current_range_targets(i, false, true, None, 1)
         .first()
     else {
+        // Without a target no ball is fired and the SP is given back.
+        battle.spell_found_no_target(i);
         return;
     };
     let at = (battle.actors()[aim].x, battle.actors()[aim].y);
@@ -93,7 +97,7 @@ fn launch_ball(battle: &mut Battle, i: usize) {
     if !(b.duration > 0.0) {
         return;
     }
-    // [ASSUMED] upstream: the ball is not owned by her.
+    // The ball is not tied to her: it keeps pulsing if she leaves.
     let mut elapsed = 0.0;
     battle.every_effect(b.interval, false, move |battle| {
         elapsed += b.interval;
@@ -111,7 +115,7 @@ fn main_hit(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
         return;
     };
     let Some(c) = config(battle, i) else { return };
-    if d.attack_type == AttackType::Splash || d.tags.contains(&"chain") {
+    if d.off_target || d.tags.contains(&"chain") {
         return;
     }
     let target_actor = &battle.actors()[target];
@@ -126,7 +130,7 @@ fn main_hit(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
 
 pub(super) fn install(hooks: &mut Hooks) {
     hooks.on_damage_hit.on(0, false, main_hit);
-    hooks.on_skill_open.on(0, false, |b, i, k| {
+    hooks.on_skill_spell.on(0, false, |b, i, k| {
         if k.id == S2 {
             launch_ball(b, i);
         }

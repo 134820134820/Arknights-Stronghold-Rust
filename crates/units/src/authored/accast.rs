@@ -8,6 +8,7 @@ const S2: &str = "skchr_accast_2";
 const S3: &str = "skchr_accast_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
+// Refresh interval of the talent aura; refresh interval and duration of the S2 aura, in seconds.
 const TALENT_INTERVAL: f64 = 0.5;
 const S2_INTERVAL: f64 = 0.25;
 const S2_DURATION: f64 = 0.4;

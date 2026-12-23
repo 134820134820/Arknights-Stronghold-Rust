@@ -9,13 +9,12 @@ const RELAY: &str = "token_10070_aphris_pc";
 const LINK: &str = "aphris:link";
 const SAMPLING: &str = "aphris:sampling";
 const CHARGE: &str = "aphris:charge";
-const BEAM_FIRST: f64 = 0.167;
+// The relay's extra reach in tiles, then the aura's refresh interval and buff duration in seconds.
 const RELAY_REACH: usize = 2;
 const AURA_INTERVAL: f64 = 0.25;
 const AURA_LIFE: f64 = 0.4;
-const RETRY: f64 = 0.1;
-const STEP_BUDGET: usize = 8;
-const ROWS: i32 = 19;
+const STEP_BUDGET: usize = 8; // most steps run in one tick
+const ROWS: i32 = 19; // map grid size
 const COLS: i32 = 21;
 
 #[derive(Debug, Clone, Copy)]
@@ -90,6 +89,8 @@ pub(super) fn configure(
         "skchr_aphris_3" => {
             let max = n(bb, "attack@max_times", 1.);
             s.kind = SkillKind::Ammo;
+            // Each shot counts as it is fired, but the skill ends only once the current cast is over.
+            s.finish_ammo_cycle = true;
             s.ammo = n(bb, "attack@trigger_time", 20.).floor().max(1.) as usize;
             push_mod(&mut s.mods, "atkPct", n(bb, "atk", 0.));
             push_mod(
@@ -325,10 +326,14 @@ fn pulse_beam(b: &mut Battle, unit: usize, scale: f64, interval: f64) {
         if !b.actors()[unit].alive || !b.actors()[unit].active {
             break;
         }
-        let tiles: Vec<_> = b.range_tiles_of(unit).collect();
-        for enemy in b.enemies_on_tiles(&tiles, TileCoverage::Occupied, true) {
-            skill_damage(b, unit, enemy, scale, "aphris:beam");
-        }
+        beam_hit(b, unit, scale);
+    }
+}
+
+fn beam_hit(b: &mut Battle, unit: usize, scale: f64) {
+    let tiles: Vec<_> = b.range_tiles_of(unit).collect();
+    for enemy in b.enemies_on_tiles(&tiles, TileCoverage::Occupied, true) {
+        skill_damage(b, unit, enemy, scale, "aphris:beam");
     }
 }
 
@@ -353,11 +358,6 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_deploy.on(0, false, |b, unit, _| {
         if let Some(c) = cfg(b, unit) {
-            for relay in owned_relays(b, unit) {
-                if !b.actors()[relay].alive {
-                    b.ready_hand_token(relay);
-                }
-            }
             toggle_link(b, unit, c.link);
         }
         if let Some(Relay(life)) = b.actors()[unit].unit_config::<Relay>().copied()
@@ -386,7 +386,13 @@ pub(super) fn install(h: &mut Hooks) {
                 .content_mut()
                 .get_or_default::<RelayState>();
             let clear = std::mem::take(&mut state.clear_return);
-            b.respawn_hand_token_after(unit, if clear { 0. } else { delay }, RETRY);
+            b.respawn_hand_token_after(unit, delay);
+            if let Some(owner) = b.actors()[unit].summon_owner() {
+                b.queue_summon_stock(owner, 1.);
+            }
+            if clear {
+                b.ready_hand_token(unit);
+            }
         }
         if !b.actors()[unit].is_enemy() {
             for owner in 0..b.actors().len() {
@@ -423,14 +429,16 @@ pub(super) fn install(h: &mut Hooks) {
                     }
                 }
             }
+            // the beam waits for its spell
             Mode::Beam { .. } => b.actor_mut(unit).content_mut().insert(Beam {
                 time: 0.,
-                next: BEAM_FIRST,
+                next: f64::INFINITY,
             }),
             Mode::Chaos { charge, .. } => {
                 if charge > 0. {
                     let mut buff = Buff::new(CHARGE, Value::Null);
-                    buff.left = charge;
+                    // The mode change comes 2 frames after the charge time.
+                    buff.left = charge + 2. * DT;
                     buff.flags = json!({"disarm":true});
                     b.actor_mut(unit).put(buff);
                 }
@@ -441,6 +449,17 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_skill_start.on(0, false, |b, unit, _| {
         if let Some(c) = cfg(b, unit) {
             refresh_path(b, unit, c);
+        }
+    });
+    // S2 hits when the cast fires and every interval after.
+    h.on_skill_spell.on(0, false, |b, unit, _| {
+        if let Some(Kit {
+            mode: Mode::Beam { scale, interval },
+            ..
+        }) = cfg(b, unit)
+        {
+            beam_hit(b, unit, scale);
+            b.actor_mut(unit).content_mut().insert(Beam { time: 0., next: interval });
         }
     });
     h.on_skill_tick.on_kit::<Kit>(|b, unit, _| {
@@ -499,6 +518,7 @@ pub(super) fn install(h: &mut Hooks) {
             skill_damage(b, unit, enemy, extra_scale, "aphris:relay");
         }
     });
+    // S3's ending effect runs before the skill's modifiers are removed.
     h.on_before_skill_cleanup.on(0, false, |b, unit| {
         if let Some(Kit {
             mode: Mode::Chaos { .. },
@@ -509,6 +529,7 @@ pub(super) fn install(h: &mut Hooks) {
             withdraw(b, unit, true);
         }
     });
+    // Rebuild the path now that the skill is over.
     h.on_skill_end.on(0, false, |b, unit, _| {
         if let Some(c) = cfg(b, unit) {
             refresh_path(b, unit, c);

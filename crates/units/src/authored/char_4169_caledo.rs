@@ -1,12 +1,12 @@
-// Operator skill implementation for char_4169_caledo.
+// Caleido's skills and its accompanying combat effects.
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Buff, DamageEvent, Flag, InjuryReaction, InjurySettled};
 use std::rc::Rc;
 
-pub(super) const SKILLS: &[&str] = &["skchr_caledo_2"];
-const CONVERT: &str = "caledo_s_2[damage_convert]";
-const REGEN: &str = "caledo_t_1";
+pub(super) const SKILLS: &[&str] = &["skchr_caledo_1", "skchr_caledo_2"];
+const CONVERT: &str = "caledo:s2-convert";
+const REGEN: &str = "caledo:regen";
 
 #[derive(Clone, Copy, Debug)]
 struct Caleido {
@@ -24,8 +24,14 @@ pub(super) fn configure(
     skill: &mut SkillContent,
 ) -> Result<(), String> {
     let bb = &d["skill"]["bb"];
-    attack_bonus(skill, bb);
-    push_mod(&mut skill.mods, "hpPct", n(bb, "max_hp", 0.));
+    let cut = skill.id == "skchr_caledo_1";
+    if cut {
+        skill.kind = SkillKind::Instant;
+        skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
+    } else {
+        attack_bonus(skill, bb);
+        push_mod(&mut skill.mods, "hpPct", n(bb, "max_hp", 0.));
+    }
     unit.profile.ground_only = true;
     skill.attack.enabled = true;
     skill.attack.hit_all_blocked = Some(true);
@@ -33,13 +39,25 @@ pub(super) fn configure(
     let hp = n(t, "max_hp", 0.);
     if hp != 0. {
         unit.talents.push(Talent::Permanent {
-            key: "caledo_t_1[max_hp]".into(),
+            key: "caledo:max-hp".into(),
             mods: vec![("hpPct".into(), hp)],
         });
     }
     unit.kit_config = Some(Rc::new(Caleido {
-        attack_ratio: n(bb, "attack@ep_damage_ratio", 0.),
-        incoming_ratio: n(bb, "ep_damage_ratio", 0.),
+        attack_ratio: n(
+            bb,
+            if cut {
+                "ep_damage_ratio"
+            } else {
+                "attack@ep_damage_ratio"
+            },
+            0.,
+        ),
+        incoming_ratio: if cut {
+            0.
+        } else {
+            n(bb, "ep_damage_ratio", 0.)
+        },
         damage_reduction: n(bb, "damage_resistance", 0.),
         ep_scale: n(&d["traitBb"], "ep_damage_scale", 1.),
         other_regen: n(t, "hp_ratio_1", 0.),
@@ -91,7 +109,7 @@ fn install(b: &mut Battle, i: usize) {
     let ep_scale = b.actors()[i].unit_config::<Caleido>().unwrap().ep_scale;
     let hooks = b.hooks_mut();
     if ep_scale != 1. {
-        // equip_ep_damage_scale[block] applies to the holder's elemental output, including self-conversion.
+        // The module scales the holder's elemental output, including self-conversion.
         hooks.on_element_hit.on_owned(i, 0, false, |b, _, damage| {
             let i = b.hook_owner().unwrap();
             let holder = &b.actors()[i];
@@ -105,7 +123,11 @@ fn install(b: &mut Battle, i: usize) {
         });
     }
     hooks.on_skill_open.on_owned(i, 0, false, |b, i, _| {
-        if b.hook_owner() == Some(i) {
+        if b.hook_owner() == Some(i)
+            && b.actors()[i]
+                .skill_definition()
+                .is_some_and(|k| k.id == "skchr_caledo_2")
+        {
             let mut buff = Buff::new(CONVERT, Value::Null);
             buff.injury.reaction = Some(InjuryReaction {
                 ready: |_, _, damage| matches!(damage.kind, DamageType::Phys | DamageType::Arts),

@@ -1,4 +1,3 @@
-// server/sim/content/kits/ops/op-hsgma2.js — char_1044_hsgma2
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -19,14 +18,14 @@ const MODULE: &str = "hsgma2:moduleCounter";
 const ASTX: &str = "hsgma2:astx";
 const DYING: &str = "skill:hsgma2:dying";
 
-// op-hsgma2.js S2_CAP and SHIELD_*.
+// Motion, radius and slow of the thrown shield, and the S2 cap.
 const SHIELD_START: f64 = 1.2;
 const SHIELD_TURN: f64 = 365.;
 const SHIELD_SPEED: f64 = 90.;
 const SHIELD_RADIUS: f64 = 1.;
 const SHIELD_SLOW: f64 = 0.8;
 const S2_CAP: f64 = 60.;
-// op-hsgma2.js X2 fallback, in reference row order.
+// Default range when the data gives none.
 const X2: [[i32; 2]; 21] = [
     [2, -1],
     [2, 0],
@@ -130,8 +129,8 @@ pub(super) fn configure(
         _ => return Err(format!("斩业星熊技能 {}", skill.id)),
     }
     if n(&d["traitBb"], "atk_scale", 0.) > 0. {
-        // op-hsgma2.js adds the counter buff in kit.install, before the bonds' buffs; this holds its place
-        // until install_module gives it the observer.
+        // The counter buff comes before the bonds' buffs; this holds its place until install_module gives it
+        // the observer.
         unit.talents.push(Talent::Permanent {
             key: MODULE.into(),
             mods: Vec::new(),
@@ -259,7 +258,7 @@ fn shield_at(b: &Battle, i: usize, sh: Shield) -> (f64, f64) {
 fn touching(b: &Battle, i: usize, sh: Shield) -> impl Iterator<Item = usize> + '_ {
     let (x, y) = shield_at(b, i, sh);
     (0..b.actors().len()).filter(move |&j| {
-        b.can_target_with_profile(i, j) && b.actors()[j].body_near(x, y, SHIELD_RADIUS)
+        b.can_target_with_profile(i, j) && b.actors()[j].overlaps_circle(x, y, SHIELD_RADIUS)
     })
 }
 
@@ -357,6 +356,7 @@ fn install_module(b: &mut Battle, i: usize) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    // The counter buff is permanent: units hold it from the roster setup on, even undeployed.
     h.on_roster_setup.on(0, false, |b| {
         for i in 0..b.operator_count() {
             install_module(b, i);
@@ -421,8 +421,8 @@ pub(super) fn install(h: &mut Hooks) {
             enter_ego(b, i, pool.min(cap));
         }
     });
-    on_kit_tick::<Hoshiguma>(h, |b, _| {
-        for i in 0..b.actors().len() {
+    on_kit_tick::<Hoshiguma>(h, |b, _, slots| {
+        for &i in slots {
             if let Some(c) = b.actors()[i].unit_config::<Hoshiguma>().copied() {
                 talents_tick(b, i, c);
             }
@@ -448,6 +448,7 @@ pub(super) fn install(h: &mut Hooks) {
             if skill.id == S2 && state.is_none_or(|s| s.shield.is_none()) {
                 profile.hits = 3;
                 profile.attack_scale = c.throw_scale;
+                // The target cap applies to the ordered list of enemies in range plus those she blocks.
                 *targets = b.targets_filtered(i, false, false, true);
             } else if skill.id == S3 && state.is_some_and(|s| s.dying) {
                 profile.hits = 4;

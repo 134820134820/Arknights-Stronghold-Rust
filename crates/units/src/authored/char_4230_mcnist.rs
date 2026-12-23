@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, DamageEvent, RedeployCost, StatusEvent, TileCoverage,
+    Battle, Buff, DamageEvent, RedeployCost, StatusEvent, TileCoverage,
 };
 use simcore_model::{combat::Status, grid::Tile};
 use std::rc::Rc;
@@ -23,12 +23,13 @@ const X6: &[Tile] = &[
     (-1, 0),
     (-2, 0),
 ];
+// Charge projectile: launch delay (s) and speed (tiles/s). Then the delay of the area hit, and the
+// refresh interval and duration of the weaken aura.
 const CHARGE_DELAY: f64 = 0.2;
 const CHARGE_SPEED: f64 = 20.;
 const X6_DELAY: f64 = 0.8;
 const AURA_INTERVAL: f64 = 0.2;
 const AURA_LIFE: f64 = 0.25;
-const RETURN_RETRY: f64 = 0.1;
 
 #[derive(Debug, Clone, Copy)]
 enum Mode {
@@ -239,10 +240,10 @@ fn schedule_return(b: &mut Battle, token: usize) {
     let Some(u) = b.actors()[token].unit_content() else {
         return;
     };
-    b.respawn_hand_token_after(token, u.stats.respawn_time, RETURN_RETRY);
+    b.respawn_hand_token_after(token, u.stats.respawn_time);
 }
 
-// chargeEnd keeps the collision stop and the actual landing tile separate.
+// The collision stop and the actual landing tile are kept separate.
 fn charge_tiles(b: &Battle, token: usize) -> (Tile, Tile) {
     let home = b.actors()[token].tile();
     let front = b.actors()[token].front_tile();
@@ -342,7 +343,13 @@ fn refresh_aura(b: &mut Battle, token: usize, owner: usize, c: Graf) -> bool {
     let steps = ((b.time() - since) / c.aura_period + 1e-9).floor();
     let value = (c.aura_start - c.aura_step * steps).max(0.);
     if value > 0. {
-        for enemy in b.centre_foes_in_radius(a.position(), c.aura_radius) {
+        // An enemy is weakened when its centre is within the aura radius and its body also overlaps a circle of
+        // radius 1 around this token. That circle does not grow with the aura.
+        let (x, y) = a.position();
+        for enemy in b.centre_foes_in_radius((x, y), c.aura_radius) {
+            if !b.actors()[enemy].overlaps_circle(x, y, 1.) {
+                continue;
+            }
             let mut event = StatusEvent::new(Status::Weaken, AURA_LIFE);
             event.value = Some(value);
             b.apply_status(Some(token), enemy, event);
@@ -466,7 +473,7 @@ pub(super) fn install(h: &mut Hooks) {
                 for enemy in b.foes_in_collider_radius(point, radius) {
                     let mut event = damage(owner, DamageType::Phys, atk * scale, CLUSTER);
                     event.is_attack = true;
-                    event.attack_type = AttackType::Splash;
+                    event.off_target = true;
                     b.deal_damage(enemy, event);
                 }
             });
@@ -494,8 +501,8 @@ pub(super) fn install(h: &mut Hooks) {
             }
         });
     });
-    on_kit_tick::<Mechanist>(h, |b, _| {
-        for owner in 0..b.actors().len() {
+    on_kit_tick::<Mechanist>(h, |b, _, slots| {
+        for &owner in slots {
             if b.actors()[owner].active
                 && cfg(b, owner).is_some_and(|c| matches!(c.mode, Mode::Cross { .. }))
             {

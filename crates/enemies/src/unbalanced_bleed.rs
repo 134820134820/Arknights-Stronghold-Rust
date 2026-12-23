@@ -1,3 +1,4 @@
+// Enemies that take periodic damage while being displaced.
 use super::*;
 use simcore_engine::engine::{AttackType, DamageEvent};
 #[derive(Debug)]
@@ -11,6 +12,7 @@ pub(super) struct Params {
 #[derive(Debug, Default)]
 struct Elapsed(f64);
 pub(super) fn read(a: AbilityInput<'_>) -> Params {
+    // Both forms share the retained timer and the death blast.
     let ice = matches!(a.key, "enemy_1191_krgrg" | "enemy_1191_krgrg_2");
     let mut period = a.talent_or("unbalanced_bleed.interval", if ice { 0.066 } else { 0. });
     if !ice && period > 0. {

@@ -12,13 +12,13 @@ const S2: &str = "skchr_dminon_2";
 const S3: &str = "skchr_dminon_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const S2_ASPD: &str = "dminon:s2:aspd";
-const NO_DODGE_PRIORITY: i32 = 400;
+const NO_DODGE_PRIORITY: i32 = 400; // before any dodge roll
 const COLLAPSE: &str = "dminon:collapse";
 const SPREAD_TAG: &str = "dminon:spread";
 const BOUNDARY_TAG: &str = "dminon:boundary";
 const X5: [Tile; 5] = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)];
-const GUARD_PERIOD: f64 = 0.15;
-const MODULE_PERIOD: f64 = 0.25;
+const GUARD_PERIOD: f64 = 0.15; // S3 aura refresh, s
+const MODULE_PERIOD: f64 = 0.25; // module aura refresh, s
 
 #[derive(Clone, Copy, Debug)]
 struct Kingdom {
@@ -80,6 +80,7 @@ pub(super) fn configure(
         if let Talent::Permanent { key, mods } = talent
             && key == "trait:stalker"
         {
+            // His base stats already carry the trait's reduced taunt.
             mods.retain(|(attr, _)| attr != "taunt");
         }
     }
@@ -121,6 +122,7 @@ fn tiles(b: &Battle) -> Vec<Tile> {
     tiles
 }
 
+// Reads current positions, so it is also right in the middle of enemy movement.
 fn foes_now(b: &Battle, tiles: &[Tile], allow_flying: bool) -> Vec<usize> {
     b.actors()
         .iter()
@@ -206,7 +208,8 @@ fn spread(b: &mut Battle, _: usize, buff: &Buff, hit: &DamageEvent, _: f64, _: b
         b.set_extra_range(unit, range);
     }
     if c.spread_scale > 0. {
-        for target in foes_now(b, &footprint, true) {
+        // The spread hits ground enemies only.
+        for target in foes_now(b, &footprint, false) {
             strike(
                 b,
                 unit,
@@ -249,7 +252,7 @@ fn guard(b: &mut Battle, unit: usize) {
         if !up(a) || a.is_enemy() || a.is_device() {
             continue;
         }
-        // allySelectable before onField: reading another ally's `.s.flags.isolated` syncs its HP.
+        // Other isolated allies are excluded from the domain.
         if target != unit && a.is_isolated() {
             continue;
         }
@@ -274,8 +277,8 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = b.actors()[unit].unit_config::<Kingdom>().copied() else {
             return;
         };
-        // 实质坍缩's `battle.on('tick', …, { owner: unit })`, in his talent install: his cache, and the cut held by the
-        // first 国度 on the field with the strongest value of those on the field.
+        // 实质坍缩, every tick: his cache, and the cut held by the first 国度 on the field with the strongest
+        // value of those on the field.
         b.hooks_mut().on_tick.on_owned(unit, 0, false, |b, _| {
             let Some(unit) = b.hook_owner() else { return };
             if !up(&b.actors()[unit]) {
@@ -306,7 +309,7 @@ pub(super) fn install(h: &mut Hooks) {
                     for target in b.enemies_on_tiles(&range, TileCoverage::Collider, true) {
                         let mut buff = Buff::new(&key, json!({"moveMul": (1. + c.slow).max(0.)}));
                         buff.source = Some(unit);
-                        buff.left = 0.4;
+                        buff.left = 0.4; // outlasts the refresh period
                         b.actor_mut(target).put(buff);
                     }
                 }
@@ -485,7 +488,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         };
         if reason == DeathReason::Killed {
-            b.after_effect(0.7, false, boundary);
+            b.after_effect(0.7, false, boundary); // the knockout comes 0.7 s later
         } else {
             boundary(b);
         }

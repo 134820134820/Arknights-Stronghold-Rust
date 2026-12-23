@@ -1,6 +1,7 @@
 use super::enemy_1224_dsuply::{SUPPLY_BUFFS, SupplyRiders};
 use super::helpers::elem;
 use super::*;
+use simcore_engine::engine::Attr;
 #[derive(Debug)]
 pub(super) struct Params {
     cut: f64,
@@ -25,9 +26,9 @@ pub(super) const HOOKS: Hooks = Hooks {
     spawn: Some(|battle, i, a| {
         let e = battle.actor_mut(i);
         let mul = 1. - a.config::<Params>().unwrap().cut;
-        let mut f = Buff::new(
+        let mut f = Buff::stats(
             "reg:creation",
-            json!({"physTakenMul":mul,"artsTakenMul":mul}),
+            [(Attr::PhysTakenMul, mul), (Attr::ArtsTakenMul, mul)],
         );
         f.persist = true;
         e.put(f);
@@ -40,18 +41,20 @@ pub(super) const HOOKS: Hooks = Hooks {
         if p.block <= 0. {
             return;
         }
-        let n = b
-            .actors()
+        let n = b.actors()[j]
+            .blocked_enemies()
             .iter()
+            .map(|&k| &b.actors()[k])
             .filter(|e| e.blocker() == Some(j) && is_creation(e))
             .count();
-        let mut f = Buff::new(
+        let mut f = Buff::stats(
             "reg:creationBlock",
-            json!({"blockCnt":p.block*(n as f64).min(p.cap)}),
+            [(Attr::BlockCnt, p.block * (n as f64).min(p.cap))],
         );
         f.left = 0.25 + 0.1;
         b.actor_mut(j).put(f);
     }),
+    // Each active kind of supply cart buff adds its own apoptosis damage to the hit.
     dealt: Some(|battle, source, target, _, _, _| {
         let Some(&SupplyRiders(ratios)) = battle.actors()[source].content().get::<SupplyRiders>()
         else {

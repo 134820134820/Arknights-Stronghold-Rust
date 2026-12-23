@@ -2,7 +2,7 @@ use super::*;
 use simcore_engine::engine::DamageEvent;
 use simcore_model::math::hypot;
 
-pub(super) fn read(_: AbilityInput<'_>) -> () {}
+pub(super) fn read(_: AbilityInput<'_>) {}
 
 pub(super) const HOOKS: Hooks = Hooks {
     prepare_strike: Some(|_, _, _, _, profile| profile.defer_hit = true),

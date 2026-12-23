@@ -10,8 +10,8 @@ const CHR: &str = "token_10060_nasti_nstchr";
 const BLD: &str = "token_10061_nasti_nstbld";
 const STOP: &str = "nasti:nstchr:stop";
 const SELF_SHIELD: &str = "nasti:s2shield";
-const T2_PERIOD: f64 = 0.25;
-const CHR_FIRST: f64 = 0.05;
+const T2_PERIOD: f64 = 0.25; // check interval of the second talent, s
+const CHR_FIRST: f64 = 0.05; // first interval of the inspector device, s
 
 #[derive(Clone, Copy, Debug)]
 struct Nasti {
@@ -102,7 +102,7 @@ pub(super) fn configure(
         mode,
         stock: n(talent, "cnt", 3.) + n(&d["traitBb"], "cnt", 0.),
         first_cut: first_cut.max(0.),
-        // Season forms have the CRA-X at level 1 or 3; only level 3 has the first-device discount.
+        // Module CRA-X is at level 1 or 3 here, and only level 3 has the first-device discount.
         combined: first_cut > 0.,
         protect,
         ranged_protect: n(t2, "nasti_t2[res_plus].damage_resistance", protect),
@@ -194,6 +194,8 @@ fn platform_kit(unit: &mut UnitContent, raw: &Value) {
         })
     });
     unit.skill = instant_device(&raw["skill"]).ok();
+    // Apply healing prohibition and the platform's inactive state
+    // before deployment terrain effects. Both persist on the platform.
     unit.initial_token_flags
         .after
         .push(("nasti:platform", json!({"noHeal":true})));
@@ -212,6 +214,9 @@ fn device_state(b: &mut Battle, i: usize) -> &mut DeviceState {
     b.actor_mut(i).content_mut().get_or_default::<DeviceState>()
 }
 
+// Grant SP if the next charge is incomplete.
+// A skill with stored charges can still
+// receive SP toward another charge.
 fn sp_below_cost(b: &Battle, i: usize) -> bool {
     let a = &b.actors()[i];
     a.current_sp_cost()
@@ -265,7 +270,7 @@ fn ops_on_tiles(b: &Battle, keys: &[u16]) -> Vec<usize> {
         .collect()
 }
 
-// battle.allyUnits: the opening allies, then those added later (a 规程 bench switch), in that order.
+// The opening allies, then those added later (a 规程 bench switch), in that order.
 fn allies(b: &Battle) -> Vec<usize> {
     (0..b.actors().len())
         .filter(|&i| !b.actors()[i].is_enemy())
@@ -304,6 +309,7 @@ fn safety(b: &mut Battle, o: usize, c: Nasti) {
         return;
     }
     let mut who = vec![o];
+    // 注意安全 also covers operators deployed during the battle.
     who.extend(allies(b).into_iter().filter(|&i| {
         let a = &b.actors()[i];
         i != o
@@ -475,6 +481,7 @@ fn build_tick(
     if level < 3 && sp_below_cost(b, p) {
         b.gain_skill_points(p, sp[mode], SpSource::Device, SpGainOptions::default());
     }
+    // A device may always heal the operator standing on its platform.
     b.actor_mut(p).allow_heal_from(i);
     let options = HealOptions {
         ignore_heal_free: true,
@@ -541,7 +548,7 @@ fn first_discount(b: &Battle, i: usize) -> f64 {
 pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
         if let Some(&c) = b.actors()[i].unit_config::<Nasti>() {
-            b.set_device_stock(i, c.stock, 0., true);
+            b.set_device_stock(i, c.stock, 0.);
             b.every_owned_effect(i, T2_PERIOD, true, move |b| {
                 safety(b, i, c);
                 true
@@ -596,6 +603,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
+    // When the device dies its aura drops at once, not at the next tick.
     h.on_death.on(10, false, |b, i| {
         if let Some(Device {
             kind: DeviceKind::Quality { .. },
@@ -618,8 +626,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.return_stocked_device(
                 i,
                 d.respawn,
-                None,
-                RedeployCost::DiscountedAfterDeploy(first_discount),
+                RedeployCost::DiscountedBase(first_discount),
             );
         }
     });
@@ -689,9 +696,9 @@ pub(super) fn install(h: &mut Hooks) {
         }
         b.recharge_devices(o, 1.);
     });
-    // Only the inspector device is looked at: nothing to do before one has entered the battle.
-    on_matching_tick(h, 5, |a| a.key() == CHR, |b, _| {
-        for i in 0..b.actors().len() {
+    // Only the inspector device matters here: nothing to do before one has entered the battle.
+    on_matching_tick(h, 5, |a| a.key() == CHR, |b, _, slots| {
+        for &i in slots {
             if b.actors()[i].key() != CHR || !up(b, i) {
                 continue;
             }
@@ -710,8 +717,8 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    on_kit_tick::<Device>(h, |b, _| {
-        for i in 0..b.actors().len() {
+    on_kit_tick::<Device>(h, |b, _, slots| {
+        for &i in slots {
             let Some(Device {
                 kind:
                     DeviceKind::Quality {
@@ -726,6 +733,8 @@ pub(super) fn install(h: &mut Hooks) {
                 continue;
             };
             if !up(b, i) {
+                // The aura drops at the first tick the device is off the field, and S1's HP loss starts its
+                // 1 s wait anew when the device is back.
                 let key = format!("nasti:nstdef:{}", i + 1);
                 if b.actors()
                     .iter()
