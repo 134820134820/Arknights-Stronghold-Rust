@@ -5,12 +5,17 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 simcore-live.workspace = true
 serde_json.workspace = true
+mimalloc = { workspace = true, optional = true }
 
 [lints]
 workspace = true

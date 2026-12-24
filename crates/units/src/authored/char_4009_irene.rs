@@ -2,9 +2,8 @@ use super::*;
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Battle, Buff, DT, DamageEvent, DeathReason, hooks::Hooks,
+    Battle, Buff, DT, DamageEvent, DeathReason, hooks::Hooks,
 };
-use std::rc::Rc;
 
 const S1: &str = "skchr_irene_1";
 const S2: &str = "skchr_irene_2";
@@ -60,6 +59,8 @@ struct Irene {
 struct Deployment {
     charge: bool,
     air_kill: bool,
+    /// The attack whose first strike was S1's.
+    wind: Option<u32>,
     cast_elapsed: f64,
     bombards: usize,
 }
@@ -77,7 +78,7 @@ pub(super) fn configure(
     if skill.id == S1 {
         skill.kind = instant_kind(skill.charges);
         skill.attack.enabled = true;
-        skill.attack.hits = Some(1);
+        skill.attack.hits = Some(2);
         skill.attack.attack_scale = Some(scale);
     } else if skill.id == S2 {
         skill.kind = instant_kind(skill.charges);
@@ -109,7 +110,7 @@ pub(super) fn configure(
             mods: vec![("defIgnoreFlat".into(), fixed_pen)],
         });
     }
-    unit.kit_config = Some(Rc::new(Irene {
+    unit.kit_config = Some(std::sync::Arc::new(Irene {
         scale,
         levitate: n(bb, "levitate", 0.),
         cut_targets: n(bb, "max_target", 1.).floor().max(1.) as usize,
@@ -171,12 +172,11 @@ fn skill_damage(
     unit: usize,
     target: usize,
     amount: f64,
-    attack: bool,
     splash: bool,
 ) {
     let mut damage = DamageEvent::new(Some(unit), DamageType::Phys, amount);
     damage.is_skill = true;
-    damage.is_attack = attack;
+    damage.is_attack = false;
     damage.tags.push("skill");
     if splash {
         damage.off_target = true;
@@ -252,16 +252,23 @@ pub(super) fn install(hooks: &mut Hooks) {
             {
                 return;
             }
-            if let Some(unit) = killer.filter(|&i| {
-                b.actors()[i].active
-                    && b.actors()[i]
-                        .unit_config::<Irene>()
-                        .is_some_and(|c| c.kill_sp > 0.)
-            }) {
+            let Some(unit) = killer else { return };
+            let a = &b.actors()[unit];
+            let Some(sp) = a.unit_config::<Irene>().map(|c| c.kill_sp).filter(|&sp| sp > 0.) else {
+                return;
+            };
+            if a.active {
                 b.actor_mut(unit)
                     .content_mut()
                     .get_or_default::<Deployment>()
                     .air_kill = true;
+            } else if a
+                .content()
+                .get::<Deployment>()
+                .is_some_and(|state| state.wind == Some(a.attack_count()))
+            {
+                // S1's second strike comes after the skill was spent on the first.
+                b.gain_skill_points(unit, sp, SpSource::Talent, SpGainOptions::IGNORE_LOCK);
             }
         });
     hooks.on_skill_end.on(0, false, |b, unit, _| {
@@ -287,19 +294,13 @@ pub(super) fn install(hooks: &mut Hooks) {
         {
             return;
         }
-        let (span, scale) = (c.levitate, c.scale);
+        // The hook follows the first of the two strikes, which levitates.
+        let span = c.levitate;
+        b.actor_mut(unit)
+            .content_mut()
+            .get_or_default::<Deployment>()
+            .wind = hit.source_attack();
         b.status(unit, target, Status::Levitate, span);
-        let actor = &b.actors()[unit];
-        if actor.alive && b.actors()[target].alive {
-            skill_damage(
-                b,
-                unit,
-                target,
-                actor.attack() * scale * actor.mul(Attr::AtkScaleMul),
-                true,
-                false,
-            );
-        }
     });
     hooks
         .on_before_skill_activate
@@ -351,7 +352,6 @@ pub(super) fn install(hooks: &mut Hooks) {
                     target,
                     b.actors()[unit].attack() * scale,
                     false,
-                    false,
                 );
                 if b.actors()[target].mass() <= max_mass {
                     b.status(unit, target, Status::Levitate, span);
@@ -375,7 +375,6 @@ pub(super) fn install(hooks: &mut Hooks) {
                 unit,
                 target,
                 b.actors()[unit].attack() * scale,
-                false,
                 false,
             );
             b.status(unit, target, Status::Levitate, span);
@@ -420,7 +419,6 @@ pub(super) fn install(hooks: &mut Hooks) {
                     unit,
                     target,
                     b.actors()[unit].attack() * scale,
-                    false,
                     target != centre,
                 );
             }

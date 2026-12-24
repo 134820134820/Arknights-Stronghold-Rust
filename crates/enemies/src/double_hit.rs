@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct PowerAttack {
     nth: f64,
     scale: f64,

@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, EnemyShotTarget, SkillActivation};
-use std::{collections::BTreeMap, rc::Rc};
+use simcore_engine::engine::{Battle, DT, DamageEvent, EnemyShotTarget, SkillActivation};
+use std::collections::BTreeMap;
 
 pub(super) const SKILLS: &[&str] = &["skchr_podego_1", "skchr_podego_2"];
 const GARDEN: &str = "talent:podego";
@@ -32,7 +32,7 @@ pub(super) fn configure(
         k.kind = SkillKind::Instant;
     }
     unit.install_owned_hooks = Some(install_podego);
-    unit.kit_config = Some(Rc::new(Podego {
+    unit.kit_config = Some(std::sync::Arc::new(Podego {
         aura: n(&d["namedTalents"][0]["bb"], "atk", 0.),
         sp: n(&d["moduleTalents"], "sp_recovery_per_sec", 0.),
         duration: n(bb, "projectile_delay_time", 5.),
@@ -43,42 +43,31 @@ pub(super) fn configure(
 }
 
 fn aura(b: &mut Battle, i: usize, value: f64) {
-    let a = &b.actors()[i];
-    if !a.alive || a.hidden {
-        return;
-    }
-    for j in 0..b.actors().len() {
-        let a = &b.actors()[j];
-        if !a.alive
-            || a.is_enemy()
-            || a.is_device()
-            || j != i && a.is_isolated()
-            || !a.is_operator()
-            || a.profession() != Some("SUPPORT")
-            || a.buffs().iter().any(|f| {
-                f.key == GARDEN
-                    && f.source != Some(i)
-                    && n(f.mods(), "atkPct", 0.) > value
-                    && f.left > 0.05
-            })
-        {
-            continue;
-        }
-        let mut buff = Buff::new(GARDEN, json!({"atkPct":value}));
-        buff.left = 0.5 + 0.1;
-        buff.source = Some(i);
-        b.actor_mut(j).put(buff);
-    }
+    let on = b.actors()[i].alive && !b.actors()[i].hidden;
+    let all = 0..b.actors().len();
+    b.lease_strongest(
+        all,
+        GARDEN,
+        i,
+        value,
+        |b, j| {
+            let a = &b.actors()[j];
+            on && a.alive
+                && !a.is_enemy()
+                && !a.is_device()
+                && (j == i || !a.is_isolated())
+                && a.is_operator()
+                && a.profession() == Some("SUPPORT")
+        },
+        |_, _| json!({"atkPct":value}),
+    );
 }
 
 fn install_podego(b: &mut Battle, i: usize) {
     let c = b.actors()[i].unit_config::<Podego>().unwrap();
     let (value, sp, healing) = (c.aura, c.sp, c.healing);
     if value != 0. {
-        b.every_owned_effect(i, 0.5, true, move |b| {
-            aura(b, i, value);
-            true
-        });
+        b.hold_aura_on(i, Watch::ALLIES, move |b| aura(b, i, value));
     }
     super::tier1::sp_time_bonus(b, i, sp, super::tier1::enemy_in_range);
     let h = b.hooks_mut();

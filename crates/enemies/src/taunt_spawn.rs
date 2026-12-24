@@ -3,7 +3,7 @@
 // breaking is not modelled.
 use super::helpers::taunt;
 use super::*;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     taunt: f64,
     shield: Option<(f64, f64)>,

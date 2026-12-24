@@ -1,1 +1,1 @@
-abilities 2868 "dthrow"
+abilities 2868 "dthrow" |e| vec![splash(e.talent_or("Attack.attack@projectile_range", 1.)), death_spawn(1.)]

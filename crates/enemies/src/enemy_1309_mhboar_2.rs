@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     speed: f64,
     interval: f64,

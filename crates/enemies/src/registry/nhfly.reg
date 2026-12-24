@@ -1,1 +1,1 @@
-abilities 2955 "nhfly"
+abilities 2955 "nhfly" |_| vec![no_attack(), self_destruct(1., 0., 0.)]

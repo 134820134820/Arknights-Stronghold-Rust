@@ -24,7 +24,7 @@ const UNBALANCE_IMMUNE: &str = "ab:xiUnbalanceImmune";
 /// CrossAttackMark and CrossAttackMarkReborn, the Default and Reborn forms' marks.
 const MARKS: [&str; 2] = ["CrossAttackMark", "CrossAttackMarkReborn"];
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     skills: [Value; 3],
     rebirth: f64,

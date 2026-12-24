@@ -1,9 +1,8 @@
 use super::*;
 use simcore_engine::{
-    engine::{Battle, DT, DamageEvent, Flag, StatusEvent},
+    engine::{Battle, DT, DamageEvent, Flag},
     math::hypot,
 };
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["Skill", "Skill_2"];
 #[derive(Debug, Clone, Copy)]
@@ -19,7 +18,6 @@ struct Flyer {
 struct Hover {
     lock: Option<usize>,
     pulse: f64,
-    aura: f64,
     dy: f64,
     keys_at: Option<(f64, f64)>,
     keys: Vec<u16>,
@@ -42,7 +40,7 @@ pub(super) fn configure(
         .ok_or("missing channel")?;
     let bb = &selected["bb"];
     // The flyer opens its channel in place and flame_tick applies the hits, so the skill has no cast of its own.
-    k.cast = Ok(SkillCast::without_record());
+    k.cast = Ok(SkillCast::without_record(Some(true)));
     k.begin_anim = 0.;
     k.kind = SkillKind::Duration;
     k.sp_type = SpType::Time;
@@ -64,7 +62,7 @@ pub(super) fn configure(
     p.max_targets = n(t, "1.attack@max_target", 1.).floor().max(1.) as usize;
     let r = n(&raw["stats"], "rangeRadius", 0.);
     u.install_owned_hooks = Some(install_yanyou);
-    u.kit_config = Some(Rc::new(Flyer {
+    u.kit_config = Some(std::sync::Arc::new(Flyer {
         radius: if r > 0. { r } else { 2. },
         speed: n(&raw["stats"], "moveSpeed", 1.) * 0.5,
         burn: n(t, "2.ep_damage_ratio", 0.),
@@ -140,17 +138,14 @@ fn hover(b: &mut Battle, i: usize, c: Flyer) {
         }
     }
     refresh_keys(b, i, c.radius);
-    let s = b.actor_mut(i).content_mut().get_or_default::<Hover>();
-    s.aura += DT;
-    if c.fragile > 1. && s.aura >= 0.2 - 1e-9 {
-        s.aura = 0.;
-        let (x, y) = b.actors()[i].position();
-        for j in b.foes_overlapping_circle((x, y), 1.5) {
-            let mut v = StatusEvent::new(Status::ElementalFragile, 0.4);
-            v.value = Some(c.fragile - 1.);
-            b.apply_status(Some(i), j, v);
-        }
-    }
+
+}
+/// The enemies under her take more elemental damage.
+fn hold_fragile(b: &mut Battle, i: usize, fragile: f64) {
+    let a = &b.actors()[i];
+    let at = (a.alive && !a.hidden).then(|| a.position());
+    let foes = at.map_or_else(Vec::new, |at| b.foes_overlapping_circle(at, 1.5));
+    b.lease_status_on(&foes, Status::ElementalFragile, i, fragile);
 }
 fn flame_tick(b: &mut Battle, i: usize, c: Flyer) {
     let Some(j) = lock_of(b, i).filter(|_| !b.actors()[i].flag(Flag::Silence)) else {
@@ -183,7 +178,11 @@ fn flame_tick(b: &mut Battle, i: usize, c: Flyer) {
     }
 }
 fn install_yanyou(b: &mut Battle, owner: usize) {
-    let burn = b.actors()[owner].unit_config::<Flyer>().unwrap().burn;
+    let c = *b.actors()[owner].unit_config::<Flyer>().unwrap();
+    let burn = c.burn;
+    if c.fragile > 1. {
+        b.hold_aura_on(owner, Watch::ANYONE | Watch::PLACES, move |b| hold_fragile(b, owner, c.fragile - 1.));
+    }
     let h = b.hooks_mut();
     h.on_deploy.on_owned(owner, 0, false, |b, i, _| {
         if b.hook_owner() != Some(i) {
@@ -204,7 +203,6 @@ fn install_yanyou(b: &mut Battle, owner: usize) {
                 } else {
                     -0.8
                 },
-                aura: 0.2,
                 ..Default::default()
             });
             refresh_keys(b, i, c.radius);

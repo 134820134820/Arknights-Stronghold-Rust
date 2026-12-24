@@ -1,1 +1,4 @@
-abilities 3048 "poweredErosion"
+abilities 3048 "poweredErosion" |e| vec![
+    erosion(e.t("EpDamage.attack@ep_damage_ratio")),
+    power_attack(e.every("PowerAttack"), e.s("PowerAttack", "atk_scale")),
+]

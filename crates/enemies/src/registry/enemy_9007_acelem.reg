@@ -1,1 +1,6 @@
-abilities 3045 "parasite"
+abilities 3045 "parasite" |e| vec![
+    no_attack(),
+    damage_over_time(0., e.t("1.atk_scale"), 0., 0.),
+    fragile(e.t("1.ep_damage_scale"), 0.),
+    taunt(-1.),
+]

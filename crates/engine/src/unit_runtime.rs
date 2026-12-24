@@ -172,6 +172,7 @@ impl Actor {
         let Some(k) = &c.skill else { return };
         let total = self.total_skill_points(k);
         self.skill_cost_override = Some(cost - self.skill_cost_flat);
+        self.price_skill();
         if k.kind == SkillKind::Passive {
             return;
         }
@@ -187,11 +188,22 @@ impl Actor {
     }
 
     pub(super) fn sp_cost(&self, k: &SkillContent) -> f64 {
-        let cost = (self.skill_cost_override.unwrap_or(k.cost) + self.skill_cost_flat).floor();
+        if self.buff_seq.may_skip() { self.skill_price } else { self.price_of(k) }
+    }
+
+    fn price_of(&self, k: &SkillContent) -> f64 {
+        let cost = crate::math::floor(self.skill_cost_override.unwrap_or(k.cost) + self.skill_cost_flat);
         if cost.is_finite() {
             cost.max(0.)
         } else {
             k.cost
+        }
+    }
+
+    /// The cost of the unit's skill changes only with its modifiers.
+    pub(super) fn price_skill(&mut self) {
+        if let Some(k) = self.op.as_ref().and_then(|c| c.skill.as_ref()) {
+            self.skill_price = self.price_of(k);
         }
     }
 
@@ -323,8 +335,8 @@ impl Actor {
         if let Some(op) = &mut self.op {
             let p = &mut Rc::make_mut(op).profile;
             p.splash_radius = radius;
-            if let Some((times, _)) = &mut p.aftershocks {
-                *times = count;
+            if let Some(shocks) = &mut p.aftershocks {
+                shocks.count = count;
             }
         }
     }
@@ -368,11 +380,17 @@ impl Actor {
     }
 
     pub fn is_waiting_operator(&self) -> bool {
+        self.is_down_card() && !self.benched
+    }
+
+    /// An operator card between two deployments, on the board or in the hand.
+    fn is_down_card(&self) -> bool {
         self.op.is_some() && self.token.is_none() && !self.alive && !self.removed
     }
+
     /// While respawning is disabled the redeployment timer never runs out.
     pub fn disable_card_respawn(&mut self) -> bool {
-        if !self.is_waiting_operator() || !self.respawn.is_finite() {
+        if !self.is_down_card() || !self.respawn.is_finite() {
             return false;
         }
         self.respawn = f64::INFINITY;
@@ -380,7 +398,7 @@ impl Actor {
     }
 
     pub fn enable_card_respawn(&mut self, now: f64, wait_first_period: bool) {
-        if self.is_waiting_operator() && self.respawn == f64::INFINITY {
+        if self.is_down_card() && self.respawn == f64::INFINITY {
             self.respawn = now;
             if wait_first_period && !self.has_reborn_card() {
                 self.respawn +=
@@ -904,9 +922,10 @@ impl Battle {
         }
         let source = &mut self.actors[i];
         let funnel = source.funnel_profile()?;
+        let active = source.active;
         let state = source.fields.content.get_or_default::<UnitRuntime>();
         if matches!(impact.funnel, Some(FunnelImpact::Released)) {
-            if !source.fields.active {
+            if !active {
                 return Some(funnel.initial);
             }
             let ramp = if let Some((_, ramp)) = state
@@ -939,7 +958,8 @@ impl Battle {
             self.wild_mane_push(i, j, force);
         }
         if let Some((attack, duration)) = impact.target_atk_debuff {
-            let mut buff = Buff::new("frncat:s1", json!({"atkPct": attack}));
+            // one for each source
+            let mut buff = Buff::new(&format!("frncat:s1:{}", i + 1), json!({"atkPct": attack}));
             buff.left = duration;
             buff.source = Some(i);
             self.actors[j].put(buff);
@@ -961,18 +981,6 @@ impl Battle {
         let duration = binding.duration;
         if p > 0.0 && (0..=impact.energy).any(|_| self.rng.draw() < p.min(1.0)) {
             self.status(i, j, Status::Bind, duration);
-        }
-    }
-
-    pub(super) fn unit_hit_count(&mut self, i: usize, j: usize, count: usize) -> usize {
-        let probability = self.actors[i]
-            .op
-            .as_ref()
-            .map_or(0.0, |c| c.profile.two_hit_chance);
-        if self.actors[j].alive && probability > 0.0 {
-            if self.rng.draw() < probability { 2 } else { 1 }
-        } else {
-            count
         }
     }
 

@@ -179,9 +179,6 @@ impl Battle {
             route: None,
             trace: None,
         });
-        if !targets.is_empty() {
-            self.birth_block(i, &targets);
-        }
         Ok(targets)
     }
 
@@ -247,34 +244,6 @@ impl Battle {
         Some(candidates)
     }
 
-    fn birth_block(&mut self, i: usize, targets: &[usize]) {
-        let u = &self.actors[i];
-        let mut best = None;
-        let mut min = f64::INFINITY;
-        for &j in targets {
-            let e = &self.actors[j];
-            let flying = e.is_flying();
-            if e.blocker.is_some()
-                || [Flag::Unblockable, Flag::Levitate, Flag::Fear, Flag::Sleep]
-                    .iter()
-                    .any(|&f| e.flag(f))
-                || !self.blocker_for(i, j, flying)
-            {
-                continue;
-            }
-            let d = Self::block_contact_distance(e, u, flying);
-            if d < min {
-                min = d;
-                best = Some(j);
-            }
-        }
-        if let Some(j) = best {
-            self.actors[j].fields.blocker = Some(i);
-            self.actors[i].held.push(j);
-            self.on_blocked(i, j);
-        }
-    }
-
     fn tick_pursuit(&mut self, i: usize) {
         let mut p = self.actors[i].pursuit.take().unwrap();
         let has_enemies = self.field_foes().next().is_some();
@@ -284,9 +253,6 @@ impl Battle {
             p.route = None;
         }
         let local = self.pursuit_local(i, &p);
-        if let Some(list) = &local {
-            self.birth_block(i, list);
-        }
         let a = &self.actors[i];
         if !(a.hidden
             || a.flag(Flag::Stun)

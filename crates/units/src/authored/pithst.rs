@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, DamageEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_pithst_1"];
 
@@ -20,7 +19,7 @@ pub(super) fn configure(
     if ordinary > 0. {
         u.install_owned_hooks = Some(install_owner);
     }
-    u.kit_config = Some(Rc::new(IterativeElements {
+    u.kit_config = Some(std::sync::Arc::new(IterativeElements {
         ordinary,
         elite: n(talent, "ep_damage_ratio_boss", ordinary),
     }));

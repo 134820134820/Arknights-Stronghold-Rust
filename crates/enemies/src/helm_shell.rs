@@ -44,7 +44,7 @@ fn pulse(b: &mut Battle, shell: usize, aim: Target, p: Params) {
         .collect();
     for target in targets {
         let mut hit = DamageEvent::new(None, DamageType::Phys, p.damage);
-        hit.credit = Some(aim.boss);
+        hit.attribute_to(Some(aim.boss));
         hit.attack_type = AttackType::Splash;
         hit.off_target = true;
         hit.can_dodge = false;

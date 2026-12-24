@@ -1,1 +1,4 @@
-abilities 3039 "deathEye"
+abilities 3039 "deathEye" |e| vec![
+    apoptosis(e.t("empty.attack@ep_damage_ratio")),
+    skill_attack(e.s("DeathEye", "atk_scale") * e.s("DeathEye", "hit_duration"), 0., 1., 1., e.cd("DeathEye")),
+]

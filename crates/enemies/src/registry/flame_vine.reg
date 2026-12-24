@@ -1,1 +1,6 @@
-abilities 2937 "flame_vine"
+abilities 2937 "flame_vine" |e| vec![
+    first_strike(1. + e.t("pow.add_max_atk"), 1.),
+    splash(1.5),
+    burn(e.t("pow.attack@ep_damage_ratio")),
+    synergy(),
+]

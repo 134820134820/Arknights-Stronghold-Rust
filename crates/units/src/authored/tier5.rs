@@ -10,10 +10,6 @@ pub(super) fn in_faction(actor: &Actor, bond: &str, nations: &[&str]) -> bool {
             .is_some_and(|nation| nations.contains(&nation))
 }
 
-/// "同类效果取最高" SP auras: refresh period and buff life (AURA_IV, AURA_DUR).
-pub(super) const AURA_IV: f64 = 0.25;
-pub(super) const AURA_DUR: f64 = 0.5;
-
 /// Blackboard `base_attack_time` (seconds) → batPct of the chess's base attack time.
 pub(super) fn bat_pct(sec: f64, base_bat: f64) -> f64 {
     let b = if base_bat != 0.0 { base_bat } else { 1.0 };

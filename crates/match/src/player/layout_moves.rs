@@ -62,10 +62,9 @@ impl MoveStep {
 }
 
 impl Match {
-    /// No placement while a reward, command draft or personal choice covers the board.
+    /// No placement while a command draft or personal choice covers the board. A reward only replaces the shop's goods.
     pub fn can_arrange(&self, seat: usize) -> bool {
         self.gate(seat).is_ok()
-            && self.reward_page(seat).is_ok()
             && self.players[seat].command_drafts.is_empty()
             && self.players[seat].personal_choice.is_null()
     }

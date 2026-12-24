@@ -2,7 +2,7 @@ use super::helpers::area_allies;
 use super::*;
 use simcore_engine::engine::DamageEvent;
 use simcore_model::combat::Status;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     rage: f64,
     duration: f64,

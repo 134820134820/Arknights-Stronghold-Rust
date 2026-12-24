@@ -1,6 +1,6 @@
 // 汲取者之心.
 use super::*;
-use simcore_engine::engine::Buff;
+use simcore_engine::engine::{Battle, Buff, hooks::Watch};
 
 #[derive(Clone, Debug)]
 struct Drain {
@@ -24,50 +24,36 @@ pub(super) fn apply(unit: usize, tag: &str, _: &str, p: &Value, effects: &mut Pl
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_effect_setup.on(0, true, |b| {
-        let effects: Vec<_> = b
-            .player_effect_rosters()
-            .flat_map(|(effects, roster)| {
-                effects
-                    .seat_hooks::<Drain>()
-                    .iter()
-                    .cloned()
-                    .map(move |mut effect| {
-                        effect.unit += roster.start;
-                        effect
-                    })
-            })
-            .collect();
-        for d in effects {
-            let unit = d.unit;
-            let can_double = d.can_double;
-            let ratio = d.ratio;
-            let core = format!("{}:core", d.tag);
-            b.every_owned_effect(unit, 0.5, true, move |b| {
-                let a = b.actor_mut(unit);
-                let doubled = can_double && a.active;
+    hooks.on_effect_setup.on(0, true, |b| start(b, Landing::Opening));
+}
+
+pub(super) fn start(b: &mut Battle, landing: Landing) {
+    for (unit, d) in landing.items::<Drain>(b, |effect| effect.unit) {
+        let can_double = d.can_double;
+        let ratio = d.ratio;
+        let core = format!("{}:core", d.tag);
+        if d.atk != 0. || d.aspd != 0. {
+            b.hold_aura_on(unit, Watch::ANYONE, move |b| {
+                let doubled = can_double && b.actors()[unit].active;
                 let mul = if doubled { 2. } else { 1. };
-                if d.atk != 0. || d.aspd != 0. {
-                    let mut mods = modifiers(d.atk * mul, 0., 0.);
-                    if d.aspd != 0. {
-                        mods.insert("aspd".into(), json!(d.aspd * mul));
-                    }
-                    let mut buff = Buff::new(&core, Value::Object(mods));
-                    buff.persist = true;
-                    a.put(buff);
+                let mut mods = modifiers(d.atk * mul, 0., 0.);
+                if d.aspd != 0. {
+                    mods.insert("aspd".into(), json!(d.aspd * mul));
+                }
+                let mut buff = Buff::new(&core, Value::Object(mods));
+                buff.persist = true;
+                b.hold_own_buff(unit, &core, Some(buff));
+            });
+        }
+        if ratio > 0. {
+            b.every_owned_effect(unit, 1., false, move |b| {
+                let a = &b.actors()[unit];
+                if a.alive {
+                    let mul = if can_double && a.active { 2. } else { 1. };
+                    b.pay_nonlethal_hp_cost(unit, a.max_hp() * ratio * mul);
                 }
                 true
             });
-            if ratio > 0. {
-                b.every_owned_effect(unit, 1., false, move |b| {
-                    let a = &b.actors()[unit];
-                    if a.alive {
-                        let mul = if can_double && a.active { 2. } else { 1. };
-                        b.pay_nonlethal_hp_cost(unit, a.max_hp() * ratio * mul);
-                    }
-                    true
-                });
-            }
         }
-    });
+    }
 }

@@ -1,9 +1,10 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DT, DamageEvent, Flag, RadiusOrder, SpGainOptions, SpSource, StatusEvent,
+    Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealFilter, RadiusOrder, SpGainOptions, SpSource,
+    StatusEvent,
 };
-use std::{collections::HashMap, rc::Rc};
+use std::collections::HashMap;
 
 pub(super) const SKILLS: &[&str] = &["skchr_haruka_1", "skchr_haruka_2", "skchr_haruka_3"];
 const BUBBLE: &str = "haruka:bubble";
@@ -79,7 +80,7 @@ pub(super) fn configure(
         bat_layered(&d["skill"], &mut s.mods, bat_mod(n(b, "base_attack_time", 0.), u.stats.bat, false));
     }
     u.install_owned_hooks = Some(install_haruka);
-    u.kit_config = Some(Rc::new(Haruka {
+    u.kit_config = Some(std::sync::Arc::new(Haruka {
         mode,
         shelter: n(t, "damage_resistance", 0.3),
         shelter_scale: n(b, "damage_resistance_scale", 1.),
@@ -109,7 +110,7 @@ fn up(b: &Battle, i: usize) -> bool {
     b.actors()[i].alive && !b.actors()[i].hidden
 }
 
-// At most one bubble per holder; the lowest HP ratio goes first.
+// The lowest HP ratio among the allies without a bubble.
 fn candidates(b: &Battle, i: usize, around: Option<usize>) -> Vec<usize> {
     let keys = b.actors()[i].range_keys();
     let mut out = Vec::new();
@@ -132,13 +133,7 @@ fn candidates(b: &Battle, i: usize, around: Option<usize>) -> Vec<usize> {
             out.push(j);
         }
     }
-    out.sort_by(|&j, &k| {
-        let (a, z) = (&b.actors()[j], &b.actors()[k]);
-        a.hp_ratio()
-            .total_cmp(&z.hp_ratio())
-            .then(a.deployment().cmp(&z.deployment()))
-            .then(j.cmp(&k))
-    });
+    b.sort_patients(HealFilter::HpRatio, &mut out);
     out
 }
 
@@ -168,19 +163,16 @@ fn bubble(b: &mut Battle, i: usize, j: usize, c: Haruka) {
     a.put(f);
 }
 
-fn grant(b: &mut Battle, i: usize, c: Haruka) -> bool {
+fn grant(b: &mut Battle, i: usize, c: Haruka) {
     let count = c.bubbles
         + if c.mode == 1 && b.actors()[i].active {
             c.extra_bubbles
         } else {
             0
         };
-    let targets = candidates(b, i, None);
-    let granted = !targets.is_empty();
-    for j in targets.into_iter().take(count) {
+    for j in candidates(b, i, None).into_iter().take(count) {
         bubble(b, i, j, c);
     }
-    granted
 }
 
 // Rescale in place: the buff keeps its seq, so a pending break still finds it.
@@ -277,24 +269,30 @@ fn install_haruka(b: &mut Battle, unit: usize) {
             return;
         }
         if let Some(c) = config(b, i).filter(|_| up(b, i)) {
-            grant(b, i, c);
+            // S3 heals on a fixed pre-delay, and shields on the event of the same clip.
+            let wait = b.owner_action_after_strike(i);
+            if wait > 0. {
+                let seq = b.actors()[i].deployment();
+                b.after_effect(wait, false, move |b| {
+                    if up(b, i) && b.actors()[i].deployment() == seq {
+                        grant(b, i, c);
+                    }
+                });
+            } else {
+                grant(b, i, c);
+            }
         }
     });
     h.on_tick.on_owned(unit, 0, false, |b, _| {
         let i = b.hook_owner().unwrap();
         let a = &b.actors()[i];
-        if let Some(c) = config(b, i).filter(|_| {
+        if config(b, i).is_some_and(|_| {
             a.can_act()
                 && !a.flag(Flag::Disarm)
                 && a.attack_cooldown() <= 0.
                 && b.had_attack_target(i) == Some(false)
         }) {
-            if c.mode == 2 && a.active {
-                // In S3 a grant counts as an attack and starts the attack interval.
-                if grant(b, i, c) {
-                    b.actor_mut(i).start_attack_interval();
-                }
-            } else if !candidates(b, i, None).is_empty() {
+            if !candidates(b, i, None).is_empty() {
                 b.begin_owner_action(i, |b, i| {
                     if let Some(c) = config(b, i) {
                         grant(b, i, c);

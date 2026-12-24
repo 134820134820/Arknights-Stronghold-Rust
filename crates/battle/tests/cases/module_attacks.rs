@@ -52,7 +52,7 @@ fn module_executor_followup_pierces_only_on_the_second_shot() {
     let atk = b.actors()[0].attack();
     let hits = losses(&mut b, j, 270);
     eprintln!("executor atk={atk} {hits:?}");
-    let pair = hits.windows(2).find(|p| p[1].0 == p[0].0 + 1).unwrap();
+    let pair = hits.windows(2).find(|p| p[1].0 == p[0].0 + 3).unwrap();
     close(pair[0].1, atk - 300.);
     close(pair[1].1, atk);
 }
@@ -87,6 +87,10 @@ fn module_executor_skill_attack_is_additive_and_expires() {
         let per_round = if skill == 2 { 0.05 } else { 0. };
         close(b.actors()[0].attack(), opening + base * per_round);
         b.end_skill(0);
+        // S3 keeps its own ATK and stacks through the ending clip; the module's share goes with the skill.
+        let held = if skill == 2 { bonus + per_round } else { 0. };
+        close(b.actors()[0].attack(), base * (1. + held));
+        advance(&mut b, 32);
         close(b.actors()[0].attack(), base);
     }
 }

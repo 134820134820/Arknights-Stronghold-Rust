@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, SpGainOptions, SpSource};
-use std::rc::Rc;
 const DRAGON: &str = "token_10015_dusk_drgn";
 const S1: &str = "skchr_dusk_1";
 const S2: &str = "skchr_dusk_2";
@@ -41,7 +40,7 @@ fn dragon(unit: &mut UnitContent, d: &Value) {
     if life > 0. || recovery.is_some() {
         unit.install_owned_hooks = Some(install_dragon);
     }
-    unit.kit_config = Some(Rc::new(Dragon { life, recovery }));
+    unit.kit_config = Some(std::sync::Arc::new(Dragon { life, recovery }));
 }
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -88,7 +87,7 @@ pub(super) fn configure(
         });
     }
     unit.install_owned_hooks = Some(install_dusk);
-    unit.kit_config = Some(Rc::new(Dusk {
+    unit.kit_config = Some(std::sync::Arc::new(Dusk {
         life: n(&d["namedTalents"][1]["bb"], "attack@tokenduration", 25.),
         stack: n(t, "atk", 0.),
         cap: n(t, "max_stack_cnt", 15.).max(1.) as usize,

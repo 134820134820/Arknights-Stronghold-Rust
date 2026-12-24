@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Battle, Buff};
-use std::{collections::HashSet, rc::Rc};
+use std::collections::HashSet;
 
 pub(super) const SKILLS: &[&str] = &["skchr_kichi_1", "skchr_kichi_2"];
 
@@ -58,7 +58,7 @@ pub(super) fn configure(
         ),
     );
     unit.install_owned_hooks = Some(install_luck);
-    unit.kit_config = Some(Rc::new(Kichi {
+    unit.kit_config = Some(std::sync::Arc::new(Kichi {
         front: grid(&d["traitRange"]).ok_or("Kichi trait range missing")?,
         front_scale: n(&d["traitBb"], "atk_scale", 1.5),
         luck_scale: n(t, "damage_scale", 0.),

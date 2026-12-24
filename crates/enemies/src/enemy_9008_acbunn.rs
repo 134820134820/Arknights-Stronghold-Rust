@@ -2,13 +2,20 @@ use super::*;
 
 pub(super) use super::stealth::read;
 
+/// Every 0.3 s it looks whether its invisibility still stands and takes the other form, 1 without it and 0 with
+/// it.
+const LOOK: f64 = 0.3;
+
+#[derive(Debug, Default)]
+struct SinceLook(f64);
+
 pub(super) const HOOKS: Hooks = Hooks {
     attack_profile: Some(|_, _| EnemyAttackProfile {
         block_free: true,
         no_air_targets: true,
         ..Default::default()
     }),
-    prepare_strike: Some(|battle, i, _, targets, _| {
+    lock_targets: Some(|battle, i, _, targets| {
         let actor = &battle.actors()[i];
         if !actor.stealthed() {
             return;
@@ -20,6 +27,18 @@ pub(super) const HOOKS: Hooks = Hooks {
         if !current.is_empty() {
             *targets = current;
         }
+    }),
+    tick_hidden: true,
+    tick: Some(|battle, i, _| {
+        let actor = battle.actor_mut(i);
+        let since = &mut actor.content_mut().get_or_default::<SinceLook>().0;
+        *since += DT;
+        if *since < LOOK - 1e-9 {
+            return;
+        }
+        *since -= LOOK;
+        let mode = usize::from(!actor.stealthed());
+        actor.restart_in_enemy_mode(mode);
     }),
     ..stealth::HOOKS
 };

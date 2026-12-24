@@ -1,7 +1,7 @@
 use super::*;
 use simcore_engine::engine::BuffTicker;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     dot: f64,
     interval: f64,

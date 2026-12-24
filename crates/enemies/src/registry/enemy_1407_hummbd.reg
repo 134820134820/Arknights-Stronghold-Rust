@@ -1,1 +1,1 @@
-abilities 3660 "exposeOnDeath"
+abilities 3660 "exposeOnDeath" |e| vec![fragile(e.t("Expose.damage_scale"), e.t("Expose.weak[limit]"))]

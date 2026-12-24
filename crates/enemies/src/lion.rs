@@ -10,7 +10,7 @@ const EQUIP_CLIP: f64 = 110. / 30.;
 const REPEL_CLIP: f64 = 170. / 30.;
 const REPEL_EVENT: f64 = 4.3;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     equip: [Value; 2],
     animate: [Value; 2],

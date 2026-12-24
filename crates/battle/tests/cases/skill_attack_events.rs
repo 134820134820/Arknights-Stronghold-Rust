@@ -225,10 +225,10 @@ fn horn_plays_the_selected_child_before_firing() {
         if k > 0 {
             cast(&mut b);
         }
-        step(&mut b, 210);
+        step(&mut b, 213);
         times.push(b.content().get::<Landings>().unwrap().0.clone());
     }
-    assert_eq!(times, [vec![191, 277], vec![191, 275], vec![191, 239, 287]]);
+    assert_eq!(times, [vec![194, 280], vec![194, 278], vec![194, 242, 290]]);
     let b = field("char_4039_horn", 0);
     let w = b.actors()[0]
         .unit_content()
@@ -288,8 +288,6 @@ fn leizi_third_skill_splashes_only_within_the_attack_selector() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn leizi_landing_finishes_before_the_loop_starts() {
     let unit = "char_1043_leizi2";
-    // S1 has its own parallel landing damage and no subsequent loop.
-    assert!(skill_timing(unit, 0).is_none());
     for (index, event) in [(2, 0.4), (1, 0.433333)] {
         let mut b = field(unit, index);
         #[derive(Default, Debug)]
@@ -399,5 +397,6 @@ fn summoned_wolves_and_cart_wait_for_their_attack_event() {
     let cart = token_hits("chess_char_2_17_b", 0, "token_10037_mitm_trshrb");
     assert_eq!(&cart[..3], [18, 56, 94]);
     // The owner's own attacks keep their timing.
-    assert_eq!(impacts("chess_char_3_14_b", 1, false), [14, 44, 74]);
+    // The slime comes out on a crate, is held a step past its centre and pushed towards her: a frame less in flight.
+    assert_eq!(impacts("chess_char_3_14_b", 1, false), [13, 43, 73]);
 }

@@ -1,7 +1,7 @@
 use super::*;
 use simcore_engine::engine::DamageEvent;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Pollution {
     damage: f64,
     sp_multiplier: f64,
@@ -58,9 +58,6 @@ fn tick(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
     let p = ability.config::<Pollution>().unwrap();
     for j in pollution::targets(battle, x, y, 1.2) {
         let a = battle.actor_mut(j);
-        let mut buff = Buff::new("ab:originium", json!({"spRecoveryMul":p.sp_multiplier}));
-        buff.left = 0.25 + 0.1;
-        a.put(buff);
         if pulse
             && p.damage > 0.
             && a.content()
@@ -80,6 +77,18 @@ pub(super) const HOOKS: Hooks = Hooks {
         if event.is_attack && activate(battle, enemy) {
             event.kind = DamageType::Arts;
         }
+    }),
+    spawn: Some(|battle, enemy, ability| {
+        let speed = ability.config::<Pollution>().unwrap().sp_multiplier;
+        battle.hold_aura_on(enemy, Watch::ANYONE | Watch::PLACES, move |b| {
+            let e = &b.actors()[enemy];
+            let on = e.is_alive() && !e.is_born() && activate(b, enemy);
+            let (x, y) = b.actors()[enemy].position();
+            let targets = if on { pollution::targets(b, x, y, 1.2) } else { Vec::new() };
+            b.lease_on(&targets, "ab:originium", enemy, speed - 1., || {
+                json!({"spRecoveryMul": speed})
+            });
+        });
     }),
     tick: Some(tick),
     tick_hidden: true,

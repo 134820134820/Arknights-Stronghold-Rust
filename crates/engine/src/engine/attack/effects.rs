@@ -158,7 +158,7 @@ pub(super) enum InjuryCleanup {
 
 // Of the buffs held when the hit arrives, only the strongest reduction of each kind applies.
 fn fixed_reductions(buffs: &[Buff], kind: DamageType) -> impl Iterator<Item = (u64, f64)> {
-    let mut strongest = std::collections::HashMap::<&str, (i32, u64, f64)>::new();
+    let mut strongest = Vec::<(&str, (i32, u64, f64))>::new();
     for buff in buffs {
         let Some(reduction) = buff.injury.fixed_reduction else {
             continue;
@@ -169,9 +169,10 @@ fn fixed_reductions(buffs: &[Buff], kind: DamageType) -> impl Iterator<Item = (u
         }
         let group = reduction.group.unwrap_or(&buff.key);
         let priority = buff.injury.priority;
-        let held = strongest
-            .entry(group)
-            .or_insert((priority, buff.seq, amount));
+        let Some((_, held)) = strongest.iter_mut().find(|(key, _)| *key == group) else {
+            strongest.push((group, (priority, buff.seq, amount)));
+            continue;
+        };
         let before_held =
             (priority, std::cmp::Reverse(buff.seq)) > (held.0, std::cmp::Reverse(held.1));
         if amount > held.2 || (amount == held.2 && before_held) {
@@ -179,8 +180,8 @@ fn fixed_reductions(buffs: &[Buff], kind: DamageType) -> impl Iterator<Item = (u
         }
     }
     strongest
-        .into_values()
-        .map(|(_, seq, amount)| (seq, amount))
+        .into_iter()
+        .map(|(_, (_, seq, amount))| (seq, amount))
 }
 
 pub(super) fn injury(

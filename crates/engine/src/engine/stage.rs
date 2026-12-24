@@ -9,7 +9,13 @@ pub trait StageRules {
         None
     }
     fn reset(&self, actor: &mut Actor);
-    fn refresh(&self, actor: &mut Actor, now: f64);
+    /// Returns when it has to run again if nobody moves and no buff changes.
+    fn refresh(&self, actor: &mut Actor, now: f64) -> f64;
+    /// Gives `actor` the time of the tile it stands on back. False if it stands on none that does so. Runs every frame
+    /// for those it was true for.
+    fn sustain(&self, _actor: &mut Actor) -> bool {
+        false
+    }
     /// True if any terrain buff can tick in this battle. Fixed at setup.
     fn has_pulses(&self) -> bool {
         true

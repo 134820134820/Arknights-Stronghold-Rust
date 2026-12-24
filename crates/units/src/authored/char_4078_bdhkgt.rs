@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{AttackPath, Buff, DT, DamageEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_bdhkgt_1", S2];
 const S2: &str = "skchr_bdhkgt_2";
@@ -61,7 +60,7 @@ pub(super) fn configure(
         });
     }
     let bb = &d["namedTalents"][0]["bb"];
-    unit.kit_config = Some(Rc::new(FirstDeployment {
+    unit.kit_config = Some(std::sync::Arc::new(FirstDeployment {
         atk: n(bb, "atk", 0.),
         wheel,
         cost: n(bb, "runtime_cost", 0.),

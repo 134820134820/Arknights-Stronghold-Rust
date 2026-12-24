@@ -1,6 +1,6 @@
 // A top that alternates between its normal mode and a spin that damages everything around it.
 use super::*;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     cd: f64,
     initial: f64,

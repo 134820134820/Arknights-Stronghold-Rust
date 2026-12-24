@@ -79,7 +79,7 @@ pub(super) fn configure(
             push_mod(&mut k.mods, "atkPct", n(bb, "atk_base", 0.));
         }
     }
-    u.kit_config = Some(Rc::new(Headb2 {
+    u.kit_config = Some(std::sync::Arc::new(Headb2 {
         splash: n(t0, "damage_scale", 1.),
         high: n(t0, "attack@splash_atk_scale", 0.),
         slow: n(t0, "attack@sluggish", 0.),
@@ -100,16 +100,9 @@ pub(super) fn configure(
     Ok(())
 }
 fn tide(b: &mut Battle, i: usize, c: Headb2) {
-    if (!b.actors()[i].active || !b.actors()[i].alive || b.actors()[i].hidden)
-        || (c.tide_atk == 0. && c.tide_def == 0.)
-    {
-        return;
-    }
-    for j in 0..b.actors().len() {
-        let a = b.actor_mut(j);
-        if !a.is_operator() || !a.alive || a.hidden {
-            continue;
-        }
+    let a = &b.actors()[i];
+    let on = a.active && a.alive && !a.hidden;
+    let share = |a: &Actor| {
         let student = matches!(
             a.character_id(),
             Some(
@@ -122,18 +115,23 @@ fn tide(b: &mut Battle, i: usize, c: Headb2) {
                     | "char_1051_headb2"
             )
         );
-        let m = if student { c.student } else { 1. };
-        let atk = c.tide_atk * m;
-        if a.buffs.iter().any(|f| {
-            f.key == TIDE && f.source != Some(i) && n(f.mods(), "atkPct", 0.) > atk && f.left > 0.05
-        }) {
-            continue;
-        }
-        let mut buff = Buff::new(TIDE, json!({"atkPct":atk,"defPct":c.tide_def*m}));
-        buff.left = 0.35;
-        buff.source = Some(i);
-        a.put(buff);
-    }
+        if student { c.student } else { 1. }
+    };
+    let all = 0..b.actors().len();
+    b.lease_strongest_by(
+        all,
+        TIDE,
+        i,
+        |b, j| {
+            let a = &b.actors()[j];
+            (on && a.is_operator() && a.alive && !a.hidden)
+                .then(|| (c.tide_atk + c.tide_def) * share(a))
+        },
+        |b, j, _| {
+            let m = share(&b.actors()[j]);
+            json!({"atkPct":c.tide_atk*m,"defPct":c.tide_def*m})
+        },
+    );
 }
 #[derive(Clone)]
 struct Round {
@@ -162,12 +160,13 @@ impl Round {
                 if !b.actors()[j].alive {
                     continue;
                 }
-                let mut d = DamageEvent::new(
-                    None,
+                // The splash is applied outside any buff or skill: nobody's kill.
+                let mut d = DamageEvent::sourceless(
                     DamageType::Phys,
                     s.atk * s.c.high * (if s.s3 { s.c.bonus } else { 1. }) * scale,
+                    Some(s.unit),
+                    None,
                 );
-                d.credit = Some(s.unit);
                 d.attack_type = AttackType::Splash;
                 d.off_target = true;
                 d.path = Some(AttackPath::Ranged);
@@ -297,10 +296,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         if c.tide_atk != 0. || c.tide_def != 0. {
-            b.every_owned_effect(i, 0.25, false, move |b| {
-                tide(b, i, c);
-                true
-            });
+            b.hold_aura_on(i, Watch::ANYONE, move |b| tide(b, i, c));
             b.hooks_mut()
                 .on_skill_start
                 .on_owned(i, 1, false, |b, unit, _| {

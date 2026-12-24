@@ -1,1 +1,1 @@
-abilities 3770 "tumorBlockSlow"
+abilities 3770 "tumorBlockSlow" |e| vec![aspd_down(0., -e.t("atkSpeedDown.attack_speed"), 0., 0.)]

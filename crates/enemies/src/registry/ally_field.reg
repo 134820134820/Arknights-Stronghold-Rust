@@ -1,1 +1,5 @@
-abilities 600 "allyField"
+abilities 600 "allyField" |e| vec![
+    refraction(e.t("refracting.magic_resistance"), 0.),
+    aspd_down(-e.t("traitAbility.attack_speed"), 0., e.t("traitAbility.range_radius"), 0.),
+    synergy(),
+]

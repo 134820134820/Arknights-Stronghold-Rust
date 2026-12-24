@@ -4,7 +4,7 @@ use simcore_engine::engine::DamageEvent;
 
 const CHANNEL: &str = "ab:channel";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     skill: Value,
     range: f64,
@@ -29,6 +29,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         buff.persist = true;
         actor.put(buff);
         actor.content_mut().insert(NoAttack(true));
+        // Its first mode, the invisible one, has no attack (`suppress` below): every attack is the second
+        // mode's.
+        actor.set_enemy_mode(1);
     }),
     tick_hidden: true,
     tick: Some(|battle, i, ability| {

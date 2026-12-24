@@ -1,1 +1,22 @@
-abilities 3006 "spring_arts"
+abilities 3006 "spring_arts" |e| {
+    let mut tags = vec![unblockable(), targets_high_def(), invulnerable_phase(), damage_link(1.), charge(1., 0.)];
+    match e.key {
+        "enemy_9019_actrpb" => tags.extend([
+            damage_reduction(1. - e.t("1.damage_scale")),
+            chain(e.s("1", "times"), 0.8),
+            power_attack(e.every("1"), 1.),
+            erosion(e.s("1", "ep_damage_ratio")),
+        ]),
+        "enemy_9020_actrpc" => tags.extend([
+            hit_shield(e.t("1.block_damage_max_times"), e.t("1.regenerate_duration")),
+            power_attack(e.every("1"), 10. * e.s("1", "atk_scale")),
+        ]),
+        _ => tags.extend([
+            damage_reduction(1. - e.t("1.damage_scale")),
+            barrier(0., e.t("1.shield_ratio"), e.t("1.regenerate_duration")),
+            retaliate(),
+            erosion(e.t("1.ep_damage_ratio")),
+        ]),
+    }
+    tags
+}

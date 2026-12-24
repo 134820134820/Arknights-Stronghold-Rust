@@ -98,7 +98,6 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
 const SPLASH_KEY: &str = "iberia:splash";
 
 fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
-    let Some(source) = damage.source else { return };
     let enemy = &battle.actors()[target];
     // Elemental damage, damage over time and splashes
     // can qualify. The simulation excludes this bond's
@@ -113,16 +112,16 @@ fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
     }
     // Use the living attacker's bonds, cooldown and
     // kill credit. A living summon has no bonds of
-    // its own. If the source is dead, fall back
-    // to the original source. The simulation assumes
-    // a summon's original source is its owner.
-    let owner = if battle.actors()[source].alive {
-        source
-    } else {
-        match battle.actors()[source].summon_owner() {
-            Some(owner) if owner != source && battle.actors()[owner].alive => owner,
-            _ => return,
-        }
+    // its own. If the source is dead or there is none,
+    // fall back to the original source. The simulation
+    // assumes a summon's original source is its owner.
+    let alive = |&i: &usize| battle.actors()[i].alive;
+    let original = match damage.source {
+        Some(source) => battle.actors()[source].summon_owner(),
+        None => damage.credit,
+    };
+    let Some(owner) = damage.source.filter(alive).or(original.filter(alive)) else {
+        return;
     };
     let Some((effects, local)) = battle.owner_effects(owner) else {
         return;
@@ -296,7 +295,7 @@ fn dot_tick(battle: &mut Battle, target: usize, owner: usize, started: f64) -> b
             DamageType::Arts,
             scale * dot.cached_attack,
         );
-        hit.credit = Some(owner);
+        hit.attribute_to(Some(owner));
         hit.no_sp = true;
         hit.attack_type = AttackType::Buff;
         hit.tags.extend([TAG, "dot", "periodic"]);

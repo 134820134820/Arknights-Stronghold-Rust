@@ -1,1 +1,32 @@
-abilities 3015 "spider"
+abilities 3015 "spider" |e| {
+    if e.is("enemy_9036_acweb") {
+        return vec![
+            no_attack(),
+            stationary(),
+            immovable(),
+            disable(e.t("Bundling.duration")),
+            block_down(99., 0.),
+            self_decay(0., e.t("Bundling.hp_ratio")),
+            taunt(e.t("Bundling.taunt_level")),
+        ];
+    }
+    let mut tags = vec![
+        unblockable(),
+        stationary(),
+        immovable(),
+        targets_high_hp(),
+        multi_target(e.t("Passive.attack@max_target")),
+        dodge(1. - e.t("Evade.hp_ratio"), e.t("Evade.prob")),
+        summon(e.s("Net", "max_target"), e.cd("Net")),
+        // The web (enemy_9036_acweb) holds an operator this long.
+        disable(25.),
+    ];
+    if e.is("enemy_9035_acspider_2") {
+        tags.extend([
+            damage_over_time(e.t("Poison.attack@damage"), 0., 0., e.t("Poison.attack@duration")),
+            aspd_down(-e.s("AcidRain", "attack_speed"), 0., 99., e.s("AcidRain", "duration")),
+            ground_zone(e.s("AcidRain", "damage") / e.s("AcidRain", "interval"), 99., e.s("AcidRain", "duration")),
+        ]);
+    }
+    tags
+}

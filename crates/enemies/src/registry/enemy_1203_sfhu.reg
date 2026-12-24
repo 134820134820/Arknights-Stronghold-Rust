@@ -1,1 +1,6 @@
-abilities 2886 "teapot"
+abilities 2886 "teapot" |e| vec![
+    splash(1.),
+    death_blast(1., 1.25),
+    aspd_down(-e.t("DeadBoom.attack_speed"), 0., 1.25, e.t("DeadBoom.duration")),
+    death_spawn(e.t("DeadSpawn.cnt")),
+]

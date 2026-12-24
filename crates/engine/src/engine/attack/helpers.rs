@@ -37,7 +37,11 @@ pub enum DamageCancellation {
 #[derive(Clone, Debug)]
 pub struct DamageEvent {
     pub source: Option<usize>,
+    /// The original source: whose doing the damage is for effects that look at it.
     pub credit: Option<usize>,
+    /// Who a kill and the damage statistics count for: the source of the buff, skill or projectile that deals
+    /// the damage. Damage calculated without a source still has one when a unit's buff deals it.
+    pub killer: Option<usize>,
     pub kind: DamageType,
     pub amount: f64,
     pub multiplier: f64,
@@ -108,6 +112,7 @@ impl DamageEvent {
         Self {
             source,
             credit: source,
+            killer: source,
             kind,
             amount,
             multiplier: 1.,
@@ -155,11 +160,32 @@ impl DamageEvent {
         event
     }
 
+    /// Damage without a source: nobody's damage bonuses, lifesteal or hit effects see it. `original` is its
+    /// original source, `killer` the source of the buff that deals it.
+    pub fn sourceless(
+        kind: DamageType,
+        amount: f64,
+        original: Option<usize>,
+        killer: Option<usize>,
+    ) -> Self {
+        let mut event = Self::new(None, kind, amount);
+        event.credit = original;
+        event.killer = killer;
+        event
+    }
+
+    /// Damage whose original source and killer are `unit`, whatever its own source is.
+    pub fn attribute_to(&mut self, unit: Option<usize>) {
+        self.credit = unit;
+        self.killer = unit;
+    }
+
     /// One tick of damage over time: no source, so nothing reacts to an attacker, but `credit` gets the
     /// damage.
     pub fn periodic(amount: f64, credit: Option<usize>) -> Self {
-        let mut event = Self::from_tags(None, DamageType::True, amount, vec!["dot", "periodic"]);
-        event.credit = credit;
+        let mut event = Self::sourceless(DamageType::True, amount, credit, credit);
+        event.attack_type = AttackType::Buff;
+        event.tags = vec!["dot", "periodic"];
         event.can_dodge = false;
         event
     }
@@ -187,8 +213,10 @@ pub struct StatusEvent {
     pub status: Status,
     pub duration: f64,
     pub value: Option<f64>,
-    /// Catalogue priority when it differs from the applied effect's value.
-    pub stack_as: Option<f64>,
+    /// What ranks a valued status among the grants of its group when that is not its value (`Grant`).
+    pub rank: Option<f64>,
+    /// The buff of a valued status that is not the catalogue's own one: only its sources take turns on a unit.
+    pub group: Option<&'static str>,
     pub cancel: bool,
     /// Report `entered` even when the status is already held.
     pub reenter: bool,
@@ -211,10 +239,28 @@ impl StatusEvent {
             status,
             duration,
             value: None,
-            stack_as: None,
+            rank: None,
+            group: None,
             cancel: false,
             reenter: false,
         }
+    }
+
+    /// A valued status given by the unit's own buff `group`, which only scales a final value (Slow, DefDown).
+    pub fn scaler(status: Status, group: &'static str, duration: f64, value: f64) -> Self {
+        let mut event = Self::new(status, duration);
+        event.value = Some(value);
+        event.rank = Some(0.);
+        event.group = Some(group);
+        event
+    }
+
+    pub(in crate::engine) fn group_key(&self) -> &'static str {
+        self.group.unwrap_or(self.status.key())
+    }
+
+    pub(in crate::engine) fn grant(&self, value: f64) -> Grant {
+        Grant::ranked(value, self.rank.unwrap_or(value))
     }
 }
 

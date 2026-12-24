@@ -1,13 +1,9 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Attr, Battle, Buff, DT, MASS_LOSS, hooks::Hooks};
-use std::rc::Rc;
+use simcore_engine::engine::{Attr, Battle, Buff, MASS_LOSS, hooks::Hooks};
 
 pub(super) const SKILLS: &[&str] = &["skchr_aglina_1", "skchr_aglina_2", "skchr_aglina_3"];
 
-// Seconds between aura refreshes, and the lifetime of each refreshed buff.
-const AURA_IV: f64 = 0.25;
-const AURA_DUR: f64 = 0.5;
 const WEIGHTLESS: &str = "aglina:weightless";
 
 #[derive(Clone, Copy, Debug)]
@@ -17,10 +13,6 @@ struct Aglina {
     module_sp: f64,
     weightless: bool,
 }
-
-/// S3 clock, and the weightless buffs this unit applied as (enemy, buff number).
-#[derive(Debug, Default)]
-struct WeightlessClock(f64, Vec<(usize, u64)>);
 
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -61,7 +53,7 @@ pub(super) fn configure(
     if skill.id != "skchr_aglina_1" {
         unit.profile.no_attack_unless_skill = true;
     }
-    unit.kit_config = Some(Rc::new(Aglina {
+    unit.kit_config = Some(std::sync::Arc::new(Aglina {
         field_aspd: n(&d["namedTalents"][0]["bb"], "attack_speed", 0.0),
         part_time_hp: n(&d["namedTalents"][1]["bb"], "hp_recovery_per_sec", 0.0),
         module_sp: n(&d["moduleTalents"], "sp_recovery_per_sec", 0.0),
@@ -75,108 +67,60 @@ fn kit(b: &Battle, i: usize) -> Option<Aglina> {
     b.actors()[i].unit_config::<Aglina>().copied()
 }
 
-fn pulse(b: &mut Battle, j: usize, key: &str, stat: (Attr, f64)) {
-    let mut buff = Buff::stats(key, [stat]);
-    buff.left = AURA_DUR;
-    b.actor_mut(j).put(buff);
-}
-
+/// S3: every enemy on the field is weightless while the skill is on.
 fn weightless(b: &mut Battle, i: usize) {
-    let left = b.actors()[i].time_left.max(0.1);
-    for e in 0..b.actors().len() {
-        let a = &b.actors()[e];
-        // 失重 does not stack, whoever applied it: an enemy that already has one is skipped.
-        if !a.is_enemy() || !a.alive || b.override_holder(e, MASS_LOSS).is_some() {
-            continue;
-        }
-        let mut buff = Buff::new_status(WEIGHTLESS, json!({"massFlat": -1})).in_group(MASS_LOSS);
-        buff.left = left;
-        let seq = b.actors()[e].assign_buff_seq(&mut buff);
-        b.actor_mut(e).put(buff);
-        let clock = b
-            .actor_mut(i)
-            .content_mut()
-            .get_or_default::<WeightlessClock>();
-        clock.1.push((e, seq));
-    }
+    let a = &b.actors()[i];
+    let on = a.alive && a.active;
+    let all = 0..b.actors().len();
+    // Every 失重 is one effect, whoever gives it: any already on the enemy is the only one.
+    b.lease_aura(
+        all,
+        WEIGHTLESS,
+        Some(MASS_LOSS),
+        Some(i),
+        |b, j| on && b.actors()[j].is_enemy() && b.actors()[j].alive,
+        || {
+            let mut buff = Buff::new_status(WEIGHTLESS, json!({"massFlat": -1}));
+            buff.source = Some(i);
+            buff
+        },
+    );
 }
 
 pub(super) fn install(h: &mut Hooks) {
     h.on_skill_open.on(0, false, |b, i, _| {
         if kit(b, i).is_some_and(|k| k.weightless) {
-            *b.actor_mut(i)
-                .content_mut()
-                .get_or_default::<WeightlessClock>() = WeightlessClock::default();
             weightless(b, i);
         }
     });
-    h.on_skill_tick.on_kit::<Aglina>(|b, i, _| {
-        if !kit(b, i).is_some_and(|k| k.weightless) {
-            return;
-        }
-        let clock = b
-            .actor_mut(i)
-            .content_mut()
-            .get_or_default::<WeightlessClock>();
-        clock.0 += DT;
-        if clock.0 >= AURA_IV {
-            clock.0 = 0.0;
-            weightless(b, i);
-        }
-    });
-    h.on_before_skill_cleanup.on(0, false, end_weightless);
-}
-
-fn end_weightless(b: &mut Battle, i: usize) {
-    if !kit(b, i).is_some_and(|k| k.weightless) {
-        return;
-    }
-    let applied = std::mem::take(
-        &mut b
-            .actor_mut(i)
-            .content_mut()
-            .get_or_default::<WeightlessClock>()
-            .1,
-    );
-    for (e, seq) in applied {
-        if b.in_enemy_list(e)
-            && b.actors()[e].buffs.iter().any(|x| x.key == WEIGHTLESS && x.seq == seq)
-        {
-            b.actor_mut(e).remove(WEIGHTLESS);
-        }
-    }
 }
 
 fn install_auras(b: &mut Battle, i: usize) {
     let k = kit(b, i).unwrap();
+    if k.weightless {
+        b.hold_aura_on(i, Watch::ANYONE, move |b| weightless(b, i));
+    }
     // talents install in order (加速力场, 兼职工作), then the kit's module aura.
     if k.field_aspd != 0.0 {
-        b.every_owned_effect(i, AURA_IV, false, move |b| {
-            if b.actors()[i].alive {
-                for j in allies_for(b, i) {
-                    pulse(b, j, "aglina:field", (Attr::Aspd, k.field_aspd));
-                }
-            }
-            true
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
+            let targets = if b.actors()[i].alive { allies_for(b, i) } else { Vec::new() };
+            b.lease_on(&targets, "aglina:field", i, k.field_aspd, || json!({"aspd":k.field_aspd}));
         });
     }
     // an HP-regeneration attribute: 禁疗 does not stop it
     if k.part_time_hp > 0.0 {
-        b.every_owned_effect(i, AURA_IV, false, move |b| {
-            if b.actors()[i].alive && !b.actors()[i].active {
-                for j in allies_for(b, i) {
-                    pulse(b, j, "aglina:parttime", (Attr::HpRegen, k.part_time_hp));
-                }
-            }
-            true
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
+            let on = b.actors()[i].alive && !b.actors()[i].active;
+            let targets = if on { allies_for(b, i) } else { Vec::new() };
+            b.lease_on(&targets, "aglina:parttime", i, k.part_time_hp, || {
+                json!({"hpRegen":k.part_time_hp})
+            });
         });
     }
     if k.module_sp > 0.0 {
-        b.every_owned_effect(i, AURA_IV, false, move |b| {
-            if b.actors()[i].alive && b.range_has(i, false, 1) {
-                pulse(b, i, "aglina:module", (Attr::SpRecoveryFlat, k.module_sp));
-            }
-            true
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
+            let on = b.actors()[i].alive && b.range_has(i, false, 1);
+            b.hold_stats(i, "aglina:module", on.then(|| [(Attr::SpRecoveryFlat, k.module_sp)]));
         });
     }
 }

@@ -1,1 +1,5 @@
-abilities 300 "areaShot"
+abilities 300 "areaShot" |e| vec![
+    ground_only(),
+    conditional_damage(e.t("Empty.attack@chuang_atk_scale")),
+    ground_zone(e.s("PollutedRangedAtk", "polluted_damage_low"), 1.7, e.s("PollutedRangedAtk", "projectile_life_time")),
+]

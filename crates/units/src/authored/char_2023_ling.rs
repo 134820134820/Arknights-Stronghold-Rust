@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, DeathReason, SpGainOptions, SpSource};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_ling_1", "skchr_ling_2", "skchr_ling_3"];
 const SOULS: &[&str] = &[
@@ -92,7 +91,7 @@ pub(super) fn configure(
         );
     }
     u.board_token = Some(soul_kit);
-    u.kit_config = Some(Rc::new(Ling {
+    u.kit_config = Some(std::sync::Arc::new(Ling {
         mode,
         initial,
         charge,
@@ -142,7 +141,7 @@ fn soul_kit(owner: &UnitContent, u: &mut UnitContent, def: &Value) -> Result<boo
     u.initial_token_flags
         .after
         .push(("ling:soul:abnormal", json!({"noHeal":true})));
-    u.kit_config = Some(Rc::new(Soul {
+    u.kit_config = Some(std::sync::Arc::new(Soul {
         mode,
         scale: n(bb, "2.atk_scale", c.scale),
         bind: n(bb, "2.duration", c.bind),
@@ -275,11 +274,7 @@ pub(super) fn install(h: &mut Hooks) {
             })
             .collect();
         for j in souls {
-            b.hooks_mut().on_tick.on_owned(j, 0, false, |b, now| {
-                if let Some(j) = b.hook_owner() {
-                    soul_tick(b, j, now);
-                }
-            });
+            b.hooks_mut().on_tick.when(j, 0, Watch::ALLIES, move |b, now| soul_tick(b, j, now));
         }
         let limit = c.limit;
         b.set_device_stock(i, c.capacity, c.initial);
@@ -421,24 +416,26 @@ pub(super) fn install(h: &mut Hooks) {
 }
 
 // S3 pulses at a fixed interval, counted from the moment it covers this summon.
-fn soul_tick(b: &mut Battle, j: usize, now: f64) {
+/// Returns when its next pulse is due.
+fn soul_tick(b: &mut Battle, j: usize, now: f64) -> f64 {
     let a = &b.actors()[j];
-    let Some(i) = a.summon_owner() else { return };
+    let Some(i) = a.summon_owner() else { return ON_CHANGE };
     let Some(c) = b.actors()[i].unit_config::<Ling>().copied() else {
-        return;
+        return ON_CHANGE;
     };
     let up = a.alive && !a.hidden;
     let want = up && b.actors()[i].active && c.mode == 2 && c.pulse > 0.;
     let at = &mut b.actor_mut(j).content_mut().get_or_default::<Pulse>().0;
     if !want {
         *at = None;
-        return;
+        return ON_CHANGE;
     }
     let t = at.get_or_insert(now + c.pulse);
     if now + 1e-9 < *t {
-        return;
+        return *t;
     }
     *t += c.pulse;
+    let next = *t;
     // The x-5 enemies are hit in tile order (no attack-priority sort), skipping the fallen; 令's ATK is
     // read again for each hit.
     for e in b.grid_targets_unsorted(j, X5, true) {
@@ -454,4 +451,5 @@ fn soul_tick(b: &mut Battle, j: usize, now: f64) {
         hit.tags.extend(["skill", "ling:s3"]);
         b.deal_damage(e, hit);
     }
+    next
 }

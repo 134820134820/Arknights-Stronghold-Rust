@@ -2,7 +2,7 @@ use super::enemy_1224_dsuply::{SUPPLY_BUFFS, SupplyRiders};
 use super::helpers::elem;
 use super::*;
 use simcore_engine::engine::Attr;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     cut: f64,
     cap: f64,
@@ -21,6 +21,22 @@ pub(super) fn is_creation(actor: &Actor) -> bool {
         "enemy_1220_dzoms" | "enemy_1220_dzoms_2" | "enemy_1221_dzomg" | "enemy_1221_dzomg_2"
     )
 }
+/// The unit blocking a creation blocks more, by how many creations it blocks.
+fn hold_blocker(b: &mut Battle, i: usize, block: f64, cap: f64) {
+    let e = &b.actors()[i];
+    let blocker = e.blocker().filter(|_| e.is_alive());
+    let more = blocker.map_or(0., |j| {
+        let n = b.actors()[j]
+            .blocked_enemies()
+            .iter()
+            .map(|&k| &b.actors()[k])
+            .filter(|e| e.blocker() == Some(j) && is_creation(e))
+            .count();
+        block * (n as f64).min(cap)
+    });
+    b.lease_on(blocker.as_slice(), "reg:creationBlock", i, more, || json!({"blockCnt": more}));
+}
+
 pub(super) const HOOKS: Hooks = Hooks {
     supports_child: true,
     spawn: Some(|battle, i, a| {
@@ -32,27 +48,10 @@ pub(super) const HOOKS: Hooks = Hooks {
         );
         f.persist = true;
         e.put(f);
-    }),
-    tick: Some(|b, i, a| {
-        let Some(j) = b.actors()[i].blocker() else {
-            return;
-        };
-        let p = a.config::<Params>().unwrap();
-        if p.block <= 0. {
-            return;
+        let &Params { block, cap, .. } = a.config::<Params>().unwrap();
+        if block > 0. {
+            battle.hold_block_aura_on(i, Watch::ANYONE, move |b| hold_blocker(b, i, block, cap));
         }
-        let n = b.actors()[j]
-            .blocked_enemies()
-            .iter()
-            .map(|&k| &b.actors()[k])
-            .filter(|e| e.blocker() == Some(j) && is_creation(e))
-            .count();
-        let mut f = Buff::stats(
-            "reg:creationBlock",
-            [(Attr::BlockCnt, p.block * (n as f64).min(p.cap))],
-        );
-        f.left = 0.25 + 0.1;
-        b.actor_mut(j).put(f);
     }),
     // Each active kind of supply cart buff adds its own apoptosis damage to the hit.
     dealt: Some(|battle, source, target, _, _, _| {

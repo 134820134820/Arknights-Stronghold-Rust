@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, Buff, BuffTicker, DamageEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_udflow_1", "skchr_udflow_2"];
 
@@ -35,7 +34,7 @@ pub(super) fn configure(
         sluggish = n(bb, "attack@sluggish", 1.);
     }
     unit.install_owned_hooks = Some(install_udflow);
-    unit.kit_config = Some(Rc::new(Udflow {
+    unit.kit_config = Some(std::sync::Arc::new(Udflow {
         damage,
         seamonster_damage: n(talent, "damage_seamonster", damage * 2.),
         duration: n(talent, "duration", 0.),
@@ -88,25 +87,17 @@ fn install_udflow(b: &mut Battle, unit: usize) {
                     return;
                 }
                 let cfg = *b.actors()[i].unit_config::<Udflow>().unwrap();
-                let key = format!("udflow:dot:{}", i + 1);
-                let target = b.actor_mut(j);
-                // Extend the duration without restarting the original pulse clock.
-                if let Some(mut buff) = target.buffs().iter().find(|buff| buff.key == key).cloned()
-                {
-                    buff.left = buff.left.max(cfg.duration);
-                    target.put(buff);
-                } else {
-                    let mut buff = Buff::new(&key, Value::Null);
-                    buff.left = cfg.duration;
-                    buff.source = Some(i);
-                    buff.ticker = Some(BuffTicker {
-                        interval: cfg.interval,
-                        acc: 0.,
-                        data: 0.,
-                        tick: dot_tick,
-                    });
-                    target.put(buff);
-                }
+                // One poison for every 深巡: hers who poisoned the enemy first
+                let mut buff = Buff::new("udflow:dot", Value::Null);
+                buff.left = cfg.duration;
+                buff.source = Some(i);
+                buff.ticker = Some(BuffTicker {
+                    interval: cfg.interval,
+                    acc: 0.,
+                    data: 0.,
+                    tick: dot_tick,
+                });
+                b.actor_mut(j).put_or_extend(buff);
             });
     }
     if cfg.reveal {

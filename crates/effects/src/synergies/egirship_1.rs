@@ -27,8 +27,11 @@ struct Revives {
 
 #[derive(Debug)]
 struct HandSwitch {
-    slots: Vec<usize>,
     remaining: usize,
+    /// Only a member's first knock-out calls the hand.
+    fallen: BTreeSet<usize>,
+    /// Members whose mark carries what they devoured to the chess that replaces them.
+    extending: BTreeSet<usize>,
 }
 
 impl Egir {
@@ -72,8 +75,9 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
     }
     if replacement {
         effects.seat_state.insert(HandSwitch {
-            slots: hand_slots(ctx.player, BOND, false),
             remaining: n(&p["switch_cnt_max"]).max(0.).floor() as usize,
+            fallen: BTreeSet::new(),
+            extending: BTreeSet::new(),
         });
     } else {
         effects.seat_state.insert(Revives {
@@ -105,7 +109,7 @@ fn devour(b: &mut Battle, egir: &Egir, first: usize) {
         let col = if egir.mirrored { -c } else { c };
         (r, col, i)
     });
-    let mut marked_by = vec![Vec::new(); b.operator_count()];
+    let mut marked_by = vec![Vec::new(); b.actors().len()];
     let mut marks = Vec::new();
     for marker in order {
         let mut seen = BTreeSet::from([marker]);
@@ -114,7 +118,7 @@ fn devour(b: &mut Battle, egir: &Egir, first: usize) {
         for _ in 0..64 {
             let front = b.actors()[current].front_tile();
             let target =
-                (0..b.operator_count()).find(|&i| available(b, i) && b.actors()[i].tile() == front);
+                b.ally_indices().find(|&i| available(b, i) && b.actors()[i].tile() == front);
             let Some(target) = target else { break };
             if !seen.insert(target) || marked_by[target].contains(&marker) {
                 break;
@@ -163,7 +167,7 @@ fn devour(b: &mut Battle, egir: &Egir, first: usize) {
             // The mark's damage has the victim itself as its source: DEF applies,
             // but no source calculation or modifier events.
             let mut hit = DamageEvent::new(Some(target), DamageType::Phys, egir.damage);
-            hit.credit = Some(marker);
+            hit.attribute_to(Some(marker));
             hit.attack_type = AttackType::Buff;
             hit.calculation = Calculation::Precomputed;
             hit.no_sp = true;
@@ -222,6 +226,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
         b.hooks_mut().on_death_context.on(0, false, |b, unit, reason, _, _| {
             hand_switch(b, unit, reason);
         });
+        b.hooks_mut().on_bench_switch.on(0, false, extend);
     });
     // Refresh the persistent max-HP multiplier after the gain settles.
     h.on_bond_layer_gain
@@ -341,10 +346,8 @@ fn revive(b: &mut Battle, i: usize) {
 }
 
 fn hand_switch(b: &mut Battle, unit: usize, reason: DeathReason) {
-    let actor = &b.actors()[unit];
     if reason != DeathReason::Killed
-        || !actor.is_waiting_operator()
-        || actor.has_reborn_card()
+        || !b.actors()[unit].is_waiting_operator()
         || !b.owner_effects(unit).is_some_and(|(effects, local)| {
             effects
                 .seat_state
@@ -355,22 +358,45 @@ fn hand_switch(b: &mut Battle, unit: usize, reason: DeathReason) {
         return;
     }
     let seat = b.field_slot(unit);
-    let Some(config) = b
-        .field_effects(seat)
-        .seat_state
-        .get::<HandSwitch>()
-        .filter(|cfg| cfg.remaining > 0)
-    else {
+    let bonds = [BOND.to_owned()];
+    let available = b.has_bench_switch(unit, &bonds);
+    let Some(config) = b.field_effects_mut(seat).seat_state.get_mut::<HandSwitch>() else {
         return;
     };
-    let tile = actor.tile();
-    for slot in config.slots.clone() {
-        if b.spawn_bench_operator(unit, slot, tile).is_some() {
-            if let Some(cfg) = b.field_effects_mut(seat).seat_state.get_mut::<HandSwitch>() {
-                cfg.remaining = cfg.remaining.saturating_sub(1);
-            }
-            break;
+    if config.fallen.insert(unit) && config.remaining > 0 && available {
+        config.remaining -= 1;
+        config.extending.insert(unit);
+        b.mark_bench_switch(unit, &bonds);
+    }
+}
+
+/// The replacement adds the ATK and block the fallen member had devoured to its own.
+fn extend(b: &mut Battle, left: usize, arrived: usize) {
+    let seat = b.field_slot(left);
+    if !b
+        .field_effects_mut(seat)
+        .seat_state
+        .get_mut::<HandSwitch>()
+        .is_some_and(|config| config.extending.remove(&left))
+    {
+        return;
+    }
+    let mut mods = Map::new();
+    for key in ["atkFinal", "blockCnt"] {
+        let total: f64 = [left, arrived]
+            .into_iter()
+            .flat_map(|i| b.actors()[i].buffs())
+            .filter(|buff| buff.key == MARK)
+            .map(|buff| n(&buff.mods()[key]))
+            .sum();
+        if total > 0. {
+            put(&mut mods, key, total);
         }
+    }
+    if !mods.is_empty() {
+        let mut buff = Buff::new(MARK, Value::Object(mods));
+        buff.persist = true;
+        b.actor_mut(arrived).put(buff);
     }
 }
 

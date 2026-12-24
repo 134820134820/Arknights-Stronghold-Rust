@@ -1,1 +1,12 @@
-abilities 3000 "deer"
+abilities 3000 "deer" |e| vec![
+    unblockable(),
+    stationary(),
+    immovable(),
+    line_attack(1., 0.),
+    skill_attack(10. * e.s("Lasso", "atk_scale"), 0., 1., 0., e.cd("Lasso")),
+    stun(e.s("Lasso", "projectile_life_time"), 0.),
+    damage_over_time(0., e.s("Lasso", "atk_scale"), 0., e.s("Lasso", "projectile_life_time")),
+    low_hp_reduction(0.5, e.t("Madness.damage_resistance")),
+    multi_target(e.t("Madness.enemy_smdeer_mad[attack].max_cnt")),
+    phase_change(2.),
+]

@@ -2,7 +2,7 @@ use super::helpers::set_float;
 use super::*;
 use simcore_engine::engine::StatusEvent;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     down: f64,
     speed: f64,

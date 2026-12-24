@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{AttackType, DamageEvent, StatusEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_frostl_1", "skchr_frostl_2"];
 
@@ -42,7 +41,7 @@ pub(super) fn configure(
         push_mod(&mut skill.mods, "aspd", n(bb, "attack_speed", 0.0));
         (n(bb, "debuff", 0.0), Some(n(bb, "prob", 0.0)))
     };
-    unit.kit_config = Some(Rc::new(Frostleaf {
+    unit.kit_config = Some(std::sync::Arc::new(Frostleaf {
         slow: n(bb, "move_speed", 0.0).abs(),
         duration,
         bind_chance,
@@ -82,8 +81,9 @@ pub(super) fn install(h: &mut Hooks) {
         }
         let (value, duration, chance) = (cfg.slow, cfg.duration, cfg.bind_chance);
         if value > 0.0 {
-            let mut slow = StatusEvent::new(Status::Slow, duration);
-            slow.value = Some(value);
+            // S1 and S2's slow
+            let group = if chance.is_some() { "frostl:slow2" } else { "frostl:slow" };
+            let slow = StatusEvent::scaler(Status::Slow, group, duration, value);
             b.apply_status(Some(i), target, slow);
         }
         if chance.is_some_and(|p| b.rng_draw() < p) {

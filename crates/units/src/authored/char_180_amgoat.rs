@@ -2,7 +2,6 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Attr, Battle, Buff, DamageEvent, hooks::Hooks};
 use simcore_engine::engine::{SpGainOptions, SpSource};
-use std::rc::Rc;
 
 const S1: &str = "skchr_amgoat_1";
 const S2: &str = "skchr_amgoat_2";
@@ -49,7 +48,7 @@ pub(super) fn configure(
     let pen = n(tb, "magic_resist_penetrate_fixed", 0.);
     let aura = n(t0, "atk", 0.);
     let ignite_first = v("atk_scale", 1.);
-    unit.kit_config = Some(Rc::new(Amgoat {
+    unit.kit_config = Some(std::sync::Arc::new(Amgoat {
         skill: SKILLS.iter().find(|&&id| id == skill.id).unwrap(),
         aura,
         // CCR-X's carried version starts at module stage 2, where the season blackboard raises this bonus.
@@ -134,48 +133,36 @@ fn deploy(b: &mut Battle, i: usize) {
     }
 }
 
-fn aura(b: &mut Battle, i: usize) -> bool {
+fn aura(b: &mut Battle, i: usize) {
     let source = &b.actors()[i];
     let c = source.unit_config::<Amgoat>().unwrap();
-    let value = c.aura;
-    if !(c.carried || source.alive) {
-        return true;
-    }
-    for j in 0..b.actors().len() {
-        let a = &b.actors()[j];
-        if !a.alive || a.is_enemy() || a.is_device() {
-            continue;
-        }
-        // The aura takes Casters; other isolated allies are excluded.
-        if (i != j && a.is_isolated()) || !a.is_operator() || a.profession() != Some("CASTER") {
-            continue;
-        }
-        let stronger = a.buffs.iter().any(|buff| {
-            buff.key == AURA
-                && buff.left > 0.05
-                && buff.source.is_some_and(|other| {
-                    other != i
-                        && b.actors()[other]
-                            .unit_config::<Amgoat>()
-                            .is_some_and(|c| c.aura > value)
-                })
-        });
-        if !stronger {
-            let mut buff = Buff::stats(AURA, [(Attr::AtkPct, value)]);
-            buff.left = 0.6;
-            buff.source = Some(i);
-            b.actor_mut(j).put(buff);
-        }
-    }
-    true
+    let (value, on) = (c.aura, source.alive || c.carried && !source.is_removed());
+    let all = 0..b.actors().len();
+    b.lease_strongest(
+        all,
+        AURA,
+        i,
+        value,
+        |b, j| {
+            let a = &b.actors()[j];
+            on && a.alive
+                && !a.is_enemy()
+                && !a.is_device()
+                && (i == j || !a.is_isolated())
+                && a.is_operator()
+                && a.profession() == Some("CASTER")
+        },
+        |_, _| json!({"atkPct": value}),
+    );
 }
 
 fn cut(b: &mut Battle, source: usize, target: usize) {
     let c = b.actors()[source].unit_config::<Amgoat>().unwrap();
     if c.ignite_cut != 0. {
+        // Each 艾雅法拉 cuts on her own
         b.apply_strongest(
             target,
-            IGNITE,
+            &format!("{IGNITE}:{}", source + 1),
             c.ignite_time,
             c.ignite_cut,
             json!({"resMul":(1. + c.ignite_cut).max(0.)}),
@@ -213,10 +200,10 @@ pub(super) fn install(h: &mut Hooks) {
             .unit_config::<Amgoat>()
             .is_some_and(|c| c.aura > 0.)
         {
-            b.every_owned_effect(i, 0.5, true, move |b| aura(b, i));
+            b.hold_aura_on(i, Watch::ALLIES, move |b| aura(b, i));
         }
     });
-    h.on_deploy.on(0, false, |b, i, _| deploy(b, i));
+    h.on_located.on(0, false, |b, i, _| deploy(b, i));
     h.on_skill_open.on(0, false, |b, i, k| {
         if k.id != S1 {
             return;

@@ -1,1 +1,4 @@
-abilities 2000 "smgrd"
+abilities 2000 "smgrd" |e| vec![
+    aspd_down(-e.t("BlackFog.attack_speed"), 0., 1.5, 0.),
+    conditional_damage(e.t("DamageUp.atk_scale")),
+]

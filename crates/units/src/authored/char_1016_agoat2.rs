@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AuraClock, Battle, Buff, BuffTicker, Flag, hooks::Hooks};
-use std::rc::Rc;
+use simcore_engine::engine::{Attr, AuraClock, Battle, Buff, BuffTicker, Flag, hooks::Hooks};
 
 const S1: &str = "skchr_agoat2_1";
 const S3: &str = "skchr_agoat2_3";
@@ -86,7 +85,7 @@ pub(super) fn configure(
         s.kind = SkillKind::Instant;
     }
     u.install_owned_hooks = Some(install_agoat);
-    u.kit_config = Some(Rc::new(Agoat {
+    u.kit_config = Some(std::sync::Arc::new(Agoat {
         ratio: u.profile.element_heal_ratio,
         mist: n(mist, "heal_scale", 0.),
         mist_duration: n(mist, "duration", 6.),
@@ -132,6 +131,8 @@ fn secondary_heal(b: &mut Battle, i: usize, j: usize, amount: f64) {
 }
 
 // One tick of the mist buff; the amount scales with its stacks.
+// every 纯烬艾雅法拉 adds to the one mist, which stays its first source's
+const MIST: &str = "agoat2:mist";
 fn mist_tick(b: &mut Battle, j: usize, buff: &Buff) {
     let (Some(i), Some(ticker)) = (buff.source, buff.ticker) else {
         return;
@@ -257,6 +258,9 @@ fn ash(b: &mut Battle, i: usize) {
         b.lease_strongest(targets.iter().map(|t| t.0), ASH, i, 0., |_, _| false, |_, _| Value::Null);
     }
     for &(j, inside) in &targets {
+        if !inside && b.actors()[j].buff(ASH).is_none() {
+            continue;
+        }
         b.lease_strongest([j], ASH, i, hp.abs() + cut.abs(), |_, _| inside, |_, _| json!({"hpPct": hp}));
     }
     b.actor_mut(i).content_mut().get_or_default::<AshScale>().targets = targets;
@@ -314,15 +318,14 @@ fn install_agoat(b: &mut Battle, i: usize) {
                 return;
             }
             let atk = a.attack();
-            let key = format!("agoat2:mist:{}", i + 1);
             let target = b.actor_mut(j);
             let mut buff = target
                 .buffs()
                 .iter()
-                .find(|buff| buff.key == key)
+                .find(|buff| buff.key == MIST)
                 .cloned()
                 .unwrap_or_else(|| {
-                    let mut buff = Buff::new(&key, Value::Null);
+                    let mut buff = Buff::new(MIST, Value::Null);
                     buff.source = Some(i);
                     buff.stacks = 0;
                     buff
@@ -339,8 +342,8 @@ fn install_agoat(b: &mut Battle, i: usize) {
             target.put(buff);
         });
     }
+    b.hold_aura_on(i, Watch::ALLIES, move |b| ash(b, i));
     b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
-        ash(b, i);
         s1_aura(b, i);
         veil_tick(b, i);
     });
@@ -360,15 +363,10 @@ fn install_agoat(b: &mut Battle, i: usize) {
             }
         });
     if c.linger != 0. {
-        b.every_owned_effect(i, 0.25, false, move |b| {
-            if b.actors()[i].is_alive()
-                && b.ally_indices().any(|j| b.actors()[j].element_total() > 0. && in_grid(b, i, j))
-            {
-                let mut buff = Buff::new("agoat2:linger", json!({"aspd": c.linger}));
-                buff.left = 0.4;
-                b.actor_mut(i).put(buff);
-            }
-            true
+        b.hold_aura_on(i, Watch::ALLIES, move |b| {
+            let on = b.actors()[i].is_alive()
+                && b.ally_indices().any(|j| b.actors()[j].element_total() > 0. && in_grid(b, i, j));
+            b.hold_stats(i, "agoat2:linger", on.then(|| [(Attr::Aspd, c.linger)]));
         });
     }
 }

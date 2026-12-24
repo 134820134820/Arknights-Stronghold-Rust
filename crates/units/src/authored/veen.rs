@@ -4,10 +4,7 @@ use simcore_engine::engine::{
     Attr, Battle, Buff, BuffTicker, Calculation, DamageEvent, Flag,
 };
 use simcore_engine::math::hypot;
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    rc::Rc,
-};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(super) const SKILLS: &[&str] = &["skchr_veen_1", "skchr_veen_2", "skchr_veen_3"];
 const STACK: &str = "veen:s2stack";
@@ -83,7 +80,7 @@ pub(super) fn configure(
             push_mod(&mut k.mods, "aspd", n(b, "attack_speed", 0.));
         }
     }
-    u.kit_config = Some(Rc::new(Veen {
+    u.kit_config = Some(std::sync::Arc::new(Veen {
         skill,
         merge,
         merged_cap: (n(tb, "times", 9.).max(0.) as usize / merge).max(1),
@@ -366,7 +363,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_enemy_death.on(0, false, |b, j, _| {
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Energy>() {
                 s.in_flight.remove(&j);
             }

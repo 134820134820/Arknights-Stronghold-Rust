@@ -4,7 +4,7 @@ use simcore_engine::engine::{
     AttackType, Battle, Buff, Calculation, DT, DamageEvent, DeathReason, HealOptions, hooks::Hooks,
 };
 use simcore_model::math::{atan2, cos, sin};
-use std::{f64::consts::PI, rc::Rc};
+use std::f64::consts::PI;
 
 const S1: &str = "skchr_hsgma2_1";
 const S2: &str = "skchr_hsgma2_2";
@@ -136,7 +136,7 @@ pub(super) fn configure(
             mods: Vec::new(),
         });
     }
-    unit.kit_config = Some(Rc::new(Hoshiguma {
+    unit.kit_config = Some(std::sync::Arc::new(Hoshiguma {
         cap: n(ego, "max_minus_hp_ratio", 2.),
         quiet: n(ego, "hsgma2_t_1[heal].interval", 5.),
         regen: n(

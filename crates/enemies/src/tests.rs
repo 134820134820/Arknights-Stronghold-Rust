@@ -151,7 +151,7 @@ fn bombardier_uses_its_declared_child_override() {
 #[test]
 fn kits_refuse_enemies_missing_a_required_blackboard_value() {
     let read = |key: &str, record: Value| {
-        (REGISTRY.read_ability)(key, &record, &Value::Null, &Value::Null).is_some()
+        (REGISTRY.read_ability)(key, &record, &Value::Null).is_some()
     };
     let mdrock = |talent: Value| json!({"kind": "mdrock", "skills": [], "talent": talent});
     assert!(read(

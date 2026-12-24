@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent};
-use std::rc::Rc;
 const GEAR: &str = "token_10012_rosmon_shield";
 const SQUARE: [[i32; 2]; 9] = [
     [1, -1],
@@ -45,7 +44,7 @@ fn gear(u: &mut UnitContent, d: &Value) {
         .unwrap_or(&Value::Null);
     u.profile.no_attack = true;
     u.install_owned_hooks = Some(install_gear);
-    u.kit_config = Some(Rc::new(Gear {
+    u.kit_config = Some(std::sync::Arc::new(Gear {
         life: n(t, "duration", 0.),
         limit: n(&d["stats"], "deployLimit", 2.) as usize,
         def: n(t, "def", 0.),
@@ -92,14 +91,14 @@ pub(super) fn configure(
         });
     }
     u.install_owned_hooks = Some(install_rosmon);
-    u.kit_config = Some(Rc::new(Rosmon {
+    u.kit_config = Some(std::sync::Arc::new(Rosmon {
         mode,
         extra: n(bb, "extra_atk_scale", 1.),
         stun: n(bb, "attack@stun", 0.),
         prob: n(bb, "attack@prob", 0.),
         stable: n(&t[1]["bb"], "atk", 0.),
         radius: u.profile.splash_radius,
-        shocks: u.profile.aftershocks.map_or(1, |v| v.0),
+        shocks: u.profile.aftershocks.map_or(1, |v| v.count),
         bonus: n(bb, "add_times", 0.) as usize,
     }));
     u.board_token = Some(|_, u, d| {
@@ -153,11 +152,14 @@ fn install_gear(b: &mut Battle, owner: usize) {
     }
 }
 
-const STABLE: &str = "rosmon:stable";
+// one for each source
+fn stable_key(i: usize) -> String {
+    format!("rosmon:stable:{}", i + 1)
+}
 
 fn install_rosmon(b: &mut Battle, owner: usize) {
     b.hooks_mut().on_death.on_owned(owner, 0, false, |b, i| {
-        detach_ally_aura(b, i, STABLE);
+        detach_ally_aura(b, i, &stable_key(i));
     });
     let mode = b.actors()[owner].unit_config::<Rosmon>().unwrap().mode;
     let h = b.hooks_mut();
@@ -214,7 +216,7 @@ fn install_rosmon(b: &mut Battle, owner: usize) {
                 let j = casters[(b.rng_draw() * casters.len() as f64) as usize];
                 for k in [i, j] {
                     b.apply_strongest(
-                        k, STABLE, f64::INFINITY, c.stable, json!({"atkPct":c.stable}), Some(i),
+                        k, &stable_key(i), f64::INFINITY, c.stable, json!({"atkPct":c.stable}), Some(i),
                     );
                 }
             }

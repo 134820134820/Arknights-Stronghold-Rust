@@ -1,1 +1,1 @@
-abilities 1110 "shadowBlade"
+abilities 1110 "shadowBlade" |_| vec![stealth(), synergy()]

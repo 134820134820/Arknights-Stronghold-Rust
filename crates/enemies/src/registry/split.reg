@@ -1,1 +1,1 @@
-abilities 400 "split"
+abilities 400 "split" |e| vec![death_spawn(e.t("DeadSpawn.cnt"))]

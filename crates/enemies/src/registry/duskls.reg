@@ -1,1 +1,4 @@
-abilities 250 "duskls"
+abilities 250 "duskls" |e| vec![
+    remains(e.t("Revive[Trigger].prop_max_hp"), e.t("Revive[Trigger].interval")),
+    rebirth(e.t("Revive[Trigger].interval"), 1.),
+]

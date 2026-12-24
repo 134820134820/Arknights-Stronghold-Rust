@@ -1,6 +1,6 @@
 use super::*;
 use simcore_engine::engine::{Battle, DamageEvent, hooks::Hooks};
-use std::rc::Rc;
+use simcore_model::projectile_flight::flight;
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_greyy2_2"];
 const S2: &str = "skchr_greyy2_2";
@@ -22,11 +22,11 @@ pub(super) fn configure(
         push_mod(&mut skill.mods, "aspd", n(bb, "attack_speed", 0.0));
     }
     if n(tb, "attack@enable_third_attack", 0.) != 0. {
-        if let Some((count, _)) = &mut unit.profile.aftershocks {
-            *count = 2;
+        if let Some(shocks) = &mut unit.profile.aftershocks {
+            shocks.count = 2;
         }
     }
-    unit.kit_config = Some(Rc::new(Greyy2 {
+    unit.kit_config = Some(std::sync::Arc::new(Greyy2 {
         slow_chance: n(t, "attack@prob", 0.0),
         slow_for: n(t, "attack@sluggish", 0.0),
         ball: (skill.id == S2).then(|| Ball {
@@ -77,8 +77,8 @@ fn pulse(battle: &mut Battle, i: usize, (x, y): (f64, f64), atk: &mut f64, b: Ba
     }
 }
 
-// S2 picks the best ground target when its spell lands. The ball stays there, pulsing at once and
-// then every interval until its duration ends.
+// S2's shot: the ball chases the best ground target at the strike, and where it arrives pulses at once and every
+// interval until the delay ends.
 fn launch_ball(battle: &mut Battle, i: usize) {
     let Some(b) = config(battle, i).and_then(|c| c.ball) else {
         return;
@@ -91,7 +91,14 @@ fn launch_ball(battle: &mut Battle, i: usize) {
         battle.spell_found_no_target(i);
         return;
     };
-    let at = (battle.actors()[aim].x, battle.actors()[aim].y);
+    let from = battle.actors()[i].position();
+    let speed = flight("projectile_chr_greyy2_s2").speed;
+    battle.projectile_from(i, from, aim, speed, true, move |battle, _, x, y| {
+        settle_ball(battle, i, (x, y), b);
+    });
+}
+
+fn settle_ball(battle: &mut Battle, i: usize, at: (f64, f64), b: Ball) {
     let mut atk = battle.actors()[i].s.atk;
     pulse(battle, i, at, &mut atk, b);
     if !(b.duration > 0.0) {

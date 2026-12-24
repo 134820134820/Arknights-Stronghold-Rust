@@ -38,11 +38,9 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     after_attack: Some(|battle, i, _, target| {
         if !target.is_empty() {
-            battle
-                .actor_mut(i)
-                .content_mut()
-                .get_or_default::<Snowball>()
-                .thrown = true;
+            let actor = battle.actor_mut(i);
+            actor.content_mut().get_or_default::<Snowball>().thrown = true;
+            actor.set_enemy_mode(1); // its ordinary mode
         }
     }),
     hit_out: Some(hit),

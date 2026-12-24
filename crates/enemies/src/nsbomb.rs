@@ -11,7 +11,7 @@ use super::*;
 
 const FLIGHT: f64 = 0.5; // Delay between dropping the bomb and impact.
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     interval: f64,
     radius: f64,

@@ -1,1 +1,1 @@
-abilities 3032 "dsdivi"
+abilities 3032 "dsdivi" |e| vec![ground_only(), split(e.t("0.hp_ratio"))]

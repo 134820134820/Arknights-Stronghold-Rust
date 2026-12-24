@@ -1,9 +1,8 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, AttackType, Battle, Buff, DT, DamageEvent, HealOptions, StatusEvent,
+    Attr, Actor, AttackType, Battle, Buff, DT, DamageEvent, HealOptions, StatusEvent,
 };
-use std::rc::Rc;
 
 const QUICK: &str = "skcom_quickattack[3]";
 const S2: &str = "skchr_reed2_2";
@@ -88,7 +87,7 @@ pub(super) fn configure(
     };
     let prob = n(t0, "prob", 0.);
     unit.install_owned_hooks = Some(install_owned);
-    unit.kit_config = Some(Rc::new(Reed {
+    unit.kit_config = Some(std::sync::Arc::new(Reed {
         prob,
         skill_prob: n(bb, "talent@prob", prob),
         scorch_duration: n(t0, "duration", 6.),
@@ -149,13 +148,11 @@ fn start_fireballs(b: &mut Battle, i: usize, c: Reed) {
         .into_iter()
         .filter(|&j| b.actors()[j].is_operator() && live(&b.actors()[j]))
         .collect::<Vec<_>>();
+    // S2's fireball picks an ally: ground units first, the latest deployed of them, herself included.
     carriers.sort_by(|&j, &k| {
-        let (a, z) = (&b.actors()[j], &b.actors()[k]);
-        (i == j)
-            .cmp(&(i == k))
-            .then_with(|| b.low_ground(k).cmp(&b.low_ground(j)))
-            .then_with(|| a.hp_ratio().total_cmp(&z.hp_ratio()))
-            .then_with(|| a.deployment().cmp(&z.deployment()))
+        b.low_ground(k)
+            .cmp(&b.low_ground(j))
+            .then_with(|| b.newest_order(j, k))
     });
     carriers.truncate(c.targets);
     let key = format!("reed2:fireball:{}", i + 1);
@@ -250,17 +247,12 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         // The module's check: she deals more damage while another operator in range is injured.
-        b.every_owned_effect(i, 0.25, false, move |b| {
-            if live(&b.actors()[i])
+        b.hold_aura_on(i, Watch::ALLIES | Watch::HEALTH, move |b| {
+            let on = live(&b.actors()[i])
                 && b.injured_allies_in_range(i)
                     .iter()
-                    .any(|&j| j != i && b.actors()[j].is_operator())
-            {
-                let mut buff = Buff::new("reed2:corner", json!({"dmgDealtMul": c.corner}));
-                buff.left = 0.4;
-                b.actor_mut(i).put(buff);
-            }
-            true
+                    .any(|&j| j != i && b.actors()[j].is_operator());
+            b.hold_stats(i, "reed2:corner", on.then(|| [(Attr::DmgDealtMul, c.corner)]));
         });
     });
     h.on_skill_open.on(0, false, |b, i, skill| {

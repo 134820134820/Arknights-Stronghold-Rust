@@ -2,12 +2,30 @@
 use super::echo::{self, Form};
 use super::helpers::{area_allies, aspd_floor, elem, fair_order, hurt};
 use super::*;
+use simcore_engine::engine::EnemyShotTarget;
+use simcore_model::{clip::playback_scale, projectile_flight::flight};
 
 // Both of the pipe's attacks fire three shots 0.25 s apart, counted from the first attack event of the
 // clip. The string fires a single shot at its attack event.
 const SPELL_GAP: f64 = 0.25;
 
-#[derive(Debug)]
+/// The shot of either form's attack and skill chases `target` and acts where it arrives; a target lost on the way
+/// still leaves the shot its last position.
+fn shoot(
+    b: &mut Battle,
+    i: usize,
+    target: usize,
+    form: Form,
+    on_hit: impl Fn(&mut Battle, Option<usize>, f64, f64) + 'static,
+) {
+    let projectile = match form {
+        Form::Gold => "projectile_enemy_acdumm",
+        Form::Dark => "projectile_enemy_acduml",
+    };
+    b.enemy_projectile(i, EnemyShotTarget::Homing(target), flight(projectile).speed, true, on_hit);
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     form: Form,
     echo: String,
@@ -18,7 +36,6 @@ pub(super) struct Params {
     raw_zero_aspd: bool,
     initial: f64,
     cooldown: f64,
-    clip: f64,
     cost: f64,
     splash: f64,
     element: f64,
@@ -42,7 +59,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
         raw_zero_aspd: input.record["rawAspd"].as_f64() == Some(0.),
         initial: num(skill, "initCooldown", f64::INFINITY),
         cooldown: num(skill, "cooldown", f64::INFINITY),
-        clip: if string { 100. / 30. } else { 125. / 30. },
         cost: num(skill, "spCost", f64::INFINITY),
         splash: num(&skill["bb"], "range_radius", 0.),
         element: num(&skill["bb"], "ep_damage_ratio", 0.),
@@ -93,8 +109,16 @@ fn summon(b: &mut Battle, i: usize, p: &Params) {
     }
 }
 
-// Attack clip length and the time of its first attack event. A faster attack shortens the clip,
-// a slower one never stretches it.
+/// The collider of the shots both forms throw.
+fn shot_radius(form: Form) -> f64 {
+    match form {
+        Form::Gold => 1.6,
+        Form::Dark => 1.8,
+    }
+}
+
+// The attack clip's duration and strike. The pipe's 3.333333 s clip fires at 0.833333, the string's 1.833333 s
+// clip at 0.5. A faster attack shortens the clip, and only a slowdown stretches it.
 fn attack_clip(form: Form) -> (f64, f64) {
     match form {
         Form::Gold => (1.833333, 0.5),
@@ -104,14 +128,17 @@ fn attack_clip(form: Form) -> (f64, f64) {
 
 // Normal attack: each shot is scheduled at its own time and lost if the cast is interrupted.
 fn normal_attack(b: &mut Battle, i: usize, target: usize, form: Form, echo_target: bool) {
-    let (strikes, radius) = match form {
-        Form::Gold => (1, 3.),
-        Form::Dark => (3, 1.8),
-    }; // Shots per attack and hit radius.
+    let strikes = match form {
+        Form::Gold => 1,
+        Form::Dark => 3,
+    };
     let now = b.time();
     b.actor_mut(i).record_attack(now);
     let (clip, event) = attack_clip(form);
-    let scale = (b.actors()[i].interval() / clip).clamp(0.1, 1.);
+    // Of the four attacks only the string's at an operator is not stretched by a slowdown.
+    let a = &b.actors()[i];
+    let slow = if form == Form::Gold && !echo_target { 1. } else { a.slow_down() };
+    let scale = playback_scale(clip, None, Some(1.), a.interval(), slow);
     for strike in 0..strikes {
         let delay = (event + f64::from(strike) * SPELL_GAP) * scale;
         b.after_effect(delay, false, move |b| {
@@ -121,33 +148,45 @@ fn normal_attack(b: &mut Battle, i: usize, target: usize, form: Form, echo_targe
             if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), now) {
                 return;
             }
-            let (x, y) = b.actors()[target].position();
-            let area: Vec<_> = area_allies(b, i, x, y, radius).collect();
-            let primary = (!echo_target && !b.actors()[target].is_hidden()).then_some(target);
-            let targets = primary
-                .into_iter()
-                .chain(area.into_iter().filter(|&j| Some(j) != primary));
-            for j in targets {
-                let mut event = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack());
-                event.is_attack = true;
-                b.deal_damage(j, event);
-            }
-            if echo_target {
-                echo::echo_hit(b, target);
-            }
+            shoot(b, i, target, form, move |b, reached, x, y| {
+                let area: Vec<_> = area_allies(b, i, x, y, shot_radius(form)).collect();
+                let primary = reached.filter(|&j| !echo_target && !b.actors()[j].is_hidden());
+                let targets = primary
+                    .into_iter()
+                    .chain(area.into_iter().filter(|&j| Some(j) != primary));
+                for j in targets {
+                    let mut event =
+                        DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack());
+                    event.is_attack = true;
+                    b.deal_damage(j, event);
+                }
+                if echo_target && let Some(echo) = reached {
+                    echo::echo_hit(b, echo);
+                }
+            });
         });
     }
 }
 
-// The pipe's skill: arts damage and element on each primary target, then one independent gauge hit
-// around it. The first shot leaves 1.533333 s into the cast and the other two follow SPELL_GAP apart.
-// Shots still to come are lost if the pipe cannot finish the cast. The projectile's flight time is not
-// modelled.
+// Primary Arts and element, then one independent gauge hit around each primary target. The first shot leaves
+// 1.533333 s into a 4.167 s clip; the other two follow SPELL_GAP apart. The rest are lost if the pipe cannot
+// finish the cast.
 const SKILL_EVENTS: [f64; 3] = [1.533333, 1.533333 + SPELL_GAP, 1.533333 + 2. * SPELL_GAP];
+
+/// The string's skill shot leaves 2.033333 s into its clip.
+const STRING_SKILL_EVENT: f64 = 2.033333;
+
+fn skill_cast(form: Form) -> Cast {
+    match form {
+        Form::Gold => Cast::AttackSpeed { clip: 3.333333, max_scale: Some(1.) },
+        Form::Dark => Cast::Clip(4.166667),
+    }
+}
 
 fn pipe_skill(b: &mut Battle, i: usize, echo: usize, splash: f64, ratio: f64) {
     let started = b.time();
-    for at in SKILL_EVENTS {
+    for event in SKILL_EVENTS {
+        let at = skill_cast(Form::Dark).at(&b.actors()[i], event);
         b.after_effect(at, false, move |b| {
             if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), started) {
                 return;
@@ -155,47 +194,64 @@ fn pipe_skill(b: &mut Battle, i: usize, echo: usize, splash: f64, ratio: f64) {
             if !b.actors()[echo].is_alive() {
                 return;
             }
-            let (x, y) = b.actors()[echo].position();
-            let targets: Vec<_> = area_allies(b, i, x, y, 1.8).collect(); // Pipe attack.
-            for &target in &targets {
-                hurt(b, Some(i), target, b.actors()[i].attack(), DamageType::Arts);
-                elem(b, i, target, b.actors()[i].attack() * ratio, "apoptosis");
-            }
-            for target in targets {
-                let (x, y) = b.actors()[target].position();
-                for j in 0..b.actors().len() {
-                    let a = &b.actors()[j];
-                    if !a.is_enemy()
-                        && a.is_alive()
-                        && !a.is_device()
-                        && !a.is_hidden()
-                        // The splash tests target centres, unlike the projectile that picked the primary targets.
-                        && a.centre_in_circle(x, y, splash)
-                    {
-                        super::helpers::elem_ignoring_select(
-                            b,
-                            i,
-                            j,
-                            b.actors()[i].attack() * ratio,
-                            "apoptosis",
-                        );
-                    }
+            shoot(b, i, echo, Form::Dark, move |b, reached, x, y| {
+                pipe_burst(b, i, (x, y), splash, ratio);
+                if let Some(echo) = reached {
+                    echo::echo_hit(b, echo);
                 }
-            }
-            echo::echo_hit(b, echo);
+            });
         });
+    }
+}
+
+fn pipe_burst(b: &mut Battle, i: usize, (x, y): (f64, f64), splash: f64, ratio: f64) {
+    let targets: Vec<_> = area_allies(b, i, x, y, shot_radius(Form::Dark)).collect();
+    for &target in &targets {
+        hurt(b, Some(i), target, b.actors()[i].attack(), DamageType::Arts);
+        elem(b, i, target, b.actors()[i].attack() * ratio, "apoptosis");
+    }
+    for target in targets {
+        let (x, y) = b.actors()[target].position();
+        for j in 0..b.actors().len() {
+            let a = &b.actors()[j];
+            if !a.is_enemy()
+                && a.is_alive()
+                && !a.is_device()
+                && !a.is_hidden()
+                // The circle tests each enemy's centre, unlike the projectile that picked the primary targets.
+                && a.centre_in_circle(x, y, splash)
+            {
+                super::helpers::elem_ignoring_select(
+                    b,
+                    i,
+                    j,
+                    b.actors()[i].attack() * ratio,
+                    "apoptosis",
+                );
+            }
+        }
     }
 }
 
 // One area strike around the echo, which then turns dark.
 fn string_skill(b: &mut Battle, i: usize, echo: usize, ratio: f64) {
-    let (x, y) = b.actors()[echo].position();
-    let targets: Vec<_> = area_allies(b, i, x, y, 3.).collect(); // String attack.
-    for target in targets {
-        hurt(b, Some(i), target, b.actors()[i].attack(), DamageType::Arts);
-        elem(b, i, target, b.actors()[i].attack() * ratio, "apoptosis");
-    }
-    echo::set_echo_form(b.actor_mut(echo), Form::Dark);
+    let started = b.time();
+    let at = skill_cast(Form::Gold).at(&b.actors()[i], STRING_SKILL_EVENT);
+    b.after_effect(at, false, move |b| {
+        if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), started) || !b.actors()[echo].is_alive() {
+            return;
+        }
+        shoot(b, i, echo, Form::Gold, move |b, reached, x, y| {
+            let targets: Vec<_> = area_allies(b, i, x, y, shot_radius(Form::Gold)).collect();
+            for target in targets {
+                hurt(b, Some(i), target, b.actors()[i].attack(), DamageType::Arts);
+                elem(b, i, target, b.actors()[i].attack() * ratio, "apoptosis");
+            }
+            if let Some(echo) = reached {
+                echo::set_echo_form(b.actor_mut(echo), Form::Dark);
+            }
+        });
+    });
 }
 
 fn tick(b: &mut Battle, i: usize, p: &Params) {
@@ -236,6 +292,7 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
 
     let a = b.actor_mut(i);
     let interval = a.attack_period();
+    let clip = skill_cast(p.form).seconds(a);
     let Some(state) = a.content_mut().get_mut::<Pipe>() else {
         return;
     };
@@ -257,9 +314,9 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
             state.attack = 0.;
             state.turn = turn;
             if !(p.form == Form::Dark && silenced) && !echoes.is_empty() && state.left <= 1e-9 && state.sp >= p.cost - 1e-6 {
-                state.held_until = now + p.clip;
+                state.held_until = now + clip;
                 state.sp = (state.sp - p.cost).max(0.);
-                state.left = (p.cooldown + p.clip).max(DT);
+                state.left = (p.cooldown + clip).max(DT);
                 for echo in echoes {
                     match p.form {
                         Form::Dark => pipe_skill(b, i, echo, p.splash, p.element),

@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, Buff, Flag, hooks::Subscription};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_papyrs_1", "skchr_papyrs_2"];
 
@@ -44,7 +43,7 @@ pub(super) fn configure(
             Some(n(bb, "attack@chain.extra_value", 0.0).max(0.0) as usize);
     }
     unit.install_owned_hooks = Some(install_papyrs);
-    unit.kit_config = Some(Rc::new(Papyrs {
+    unit.kit_config = Some(std::sync::Arc::new(Papyrs {
         shield: n(talent, "attack@scale", 0.0),
         duration: n(talent, "attack@shield_duration", 8.0),
         boost: n(bb, "shield_scale_skill", 1.0),
@@ -129,15 +128,16 @@ fn install_papyrs(b: &mut Battle, unit: usize) {
             buff.source = Some(i);
             // S1's shield_scale_skill for a heal its attack sent, though the one-shot skill ended as the shot left
             let skill = b.heal_shot_is_skill().unwrap_or(a.active);
-            buff.set_absorption(
-                a.s.atk
-                    * cfg.shield
-                    * if skill && !a.content.get::<Lock>().is_some_and(|l| l.target.is_some()) {
-                        cfg.boost
-                    } else {
-                        1.0
-                    },
-            );
+            let grant = a.s.atk
+                * cfg.shield
+                * if skill && !a.content.get::<Lock>().is_some_and(|l| l.target.is_some()) {
+                    cfg.boost
+                } else {
+                    1.0
+                };
+            // What is left of a bigger barrier stays, with its time renewed
+            let held = b.actors()[j].buffs().iter().find(|f| f.key == buff.key).map_or(0., Buff::absorption);
+            buff.set_absorption(grant.max(held));
             b.actor_mut(j).put(buff);
         });
 }

@@ -1,1 +1,1 @@
-abilities 3051 "bodyguardAura"
+abilities 3051 "bodyguardAura" |e| vec![ally_defense(0., 0., e.t("Talent1.damage_resistance"), 1.7)]

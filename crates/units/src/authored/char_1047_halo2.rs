@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, StatusEvent};
-use std::{collections::BTreeMap, rc::Rc};
+use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag, StatusEvent};
+use std::collections::BTreeMap;
 
 const S1: &str = "skchr_halo2_1";
 const S2: &str = "skchr_halo2_2";
@@ -87,7 +87,7 @@ pub(super) fn configure(
         }
     }
     unit.install_owned_hooks = Some(install_halo);
-    unit.kit_config = Some(Rc::new(Halo {
+    unit.kit_config = Some(std::sync::Arc::new(Halo {
         modeling: n(t0, "attack_speed", 0.),
         cap: n(t0, "max_stack_cnt", 18.).max(1.) as usize,
         full_atk: n(m, "atk", 0.),
@@ -117,7 +117,7 @@ pub(super) fn configure(
 /// A check every 0.1 s, the first 0.1 s after the start, ends it when the enemy is no longer covered or
 /// she is gone. An enemy back in range before that check keeps its Fragile and its elapsed time.
 /// Several sources do not stack: the strongest counts.
-fn fragile(b: &mut Battle, i: usize) {
+fn fragile(b: &mut Battle, i: usize) -> f64 {
     let a = &b.actors()[i];
     let on = a.alive && !a.hidden;
     let c = a.unit_config::<Halo>().unwrap();
@@ -129,6 +129,10 @@ fn fragile(b: &mut Battle, i: usize) {
     checks.retain(|&j, check| {
         if !b.actors()[j].alive {
             return false;
+        }
+        // The checks slept through found nothing new.
+        while on && check.next <= now - DT + 1e-9 {
+            check.next += CHECK_EVERY;
         }
         if on && now + 1e-9 < check.next {
             return true;
@@ -162,33 +166,39 @@ fn fragile(b: &mut Battle, i: usize) {
             grant(b, j, max);
         }
     }
+    // One that is inside stays so until something moves; one that left is let go at its next check.
+    let next = checks
+        .iter()
+        .map(|(j, check)| {
+            let leaves = if covered.contains(j) { ON_CHANGE } else { check.next };
+            if check.maxed { leaves } else { leaves.min(check.since + dwell) }
+        })
+        .fold(ON_CHANGE, f64::min);
     b.actor_mut(i).content_mut().get_or_default::<State>().checks = checks;
+    next
 }
 
 /// The module's arcane aura on her and the allies in the cross around her.
 fn arcane(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
-    if !a.alive || a.hidden {
-        return;
-    }
+    let on = a.alive && !a.hidden;
     let arcane = a.unit_config::<Halo>().unwrap().arcane;
     if arcane > 0. {
-        for j in 0..b.operator_count() {
-            let a = &b.actors()[j];
-            if a.alive
-                && !a.hidden
-                && (j == i || (!a.flag(Flag::Isolated) && b.inside_range(i, j, CROSS)))
-            {
-                b.apply_strongest(
-                    j,
-                    "magicArcane",
-                    0.4,
-                    arcane,
-                    json!({"artsDealtMul":1. + arcane}),
-                    Some(i),
-                );
-            }
-        }
+        let all = 0..b.actors().len();
+        b.lease_strongest(
+            all,
+            "magicArcane",
+            i,
+            arcane,
+            |b, j| {
+                let a = &b.actors()[j];
+                on && a.is_operator()
+                    && a.alive
+                    && !a.hidden
+                    && (j == i || (!a.flag(Flag::Isolated) && b.inside_range(i, j, CROSS)))
+            },
+            |_, _| json!({"artsDealtMul":1. + arcane}),
+        );
     }
 }
 
@@ -271,8 +281,7 @@ fn install_halo(b: &mut Battle, i: usize) {
                     .linking = true;
                 for k in locks.into_iter().filter(|&k| k != j) {
                     if b.actors()[k].alive {
-                        let mut rider =
-                            DamageEvent::new(hit.source.or(Some(i)), DamageType::Arts, amount);
+                        let mut rider = DamageEvent::sourceless(DamageType::Arts, amount, None, Some(i));
                         rider.can_dodge = false;
                         rider.is_skill = true;
                         rider.tags = vec!["skill", "link"];
@@ -325,11 +334,8 @@ fn install_halo(b: &mut Battle, i: usize) {
             ));
             }
         });
-    b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| fragile(b, i));
-    b.every_owned_effect(i, 0.25, false, move |b| {
-        arcane(b, i);
-        true
-    });
+    b.hooks_mut().on_tick.when(i, 0, Watch::ANYONE, move |b, _| fragile(b, i));
+    b.hold_aura_on(i, Watch::ANYONE, move |b| arcane(b, i));
     super::tier1::sp_time_bonus(b, i, sp, super::tier1::enemy_in_range);
     let h = b.hooks_mut();
     if s2 {
@@ -406,6 +412,7 @@ fn install_halo(b: &mut Battle, i: usize) {
                 near.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
                 for (k, _) in near.into_iter().take(links) {
                     b.pull_enemy(k, pull, at, at, 0.3);
+                    b.release_hook(i, k);
                     if b.actors()[k].alive {
                         let mut hit = DamageEvent::new(
                             Some(i),

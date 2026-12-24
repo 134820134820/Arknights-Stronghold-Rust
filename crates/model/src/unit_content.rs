@@ -2,6 +2,7 @@ pub use crate::combat::{
     DamageType, Projectile, SkillTrigger, Status, StatusImmunity, TargetPriority, TriggerCondition,
 };
 
+use crate::projectile_flight::AftershockTiming;
 use crate::rng::Rng;
 
 pub type Range = Vec<[i32; 2]>;
@@ -22,6 +23,14 @@ pub struct UnitStats {
     pub taunt: f64,
     pub mass: f64,
     pub hp_regen: f64,
+}
+
+/// A flinger's aftershocks after each main hit.
+#[derive(Clone, Copy, Debug)]
+pub struct Aftershocks {
+    pub count: usize,
+    pub scale: f64,
+    pub timing: AftershockTiming,
 }
 
 #[derive(Clone, Debug)]
@@ -46,7 +55,7 @@ pub struct AttackProfile {
     pub radius: Option<f64>,
     pub splash_radius: f64,
     pub splash_scale: f64,
-    pub aftershocks: Option<(usize, f64)>,
+    pub aftershocks: Option<Aftershocks>,
     pub splash_others_only: bool,
     /// The splash targets of the attack are SPLASH hits (dynamic_attack_type); otherwise NORMAL like the main one.
     pub splash_dynamic: bool,
@@ -77,8 +86,6 @@ pub struct AttackProfile {
 
 #[derive(Clone, Copy, Debug)]
 pub enum TraitBehavior {
-    /// Deploys the default reinforcement.
-    Tactician,
     Craftsman,
     /// Prefer a melee attack on a blocked enemy, or an own-tile target if ranged targeting fails.
     CloseMelee,
@@ -254,6 +261,10 @@ pub struct SkillContent {
     /// The remaining effect is the cast itself (channel or linked strikes).
     pub channelled: bool,
     pub id: String,
+    /// `skill_cast_trigger::cast_trigger` of the skill.
+    pub cast_trigger: Option<Option<&'static crate::skill_cast_trigger::CastTrigger>>,
+    /// The projectile it fires in the attack's place vanishes once its source is gone.
+    pub stops_with_source: bool,
     pub kind: SkillKind,
     pub sp_type: SpType,
     pub rule: SkillTrigger,
@@ -287,6 +298,8 @@ pub struct SkillContent {
     pub cost: f64,
     pub init_sp: f64,
     pub charges: usize,
+    /// How a cast of a charge-up skill empties the SP.
+    pub charge_up: Option<crate::skill_cast_state::ChargeUp>,
     pub ammo: usize,
     /// Keep the skill active through the final round's attack cycle.
     pub finish_ammo_cycle: bool,
@@ -370,11 +383,12 @@ pub enum Talent {
         key: String,
         mods: Mods,
     },
-    /// A permanent buff installed on matching starting operators of this player's roster.
+    /// A deck talent: a permanent buff on every operator of the player's roster it covers, by character id and nation.
+    /// Pieces that join mid-fight give and take it too.
     RosterPermanent {
         key: String,
         mods: Mods,
-        characters: &'static [&'static str],
+        covers: fn(&str, Option<&str>) -> bool,
         sourced: bool,
     },
     WhileDeployed {
@@ -645,6 +659,8 @@ pub struct SkillCast {
     pub allow_no_target: bool,
     /// SP recovers while the skill is in effect.
     pub sp_while_affecting: bool,
+    /// Whether the skill opens while its owner still plays its entrance; None where nothing records it.
+    pub during_born: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -803,6 +819,19 @@ pub enum CastHit {
 }
 
 impl CastHit {
+    /// The same ability playing another clip: (its first attack event, its seconds).
+    pub fn with_clip(self, (event, seconds): (f64, f64)) -> Self {
+        match self {
+            CastHit::Event { time, max_scale, .. } => CastHit::Event {
+                t: event,
+                clip: seconds,
+                time,
+                max_scale,
+            },
+            other => other,
+        }
+    }
+
     /// Seconds from the cast ability's start to its spell at this attack interval.
     pub fn delay(&self, interval: f64) -> f64 {
         match self {
@@ -973,14 +1002,15 @@ impl SkillCast {
                 recover_sp: state.recover_sp,
                 allow_no_target: state.allow_no_target,
                 sp_while_affecting: state.sp_while_affecting,
+                during_born: Some(state.during_born),
             }),
-            Lookup::NoRecord => Ok(Self::without_record()),
+            Lookup::NoRecord(during_born) => Ok(Self::without_record(during_born)),
             Lookup::Unknown => Err(format!("skill {skill} is not one of this season's skills")),
         }
     }
 
     /// A skill without cast data casts in place.
-    pub fn without_record() -> Self {
+    pub fn without_record(during_born: Option<bool>) -> Self {
         Self {
             switch: false,
             hold: CastHold::Instant,
@@ -993,6 +1023,7 @@ impl SkillCast {
             recover_sp: false,
             allow_no_target: true,
             sp_while_affecting: false,
+            during_born,
         }
     }
 

@@ -21,32 +21,37 @@ pub(super) fn in_partner_range(actor: &Actor, x: f64, y: f64) -> bool {
     actor.is_alive() && !actor.is_hidden() && actor.overlaps_circle(x, y, 1.0)
 }
 
-pub(super) fn tick(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
+/// The operators in its circle gain ASPD while a shadow blade stands by it.
+fn spawn(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
     let Some(&Params { radius, aspd, .. }) = ability.config::<Params>() else {
         return;
     };
-    let a = &mut battle.actors_mut()[i];
-    if !half_second_pulse(a) {
-        return;
-    }
-    let (x, y) = a.position();
-    let inside = |b: &Actor| b.is_alive() && !b.is_hidden() && b.overlaps_circle(x, y, radius);
-    if !battle.actors().iter().any(|e| {
-        matches!(e.key(), "enemy_1175_dushdo" | "enemy_1175_dushdo_2") && in_partner_range(e, x, y)
-    }) {
-        return;
-    }
-    for b in battle.actors_mut() {
-        if inside(b) && b.is_ally_aura_target() {
-            let mut f = Buff::new("ab:forceField", json!({"aspd":aspd}));
-            f.left = 0.6;
-            b.put(f);
-        }
-    }
+    battle.hold_aura_on(i, Watch::ANYONE | Watch::PLACES, move |b| {
+        let a = &b.actors()[i];
+        let (x, y) = a.position();
+        let up = a.is_alive()
+            && !a.is_hidden()
+            && b.actors().iter().any(|e| {
+                matches!(e.key(), "enemy_1175_dushdo" | "enemy_1175_dushdo_2")
+                    && in_partner_range(e, x, y)
+            });
+        let all = 0..b.actors().len();
+        b.lease_strongest(
+            all,
+            "ab:forceField",
+            i,
+            aspd,
+            |b, j| {
+                let a = &b.actors()[j];
+                up && a.is_ally_aura_target() && a.overlaps_circle(x, y, radius)
+            },
+            |_, _| json!({"aspd":aspd}),
+        );
+    });
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    tick: Some(tick),
+    spawn: Some(spawn),
     before_tick: Some(before_tick),
     ..Hooks::EMPTY
 };

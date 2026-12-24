@@ -4,7 +4,7 @@ use simcore_engine::engine::{
     Attr, Battle, Buff, DT, DamageEvent, Flag, TileCoverage, hooks::Hooks,
 };
 use simcore_model::grid::Tile;
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 
 const S1: &str = "skchr_leizi2_1";
 const S2: &str = "skchr_leizi2_2";
@@ -110,7 +110,7 @@ pub(super) fn configure(
                 .get::<LandUntil>()
                 .is_some_and(|l| l.0 > b.time() + 1e-9)
     });
-    unit.kit_config = Some(Rc::new(Leizi {
+    unit.kit_config = Some(std::sync::Arc::new(Leizi {
         strike: n(first, "atk_scale_t", 1.),
         arm_scale: n(bb, "attack@atk_scale_s1", 1.),
         accuse: n(second, "atk_scale_t2", 0.),

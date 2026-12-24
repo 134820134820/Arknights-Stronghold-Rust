@@ -253,7 +253,7 @@ fn slow(b: &mut Battle, enemy: usize, value: f64, boosted: bool) {
 }
 
 fn hit(b: &mut Battle, enemy: usize, amount: f64) {
-    let mut damage = DamageEvent::new(None, DamageType::Arts, amount);
+    let mut damage = DamageEvent::sourceless(DamageType::Arts, amount, None, None);
     damage.attack_type = AttackType::Buff;
     damage.tags = vec!["bond:sargon", "periodic"];
     b.deal_damage(enemy, damage);

@@ -277,6 +277,60 @@ fn shop_ticket_class_emergency_ticket_grants_before_clearing() {
     }
 }
 
+// A pending reward only takes the place of the shop's goods. With the bench full the player deploys or sells a piece
+// and then takes it, in the same rest.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_reward_on_a_full_bench_waits_for_room() {
+    use crate::array;
+    let gd = season();
+    let mut m = game(gd.clone());
+    m.state.phase = crate::match_state::Phase::Prep;
+    m.players[0].ready = false;
+    let ids: Vec<String> = m
+        .pool
+        .entries()
+        .filter(|(id, e)| e.left > 3 && gd.tier_of(id) == 1)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for i in 0..m.players[0].hand.len() {
+        let piece = chess(&mut m, &ids[i.max(1)]);
+        m.players[0].hand[i] = Some(piece);
+    }
+    m.players[0].funds = 0.;
+    assert!(m.push_reward_offer(0, "merge", None, Some(&ids[..2]), None, None));
+    // Even the third copy of a pair on the bench needs a free slot.
+    for idx in 0..2 {
+        assert_eq!(m.pick_reward(0, idx).unwrap_err().0, "HAND_FULL");
+    }
+
+    let seen = crate::decision::view(&m, 0, crate::flow::phases::DecisionKind::Prep).unwrap();
+    let me = &seen["observation"]["self"];
+    assert_eq!(me["canArrange"], true);
+    let deploy = array(&me["moves"])
+        .iter()
+        .find_map(|p| {
+            let tiles = array(&me["deployMap"]).iter().zip(array(&p["mask"]));
+            let (tile, mask) = tiles.into_iter().find(|(_, mask)| mask.as_u64() > Some(0))?;
+            let dir = &me["directions"][mask.as_u64()?.trailing_zeros() as usize];
+            Some(json!(["deploy", p["uid"], tile["row"], tile["col"], dir]))
+        })
+        .unwrap();
+    let sell = array(&seen["legal"]).iter().find(|a| a[0] == "sell").unwrap().clone();
+    for (action, board) in [(deploy, 1), (sell, 0)] {
+        let mut m = m.clone();
+        let raw = if board == 1 { m.plan_move(0, &action).unwrap().action() } else { action };
+        m.step_preparation(0, &raw).unwrap();
+        assert_eq!(m.players[0].board.len(), board);
+        assert_eq!(m.players[0].offers.len(), 1, "the reward stays");
+        m.step_preparation(0, &json!(["pickReward", 0])).unwrap();
+        assert!(m.players[0].offers.is_empty());
+    }
+    // Left alone it is gone with the rest.
+    m.end_player_prep(0);
+    assert!(m.players[0].offers.is_empty());
+}
+
 // A queued item reward (精巧设计, 定向投放, ...) lapses unpicked at the end of the preparation in which
 // the player can still act, as every queued reward does.
 #[test]
@@ -433,10 +487,16 @@ fn regulation_v3_difficulty_and_encounters() {
             assert!(!wave.spawns.is_empty(), "{mode} round {round}");
             for spawn in &wave.spawns {
                 let mods = &spawn["mods"];
-                assert_eq!(mods["speedMul"], 1., "{mode} round {round} movement");
+                // Of these modes only co-op ultimate gives speed.
+                let (speed, aspd) = match (mode, round) {
+                    ("mode_multi_abyss", 2) => (1., 5.),
+                    ("mode_multi_abyss", _) => (1.15, 10.),
+                    _ => (1., 0.),
+                };
+                assert_eq!(mods["speedMul"], speed, "{mode} round {round} movement");
                 assert_eq!(
                     mods["aspdAdd"].as_f64().unwrap_or(0.),
-                    0.,
+                    aspd,
                     "{mode} round {round} attack speed"
                 );
                 for key in ["hpMul", "atkMul"] {
@@ -449,8 +509,7 @@ fn regulation_v3_difficulty_and_encounters() {
             }
         }
     }
-    // Solo 1..8 use their own rows; solo N in 9..19 is fitted to the co-op modes at 模拟强度 N-1
-    // (anchors 8/13/19); solo 20 has its own schedule.
+    // Solo 1..19 use their own rows (9 equals co-op funny, 14 co-op normal); solo 20 has its own schedule.
     let s8 = modes.get("mode_single_8").unwrap();
     assert_eq!(
         s8.enemy_scale(10)["hpMul"].as_f64().unwrap(),
@@ -527,7 +586,7 @@ fn regulation_v3_difficulty_and_encounters() {
             "R{r} supply"
         );
     }
-    // Solo levels 15..19 use the co-op fit: (level, round, hp, atk, supply).
+    // Solo levels 15..19: (level, round, hp, atk, supply).
     for (level, r, hp, atk, supply) in [
         (15, 1, 0.855931, 0.843608, 1.0),
         (15, 5, 1.372918, 1.020765, 1.113894),
@@ -596,32 +655,32 @@ fn regulation_v3_difficulty_and_encounters() {
     for id in ["enemy_1104_lfkght_3", "enemy_1431_lrmzrd_2"] {
         assert_eq!(ultimate.factions()["entries"][id]["weight"], 0, "{id}");
     }
-    // Co-op ultimate (mode_multi_abyss) R1-R15 normal-wave HP/ATK/supplyHp curve,
-    // plus mixed-difficulty interpolation and boss non-double-scaling check.
-    let hp_step = [
-        1.2, 1.2, 1.08, 1.2, 1.2, 1.2, 1.2, 1.08, 1.25, 1.25, 1.2, 1.2, 1.15, 1.15, 1.08,
+    // Co-op ultimate: health, attack, attack speed and movement of R1-R15, to two decimals.
+    let guide = [
+        (1.2, 1.1, 5., 1.),
+        (1.44, 1.21, 5., 1.),
+        (1.51, 1.21, 10., 1.15),
+        (1.81, 1.33, 10., 1.15),
+        (2.27, 1.33, 10., 1.15),
+        (2.72, 1.46, 10., 1.15),
+        (3.27, 1.54, 10., 1.15),
+        (3.76, 1.61, 10., 1.15),
+        (4.51, 1.61, 10., 1.15),
+        (5.86, 1.69, 10., 1.15),
+        (7.03, 1.86, 15., 1.15),
+        (8.79, 1.86, 15., 1.15),
+        (9.67, 1.96, 15., 1.15),
+        (11.12, 2.15, 15., 1.15),
+        (13.34, 2.15, 15., 1.15),
     ];
-    let atk_up = [1, 1, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 0];
-    let mut exp_hp = 1.0_f64;
-    let mut exp_atk = 1.0_f64;
-    for r in 1..=15 {
-        exp_hp *= hp_step[r - 1];
-        if atk_up[r - 1] == 1 {
-            exp_atk *= 1.1;
+    for (r, (hp, atk, aspd, speed)) in (1..=15).zip(guide) {
+        let sc = ultimate.enemy_scale(r);
+        for (k, want) in [("hpMul", hp), ("atkMul", atk)] {
+            let got = sc[k].as_f64().unwrap();
+            assert!((got - want).abs() < 0.0051, "R{r} {k} {got} vs {want}");
         }
-        let sc = ultimate.enemy_scale(r as i32);
-        assert!(
-            (sc["hpMul"].as_f64().unwrap() - exp_hp).abs() < 1e-4,
-            "R{r} hpMul {} vs {exp_hp}",
-            sc["hpMul"]
-        );
-        assert!(
-            (sc["atkMul"].as_f64().unwrap() - exp_atk).abs() < 1e-4,
-            "R{r} atkMul {} vs {exp_atk}",
-            sc["atkMul"]
-        );
-        assert_eq!(sc["speedMul"].as_f64().unwrap(), 1.0, "R{r} speedMul");
-        assert_eq!(sc["aspdAdd"].as_f64().unwrap_or(0.0), 0.0, "R{r} aspdAdd");
+        assert_eq!(sc["aspdAdd"], aspd, "R{r} aspdAdd");
+        assert_eq!(sc["speedMul"], speed, "R{r} speedMul");
     }
     let mut rng = Rng::new(2801);
     let setup = setup_match_waves(&ultimate, &mut rng);
@@ -633,7 +692,8 @@ fn regulation_v3_difficulty_and_encounters() {
             let mods = &spawn["mods"];
             assert_eq!(mods["hpMul"], sc["hpMul"], "abyss R{round} hpMul");
             assert_eq!(mods["atkMul"], sc["atkMul"], "abyss R{round} atkMul");
-            assert_eq!(mods["speedMul"], 1.0, "abyss R{round} speedMul");
+            assert_eq!(mods["speedMul"], 1.15, "abyss R{round} speedMul");
+            assert_eq!(mods["aspdAdd"], sc["aspdAdd"], "abyss R{round} aspdAdd");
         }
     }
     for boss_round in [14, 15] {

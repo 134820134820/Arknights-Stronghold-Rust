@@ -1,1 +1,7 @@
-abilities 2979 "unbalanced_bleed"
+abilities 2979 "unbalanced_bleed" |e| {
+    if e.is("enemy_1328_cbjedi") {
+        vec![push_weakness()]
+    } else {
+        vec![push_weakness(), death_blast(e.t("boom.atk_scale"), 1.65), cold(e.t("boom.cold"))]
+    }
+}

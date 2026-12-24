@@ -1,5 +1,6 @@
 // The barrel's attack and aura.
 use super::*;
+use std::cell::Cell;
 pub(super) fn read(a: AbilityInput<'_>) -> (f64, Value) {
     (
         a.talent_or("1.move_speed", 1.),
@@ -36,6 +37,8 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     after_attack: Some(|b, i, a, _| {
         let e = b.actor_mut(i);
+        // The first blow is thrown at 0.7 s of its clip; the attacks after it are the second mode's.
+        e.set_enemy_mode(1);
         if e.flag(Flag::Silence) || e.content().get::<Spent>().is_some() {
             return;
         }
@@ -43,20 +46,29 @@ pub(super) const HOOKS: Hooks = Hooks {
         e.remove("ab:barrel");
         let (x, y) = e.position();
         let s = &a.config::<(f64, Value)>().unwrap().1;
-        let mut left = num(s, "fixed_duration", 0.);
-        let mut f = Buff::new(
-            "ab:barrelZone",
-            json!({"aspd":num(s,"attack_speed",0.),"dodgePhys":num(s,"prob",0.)}),
-        );
-        f.left = 0.6;
-        b.every_effect(0.5, false, move |b| {
-            for t in b.actors_mut() {
-                if t.is_enemy() && t.is_alive() && !t.is_hidden() && t.body_near(x, y, 1.5) {
-                    t.put(f.clone());
-                }
+        let end = b.time() + num(s, "fixed_duration", 0.);
+        let (aspd, dodge) = (num(s, "attack_speed", 0.), num(s, "prob", 0.));
+        // The zone stays where it opened for its whole duration, whatever becomes of the barrel.
+        let closed = Cell::new(false);
+        b.hooks_mut().on_tick.when(None, 0, Watch::ANYONE | Watch::PLACES, move |b, _| {
+            if closed.get() {
+                return ON_CHANGE;
             }
-            left -= 0.5;
-            left > 0.
+            let open = b.time() < end - 1e-9;
+            closed.set(!open);
+            let all = 0..b.actors().len();
+            b.lease_strongest(
+                all,
+                "ab:barrelZone",
+                i,
+                Grant::unranked(aspd), // the first zone's stay
+                |b, j| {
+                    let t = &b.actors()[j];
+                    open && t.is_enemy() && t.is_alive() && !t.is_hidden() && t.body_near(x, y, 1.5)
+                },
+                |_, _| json!({"aspd":aspd,"dodgePhys":dodge}),
+            );
+            if open { end } else { ON_CHANGE }
         });
     }),
     ..Hooks::EMPTY

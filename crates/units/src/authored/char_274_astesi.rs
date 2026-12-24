@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, StatusEvent};
-use std::rc::Rc;
+use simcore_engine::engine::{Battle, Buff, DT};
 
 pub(super) const SKILLS: &[&str] = &["skchr_astesi_1", "skchr_astesi_2"];
 
@@ -34,7 +33,7 @@ pub(super) fn configure(
     }
     let talent = &d["namedTalents"][0]["bb"];
     unit.install_owned_hooks = Some(install_owned);
-    unit.kit_config = Some(Rc::new(Sky {
+    unit.kit_config = Some(std::sync::Arc::new(Sky {
         max: n(talent, "max_stack_cnt", 0.0) as usize,
         interval: n(talent, "interval", 0.0),
         aspd: n(talent, "attack_speed", 0.0),
@@ -84,13 +83,6 @@ fn install_owned(b: &mut Battle, i: usize) {
         });
     }
     if fragile > 0.0 {
-        b.every_owned_effect(i, 0.2, false, move |b| {
-            for enemy in b.actors()[i].blocked_enemies().to_vec() {
-                let mut status = StatusEvent::new(Status::ArtsFragile, 0.3);
-                status.value = Some(fragile);
-                b.apply_status(Some(i), enemy, status);
-            }
-            true
-        });
+        b.hold_blockee_status(i, Status::ArtsFragile, fragile);
     }
 }

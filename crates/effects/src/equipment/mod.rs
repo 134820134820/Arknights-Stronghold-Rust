@@ -2,10 +2,11 @@ use super::*;
 
 pub(super) mod shadow;
 
-/// Shadow loans can change the recipient list while a fight is running.
-/// Keep the normal slot for these listeners on every Victoria field.
-fn may_have_item<T: std::fmt::Debug + 'static>(battle: &simcore_engine::engine::Battle) -> bool {
+/// Shadow loans and hand pieces can change the recipient list while a fight is running.
+/// Keep the normal slot for these listeners on every field that may see one.
+fn may_have_item<T: std::fmt::Debug + 'static>(battle: &Battle) -> bool {
     has_seat_hooks::<T>(battle)
+        || battle.can_install_late_garrisons()
         || battle
             .player_effect_rosters()
             .any(|(effects, _)| effects.layers.is_active("victoriaShip"))
@@ -62,14 +63,76 @@ enum EquipmentTimer {
     BlockCell(acarm147::Cell),
 }
 
-pub(super) fn install(
-    player_units: &[Value],
+/// Whose items start working: those of the whole opening roster, or of the one operator that has just landed.
+#[derive(Clone, Copy, Debug)]
+enum Landing {
+    Opening,
+    Unit(usize),
+}
+
+impl Landing {
+    fn takes(self, unit: usize) -> bool {
+        match self {
+            Self::Opening => true,
+            Self::Unit(landing) => landing == unit,
+        }
+    }
+
+    /// The landing operators' items of one kind, each with its carrier's actor index.
+    fn items<T: Clone + std::fmt::Debug + 'static>(
+        self,
+        battle: &Battle,
+        carrier: fn(&T) -> usize,
+    ) -> Vec<(usize, T)> {
+        battle
+            .player_effect_rosters()
+            .flat_map(|(effects, roster)| {
+                effects
+                    .seat_hooks::<T>()
+                    .iter()
+                    .map(move |item| (roster.start + carrier(item), item))
+            })
+            .filter(|&(unit, _)| self.takes(unit))
+            .map(|(unit, item)| (unit, item.clone()))
+            .collect()
+    }
+}
+
+/// An operator that joins from the hand brings its own items, and their clocks start as it lands.
+pub(super) fn land(
+    battle: &mut Battle,
+    unit: usize,
+    input: &Value,
     data: &Value,
-    positions: &[&str],
+    character: &Character,
+) -> Result<(), String> {
+    let (effects, local) = battle.owner_effects_mut(unit).expect("a landing character has a seat");
+    install([(local, input, character.position)], data, effects)?;
+    effects.sort_hooks_by_key::<ReviveOnExit, _>(|hook| std::cmp::Reverse(hook.priority()));
+    let buffs = std::mem::take(&mut effects.buffs[local]);
+    put_all(battle, unit, buffs);
+    let landing = Landing::Unit(unit);
+    acarm137::start_costs(battle, landing);
+    attributes::name_hammers(battle, landing);
+    chess_item_1_05_e_a::start(battle, landing);
+    attributes::start_damage(battle, landing);
+    attributes::start_timers(battle, landing);
+    acarm137::start_timers(battle, landing);
+    acarm147::start(battle, landing);
+    chess_item_2_10_e_a::start(battle, landing);
+    chess_item_5_08_e_a::start(battle, landing);
+    chess_item_6_09_e_a::start(battle, landing);
+    Ok(())
+}
+
+/// `units` are (index in the seat, input, position).
+pub(super) fn install<'a>(
+    units: impl IntoIterator<Item = (usize, &'a Value, &'a str)>,
+    data: &Value,
     effects: &mut PlayerEffects,
 ) -> Result<(), String> {
     let mut copy_seq = 0;
-    for (i, unit) in player_units.iter().enumerate() {
+    for (i, unit, position) in units {
         if unit["kind"] == "token" {
             continue;
         }
@@ -126,7 +189,7 @@ pub(super) fn install(
             }
             if (enabled(&item["hammer"])
                 || params(&item["buffs"], "act1autochess_equip_acarm079_global_buff").is_some())
-                && positions[i] == "MELEE"
+                && position == "MELEE"
             {
                 attributes::mark_ground(i, effects);
             }

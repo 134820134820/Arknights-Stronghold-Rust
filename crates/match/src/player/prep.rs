@@ -141,8 +141,9 @@ impl Match {
         self.gate(seat)?;
         let args = action.as_array().ok_or(BAD_TARGET)?;
         let command = args.first().and_then(Value::as_str).ok_or(BAD_TARGET)?;
-        // The same modal order as the visible action list. Only rewards may be
-        // left unclaimed via an explicit end. No action resolves another choice.
+        // The same modal order as the visible action list. No action resolves
+        // another choice. A pending reward is no modal: it only closes the shop
+        // (`reward_page`), and an explicit end leaves it unclaimed.
         let ps = &self.players[seat];
         if !ps.personal_choice.is_null() {
             if command != "pickPersonalChoice" {
@@ -152,8 +153,6 @@ impl Match {
             if command != "pickCommand" {
                 return Err(MoveError("BAD_TARGET", Some("command choice pending")));
             }
-        } else if !ps.offers.is_empty() && !matches!(command, "pickReward" | "end") {
-            return Err(MoveError("BAD_TARGET", Some("reward pending")));
         }
         let uid = |i: usize| action[i].as_u64().ok_or(BAD_TARGET);
         let text = |i: usize| action[i].as_str().ok_or(BAD_TARGET);

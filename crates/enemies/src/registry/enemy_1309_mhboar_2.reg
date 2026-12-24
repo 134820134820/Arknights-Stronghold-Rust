@@ -1,1 +1,5 @@
-abilities 2892 "mhboar"
+abilities 2892 "mhboar" |e| {
+    let wait = e.t("Rush.mhboar_t_predelay.predelay") / e.t("Rush.mhboar_t[trigger].interval");
+    let steps = (e.t("Rush.mhboar_t[trigger].trig_cnt") - wait).floor();
+    vec![accelerates(1. + steps * e.t("Rush.mhboar_t[trigger].move_speed")), charge(0., e.t("Crash.atk_scale"))]
+}

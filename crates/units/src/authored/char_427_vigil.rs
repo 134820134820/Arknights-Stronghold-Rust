@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, HealOptions, RedeployCost};
-use std::rc::Rc;
 
 const WOLF: &str = "token_10028_vigil_wolf";
 const MARK: &str = "token:pack_mark";
@@ -10,7 +9,7 @@ pub(super) const SKILLS: &[&str] = &["skchr_vigil_1", "skchr_vigil_2", "skchr_vi
 #[derive(Clone, Copy, Debug)]
 enum Cast {
     Call,
-    Gift { heal: f64, gift: Gift },
+    Gift(Gift),
     Dignity { interval: f64, cap: f64 },
 }
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +25,8 @@ struct Owner {
 struct Gift {
     scale: f64,
     dp: f64,
+    /// Share of the pack's max HP it recovers as the attack lands.
+    heal: f64,
 }
 #[derive(Clone, Copy, Debug)]
 struct Pack {
@@ -43,13 +44,12 @@ struct Shadows {
     count: usize,
     tactical: bool,
     returning: bool,
-    pending: Option<Gift>,
-    attack: Option<Gift>,
+    /// S2's bonus for the pack, held until its attack lands: a swing already under way takes it.
+    gift: Option<Gift>,
 }
 #[derive(Default, Debug)]
 struct Field {
     pack: Option<usize>,
-    marks: Vec<usize>,
     elapsed: f64,
     paid: f64,
 }
@@ -100,13 +100,11 @@ pub(super) fn configure(
         cast: if s.id == SKILLS[0] {
             Cast::Call
         } else if s.id == SKILLS[1] {
-            Cast::Gift {
+            Cast::Gift(Gift {
+                scale: n(bb, "vigil_wolf_s_2.atk_scale", 1.),
+                dp: n(bb, "vigil_wolf_s_2.cost", 0.),
                 heal: n(bb, "vigil_wolf_s_2.hp_ratio", 0.),
-                gift: Gift {
-                    scale: n(bb, "vigil_wolf_s_2.atk_scale", 1.),
-                    dp: n(bb, "vigil_wolf_s_2.cost", 0.),
-                },
-            }
+            })
         } else {
             s.attack.hits = Some(count(&d["skill"]["description"], "", "连击", 3));
             Cast::Dignity {
@@ -119,7 +117,6 @@ pub(super) fn configure(
         s.kind = SkillKind::Instant;
         s.rule = SkillTrigger::Never;
     }
-    u.profile.trait_behavior = None;
     u.board_token = Some(|host, token, def| {
         if token.id != WOLF {
             return Ok(false);
@@ -137,11 +134,11 @@ pub(super) fn configure(
     u.kit_trigger = Some(|b, o| {
         let Some(c) = b.actors()[o].unit_config::<Owner>() else { return false };
         pack_of(b, o).is_some_and(|w| match c.cast {
-            Cast::Gift { .. } => b.actors()[w].content().get::<Shadows>().is_none_or(|s| s.pending.is_none()),
+            Cast::Gift(_) => b.actors()[w].content().get::<Shadows>().is_none_or(|s| s.gift.is_none()),
             _ => true,
         })
     });
-    u.kit_config = Some(Rc::new(cfg));
+    u.kit_config = Some(std::sync::Arc::new(cfg));
     Ok(())
 }
 
@@ -183,7 +180,7 @@ fn wolf_kit(u: &mut UnitContent, def: &Value, o: Owner, board: bool) {
         .find_map(|t| t["bb"]["taunt_level"].as_f64())
         .unwrap_or(0.);
     u.install_owned_hooks = Some(install_pack);
-    u.kit_config = Some(Rc::new(Pack {
+    u.kit_config = Some(std::sync::Arc::new(Pack {
         board,
         initial: o.initial.min(max).max(1),
         max,
@@ -330,17 +327,6 @@ fn pack_deploy(b: &mut Battle, w: usize, c: Pack) {
         });
     }
 }
-// Raises the enemy's taunt for at least 0.25 s.
-fn mark(b: &mut Battle, o: usize, w: usize, j: usize, level: f64) {
-    let old = b.actors()[j].buffs.iter().find(|x| x.key == MARK);
-    let mut v = Buff::new(MARK, json!({"taunt":level}));
-    v.left = old.map_or(0.25, |x| x.left.max(0.25));
-    v.source = old.and_then(|x| x.source).or(Some(w));
-    b.actor_mut(j).put(v);
-    if !field(b, o).marks.contains(&j) {
-        field(b, o).marks.push(j)
-    }
-}
 fn pack_level(b: &Battle, o: usize, w: usize) -> f64 {
     if b.actors()[o].alive && b.actors()[w].alive {
         b.actors()[w].unit_config::<Pack>().map_or(0., |c| c.taunt)
@@ -348,24 +334,21 @@ fn pack_level(b: &Battle, o: usize, w: usize) -> f64 {
         0.
     }
 }
-// Marks the enemies the pack is blocking.
-fn refresh_marks(b: &mut Battle, o: usize) {
-    let old = std::mem::take(&mut field(b, o).marks);
-    if let Some(w) = b.reinforcement(o) {
-        let level = pack_level(b, o, w);
-        if level != 0. {
-            for j in b.actors()[w].blocked_enemies().to_vec() {
-                if b.actors()[j].alive && b.actors()[j].blocker() == Some(w) {
-                    mark(b, o, w, j, level)
-                }
-            }
-        }
-    }
-    for j in old {
-        if !field(b, o).marks.contains(&j) {
-            b.actor_mut(j).remove(MARK)
-        }
-    }
+/// 狼群 taunts the enemies it blocks for as long as it blocks them.
+fn hold_marks(b: &mut Battle, o: usize) {
+    let wolf = b.reinforcement(o);
+    let level = wolf.map_or(0., |w| pack_level(b, o, w));
+    let all = 0..b.actors().len();
+    b.lease_strongest(
+        all,
+        MARK,
+        o,
+        level,
+        |b, j| {
+            level != 0. && b.actors()[j].alive && wolf.is_some() && b.actors()[j].blocker() == wolf
+        },
+        |_, _| json!({"taunt":level}),
+    );
 }
 fn cast(b: &mut Battle, o: usize, c: Owner) {
     if matches!(c.cast, Cast::Dignity { .. }) {
@@ -386,17 +369,7 @@ fn cast(b: &mut Battle, o: usize, c: Owner) {
                 }
             }
         }
-        Cast::Gift { heal, gift } => {
-            if heal > 0. && b.actors()[w].alive {
-                // This percentage-of-max-HP heal bypasses ordinary healing restrictions.
-                let options = HealOptions {
-                    ignore_heal_free: true,
-                    ..HealOptions::SELF
-                };
-                b.heal_with_options(w, w, b.actors()[w].max_hp() * heal, options);
-            }
-            shadows(b, w).pending = Some(gift)
-        }
+        Cast::Gift(gift) => shadows(b, w).gift = Some(gift),
         Cast::Dignity { .. } => {}
     }
 }
@@ -444,19 +417,7 @@ fn install_vigil(b: &mut Battle, i: usize) {
             spawn(b, o, c);
         }
     });
-    b.hooks_mut().on_blocked.on_owned(i, 0, false, |b, w, j| {
-        let o = b.hook_owner().unwrap();
-        if b.reinforcement(o) == Some(w) {
-            let level = pack_level(b, o, w);
-            if level != 0. && b.actors()[j].alive {
-                mark(b, o, w, j, level);
-            }
-        }
-    });
-    b.every_owned_effect(i, 0.1, true, move |b| {
-        refresh_marks(b, i);
-        true
-    });
+    b.hold_block_aura_on(i, Watch::ANYONE, move |b| hold_marks(b, i));
     let h = b.hooks_mut();
     h.on_death.on_owned(i, 0, false, |b, o| {
         if b.hook_owner() == Some(o) {
@@ -494,21 +455,14 @@ fn install_vigil(b: &mut Battle, i: usize) {
     });
     let cast = b.actors()[i].unit_config::<Owner>().unwrap().cast;
     let h = b.hooks_mut();
-    if matches!(cast, Cast::Gift { .. }) {
-        h.on_before_attack
-            .on_owned(i, -100, false, |b, w, _, _, _| {
-                if b.reinforcement(b.hook_owner().unwrap()) == Some(w) {
-                    let s = shadows(b, w);
-                    s.attack = s.pending.take();
-                }
-            });
+    if matches!(cast, Cast::Gift(_)) {
         h.on_damage_hit.on_owned(i, 0, false, |b, _, d| {
             let Some(w) = d.source else { return };
             if d.is_attack && b.reinforcement(b.hook_owner().unwrap()) == Some(w) {
                 if let Some(g) = b.actors()[w]
                     .content()
                     .get::<Shadows>()
-                    .and_then(|s| s.attack)
+                    .and_then(|s| s.gift)
                 {
                     // Increase the wolf's ordinary attack strength before defence.
                     d.amount *= g.scale;
@@ -521,7 +475,7 @@ fn install_vigil(b: &mut Battle, i: usize) {
             };
             let o = b.hook_owner().unwrap();
             if b.reinforcement(o) == Some(w) {
-                if let Some(g) = shadows(b, w).attack.as_mut() {
+                if let Some(g) = shadows(b, w).gift.as_mut() {
                     let dp = g.dp;
                     g.dp = 0.;
                     if dp > 0. {
@@ -532,7 +486,14 @@ fn install_vigil(b: &mut Battle, i: usize) {
         });
         h.on_attack.on_owned(i, 0, false, |b, w, _, _, _| {
             if b.reinforcement(b.hook_owner().unwrap()) == Some(w) {
-                shadows(b, w).attack = None;
+                // S2 heals the pack by its max HP as the attack lands, even where healing is blocked.
+                if let Some(gift) = shadows(b, w).gift.take() {
+                    let options = HealOptions {
+                        ignore_heal_free: true,
+                        ..HealOptions::SELF
+                    };
+                    b.heal_with_options(w, w, b.actors()[w].max_hp() * gift.heal, options);
+                }
             }
         });
     }

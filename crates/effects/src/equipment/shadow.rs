@@ -1,6 +1,6 @@
 // Lent item copies: their stat buffs and live-layer supplements.
 use super::*;
-use simcore_engine::engine::{Battle, Buff};
+use simcore_engine::engine::{Battle, Buff, hooks::Watch};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 #[derive(Clone, Debug, Default)]
@@ -55,6 +55,21 @@ impl ItemScope {
             }
             tick(battle, &scope);
             true
+        });
+    }
+
+    /// `Battle::hold_block_aura_on` for as long as the item is worn.
+    pub(super) fn hold(
+        &self,
+        battle: &mut Battle,
+        owner: usize,
+        refresh: impl Fn(&mut Battle, &Self) + 'static,
+    ) {
+        let scope = self.clone();
+        battle.hold_block_aura_on(owner, Watch::ANYONE, move |battle| {
+            if scope.0.as_ref().is_none_or(|state| !state.borrow().disposed) {
+                refresh(battle, &scope);
+            }
         });
     }
 

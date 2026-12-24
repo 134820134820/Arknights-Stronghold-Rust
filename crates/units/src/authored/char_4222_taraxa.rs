@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Battle, Buff, Flag, HealFilter};
-use std::rc::Rc;
+use simcore_model::projectile_flight::flight;
 
 pub(super) const SKILLS: &[&str] = &["skchr_taraxa_1", "skchr_taraxa_2"];
 
@@ -31,7 +31,7 @@ pub(super) fn configure(
     skill.kind = SkillKind::Duration;
     skill.attack.heal_scale = Some(n(bb, "attack@heal_scale", 1.));
     u.install_owned_hooks = Some(install_taraxa);
-    u.kit_config = Some(Rc::new(Taraxa {
+    u.kit_config = Some(std::sync::Arc::new(Taraxa {
         first: skill.id == SKILLS[0],
         bat: n(bb, "attack@base_attack_time", 0.),
         atk: n(bb, "attack@atk", 0.),
@@ -81,9 +81,16 @@ fn splash_heal(b: &mut Battle, i: usize, j: usize, c: Taraxa) {
         .collect();
     // Lowest HP ratio first.
     b.sort_patients(HealFilter::HpRatio, &mut nearby);
-    let amount = b.actors()[i].attack() * c.splash_scale;
+    // S2's splash throws one from the healed unit to each; the heal reads her ATK when it lands.
+    let from = b.actors()[j].position();
+    let speed = flight("projectile_chr_taraxa_s2_2").speed;
     for j in nearby.into_iter().take(c.splash_count) {
-        b.heal(i, j, amount, false);
+        b.projectile_from(i, from, j, speed, false, move |b, target, _, _| {
+            if let Some(j) = target {
+                let amount = b.actors()[i].attack() * c.splash_scale;
+                b.heal(i, j, amount, false);
+            }
+        });
     }
 }
 
@@ -190,7 +197,7 @@ fn install_taraxa(b: &mut Battle, unit: usize) {
     if c.protect <= 0. && c.block <= 0. {
         return;
     }
-    b.hooks_mut().on_tick.on_owned(unit, 0, false, move |b, _| {
+    b.hooks_mut().on_tick.watch(unit, Watch::ALLIES, move |b, _| {
         let on = b.actors()[i].alive && !b.actors()[i].hidden;
         let air: Vec<usize> = if on { air_allies(b, i).collect() } else { Vec::new() };
         let allies: Vec<usize> = b.ally_indices().collect();

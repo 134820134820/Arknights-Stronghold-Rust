@@ -5,7 +5,6 @@ use simcore_engine::engine::{
     StatusEvent, hooks::Hooks,
 };
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
-use std::rc::Rc;
 
 const S1: &str = "skchr_chyue_1";
 const S2: &str = "skchr_chyue_2";
@@ -60,7 +59,12 @@ struct Chongyue {
 #[derive(Debug, Default)]
 struct State {
     casts: usize,
-    awake: bool,
+    /// S3: the counted casts are done, the next one is the charge
+    charging: bool,
+    /// Two-hit attacks on the wider range that give SP
+    changed: bool,
+    /// The skill casts itself, with the additional hit
+    charged: bool,
     full_cast: bool,
     killed: bool,
 }
@@ -95,7 +99,7 @@ pub(super) fn configure(
             mods: vec![("dodgePhys".into(), dodge)],
         });
     }
-    u.kit_config = Some(Rc::new(Chongyue {
+    u.kit_config = Some(std::sync::Arc::new(Chongyue {
         scale,
         hits: n(bb, "times", s.charges as f64).floor().max(1.) as usize,
         s2_grid: grid(&raw["rangeGrid"])
@@ -119,11 +123,18 @@ fn state(b: &mut Battle, i: usize) -> &mut State {
     b.actor_mut(i).content_mut().get_or_default::<State>()
 }
 
-fn awake(b: &Battle, i: usize) -> bool {
+fn changed(b: &Battle, i: usize) -> bool {
     b.actors()[i]
         .content()
         .get::<State>()
-        .is_some_and(|s| s.awake)
+        .is_some_and(|s| s.changed)
+}
+
+fn charged(b: &Battle, i: usize) -> bool {
+    b.actors()[i]
+        .content()
+        .get::<State>()
+        .is_some_and(|s| s.charged)
 }
 
 fn mark_key(i: usize) -> String {
@@ -281,7 +292,7 @@ pub(super) fn install(h: &mut Hooks) {
             toggle_aspd(b, i);
         }
     });
-    // His per-tick checks, in order: the attack-speed toggle, then the 【变身】 self-cast.
+    // The check of the mode, then the skill's own cast, in that order.
     h.install_unit.on(0, false, |b, i| {
         if b.actors()[i].unit_config::<Chongyue>().is_none() {
             return;
@@ -290,17 +301,14 @@ pub(super) fn install(h: &mut Hooks) {
             let Some(i) = b.hook_owner() else { return };
             toggle_aspd(b, i);
             let a = &b.actors()[i];
-            if awake(b, i)
+            if charged(b, i)
                 && a.can_act()
                 && !a.active
                 && !a.flag(Flag::Silence)
                 && b.skill_ready(i)
                 && !b.attack_range_candidates(i).is_empty()
-                && b.activate_ready_skill(i, SkillActivation::StoredCharge)
-                && b.force_attack(i, None, false)
             {
-                let a = b.actor_mut(i);
-                a.set_attack_timing(a.attack_cooldown().max(a.attack_period()), None);
+                b.activate_ready_skill(i, SkillActivation::StoredCharge);
             }
         });
     });
@@ -346,11 +354,8 @@ pub(super) fn install(h: &mut Hooks) {
         }
         match &*skill.id {
             S1 => {
-                let full = skill.charges > 1 && b.actors()[i].charges() >= skill.charges; // Check for maximum charges before the skill spends SP.
+                let full = b.actors()[i].charged_cast();
                 state(b, i).full_cast = full;
-                if full {
-                    b.actor_mut(i).clear_skill_points();
-                }
             }
             S2 => whisk_targets(b, i),
             _ => {}
@@ -362,8 +367,16 @@ pub(super) fn install(h: &mut Hooks) {
         }
         match &*skill.id {
             S2 => whisk(b, i),
-            // S3 counts each cast when its strike is released.
-            S3 => state(b, i).casts += 1,
+            // As the cast takes effect, the skill counts it; the charge switches the mode and marks it as ready
+            S3 => {
+                let s = state(b, i);
+                if !s.charging {
+                    s.casts += 1;
+                } else if !s.changed {
+                    s.changed = true;
+                    b.set_base_attack_range(i, Some(X6));
+                }
+            }
             _ => {}
         }
     });
@@ -378,21 +391,20 @@ pub(super) fn install(h: &mut Hooks) {
         let third_skill = a.skill_definition().is_some_and(|s| s.id == S3);
         state(b, i).full_cast = false;
         settle(b, i);
-        let s = state(b, i);
-        if third_skill
-            && !s.awake
-            && s.casts >= threshold
-            && b.actors()[i].alive
-            && !b.actors()[i].hidden
-        {
-            state(b, i).awake = true;
-            b.set_base_attack_range(i, Some(X6));
+        // The check after the skill
+        if third_skill && b.actors()[i].alive && !b.actors()[i].hidden {
+            let s = state(b, i);
+            if s.changed {
+                s.charged = true;
+            } else if s.casts >= threshold {
+                s.charging = true;
+            }
         }
     });
     h.on_before_attack.on(0, false, |b, i, _, skill, profile| {
         let a = &b.actors()[i];
         if let Some(c) = a.unit_config::<Chongyue>() {
-            if !skill && awake(b, i) {
+            if !skill && changed(b, i) {
                 profile.hits = 2;
             } else if skill && a.content().get::<State>().is_some_and(|s| s.full_cast) {
                 profile.hits = c.hits;
@@ -400,7 +412,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_attack_hit.on(0, false, |b, i, j, impact| {
-        if !impact.is_skill() || !awake(b, i) {
+        if !impact.is_skill() || !charged(b, i) {
             return;
         }
         let Some(c) = b.actors()[i].unit_config::<Chongyue>() else {
@@ -419,7 +431,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_attack.on(0, false, |b, i, _, skill, _| {
-        if !skill && awake(b, i) {
+        if !skill && changed(b, i) {
             b.gain_skill_points(i, 1., SpSource::Init, SpGainOptions::IGNORE_LOCK);
         }
     });

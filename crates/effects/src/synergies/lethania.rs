@@ -1,5 +1,6 @@
 use super::*;
 use simcore_engine::engine::{Attr, Battle, Buff, SummonPlacement};
+use simcore_engine::unit_content::UnitRow;
 use simcore_model::combat::DeathReason;
 
 const BOND: &str = "lethaniaShip";
@@ -194,7 +195,7 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
     }
     let chorus = power && b.rng_draw() < big;
     let bleeding = bleeding[usize::from(chorus)];
-    static DEFINITIONS: std::sync::LazyLock<[Value; 2]> =
+    static DEFINITIONS: std::sync::LazyLock<[UnitRow; 2]> =
         std::sync::LazyLock::new(|| [false, true].map(summon_definition));
     let def = &DEFINITIONS[usize::from(chorus)];
     if center_tile(&b.actors()[victim]).is_none() {
@@ -256,7 +257,7 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
     refresh(b, seat);
 }
 
-fn summon_definition(chorus: bool) -> Value {
+fn summon_definition(chorus: bool) -> UnitRow {
     // Stats of the summoned allies.
     let (id, name, profession, attack, hp, atk, def, res, block, mass) = if chorus {
         (
@@ -285,12 +286,12 @@ fn summon_definition(chorus: bool) -> Value {
             1,
         )
     };
-    json!({
+    UnitRow::new(json!({
         "id":id, "charId":id, "name":name, "type":"token", "profession":profession,
         "rangeGrid":[[0,0]], "attackKind":attack, "dmgType":"arts", "canHitFly":chorus,
         "stats":{"maxHp":hp,"atk":atk,"def":def,"res":res,"aspd":100,"bat":3,"blockCnt":block,
                  "cost":10,"respawnTime":70,"spRecovery":1,"tauntLevel":0,"massLevel":mass,"hpRecoveryPerSec":0}
-    })
+    }))
 }
 
 fn on_death(b: &mut Battle, victim: usize, reason: DeathReason, _: Option<usize>, _: bool) {

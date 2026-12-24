@@ -1,7 +1,7 @@
 use super::helpers::{area_allies, elem};
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     speed: f64,
     radius: f64,
@@ -49,6 +49,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let mut buff = Buff::new("ab:combat", json!({"movePct": p.speed}));
         buff.persist = true;
         actor.put(buff);
+        actor.restart_in_enemy_mode(1); // the ability's own mode
         actor.skip_route_wait();
     }),
     tick_hidden: true,

@@ -31,7 +31,7 @@ const AROUND: [Tile; 9] = [
     (1, -1),
 ];
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Params {
     Leader {
         hidden: bool,
@@ -303,8 +303,7 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
         let wind = if a.attack_cycle() {
             0.
         } else {
-            a.enemy_definition()
-                .and_then(|d| d.attack_swing(a.interval(), a.slow_down()))
+            a.attack_swing()
                 .map_or(0., |(wind, _)| wind)
         };
         (a.attack_cooldown(), wind)
@@ -403,37 +402,38 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
     }
 }
 
-fn apply_bound(b: &mut Battle, i: usize, parent: usize, aspd: f64) {
-    let mut alive = plates(b, parent);
-    let Some(first) = alive.next() else { return };
-    let Some(other) = alive.next() else { return };
-    if first != i
-        || ![first, other].iter().any(|&j| {
-            b.actors()[j]
-                .content()
-                .get::<Plate>()
-                .is_some_and(|p| p.stopped)
-        })
-    {
-        return;
-    }
-    drop(alive);
-    let (x, y) = b.actors()[i].position();
-    let ox = b.actors()[other].x;
-    for j in 0..b.actors().len() {
-        let a = &b.actors()[j];
-        if a.alive
-            && !a.is_enemy()
-            && !a.is_device()
-            && a.x >= x.min(ox) - 1e-6
-            && a.x <= x.max(ox) + 1e-6
-            && (a.y - y).abs() <= BOUND_HALF
-        {
-            let mut buff = Buff::new("reg:bound", json!({"aspd":aspd}));
-            buff.left = 0.35;
-            b.actor_mut(j).put(buff);
-        }
-    }
+/// Between the two plates, once either has stopped, operators are slowed. The first plate up holds it for both.
+fn hold_bound(b: &mut Battle, i: usize, aspd: f64) {
+    let gap = bound_gap(b, i);
+    let y = b.actors()[i].y;
+    let all = 0..b.actors().len();
+    b.lease_strongest(
+        all,
+        "reg:bound",
+        i,
+        aspd,
+        |b, j| {
+            let a = &b.actors()[j];
+            gap.is_some_and(|(left, right)| {
+                a.alive
+                    && !a.is_enemy()
+                    && !a.is_device()
+                    && a.x >= left - 1e-6
+                    && a.x <= right + 1e-6
+                    && (a.y - y).abs() <= BOUND_HALF
+            })
+        },
+        |_, _| json!({"aspd":aspd}),
+    );
+}
+
+fn bound_gap(b: &Battle, i: usize) -> Option<(f64, f64)> {
+    let plate = |j: usize| b.actors()[j].content().get::<Plate>();
+    let mut alive = plates(b, plate(i)?.parent?);
+    let (first, other) = (alive.next()?, alive.next()?);
+    let stopped = [first, other].iter().any(|&j| plate(j).is_some_and(|p| p.stopped));
+    let (x, ox) = (b.actors()[first].x, b.actors()[other].x);
+    (first == i && stopped).then(|| (x.min(ox), x.max(ox)))
 }
 
 // Counts the HP actually removed. The quotient is a fixed-point value, not a stack count,
@@ -464,7 +464,6 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
         drift,
         limit,
         slam,
-        bound,
         ..
     } = p
     else {
@@ -552,7 +551,6 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
             kill_plates(b, parent);
             return;
         }
-        apply_bound(b, i, parent, *bound);
     }
     // The launch does not start while the plate is silenced.
     let can_launch = can_cast_skill(&b.actors()[i], b.time(), "Launch");
@@ -585,7 +583,8 @@ pub(super) const HOOKS: Hooks = Hooks {
                 cast: None,
             })
         }
-        Some(Params::Armor { launch_sp, .. }) => {
+        Some(&Params::Armor { ref launch_sp, bound, .. }) => {
+            b.hold_aura(i, move |b| hold_bound(b, i, bound));
             b.hooks_mut().on_hp_removed.on_owned(i, 0, false, plate_damage);
             let a = b.actor_mut(i);
             let mut hold = Buff::new("reg:hold", Value::Null);

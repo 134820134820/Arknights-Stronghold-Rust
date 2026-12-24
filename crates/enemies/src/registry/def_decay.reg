@@ -1,1 +1,5 @@
-abilities 2853 "def_decay"
+abilities 2853 "def_decay" |e| vec![armor_decay(
+    -e.t("def_reduce.def"),
+    -e.t("def_reduce.magic_resistance"),
+    e.t("def_reduce.max_stack_cnt"),
+)]

@@ -4,7 +4,7 @@ use simcore_model::math::hypot;
 
 const CHANNEL: &str = "ab:channel";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     skill: Value,
     attack_element: f64,

@@ -1,1 +1,1 @@
-abilities 1900 "sythef"
+abilities 1900 "sythef" |e| vec![stealth(), stun(e.t("Combat.attack@stun"), 0.)]

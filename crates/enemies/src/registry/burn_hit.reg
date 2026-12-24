@@ -1,1 +1,12 @@
-abilities 500 "burnHit"
+abilities 500 "burnHit" |e| {
+    let ratio = e.t(e.record["ratioKey"].as_str().unwrap_or(match e.record["element"].as_str() {
+        Some("neural" | "apoptosis") => "epdamage.attack@ep_damage_ratio",
+        _ => "EpDamage.attack@ep_damage_ratio",
+    }));
+    vec![match e.record["element"].as_str() {
+        Some("neural") => neural(ratio),
+        Some("apoptosis") => apoptosis(ratio),
+        Some("erosion") => erosion(ratio),
+        _ => burn(ratio),
+    }]
+}

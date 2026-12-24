@@ -1,1 +1,14 @@
-abilities 1000 "confinement"
+abilities 1000 "confinement" |e| {
+    let mut tags = vec![ramp_up(e.t("liberty.atk"), -e.t("confinement.attack_speed"))];
+    match e.key {
+        "enemy_1118_lidbox_2" => tags.push(def_penetration(e.t("liberty.def_penetrate"))),
+        "enemy_1119_vofsd" => {
+            tags.extend([armor_up(0., 0., e.t("liberty.magic_resistance")), regeneration(e.t("liberty.hp_recovery_per_sec"))])
+        }
+        "enemy_1121_lifbos" | "enemy_1121_lifbos_2" => {
+            tags.extend([armor_up(e.t("confinement.def"), 0., 0.), synergy()]);
+        }
+        _ => {}
+    }
+    tags
+}

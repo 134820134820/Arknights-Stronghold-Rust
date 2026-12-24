@@ -1,1 +1,10 @@
-abilities 2856 "dekght"
+abilities 2856 "dekght" |e| {
+    let rage = enrage_ally_death(e.t("triggerrage.atk"), e.t("triggerrage.attack_speed"));
+    let run = speed_burst(1. + e.t("triggerrage.move_speed"));
+    if e.is("enemy_1513_dekght") {
+        vec![rage, run, splash(1.), skill_attack(e.s("ChargeAttack", "atk_scale"), 0., 0., 1.5, e.cd("ChargeAttack"))]
+    } else {
+        let scale = 3. * e.s("TripleAttack", "dekght_2[aoe].atk_scale");
+        vec![rage, run, multi_target(2.), skill_attack(scale, 0., 3., 1.5, e.cd("TripleAttack"))]
+    }
+}

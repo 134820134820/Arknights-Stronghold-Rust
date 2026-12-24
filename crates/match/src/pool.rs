@@ -11,12 +11,50 @@ pub struct BondChoice {
     pub groups: [Vec<String>; 2],
     pub picked: Option<usize>,
 }
+impl BondChoice {
+    /// Whether this mode opens with a choice between two groups.
+    fn offered(gd: &GameData) -> bool {
+        gd.is_solo()
+    }
+    /// The mode's core bonds are split in half. An odd one stays out.
+    fn group_size(core: &[String]) -> usize {
+        core.len() / 2
+    }
+    /// Take the groups on an open choice page, if this mode could have dealt them.
+    pub fn observed(gd: &GameData, groups: [Vec<String>; 2]) -> Option<Self> {
+        let (core, _) = drawable_bonds(gd);
+        let size = Self::group_size(&core);
+        let mut known = BTreeSet::new();
+        (Self::offered(gd)
+            && groups.iter().all(|group| group.len() == size)
+            && groups
+                .iter()
+                .flatten()
+                .all(|id| core.contains(id) && known.insert(id)))
+        .then_some(Self {
+            groups,
+            picked: None,
+        })
+    }
+}
 #[derive(Debug)]
 pub struct DisabledBonds {
     pub drawn: Vec<String>,
     pub static_off: Vec<String>,
     pub banned: Vec<String>,
     pub choice: Option<BondChoice>,
+}
+
+/// Core and add-on bonds that can appear in this mode.
+fn drawable_bonds(gd: &GameData) -> (Vec<String>, Vec<String>) {
+    gd.bond_ids
+        .iter()
+        .filter(|id| {
+            gd.bond(id).is_some_and(|b| number(&b["weight"]) > 0.)
+                && !gd.mode_inactive_bonds.contains(*id)
+        })
+        .cloned()
+        .partition(|id| truthy(&gd.bond(id).unwrap()["isCore"]))
 }
 
 pub fn draw_disabled_bonds(gd: &GameData, rng: &mut Rng) -> DisabledBonds {
@@ -27,28 +65,18 @@ pub fn draw_disabled_bonds(gd: &GameData, rng: &mut Rng) -> DisabledBonds {
         .filter(|id| gd.bond(id).is_some())
         .cloned()
         .collect();
-    let (core, addon): (Vec<_>, Vec<_>) = gd
-        .bond_ids
-        .iter()
-        .filter(|id| {
-            gd.bond(id).is_some_and(|b| number(&b["weight"]) > 0.)
-                && !gd.mode_inactive_bonds.contains(*id)
-        })
-        .cloned()
-        .partition(|id| truthy(&gd.bond(id).unwrap()["isCore"]));
-    let shuffled = sample(&core, core.len(), rng);
-    let half = core.len() / 2;
-    let (mut drawn, choice) = if gd.is_solo() {
-        (
-            Vec::new(),
-            Some(BondChoice {
-                groups: [shuffled[..half].to_vec(), shuffled[half..2 * half].to_vec()],
-                picked: None,
-            }),
-        )
+    let (core, addon) = drawable_bonds(gd);
+    let (mut drawn, choice) = if BondChoice::offered(gd) {
+        let shuffled = sample(&core, core.len(), rng);
+        let (first, rest) = shuffled.split_at(BondChoice::group_size(&core));
+        let groups = [first.to_vec(), rest[..first.len()].to_vec()];
+        let choice = BondChoice {
+            groups,
+            picked: None,
+        };
+        (Vec::new(), Some(choice))
     } else {
-        let drawn = shuffled.into_iter().take(n_core as usize).collect();
-        (drawn, None)
+        (sample(&core, n_core as usize, rng), None)
     };
     drawn.extend(sample(&addon, n_addon as usize, rng));
     drawn.sort();
@@ -66,11 +94,11 @@ pub fn banned_chess_for_bonds(
     drawn: &[String],
     static_off: &[String],
 ) -> Vec<String> {
-    let off = drawn.iter().chain(static_off).map(String::as_str).collect();
-    gd.visible_chess
+    let off: BTreeSet<&str> = drawn.iter().chain(static_off).map(String::as_str).collect();
+    gd.stock
         .iter()
-        .filter(|id| gd.bonds_exclude(gd.chess(id).unwrap(), &off))
-        .cloned()
+        .filter(|p| !p.bonds.is_empty() && p.bonds.iter().all(|id| off.contains(id.as_str())))
+        .map(|p| p.id.clone())
         .collect()
 }
 
@@ -123,22 +151,17 @@ impl SharedPool {
     pub fn new(gd: Arc<GameData>, banned: &[String]) -> Self {
         let ban: BTreeSet<_> = banned.iter().cloned().collect();
         let entries = gd
-            .visible_chess
+            .stock
             .iter()
-            .filter(|id| !ban.contains(*id))
-            .filter_map(|id| {
-                let cap = gd.pool_copies(id);
-                (cap > 0).then(|| {
-                    (
-                        id.clone(),
-                        Entry {
-                            cap,
-                            left: cap,
-                            tier: gd.tier_of(id),
-                            tier_exempt: false,
-                        },
-                    )
-                })
+            .filter(|p| p.copies > 0 && !ban.contains(&p.id))
+            .map(|p| {
+                let entry = Entry {
+                    cap: p.copies,
+                    left: p.copies,
+                    tier: p.tier,
+                    tier_exempt: false,
+                };
+                (p.id.clone(), entry)
             })
             .collect();
         Self {

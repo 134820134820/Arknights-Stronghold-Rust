@@ -57,8 +57,10 @@ impl Match {
             .prep_gate(self.players.get(player).ok_or(BAD_TARGET)?)
     }
 
-    /// A pending reward's page covers the shop: until it is taken, the player can only take it or end the
-    /// preparation. No buying, selling, refreshing, freezing, levelling up, equipping, arts or commands.
+    /// A pending reward takes the place of the shop's goods and nothing else: until it is taken, or lapses with the
+    /// rest, the player can neither buy, refresh nor freeze them. The shelf folds away, and moving, selling,
+    /// equipping, arts, levelling up and the commands not marked `unusableAtSpecialRecruit` stay open, so a full
+    /// bench is cleared before the pick.
     pub(crate) fn reward_page(&self, player: usize) -> MoveResult {
         if self
             .players
@@ -399,7 +401,6 @@ impl Match {
 
     pub fn level_up(&mut self, player: usize) -> MoveResult {
         self.gate(player)?;
-        self.reward_page(player)?;
         let ps = &mut self.players[player];
         if ps.shop.level >= self.gd.max_shop_level() {
             return Err(MoveError("MAX_LEVEL", None));
@@ -418,12 +419,6 @@ impl Match {
     }
 
     pub fn sell(&mut self, player: usize, uid: u64) -> MoveResult {
-        self.reward_page(player)?;
-        self.sell_by_effect(player, uid)
-    }
-
-    /// Only a command or another rule effect may bypass the reward page.
-    pub(crate) fn sell_by_effect(&mut self, player: usize, uid: u64) -> MoveResult {
         self.gate(player)?;
         let ps = &mut self.players[player];
         let loc = ps.find(uid).ok_or(BAD_TARGET)?;

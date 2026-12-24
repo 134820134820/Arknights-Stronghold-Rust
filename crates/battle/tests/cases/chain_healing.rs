@@ -70,7 +70,8 @@ fn turdus_compares_ratios_then_creation_time_then_uid() {
             spec["flags"]["leadIn"] = json!(3.9);
         }
         let mut b = build(support::pack(), &spec);
-        for _ in 0..16 {
+        // Everyone is down and past the entrance.
+        for _ in 0..60 {
             step(&mut b);
         }
         // Both neighbours of A would share a normal heal bucket.

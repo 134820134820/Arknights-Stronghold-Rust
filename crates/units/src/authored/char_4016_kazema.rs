@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag};
-use std::rc::Rc;
 const DOLL: &str = "token_10022_kazema_shadow";
 pub(super) const SKILLS: &[&str] = &["skchr_kazema_1", "skchr_kazema_2"];
 #[derive(Clone, Copy, Debug)]
@@ -36,7 +35,7 @@ pub(super) fn configure(
         doll.hits_fly = true;
     }
     u.install_owned_hooks = Some(install_owned);
-    u.kit_config = Some(Rc::new(Kazemaru {
+    u.kit_config = Some(std::sync::Arc::new(Kazemaru {
         s1,
         loss: n(bb, "hp_ratio", 0.),
         burst: n(&d["namedTalents"][0]["bb"], "damage_scale", 0.),

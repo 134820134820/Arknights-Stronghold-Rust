@@ -69,8 +69,8 @@ pub(super) fn spawn_counts(input: &Value, excluded: bool) -> bool {
 
 #[derive(Debug)]
 struct BossSpawns {
-    branches: Value,
-    definitions: Value,
+    branches: Arc<Value>,
+    definitions: Arc<EnemyTable>,
     overrides: Value,
     scale: Value,
     portals: Vec<(Tile, &'static str)>,
@@ -80,7 +80,7 @@ struct BossSpawns {
 pub(super) fn prepare_boss_spawns(
     content: &mut ContentState,
     spec: &BattleInput,
-    data: crate::spec_check::FieldData,
+    data: &FieldRows,
     portal_pickup: bool,
 ) {
     let portals = list(&data.stage["tileSpecialByCell"])
@@ -98,8 +98,8 @@ pub(super) fn prepare_boss_spawns(
         })
         .collect();
     content.insert(BossSpawns {
-        branches: data.wave["bossBranches"].clone(),
-        definitions: data.wave["wave"].clone(),
+        branches: data.boss_branches.clone(),
+        definitions: data.enemies.clone(),
         overrides: spec.enemy_overrides.clone(),
         scale: spec.enemy_scale.clone(),
         portals,
@@ -158,7 +158,7 @@ pub(super) struct Child {
 
 pub(super) fn prepare_children(
     enemy: &EnemyDef,
-    definitions: &Value,
+    definitions: &EnemyTable,
     overrides: &Value,
     mods: &Value,
     registry: WaveRegistry,
@@ -177,13 +177,7 @@ pub(super) fn prepare_children(
         .iter()
         .map(|slot| {
             let Some(key) = slot else { return Ok(None) };
-            let def = enemy_for_spawn(
-                definitions,
-                overrides,
-                &json!({"enemyKey": key, "mods": mods}),
-                true,
-                registry.read_ability,
-            )?;
+            let def = definitions.enemy(key, overrides, mods, registry.read_ability)?;
             if def
                 .ability
                 .as_ref()
@@ -351,6 +345,8 @@ pub struct WaveRegistry {
     pub dealt: fn(&mut Battle, usize, usize, &EnemyAbility, &DamageEvent, f64),
     pub blocked: fn(&mut Battle, usize, usize, &EnemyAbility),
     pub status_applied: fn(&mut Battle, usize, &EnemyAbility, Status),
+    /// The enemy's own choice of attack targets, from the ones already chosen by the common priority.
+    pub lock_targets: fn(&mut Battle, usize, &EnemyAbility, &mut Vec<usize>),
     pub before_attack:
         fn(&mut Battle, usize, &EnemyAbility, &mut Vec<usize>, &mut hooks::StrikeProfile),
     pub after_attack: WaveAttackHit,
@@ -384,7 +380,7 @@ impl<F: FnMut(&mut Battle) -> bool> WaveTimer for Periodic<F> {
 
 impl Actor {
     pub fn set_enemy_hp(&mut self, hp: f64) {
-        self.hp.set(hp.clamp(0., self.s.hp));
+        self.put_hp(hp.clamp(0., self.s.hp));
     }
     /// Restore the HP fraction reached by an enemy's rebirth.
     pub fn restore_enemy_rebirth_progress(&mut self, hp_ratio: f64) {
@@ -452,17 +448,10 @@ impl Actor {
             None => EnemyAttackProfile::default(),
         }
     }
-    /// Moving a fixed ally across a tile edge changes the next contact query.
-    /// Mobile summons and enemies use their live coordinates at query time.
     pub fn set_position(&mut self, (x, y): (f64, f64)) {
-        let previous =
-            (!self.is_enemy() && !self.mobile_summon() && self.buff_seq.blockers_valid.get())
-                .then(|| self.tile());
-        self.fields.x = x;
-        self.fields.y = y;
-        if previous.is_some_and(|tile| tile != self.tile()) {
-            self.buff_seq.blockers_valid.set(false);
-        }
+        self.place(x, y);
+        // Put somewhere else, a held enemy no longer glides to its stand.
+        self.block_slide = None;
     }
 
     pub fn set_flying_ally(&mut self, flying: bool) {
@@ -610,7 +599,7 @@ impl Actor {
     }
     /// Tiles on the current path up to the next checkpoint, starting with the enemy's own.
     pub fn route_tiles_ahead(&self) -> Vec<Tile> {
-        let round = |x: f64| (x + 0.5).floor() as i32;
+        let round = |x: f64| crate::math::floor_to_i32(x + 0.5);
         let (mut x, mut y) = self.position();
         let mut tiles = vec![(round(y), round(x))];
         let remaining = self.route.path.get(self.route.point..).unwrap_or_default();
@@ -849,6 +838,7 @@ impl Battle {
             age: 0.,
             max_age: DEFAULT_PROJECTILE_AGE,
             return_progress: None,
+            bound: None,
             sweep: None,
             hit_dead,
             speed: if speed.is_finite() && speed >= 0. {
@@ -901,6 +891,7 @@ impl Battle {
             age: 0.,
             max_age: life,
             return_progress: None,
+            bound: None,
             sweep: Some(Sweep {
                 radius,
                 hit: Vec::new(),
@@ -988,7 +979,7 @@ impl Battle {
         if !e.is_flying()
             && !self
                 .grid
-                .ground_passable(((y + 0.5).floor() as i32, (x + 0.5).floor() as i32))
+                .ground_passable((crate::math::floor_to_i32(y + 0.5), crate::math::floor_to_i32(x + 0.5)))
         {
             return None;
         }
@@ -1154,6 +1145,26 @@ impl Battle {
         self.schedule_wave(delay, Once(Some(action)), holds_battle);
     }
 
+    /// What projectile `key` does `delay` seconds after `source` fired it. One that stops with its source does
+    /// nothing once that deployment is gone.
+    pub fn after_projectile(
+        &mut self,
+        key: &str,
+        source: usize,
+        delay: f64,
+        holds_battle: bool,
+        action: impl FnOnce(&mut Battle) + 'static,
+    ) {
+        let bound = simcore_model::projectile_source::stops_with_source(key)
+            .then(|| self.actors[source].seq);
+        self.after_effect(delay, holds_battle, move |b| {
+            let a = &b.actors[source];
+            if bound.is_none_or(|seq| a.alive && a.seq == seq) {
+                action(b);
+            }
+        });
+    }
+
     pub fn passable_center(&self, parent: usize) -> (f64, f64) {
         let (x, y) = self.actors[parent].position();
         let (c, r) = ((x + 0.5).floor(), (y + 0.5).floor());
@@ -1172,11 +1183,11 @@ impl Battle {
         });
     }
     pub fn low_at(&self, x: f64, y: f64) -> bool {
-        let tile = ((y + 0.5).floor() as i32, (x + 0.5).floor() as i32);
+        let tile = (crate::math::floor_to_i32(y + 0.5), crate::math::floor_to_i32(x + 0.5));
         self.grid.inside(tile) && self.grid.low(tile)
     }
     pub fn ground_at(&self, x: f64, y: f64) -> bool {
-        let tile = ((y + 0.5).floor() as i32, (x + 0.5).floor() as i32);
+        let tile = (crate::math::floor_to_i32(y + 0.5), crate::math::floor_to_i32(x + 0.5));
         self.grid.inside(tile) && self.grid.ground_passable(tile)
     }
     pub fn kill_wave_actor(&mut self, i: usize, killer: Option<usize>) {
@@ -1349,15 +1360,14 @@ impl Battle {
         let position = position
             .or_else(|| Some((route["start"][1].as_f64()?, route["start"][0].as_f64()?)))?;
         let start = (
-            (position.1 + 0.5).floor() as i32,
-            (position.0 + 0.5).floor() as i32,
+            crate::math::floor_to_i32(position.1 + 0.5),
+            crate::math::floor_to_i32(position.0 + 0.5),
         );
         let build = || -> SimResult<Spawn> {
-            let def = Rc::new(enemy_for_spawn(
-                &source.definitions,
+            let def = Rc::new(source.definitions.enemy(
+                input["enemyKey"].as_str().ok_or("missing enemy key")?,
                 &source.overrides,
-                &input,
-                true,
+                &input["mods"],
                 self.registry.waves.read_ability,
             )?);
             let children = prepare_children(
@@ -1373,7 +1383,7 @@ impl Battle {
                 counted: spawn_counts(&input, def.not_count_in_total),
                 def,
                 children,
-                route: compile_spawn_route(&self.grid, &input["route"], start)?,
+                route: compile_spawn_route(&self.grid, &RouteRow::from_value(&input["route"])?, start)?,
                 input: Rc::new(input),
             })
         };
@@ -1551,8 +1561,8 @@ impl Battle {
             // Every offset child stays at the parent's tile.
             let [r0, r1, c0, c1] = self.grid.rect;
             let end = (
-                ((a.y + 0.5).floor() as i32).clamp(r0, r1),
-                ((a.x + 0.5).floor() as i32).clamp(c0, c1),
+                (crate::math::floor_to_i32(a.y + 0.5)).clamp(r0, r1),
+                (crate::math::floor_to_i32(a.x + 0.5)).clamp(c0, c1),
             );
             let start = (py.round() as i32, px.round() as i32);
             (

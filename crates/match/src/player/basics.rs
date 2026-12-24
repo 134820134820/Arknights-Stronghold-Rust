@@ -262,8 +262,8 @@ impl PlayerState {
                 out.insert(id.clone(), json!({"skill":skill,"module":module}));
             }
         }
-        self.loadout = out;
-        self.ops = normalized_ops;
+        self.loadout = out.into();
+        self.ops = normalized_ops.into();
         true
     }
 

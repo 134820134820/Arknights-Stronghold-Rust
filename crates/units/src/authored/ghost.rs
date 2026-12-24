@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, hooks::Hooks};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", "skchr_ghost_2"];
 
@@ -19,7 +18,7 @@ pub(super) fn configure(
     let bb = &d["skill"]["bb"];
     attack_bonus(skill, bb);
     unit.install_owned_hooks = Some(install_owned);
-    unit.kit_config = Some(Rc::new(Specter {
+    unit.kit_config = Some(std::sync::Arc::new(Specter {
         stun: (skill.id == SKILLS[1]).then(|| n(bb, "stun", 0.)),
         // 肉斩骨断: she does not retreat when her HP drops to 0 during the skill.
         undying: skill.id == SKILLS[1] && d["otherBody"] != true,

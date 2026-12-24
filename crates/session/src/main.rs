@@ -9,6 +9,10 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "simcore battle --data DIR < spec.json
 simcore bench --data DIR [--runs N] < spec.json
 simcore bench-match --data DIR [--mode MODE] [--seats 1..4] [--seed N] [--runs N]
@@ -191,7 +195,10 @@ fn run() -> Result<(), String> {
     if let Some(name) = options.keys().next() {
         return Err(format!("unknown option --{name}\n{USAGE}"));
     }
-    let spec = || serde_json::from_reader(io::stdin().lock()).map_err(|e| e.to_string());
+    let spec = || {
+        let text = io::read_to_string(io::stdin()).map_err(|e| e.to_string())?;
+        serde_json::from_str(&text).map_err(|e| e.to_string())
+    };
     let open = || Season::open(Path::new(&data));
     let output = match command.as_str() {
         "match" => return serve(&open()?),

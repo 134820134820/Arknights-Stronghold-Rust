@@ -4,7 +4,7 @@ use simcore_engine::engine::BuffTicker;
 
 const DOOM_CLIP: f64 = 80. / 30.;
 const DOOM_EVENT: f64 = 2.0;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     lasso: Value,
     doom: Value,
@@ -95,9 +95,7 @@ fn start_attack(b: &mut Battle, i: usize, n: usize) {
     // Targets are chosen when the shot is released, 30 frames into the 90-frame attack clip at base speed.
     let now = b.time();
     let a = b.actor_mut(i);
-    let Some((wind, _)) = a
-        .enemy_definition()
-        .and_then(|d| d.attack_swing(a.interval(), a.slow_down()))
+    let Some((wind, _)) = a.attack_swing()
     else {
         b.record_missing_field(i, "acdeer.attackTiming");
         return;

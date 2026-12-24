@@ -2,10 +2,7 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Attr, AuraClock, Battle, Buff, DT, DamageEvent, DeathReason, Flag, LEASE_HOLD, StatusEvent};
 use simcore_model::math::hypot;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const SKILLS: &[&str] = &["skchr_radian_1", "skchr_radian_2", "skchr_radian_3"];
 const TOWERS: [&str; 3] = [
@@ -74,7 +71,7 @@ pub(super) fn configure(
         if mode == 0 { "defPct" } else { "atkPct" },
         buff,
     );
-    u.kit_config = Some(Rc::new(Summoner {
+    u.kit_config = Some(std::sync::Arc::new(Summoner {
         mode,
         charge,
         cap: n(spec, "deckStack", charge),
@@ -114,7 +111,7 @@ fn tower_kit(_: &UnitContent, u: &mut UnitContent, d: &Value) -> Result<bool, St
         .as_array()
         .and_then(|t| t.iter().find_map(|v| v["bb"]["prism_atk_scale"].as_f64()))
         .unwrap_or(1.);
-    u.kit_config = Some(Rc::new(Tower {
+    u.kit_config = Some(std::sync::Arc::new(Tower {
         mode,
         link,
         life: n(&d["skill"]["bb"], "attack@projectile_life_time", 0.6),
@@ -122,7 +119,7 @@ fn tower_kit(_: &UnitContent, u: &mut UnitContent, d: &Value) -> Result<bool, St
     Ok(true)
 }
 fn pieces(b: &Battle, o: usize) -> Vec<usize> {
-    (0..b.operator_count())
+    b.ally_indices()
         .filter(|&j| {
             b.actors()[j].summon_owner() == Some(o)
                 && b.actors()[j].unit_config::<Tower>().is_some()
@@ -262,7 +259,7 @@ fn barrier(b: &mut Battle, j: usize, o: usize, ratio: f64) {
 }
 // Passes the link on through relay towers; `seen` keeps a tower from being used twice.
 fn relay_link(b: &mut Battle, asker: usize, target: usize, seen: &mut BTreeSet<usize>) {
-    for j in 0..b.operator_count() {
+    for j in b.ally_indices().collect::<Vec<_>>() {
         let a = &b.actors()[j];
         let Some(t) = a.unit_config::<Tower>() else {
             continue;

@@ -1,9 +1,8 @@
 // 凛御银灰 and his three eagle summons.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Attr, Battle, Buff, DamageEvent, Flag, StatusEvent};
+use simcore_engine::engine::{Actor, Attr, Battle, Buff, DamageEvent, Flag, StatusEvent, Grant};
 use simcore_engine::engine::{DT, SpGainOptions, SpSource};
-use std::rc::Rc;
 const S1: &str = "skchr_svash2_1";
 const S2: &str = "skchr_svash2_2";
 const S3: &str = "skchr_svash2_3";
@@ -83,7 +82,7 @@ pub(super) fn configure(
         _ => unreachable!(),
     };
     u.install_owned_hooks = Some(install_owner);
-    u.kit_config = Some(Rc::new(Kit {
+    u.kit_config = Some(std::sync::Arc::new(Kit {
         eye,
         grid: g,
         bb: bb.clone(),
@@ -137,14 +136,16 @@ fn pick(b: &Battle, waiting: &[usize], eye: f64) -> (Option<usize>, Vec<usize>) 
         });
     (nearest, left.to_vec())
 }
+/// The card's cost at the moment, raises and cuts included: the deck is sorted by it, and "nearest" and "lower"
+/// are places in the deck.
 fn cost(b: &Battle, i: usize) -> f64 {
-    b.actors()[i].base_deployment_cost()
+    b.actors()[i].redeployment_cost()
 }
 fn cut(b: &mut Battle, i: usize, amount: f64) {
     if amount <= 0. {
         return;
     }
-    let old = cost(b, i);
+    let old = b.actors()[i].base_deployment_cost();
     let a = b.actor_mut(i);
     a.content_mut()
         .get_or_default::<Waiting>()
@@ -181,14 +182,20 @@ fn fragile(b: &mut Battle, i: usize, j: usize, c: &Kit) {
         b.apply_status(Some(i), j, e);
     }
 }
-fn slash(b: &mut Battle, i: usize, c: &Kit) {
+/// S2's slash around `i`. The one stored on a waiting operator uses that operator's attack but has no source:
+/// its kills are nobody's. 凛御银灰's own is hers.
+fn slash(b: &mut Battle, i: usize, c: &Kit, stored: bool) {
     let amount = b.actors()[i].s.atk * n(&c.bb, "atk_scale", 1.);
     for j in b
         .revealed_grid_targets(i, &c.grid)
         .into_iter()
         .take(n(&c.bb, "max_target", 6.).max(1.) as usize)
     {
-        let mut e = DamageEvent::new(Some(i), DamageType::Phys, amount);
+        let mut e = if stored {
+            DamageEvent::sourceless(DamageType::Phys, amount, None, None)
+        } else {
+            DamageEvent::new(Some(i), DamageType::Phys, amount)
+        };
         e.is_skill = true;
         e.tags = vec!["skill", "svash2"];
         b.deal_damage(j, e);
@@ -335,38 +342,39 @@ fn install_owner(b: &mut Battle, owner: usize) {
     let Some(c) = b.actors()[i].unit_config::<Kit>().cloned() else {
         return;
     };
-    b.every_owned_effect(owner, 0.25, false, move |b| {
-        if !b.actors()[i].alive || b.actors()[i].hidden {
-            return true;
-        }
-        let m = if b.time() - b.actors()[i].deployed_at() >= n(&c.snow, "interval", 15.) - 1e-9 {
+    b.hold_timed_aura(owner, Watch::ALLIES, move |b, now| {
+        let up = b.actors()[i].alive && !b.actors()[i].hidden;
+        let double_at = b.actors()[i].deployed_at() + n(&c.snow, "interval", 15.);
+        let doubled = b.time() - b.actors()[i].deployed_at() >= n(&c.snow, "interval", 15.) - 1e-9;
+        let m = if doubled {
             2.
         } else {
             1.
         };
-        for j in 0..b.actors().len() {
-            let a = &b.actors()[j];
-            if !a.alive || !a.is_operator() || !super::group_tag::has_group_tag(a, "kjerag")
-            {
-                continue;
-            }
-            let mut mods = json!({});
-            for (key, v) in [
-                ("defFlat", n(&c.snow, "def", 0.)),
-                (
-                    "hpRegenRatio",
-                    n(&c.snow, "hp_recovery_per_sec_by_max_hp_ratio", 0.),
-                ),
-            ] {
-                if v != 0. {
-                    mods[key] = json!(v * m)
+        let all = 0..b.actors().len();
+        b.lease_strongest(
+            all,
+            "svash2:snow",
+            i,
+            Grant::ranked(m, n(&c.snow, "def", 0.) * m), // ranked by its DEF
+            |b, j| {
+                let a = &b.actors()[j];
+                up && a.alive && a.is_operator() && super::group_tag::has_group_tag(a, "kjerag")
+            },
+            |_, _| {
+                let mut mods = json!({});
+                for (key, v) in [
+                    ("defFlat", n(&c.snow, "def", 0.)),
+                    ("hpRegenRatio", n(&c.snow, "hp_recovery_per_sec_by_max_hp_ratio", 0.)),
+                ] {
+                    if v != 0. {
+                        mods[key] = json!(v * m)
+                    }
                 }
-            }
-            let mut aura = Buff::new("svash2:snow", mods);
-            aura.left = 0.5;
-            b.actor_mut(j).put(aura);
-        }
-        true
+                mods
+            },
+        );
+        if doubled { ON_CHANGE } else { double_at.max(now) }
     });
     let h = b.hooks_mut();
     h.on_before_status.on_owned(owner, 0, false, |b, _, j, e| {
@@ -444,7 +452,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 b.actor_mut(j).put(buff);
             }
             for _ in 0..casts {
-                slash(b, j, &c)
+                slash(b, j, &c, true)
             }
         }
     });
@@ -509,7 +517,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
             let list = waiting(b, i);
             deck(b, i, s, &c, &list);
         } else if s.id == S2 && c.default_slash {
-            slash(b, i, &c);
+            slash(b, i, &c, false);
         }
     });
     fn deck(b: &mut Battle, i: usize, s: &SkillContent, c: &Kit, list: &[usize]) {

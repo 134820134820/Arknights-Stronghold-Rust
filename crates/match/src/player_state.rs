@@ -9,6 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -77,10 +78,11 @@ pub struct PlayerState {
     pub pending_funds: f64,
     pub ready: bool,
     pub info_ready: bool,
-    pub loadout: Map<String, Value>,
-    pub ops: Map<String, Value>,
+    /// Shared by every copy of the match: only ever replaced whole.
+    pub loadout: Arc<Map<String, Value>>,
+    pub ops: Arc<Map<String, Value>>,
     pub stand_ins: Vec<String>,
-    pub diy: Map<String, Value>,
+    pub diy: Arc<Map<String, Value>>,
     pub diy_stock: DiyStock,
     pub diy_banned: Vec<String>,
     pub diy_bring: Option<Vec<String>>,
@@ -118,7 +120,7 @@ pub struct PlayerState {
     #[serde(skip)]
     pub(crate) observed_field: Option<&'static str>,
     #[serde(skip)]
-    pub diy_records: std::sync::Arc<BTreeMap<String, Value>>,
+    pub diy_records: Arc<BTreeMap<String, Value>>,
     // Optional name and temporary effect counters.
     pub deferred: Map<String, Value>,
 }
@@ -179,10 +181,10 @@ impl PlayerState {
             pending_funds: 0.,
             ready: false,
             info_ready: false,
-            loadout: Map::new(),
-            ops: Map::new(),
+            loadout: Arc::default(),
+            ops: Arc::default(),
             stand_ins: vec![],
-            diy: Map::new(),
+            diy: Arc::default(),
             diy_stock: DiyStock::default(),
             diy_banned: vec![],
             diy_bring: None,

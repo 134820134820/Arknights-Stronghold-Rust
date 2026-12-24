@@ -1,1 +1,1 @@
-abilities 3110 "uareap"
+abilities 3110 "uareap" |e| vec![skill_attack(3. * e.s("SkyProjectile", "atk_scale"), 0., 3., 1.1, e.cd("SkyProjectile"))]

@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, DamageEvent, Flag};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_christ_1", "skchr_christ_2"];
 
@@ -38,7 +37,7 @@ pub(super) fn configure(
             neural_scale: val("atk_scale_ep", 0.0),
         }));
     }
-    unit.kit_config = Some(Rc::new(Christine {
+    unit.kit_config = Some(std::sync::Arc::new(Christine {
         neural_ratio: if first {
             val("attack@ep_damage_ratio", 0.)
         } else {

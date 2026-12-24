@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{AttackType, Battle, Calculation, DamageEvent};
-use std::rc::Rc;
 
 const S1: &str = "skchr_svrash_1";
 const S2: &str = "skchr_svrash_2";
@@ -64,14 +63,14 @@ pub(super) fn configure(
     });
     unit.talents.push(Talent::RosterPermanent {
         key: "svrash:leader".into(),
-        characters: &[],
+        covers: |_, _| true,
         sourced: false,
         mods: vec![(
             "redeployMul".into(),
             (1. + n(talent, "respawn_time", -0.1)).max(0.),
         )],
     });
-    unit.kit_config = Some(Rc::new(SilverAsh {
+    unit.kit_config = Some(std::sync::Arc::new(SilverAsh {
         arts: n(&def["traitBb"], "atk_scale_m", 0.),
         elite_scale: n(talent, "atk_scale", 1.),
         skill_scale: n(bb, "atk_scale", 1.),

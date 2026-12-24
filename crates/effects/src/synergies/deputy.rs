@@ -34,31 +34,13 @@ fn apply_defense(b: &mut Battle, unit: usize, mods: &Value) {
     b.actor_mut(unit).put(buff);
 }
 
-pub(super) fn install_hooks(h: &mut Hooks) {
-    h.on_deploy.on(0, false, |b, unit, _| {
-        if !b.actors()[unit].is_map_unit() {
-            return;
-        }
-        let effects = b.field_effects(b.field_slot(unit));
-        if let Some(config) = effects.seat_state.get::<Deputy>() {
-            let mods = Value::Object(config.modifiers(effects.layers.live("deputShip")));
-            apply_defense(b, unit, &mods);
-        }
-    });
-}
-
 pub(super) fn refresh(battle: &mut Battle, seat: usize) {
     let effects = battle.field_effects(seat);
     let Some(config) = effects.seat_state.get::<Deputy>() else {
         return;
     };
     let mods = Value::Object(config.modifiers(effects.layers.live("deputShip")));
-    for unit in seat_operators(battle, seat) {
+    for unit in seat_characters(battle, seat) {
         apply_defense(battle, unit, &mods);
-    }
-    for unit in 0..battle.actors().len() {
-        if battle.actors()[unit].is_map_unit() && battle.field_slot(unit) == seat {
-            apply_defense(battle, unit, &mods);
-        }
     }
 }

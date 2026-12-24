@@ -3,12 +3,15 @@ use serde_json::json;
 use simcore_engine::engine::{
     Attr, Battle, Buff, DT, DamageEvent, EnemyShotTarget, Flag, hooks::Hooks,
 };
-use std::rc::Rc;
+use simcore_model::projectile_flight::flight;
 
 const S1: &str = "skchr_phenxi_1";
 const S2: &str = "skchr_phenxi_2";
 const S3: &str = "skchr_phenxi_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
+
+/// The second frame of the shot (its event is at 0.033333 s).
+const S3_EVENT: f64 = 2. * DT;
 
 const PEAK: &str = "talent:phenxi:peak";
 const SPEED: &str = "talent:phenxi:aspd";
@@ -76,7 +79,7 @@ pub(super) fn configure(
         }
     }
     let low = n(bb, "attack@atk_scale_2", 1.);
-    unit.kit_config = Some(Rc::new(Fiammetta {
+    unit.kit_config = Some(std::sync::Arc::new(Fiammetta {
         bleed: n(t0, "hp_ratio", 0.),
         floor: n(t0, "min_hp_ratio", 0.),
         bleed_interval: n(t0, "interval", 0.1).max(0.05),
@@ -197,26 +200,20 @@ fn fire_s3(b: &mut Battle, i: usize, c: Fiammetta) {
         .max();
     let Some((_, x, y)) = point else { return };
     let point = (f64::from(x), f64::from(y));
-    b.record_skill_attack(i);
-    if let Some(speed) = Projectile::Bomb.speed() {
-        b.enemy_projectile(
-            i,
-            EnemyShotTarget::Point(point.0, point.1),
-            speed,
-            false,
-            move |b, _, _, _| {
-                blast(
-                    b,
-                    i,
-                    point,
-                    2.,
-                    c.blast,
-                    "phenxi:s3",
-                    Some((c.core, c.mark)),
-                ); // S3 blast
-            },
-        );
-    }
+    let seq = b.actors()[i].deployment();
+    // The strike, at most at its own speed; then the shell appears on the tile and bursts as its life ends,
+    // however far the tile is.
+    b.after_effect(S3_EVENT, false, move |b| {
+        let a = &b.actors()[i];
+        if !a.alive || a.deployment() != seq || !a.active || a.flag(Flag::Stun) {
+            return;
+        }
+        b.record_skill_attack(i);
+        b.after_effect(flight("projectile_chr_phenxi_s3").life, false, move |b| {
+            // S3's radius.
+            blast(b, i, point, 2., c.blast, "phenxi:s3", Some((c.core, c.mark)));
+        });
+    });
 }
 
 fn sync_peak(b: &mut Battle, i: usize, c: Fiammetta) {
@@ -264,7 +261,8 @@ fn sync_buff(b: &mut Battle, i: usize, key: &str, modifier: &str, value: f64) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_deploy.on(0, false, |b, i, _| {
+    // The bleeding starts at the end of the entrance.
+    h.on_located.on(0, false, |b, i, _| {
         let Some(c) = b.actors()[i].unit_config::<Fiammetta>().copied() else {
             return;
         };
@@ -282,6 +280,11 @@ pub(super) fn install(h: &mut Hooks) {
                 true
             });
         }
+    });
+    h.on_deploy.on(0, false, |b, i, _| {
+        let Some(c) = b.actors()[i].unit_config::<Fiammetta>().copied() else {
+            return;
+        };
         // Also runs at the opening deployment, before the 灵巧 aura is refreshed.
         sync_peak(b, i, c);
         sync_speed(b, i, c);

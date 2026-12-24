@@ -1,1 +1,1 @@
-abilities 2838 "chghmr"
+abilities 2838 "chghmr" |e| vec![first_strike(1. + e.s("PowerHit", "atk"), 1.)]

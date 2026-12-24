@@ -1,1 +1,6 @@
-abilities 3053 "messengerHeadshot"
+abilities 3053 "messengerHeadshot" |e| vec![
+    ground_only(),
+    first_strike(e.t("shotbuff.attack@headshot_atk_scale"), 1.),
+    disable(e.t("shotbuff.attack@headshot_disarmed_duration")),
+    phase_change(2.),
+]

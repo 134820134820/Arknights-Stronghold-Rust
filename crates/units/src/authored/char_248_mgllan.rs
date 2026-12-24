@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DeathReason, Flag};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_mgllan_1", "skchr_mgllan_2", "skchr_mgllan_3"];
 const DRONES: &[&str] = &[
@@ -76,7 +75,7 @@ pub(super) fn configure(
     };
     u.board_token = Some(drone_kit);
     u.install_owned_hooks = Some(install_magallan);
-    u.kit_config = Some(Rc::new(Magallan {
+    u.kit_config = Some(std::sync::Arc::new(Magallan {
         mode,
         charge,
         capacity: n(stock, "deckStack", charge).floor().max(0.),
@@ -111,7 +110,7 @@ fn drone_kit(_: &UnitContent, u: &mut UnitContent, d: &Value) -> Result<bool, St
     };
     let owner_hidden = talent("e_hidden_duration");
     let fallback = [[1, 0], [0, -1], [0, 0], [0, 1], [-1, 0]];
-    u.kit_config = Some(Rc::new(Drone {
+    u.kit_config = Some(std::sync::Arc::new(Drone {
         mode,
         hidden: talent("hidden_duration").map_or(20., |t| n(&t["bb"], "hidden_duration", 20.)),
         owner_hidden: owner_hidden.map_or(0., |t| n(&t["bb"], "e_hidden_duration", 0.)),

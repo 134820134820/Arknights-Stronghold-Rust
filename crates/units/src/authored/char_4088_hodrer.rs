@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, BuffTicker, DamageEvent, Flag, HealOptions};
-use std::{collections::BTreeSet, rc::Rc};
+use std::collections::BTreeSet;
 
 const S1: &str = "skchr_hodrer_1";
 const S2: &str = "skchr_hodrer_2";
@@ -77,7 +77,7 @@ pub(super) fn configure(
         }
     }
     skill.mods.extend(mods);
-    unit.kit_config = Some(Rc::new(Hodrer {
+    unit.kit_config = Some(std::sync::Arc::new(Hodrer {
         heal: match skill.id.as_str() {
             S1 => n(bb, "hp_ratio", 0.),
             S3 => n(bb, "attack@hp_ratio", 0.),
@@ -103,14 +103,12 @@ fn aura(b: &mut Battle, i: usize) {
     let Some(c) = source.unit_config::<Hodrer>() else {
         return;
     };
-    if !source.alive || source.hidden || !(c.protect > 0. || c.boost != 1.) {
-        return;
-    }
+    let on = source.alive && !source.hidden;
     let (protect, boost) = (c.protect, c.boost);
     let targets: Vec<_> = (0..b.actors().len())
         .filter(|&j| {
             let a = &b.actors()[j];
-            a.alive
+            on && a.alive
                 && !a.hidden
                 && !a.is_enemy()
                 && !a.is_device()
@@ -118,27 +116,14 @@ fn aura(b: &mut Battle, i: usize) {
                 && b.inside_range(i, j, &c.area)
         })
         .collect();
-    for j in targets {
-        if protect > 0. {
-            b.apply_strongest(
-                j,
-                "protect",
-                0.25 + 0.1,
-                protect,
-                json!({"physTakenMul":1. - protect,"artsTakenMul":1. - protect}),
-                Some(i),
-            );
-        }
-        if boost != 1. {
-            b.apply_strongest(
-                j,
-                "talent:hodrer:dmgUp",
-                0.25 + 0.1,
-                boost,
-                json!({"physDealtMul":boost}),
-                Some(i),
-            );
-        }
+    let all = 0..b.actors().len();
+    if protect > 0. {
+        b.lease_protect(all, i, |_, j| targets.contains(&j).then_some(protect));
+    }
+    if boost != 1. {
+        b.lease_on(&targets, "talent:hodrer:dmgUp", i, boost, || {
+            json!({"physDealtMul":boost})
+        });
     }
 }
 
@@ -179,15 +164,7 @@ pub(super) fn install(h: &mut Hooks) {
             .unit_config::<Hodrer>()
             .is_some_and(|c| c.protect > 0. || c.boost != 1.)
         {
-            b.every_owned_effect(i, 0.25, false, move |b| {
-                aura(b, i);
-                true
-            });
-        }
-    });
-    h.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
-            aura(b, i);
+            b.hold_aura_on(i, Watch::ANYONE, move |b| aura(b, i));
         }
     });
     h.on_deploy.on(0, false, |b, i, _| {
@@ -197,7 +174,6 @@ pub(super) fn install(h: &mut Hooks) {
                 .get_or_default::<Tracks>()
                 .first_stun
                 .clear();
-            aura(b, i);
         }
     });
     h.on_attack.on(0, false, |b, i, _, is_skill, _| {

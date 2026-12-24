@@ -1,7 +1,5 @@
 use super::*;
-use serde_json::json;
-use simcore_engine::engine::{Battle, Buff};
-use std::rc::Rc;
+use simcore_engine::engine::{Attr, Battle};
 
 pub(super) const SKILLS: &[&str] = &["skchr_swllow_1", "skchr_swllow_2"];
 
@@ -35,7 +33,7 @@ pub(super) fn configure(
     }
     let aspd = n(&d["moduleTalents"], "attack_speed", 0.0);
     if aspd > 0.0 {
-        unit.kit_config = Some(Rc::new(ModuleAspd(aspd)));
+        unit.kit_config = Some(std::sync::Arc::new(ModuleAspd(aspd)));
         unit.install_owned_hooks = Some(install_module);
     }
     Ok(())
@@ -44,21 +42,10 @@ pub(super) fn configure(
 #[derive(Debug)]
 struct ModuleAspd(f64);
 
-// The module's timer keeps its cadence across redeploys.
 fn install_module(battle: &mut Battle, i: usize) {
     let &ModuleAspd(aspd) = battle.actors()[i].unit_config::<ModuleAspd>().unwrap();
-    battle.every_owned_effect(i, 0.1, false, move |battle| {
-        let key = "swllow:ground";
-        let actor = &battle.actors()[i];
-        let in_range = actor.is_alive() && battle.range_has(i, true, 1);
-        let has_buff = actor.buffs().iter().any(|buff| buff.key == key);
-        match (in_range, has_buff) {
-            (true, false) => battle
-                .actor_mut(i)
-                .put(Buff::new(key, json!({"aspd": aspd}))),
-            (false, true) => battle.actor_mut(i).remove(key),
-            _ => {}
-        }
-        true
+    battle.hold_aura_on(i, Watch::ANYONE, move |battle| {
+        let on = battle.actors()[i].is_alive() && battle.range_has(i, true, 1);
+        battle.hold_stats(i, "swllow:ground", on.then(|| [(Attr::Aspd, aspd)]));
     });
 }

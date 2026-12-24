@@ -22,13 +22,17 @@ pub(super) fn build(data: &Value) -> Box<dyn Rule> {
 }
 
 impl Rule for Infection {
-    fn refresh(&self, actor: &mut Actor, _tile: Option<usize>, _now: f64) {
-        if actor.reapply_terrain(KEY, self.duration) {
-            return;
+    fn refresh(&self, actor: &mut Actor, _tile: Option<usize>, _now: f64) -> f64 {
+        if !self.sustain(actor) {
+            let mut buff = Buff::stats(KEY, [(Attr::AtkPct,self.atk),(Attr::Aspd,self.aspd)]);
+            buff.left = self.duration;
+            actor.put(buff);
         }
-        let mut buff = Buff::stats(KEY, [(Attr::AtkPct,self.atk),(Attr::Aspd,self.aspd)]);
-        buff.left = self.duration;
-        actor.put(buff);
+        ON_CHANGE
+    }
+
+    fn sustain(&self, actor: &mut Actor) -> bool {
+        actor.reapply_terrain(KEY, self.duration)
     }
 
     fn pulse(&self) -> Option<Pulse> {

@@ -5,7 +5,7 @@ const SHELL_CLIP: f64 = 70. / 30.; // Cast length of skill 1.
 // The shell leaves 1.2333 s into the cast, not when the cast starts.
 const SHELL_EVENT: f64 = 1.2333;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     shell: Option<(f64, f64)>,
     revive: Option<(f64, f64)>,
@@ -258,7 +258,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             a.remove("boss:helmGuard");
         }
     }),
-    prepare_strike: Some(|b, i, _, targets, _| {
+    lock_targets: Some(|b, i, _, targets| {
         let choices = candidates(b, i);
         if !choices.is_empty() {
             let j = choices[(b.rng_draw() * choices.len() as f64) as usize];

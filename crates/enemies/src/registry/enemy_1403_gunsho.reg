@@ -1,1 +1,1 @@
-abilities 3740 "rapidCrossbow"
+abilities 3740 "rapidCrossbow" |e| vec![line_attack(3., e.cd("CrossAttack"))]

@@ -1,20 +1,22 @@
 use super::{tier5::*, *};
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealOptions, SpGainOptions, SpSource,
+    Attr, Actor, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealOptions, SpGainOptions, SpSource,
     stage::COLS,
 };
-use std::rc::Rc;
 
 const S1: &str = "skchr_blaze2_1";
 const S2: &str = "skchr_blaze2_2";
 const S3: &str = "skchr_blaze2_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
-const NEARBY_RADIUS: f64 = 1.7; // in tiles
-const SPLASH_RADIUS: f64 = 1.7; // S3 splash, in tiles
-const MELT_ATK: &str = "blaze2:meltAtk"; // 熔点引爆 module buff
-const DOWNED: &str = "blaze2:downed"; // held between a fatal hit and the revive
+const NEARBY_RADIUS: f64 = 1.7; // Reach of the burn around her, in tiles.
+const SPLASH_RADIUS: f64 = 1.7; // S3's splash radius.
+const MELT_ATK: &str = "blaze2:meltAtk"; // 熔点引爆's bonus.
+const AID: &str = "blaze2:aid";
+const GROUND: &str = "blaze2:ground";
+const UNDEAD: f64 = 0.3; // Seconds nothing can hurt her as she falls.
+const DOWNED: &str = "blaze2:downed"; // Her fall has been answered.
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum SelectedSkill {
@@ -100,7 +102,7 @@ pub(super) fn configure(
         s.range = grid(&raw["rangeGrid"]);
     }
     u.install_owned_hooks = Some(install_owned);
-    u.kit_config = Some(Rc::new(Blaze {
+    u.kit_config = Some(std::sync::Arc::new(Blaze {
         skill,
         arts: n(bb, "atk_scale", 0.),
         burn: n(
@@ -154,12 +156,10 @@ fn state(b: &mut Battle, i: usize) -> &mut State {
 #[derive(Debug, Default)]
 struct BurnReceipts(Vec<f64>);
 
-// One Arts hit of the burning tiles or S1. It is marked so that the damage actually dealt is recorded.
-fn burn_hit(b: &mut Battle, i: usize, j: usize, c: Blaze, tag: &'static str) {
-    let mut hit = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack() * c.arts);
-    hit.is_skill = true;
-    hit.tags = vec!["skill", tag];
-    hit.mark::<BurnReceipts>(i);
+/// Deals `hit` to `j`, then burn buildup from the same source for `ratio` of the Arts damage that got through.
+fn burning_hit(b: &mut Battle, j: usize, mut hit: DamageEvent, ratio: f64) {
+    let (source, credit, killer, tags) = (hit.source, hit.credit, hit.killer, hit.tags.clone());
+    hit.mark::<BurnReceipts>(j);
     b.actor_mut(j)
         .content_mut()
         .get_or_default::<BurnReceipts>()
@@ -173,11 +173,13 @@ fn burn_hit(b: &mut Battle, i: usize, j: usize, c: Blaze, tag: &'static str) {
         .0
         .pop()
         .unwrap_or_default();
-    if dealt > 0. && b.actors()[j].alive {
-        let mut hit = DamageEvent::new(Some(i), DamageType::Element, dealt * c.burn);
-        hit.element = Some("burn");
-        hit.tags = vec!["skill", tag];
-        b.deal_damage(j, hit);
+    if dealt > 0. && ratio > 0. && b.actors()[j].alive {
+        let mut burn = DamageEvent::new(source, DamageType::Element, dealt * ratio);
+        burn.credit = credit;
+        burn.killer = killer;
+        burn.element = Some("burn");
+        burn.tags = tags;
+        b.deal_damage(j, burn);
     }
 }
 
@@ -192,15 +194,15 @@ fn element_hit(b: &mut Battle, i: usize, j: usize, scale: f64, tag: &'static str
     }
 }
 
-// Tick of the S1 buff: burns the enemies around its bearer.
+/// S1 on its ally: it burns the enemies around with the attack 烛煌 had when it started.
 fn aid_pulse(b: &mut Battle, bearer: usize, buff: &Buff) {
-    // The ticker's data holds the caster's index; the buff's source is left unset.
-    let i = buff.ticker.map_or(0., |t| t.data) as usize;
-    let Some(c) = b.actors()[i].unit_config::<Blaze>().copied() else {
-        return;
-    };
+    let (Some(i), Some(clock)) = (buff.source, buff.ticker) else { return };
+    let c = *b.actors()[i].unit_config::<Blaze>().unwrap();
     for j in b.foes_in_radius(b.actors()[bearer].position(), c.radius) {
-        burn_hit(b, i, j, c, "blazeAid");
+        let mut hit = DamageEvent::sourceless(DamageType::Arts, clock.data * c.arts, None, Some(i));
+        hit.is_skill = true;
+        hit.tags = vec!["skill", "blazeAid"];
+        burning_hit(b, j, hit, c.burn);
     }
 }
 
@@ -223,48 +225,101 @@ fn start_aid(b: &mut Battle, i: usize) {
 
 fn spell_aid(b: &mut Battle, i: usize, c: Blaze) {
     if let Some(j) = b.spell_targets(i).first().copied().filter(|&j| b.actors()[j].alive) {
-        let mut buff = Buff::new(&format!("blaze2:aid:{}", i + 1), Value::Null);
+        // One for every 烛煌: a later cast only fills up the running burn's time
+        let mut buff = Buff::new(AID, Value::Null);
+        buff.source = Some(i);
         buff.left = c.duration;
         buff.ticker = Some(BuffTicker {
             interval: c.interval,
             acc: 0.,
-            data: i as f64,
+            data: b.actors()[i].attack(),
             tick: aid_pulse,
         });
-        b.actor_mut(j).put(buff);
+        b.actor_mut(j).put_or_extend(buff);
     }
 }
 
-// S2's burning tiles: refreshed every AURA_IV, dealing damage once per second.
-fn burn_tiles(b: &mut Battle, i: usize, c: Blaze) {
-    let s = state(b, i);
-    let Some(tiles) = s.tiles.as_ref().filter(|tiles| !tiles.is_empty()).cloned() else {
-        return;
-    };
-    s.elapsed += AURA_IV;
-    let damage = s.elapsed >= 1. - 1e-9;
-    if damage {
-        s.elapsed -= 1.;
-    }
-    let key = format!("blaze2:ground:{}", i + 1);
-    for j in 0.. {
-        let Some(a) = b.actors().get(j) else { break };
-        if a.is_enemy()
-            && a.alive
-            && !a.hidden
-            && !a.is_flying()
-            && tiles.iter().any(|&key| {
-                let key = i32::from(key);
-                // Burning ground checks occupied tiles, without the extra attack-range collider.
-                a.body_tile_reach((key / COLS, key % COLS)) == 0
-            })
+/// S2's effect on `enemy` standing on the burning `tile` of `source`.
+#[derive(Clone, Copy, Debug)]
+struct OnTile {
+    source: usize,
+    enemy: usize,
+    tile: u16,
+    /// Its next hit, once it is the enabled one.
+    next: Option<f64>,
+}
+
+/// Every such effect, oldest first.
+#[derive(Debug, Default)]
+struct BurningGround(Vec<OnTile>);
+
+/// One frame of S2's burning ground. An enemy takes the effect as it steps on a burning tile and loses it as it
+/// leaves or the skill ends. Only an enemy's oldest one counts: it slows, hits at once and then every second of
+/// its own.
+fn burning_ground(b: &mut Battle, now: f64, slots: &[usize]) {
+    let mut lit: Vec<(usize, Vec<u16>)> = Vec::new();
+    for &i in slots {
+        if let Some(tiles) = b.actors()[i].content().get::<State>().and_then(|s| s.tiles.clone())
+            && !tiles.is_empty()
         {
-            let mut buff = Buff::new(&key, json!({"movePct":c.move_mul}));
-            buff.left = AURA_DUR;
-            b.actor_mut(j).put(buff);
-            if damage {
-                burn_hit(b, i, j, c, "blazeGround");
+            lit.push((i, tiles));
+        }
+    }
+    if lit.is_empty() && b.content().get::<BurningGround>().is_none_or(|g| g.0.is_empty()) {
+        return;
+    }
+    let mut held = std::mem::take(&mut b.content_mut().get_or_default::<BurningGround>().0);
+    let mut stood: Vec<usize> = held.iter().map(|x| x.enemy).collect();
+    // Burning ground checks occupied tiles, without the extra attack-range collider.
+    let on = |a: &Actor, key: u16| {
+        let key = i32::from(key);
+        a.alive && !a.hidden && !a.is_flying() && a.body_tile_reach((key / COLS, key % COLS)) == 0
+    };
+    held.retain(|x| {
+        lit.iter().any(|(i, tiles)| *i == x.source && tiles.contains(&x.tile)) && on(&b.actors()[x.enemy], x.tile)
+    });
+    for (source, tiles) in lit {
+        for tile in tiles {
+            for (enemy, a) in b.actors().iter().enumerate() {
+                if a.is_enemy()
+                    && on(a, tile)
+                    && !held.iter().any(|x| (x.source, x.enemy, x.tile) == (source, enemy, tile))
+                {
+                    held.push(OnTile { source, enemy, tile, next: None });
+                    stood.push(enemy);
+                }
             }
+        }
+    }
+    stood.sort_unstable();
+    stood.dedup();
+    let mut due = Vec::new();
+    for enemy in stood {
+        let enabled = held.iter_mut().find(|x| x.enemy == enemy);
+        let slowed = b.actors()[enemy].buffs().iter().find(|f| f.key == GROUND).map(|f| f.source);
+        let Some(x) = enabled else {
+            b.actor_mut(enemy).remove(GROUND);
+            continue;
+        };
+        if slowed != Some(Some(x.source)) {
+            let c = b.actors()[x.source].unit_config::<Blaze>().unwrap();
+            let mut slow = Buff::new(GROUND, json!({"movePct": c.move_mul}));
+            slow.source = Some(x.source);
+            b.actor_mut(enemy).put(slow);
+        }
+        if now + 1e-9 >= x.next.unwrap_or(now) {
+            x.next = Some(x.next.unwrap_or(now) + 1.);
+            due.push((x.source, enemy));
+        }
+    }
+    b.content_mut().get_or_default::<BurningGround>().0 = held;
+    for (i, j) in due {
+        if b.actors()[j].alive {
+            let c = *b.actors()[i].unit_config::<Blaze>().unwrap();
+            let mut hit = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack() * c.arts);
+            hit.is_skill = true;
+            hit.tags = vec!["skill", "blazeGround"];
+            burning_hit(b, j, hit, c.burn);
         }
     }
 }
@@ -321,26 +376,7 @@ fn downed_counter(b: &mut Battle, i: usize, hit: &DamageEvent) {
     );
     counter.can_dodge = false;
     counter.tags = vec!["talent", "counter"];
-    counter.mark::<BurnReceipts>(i);
-    b.actor_mut(j)
-        .content_mut()
-        .get_or_default::<BurnReceipts>()
-        .0
-        .push(0.);
-    b.deal_damage(j, counter);
-    let dealt = b
-        .actor_mut(j)
-        .content_mut()
-        .get_or_default::<BurnReceipts>()
-        .0
-        .pop()
-        .unwrap_or_default();
-    if dealt > 0. && c.counter_burn > 0. && b.actors()[j].alive {
-        let mut burn = DamageEvent::new(Some(i), DamageType::Element, dealt * c.counter_burn);
-        burn.element = Some("burn");
-        burn.tags = vec!["talent", "counter"];
-        b.deal_damage(j, burn);
-    }
+    burning_hit(b, j, counter, c.counter_burn);
 }
 
 pub(super) fn install(h: &mut Hooks) {
@@ -349,28 +385,19 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = b.actors()[i].unit_config::<Blaze>().copied() else {
             return;
         };
-        if c.burst_sp > 0. || c.skill == SelectedSkill::Ground {
-            b.every_owned_effect(i, AURA_IV, false, move |b| {
+        if c.burst_sp > 0. {
+            b.hold_aura_on(i, Watch::ANYONE, move |b| {
                 let a = &b.actors()[i];
-                if a.alive && !a.hidden {
-                    if c.burst_sp > 0.
-                        && b.range_targets_in_index_order(i, false)
-                            .iter()
-                            .any(|&j| b.actors()[j].flag(Flag::BurstLock))
-                    {
-                        let mut buff =
-                            Buff::new("blaze2:module", json!({"spRecoveryFlat":c.burst_sp}));
-                        buff.left = AURA_DUR;
-                        b.actor_mut(i).put(buff);
-                    }
-                    if c.skill == SelectedSkill::Ground {
-                        burn_tiles(b, i, c);
-                    }
-                }
-                true
+                let on = a.alive
+                    && !a.hidden
+                    && b.range_targets_in_index_order(i, false)
+                        .iter()
+                        .any(|&j| b.actors()[j].flag(Flag::BurstLock));
+                b.hold_stats(i, "blaze2:module", on.then(|| [(Attr::SpRecoveryFlat, c.burst_sp)]));
             });
         }
     });
+    on_kit_tick::<Blaze>(h, burning_ground);
     h.on_skill_open.on(0, false, |b, i, _| {
         let Some(c) = b.actors()[i].unit_config::<Blaze>().copied() else {
             return;
@@ -440,7 +467,7 @@ pub(super) fn install(h: &mut Hooks) {
     // The burning tiles and S1 need the damage their hits actually dealt.
     h.on_damage_applied.on(0, false, |b, j, hit, _, removed| {
         // Capture this hit's HP drop before other callbacks can change the target's HP.
-        if hit.source.is_some_and(|i| hit.marked_by::<BurnReceipts>(i))
+        if hit.marked_by::<BurnReceipts>(j)
             && let Some(receipt) = b
                 .actor_mut(j)
                 .content_mut()
@@ -522,7 +549,7 @@ fn install_owned(b: &mut Battle, owner: usize) {
                 mods(&[("hpRegenRatio", c.regen), ("blockCnt", -99.)]),
             );
             buff.set_absorption(c.shield);
-            buff.flags = json!({"disarm":true,"noHeal":true});
+            buff.flags = json!({"disarm":true,"noHeal":true,"sleepImmune":true});
             buff.ticker = Some(BuffTicker {
                 interval: 0.2,
                 acc: 0.,
@@ -530,6 +557,11 @@ fn install_owned(b: &mut Battle, owner: usize) {
                 tick: revive,
             });
             b.actor_mut(i).put(buff);
+            // nothing can hurt her while she falls
+            let mut undead = Buff::new("blaze2:undead", Value::Null);
+            undead.left = UNDEAD;
+            undead.flags = json!({"invulnerable":true,"undeadable":true});
+            b.actor_mut(i).put(undead);
         });
     if c.burst_scale > 1. {
         h.on_damage_hit.on_owned(owner, 0, false, |b, j, hit| {

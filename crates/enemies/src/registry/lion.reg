@@ -1,1 +1,11 @@
-abilities 3003 "lion"
+abilities 3003 "lion" |e| vec![
+    unblockable(),
+    stationary(),
+    immovable(),
+    skill_attack(e.s("equip", "atk_scale"), 0., 0., 1., e.cd("equip")),
+    barrier(e.s("store", "dynamic"), 0., e.cd("equip")),
+    front_reduction(e.s("store", "damage_resistance")),
+    disable(num(&e.record["equipment"][2], "1.disarmed_duration", 0.)),
+    armor_up(0., e.t("advance.def"), e.t("advance.magic_resistance")),
+    phase_change(2.),
+]

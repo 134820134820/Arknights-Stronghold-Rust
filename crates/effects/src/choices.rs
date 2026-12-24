@@ -1,5 +1,6 @@
 use super::*;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, HealOptions};
+use simcore_engine::engine::hooks::Watch;
+use simcore_engine::engine::{DamageEvent, Flag, HealOptions};
 use simcore_model::combat::DamageType;
 use std::collections::BTreeMap;
 
@@ -9,6 +10,10 @@ struct Card {
     min_row: Option<f64>,
     mods: Value,
 }
+
+/// The cards whose condition held when the battle started. Every character that lands later takes them too.
+#[derive(Debug, Default)]
+struct Granted(Vec<(String, Value)>);
 
 #[derive(Debug)]
 struct Flawless {
@@ -92,12 +97,17 @@ pub(super) fn prepare(
     Ok(())
 }
 
+/// 满血攻防 and 受伤回血 ask for no profession: they reach every ally, summons and map units included, and no device.
+fn unmasked_in(actor: &Actor) -> bool {
+    actor.is_operator() || actor.is_summon()
+}
+
 // Keep one buff per pick, and preserve its order while active.
 fn sync_flawless(battle: &mut Battle, damaged: Option<usize>) {
     let mut changes = Vec::new();
     let mut check = |unit: usize| {
         let actor = &battle.actors()[unit];
-        if !actor.is_operator() {
+        if !unmasked_in(actor) {
             return;
         }
         let Some((effects, _)) = battle.owner_effects(unit) else {
@@ -115,7 +125,7 @@ fn sync_flawless(battle: &mut Battle, damaged: Option<usize>) {
     if let Some(unit) = damaged {
         check(unit);
     } else {
-        // Include late operators and fallen units that need their buff removed.
+        // Include late arrivals and fallen units that need their buff removed.
         battle.ally_indices().for_each(check);
     }
     for (unit, key, buff) in changes {
@@ -134,7 +144,7 @@ fn recover_after_damage(battle: &mut Battle, unit: usize, damage: &DamageEvent, 
     if !(amount > 0.)
         || damage.kind == DamageType::Element
         || damage.tags.contains(&"hpLoss")
-        || !(target.is_operator() || target.is_summon())
+        || !unmasked_in(target)
         || !target.is_alive()
         || target.is_hidden()
         || target.current_hp() <= 0.
@@ -147,6 +157,15 @@ fn recover_after_damage(battle: &mut Battle, unit: usize, damage: &DamageEvent, 
         .and_then(|(effects, _)| effects.seat_state.get::<SelfRecovery>())
     {
         battle.heal_with_options(None, unit, heal.0, HealOptions::SELF);
+    }
+}
+
+pub(super) fn land(battle: &mut Battle, unit: usize) {
+    let granted = battle.field_effects(battle.field_slot(unit)).seat_state.get::<Granted>();
+    for (key, mods) in granted.map(|cards| cards.0.clone()).unwrap_or_default() {
+        let mut buff = Buff::new(&key, mods);
+        buff.persist = true;
+        battle.actor_mut(unit).put(buff);
     }
 }
 
@@ -165,13 +184,8 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
                 *rows.entry(actor.tile().0).or_insert(0) += 1;
             }
             let most = rows.values().copied().max().unwrap_or(0) as f64;
-            let operators: Vec<_> = battle
-                .deployment_members(true)
-                .filter(|(_, a)| a.field_seat() == Some(seat))
-                .map(|(i, _)| i)
-                .collect();
             // Row-gated cards come after the cards that are always enabled.
-            let buffs: Vec<_> = cards
+            let granted = cards
                 .iter()
                 .filter(|card| card.min_row.is_none())
                 .chain(
@@ -179,16 +193,11 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
                         .iter()
                         .filter(|card| card.min_row.is_some_and(|n| most >= n)),
                 )
-                .map(|card| {
-                    let mut buff = Buff::new(&card.key, card.mods.clone());
-                    buff.persist = true;
-                    buff
-                })
+                .map(|card| (card.key.clone(), card.mods.clone()))
                 .collect();
-            for buff in buffs {
-                for &i in &operators {
-                    battle.actor_mut(i).put(buff.clone());
-                }
+            battle.field_effects_mut(seat).seat_state.insert(Granted(granted));
+            for unit in seat_characters(battle, seat) {
+                land(battle, unit);
             }
         }
     });
@@ -223,7 +232,7 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
             battle
                 .hooks_mut()
                 .on_tick
-                .on(0, false, |b, _| sync_flawless(b, None));
+                .watch(None, Watch::ALLIES | Watch::HEALTH, |b, _| sync_flawless(b, None));
         }
     });
 }

@@ -6,7 +6,7 @@ const ENHANCE: f64 = 0.333333;
 const SKILL: &str = "ForeverEnhance";
 
 /// How many times it can cast ForeverEnhance: it starts with full SP, each cast costs 1 and none is recovered.
-fn max_sp(enemy: &str) -> u32 {
+pub(super) fn max_sp(enemy: &str) -> u32 {
     match enemy {
         "enemy_10087_hlchgr" => 5,
         "enemy_10087_hlchgr_2" => 7,
@@ -14,7 +14,7 @@ fn max_sp(enemy: &str) -> u32 {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     interval: f64,
     speed: f64,

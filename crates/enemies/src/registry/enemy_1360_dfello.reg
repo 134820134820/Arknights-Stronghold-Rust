@@ -1,1 +1,5 @@
-abilities 2895 "dfello"
+abilities 2895 "dfello" |e| vec![
+    conditional_damage(1. + e.t("DamageUp.scale_ratio")),
+    lifesteal(e.t("vampire.heal_scale")),
+    death_spawn(e.t("Summon.cnt")),
+]

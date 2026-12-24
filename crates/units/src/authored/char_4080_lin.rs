@@ -2,7 +2,6 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_engine::engine::{SpGainOptions, SpSource, Battle, Buff, DT, DamageEvent, Flag};
-use std::rc::Rc;
 
 const S1: &str = "skchr_lin_1";
 const S2: &str = "skchr_lin_2";
@@ -70,7 +69,7 @@ pub(super) fn configure(
         }
     }
     let shield = n(glass, "value", 200.);
-    unit.kit_config = Some(Rc::new(Lin {
+    unit.kit_config = Some(std::sync::Arc::new(Lin {
         shield,
         burst: n(glass, "atk_scale", 1.),
         stun: n(glass, "stun", 1.),

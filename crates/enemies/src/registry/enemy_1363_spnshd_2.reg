@@ -1,1 +1,5 @@
-abilities 2898 "spnshd"
+abilities 2898 "spnshd" |e| vec![
+    retaliate(),
+    aspd_down(-e.t("Summon.attack_speed"), 0., 0., e.t("Summon.duration")),
+    death_spawn(e.t("Summon.cnt")),
+]

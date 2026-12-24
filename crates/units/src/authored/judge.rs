@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, hooks::Hooks};
-use std::rc::Rc;
 
 const S1: &str = "skchr_judge_1";
 const S2: &str = "skchr_judge_2";
@@ -91,7 +90,7 @@ pub(super) fn configure(
             mods: Vec::new(),
         });
     }
-    u.kit_config = Some(Rc::new(Judgment {
+    u.kit_config = Some(std::sync::Arc::new(Judgment {
         cap: n(defense, "max_hp_ratio", 3.), // barrier cap as a multiple of max HP
         born: n(defense, "born_hp_ratio", 0.),
         kill: n(defense, "kill_hp_ratio", 0.),
@@ -311,8 +310,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         match k.id.as_str() {
             S1 => {
                 let scale = c.charged_atk;
-                let charged = k.charges > 1 && actor.charges() >= k.charges; // Check for maximum charges before the skill spends SP.
-                actor.clear_skill_points();
+                let charged = actor.charged_cast();
                 actor.content_mut().get_or_default::<State>().charged = charged;
                 if charged {
                     actor.put(Buff::new(CHARGED, json!({"atkScaleMul": scale})));

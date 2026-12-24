@@ -1,1 +1,1 @@
-abilities 2832 "boss_equipment"
+abilities 2832 "boss_equipment" |_| vec![invulnerable(), stationary()]

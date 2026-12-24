@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, RadiusOrder, ReturningAttack};
-use std::rc::Rc;
+use simcore_model::projectile_flight;
 
 const S1: &str = "skchr_brigid_1";
 const S2: &str = "skchr_brigid_2";
@@ -62,7 +62,7 @@ pub(super) fn configure(
         }
     };
     unit.install_owned_hooks = Some(install_brigid);
-    unit.kit_config = Some(Rc::new(Brigid {
+    unit.kit_config = Some(std::sync::Arc::new(Brigid {
         onward,
         dodge_hits: n(talent, "trigger_damage_count", 1.).max(1.) as usize,
         dodge: n(talent, "prob", 0.),
@@ -112,7 +112,7 @@ fn bounce(
             unit,
             point,
             next,
-            Projectile::BOOMERANG_SPEED,
+            projectile_flight::flight("projectile_chr_brigid_s1").rebound,
             true,
             move |battle, target, x, y| {
                 if let Some(target) = target {

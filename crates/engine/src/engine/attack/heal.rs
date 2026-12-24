@@ -67,7 +67,7 @@ impl Battle {
             return 0.0;
         }
         let actual = x.min(t.s.hp - t.hp.get()).max(0.);
-        t.hp.set(t.s.hp.min(t.hp.get() + actual));
+        t.put_hp(t.s.hp.min(t.hp.get() + actual));
         if let Some(i) = source {
             self.actors[i].healed += actual;
             if self.actors[i].op.is_some() || self.actors[i].token.is_some() {

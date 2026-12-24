@@ -2,7 +2,7 @@ use super::*;
 use simcore_engine::engine::{BuffTicker, StatusEvent};
 use simcore_model::math::hypot;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     origin: String,
     blink: String,
@@ -208,10 +208,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         no_air_targets: true,
         ..Default::default()
     }),
-    prepare_strike: Some(|b, i, ability, targets, profile| {
-        let Some(p) = ability.config::<Params>() else {
-            return;
-        };
+    lock_targets: Some(|b, i, _, targets| {
         let range = b.actors()[i]
             .enemy_definition()
             .map_or(0., |d| d.range_radius);
@@ -222,7 +219,11 @@ pub(super) const HOOKS: Hooks = Hooks {
         if !candidates.is_empty() {
             *targets = candidates;
         }
-        profile.attack_scale = p.attack_scale;
+    }),
+    prepare_strike: Some(|_, _, ability, _, profile| {
+        if let Some(p) = ability.config::<Params>() {
+            profile.attack_scale = p.attack_scale;
+        }
     }),
     taken: Some(|b, i, ability, event, amount| {
         let Some(p) = ability.config::<Params>() else {

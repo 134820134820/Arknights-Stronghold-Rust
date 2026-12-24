@@ -1,6 +1,5 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::Buff;
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_leto_2"];
 
@@ -51,8 +50,8 @@ pub(super) fn install(h: &mut Hooks) {
         }) else {
             return;
         };
-        let key = format!("leto:rush:{}", i + 1);
-        b.every_owned_effect(i, 0.25, false, move |b| {
+        // two 烈夏 speed a student up once
+        b.hold_aura_on(i, Watch::ALLIES, move |b| {
             let holder = &b.actors()[i];
             let on = holder.alive
                 && !holder.is_hidden()
@@ -63,25 +62,21 @@ pub(super) fn install(h: &mut Hooks) {
                         SkillKind::Duration | SkillKind::Ammo | SkillKind::Toggle
                     )
                 });
-            for j in 0..b.actors().len() {
-                let ally = &b.actors()[j];
-                if !ally.is_operator()
-                    || !ally.alive
-                    || ally.is_hidden()
-                    || !ally.unit_content().is_some_and(|unit| unit.student)
-                {
-                    continue;
-                }
-                if on {
-                    let mut buff = Buff::new(&key, json!({"aspd": aspd}));
-                    buff.left = 0.45;
-                    buff.source = Some(i);
-                    b.actor_mut(j).put(buff);
-                } else if ally.buffs().iter().any(|buff| buff.key == key) {
-                    b.actor_mut(j).remove(&key);
-                }
-            }
-            true
+            let all = 0..b.actors().len();
+            b.lease_strongest(
+                all,
+                "leto:rush",
+                i,
+                aspd,
+                |b, j| {
+                    let ally = &b.actors()[j];
+                    on && ally.is_operator()
+                        && ally.alive
+                        && !ally.is_hidden()
+                        && ally.unit_content().is_some_and(|unit| unit.student)
+                },
+                |_, _| json!({"aspd": aspd}),
+            );
         });
     });
 
@@ -90,7 +85,7 @@ pub(super) fn install(h: &mut Hooks) {
         if skill.id != "skchr_leto_2" {
             return;
         }
-        for j in 0..b.operator_count() {
+        for j in b.ally_indices().collect::<Vec<_>>() {
             let a = &b.actors()[j];
             if j == i
                 || !a.alive

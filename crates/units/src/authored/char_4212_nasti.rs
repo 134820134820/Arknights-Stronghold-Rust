@@ -2,7 +2,7 @@ use super::char_4072_ironmn::{device_aura, token_value};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, HealOptions, RedeployCost, SpGainOptions, SpSource};
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 
 pub(super) const SKILLS: &[&str] = &["skchr_nasti_1", "skchr_nasti_2", "skchr_nasti_3"];
 const DEF: &str = "token_10059_nasti_nstdef";
@@ -10,8 +10,7 @@ const CHR: &str = "token_10060_nasti_nstchr";
 const BLD: &str = "token_10061_nasti_nstbld";
 const STOP: &str = "nasti:nstchr:stop";
 const SELF_SHIELD: &str = "nasti:s2shield";
-const T2_PERIOD: f64 = 0.25; // check interval of the second talent, s
-const CHR_FIRST: f64 = 0.05; // first interval of the inspector device, s
+const CHR_FIRST: f64 = 0.05; // Seconds to the first contact.
 
 #[derive(Clone, Copy, Debug)]
 struct Nasti {
@@ -98,7 +97,7 @@ pub(super) fn configure(
     skill.attack.no_attack = mode == 1;
     let protect = n(t2, "nasti_t2[res].damage_resistance", 0.);
     let first_cut = -n(talent, "value", 0.);
-    u.kit_config = Some(Rc::new(Nasti {
+    u.kit_config = Some(std::sync::Arc::new(Nasti {
         mode,
         stock: n(talent, "cnt", 3.) + n(&d["traitBb"], "cnt", 0.),
         first_cut: first_cut.max(0.),
@@ -117,7 +116,7 @@ pub(super) fn configure(
 
 fn give_device(dev: &mut UnitContent, kind: DeviceKind) {
     dev.profile.no_attack = true;
-    dev.kit_config = Some(Rc::new(Device {
+    dev.kit_config = Some(std::sync::Arc::new(Device {
         kind,
         respawn: dev.stats.respawn_time.max(0.),
     }));
@@ -233,7 +232,7 @@ fn on(b: &Battle, i: usize, c: Nasti, skill: usize) -> bool {
 }
 
 fn devices(b: &Battle, o: usize) -> impl Iterator<Item = usize> + '_ {
-    (0..b.operator_count()).filter(move |&i| {
+    b.ally_indices().filter(move |&i| {
         up(b, i)
             && b.actors()[i].summon_owner() == Some(o)
             && b.actors()[i].unit_config::<Device>().is_some()
@@ -277,17 +276,9 @@ fn allies(b: &Battle) -> Vec<usize> {
         .collect()
 }
 
-fn hold_protect(b: &mut Battle, i: usize, o: usize, value: f64) {
-    if value > 0. {
-        b.apply_strongest(
-            i,
-            "protect",
-            T2_PERIOD + 0.05,
-            value,
-            json!({"physTakenMul":1.-value,"artsTakenMul":1.-value}),
-            Some(o),
-        );
-    }
+fn hold_protect(b: &mut Battle, o: usize, who: &[usize], share: f64) {
+    let all = 0..b.actors().len();
+    b.lease_protect(all, o, |_, j| (share > 0. && who.contains(&j)).then_some(share));
 }
 
 fn safety(b: &mut Battle, o: usize, c: Nasti) {
@@ -295,6 +286,7 @@ fn safety(b: &mut Battle, o: usize, c: Nasti) {
         let w = workshop(b, o);
         w.ranged = false;
         w.sp_due.clear();
+        hold_protect(b, o, &[], 0.);
         return;
     }
     let ranged = b.actors().iter().enumerate().any(|(i, a)| {
@@ -305,7 +297,7 @@ fn safety(b: &mut Battle, o: usize, c: Nasti) {
     let w = workshop(b, o);
     w.ranged |= ranged;
     if !w.ranged {
-        hold_protect(b, o, o, c.protect);
+        hold_protect(b, o, &[o], c.protect);
         return;
     }
     let mut who = vec![o];
@@ -324,8 +316,8 @@ fn safety(b: &mut Battle, o: usize, c: Nasti) {
     }));
     workshop(b, o).sp_due.retain(|i, _| who.contains(i));
     let now = b.time();
+    hold_protect(b, o, &who, c.ranged_protect);
     for i in who {
-        hold_protect(b, i, o, c.ranged_protect);
         if c.sp_period > 0. {
             let next = workshop(b, o).sp_due.entry(i).or_insert(now + c.sp_period);
             if now + 1e-9 >= *next {
@@ -549,10 +541,7 @@ pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
         if let Some(&c) = b.actors()[i].unit_config::<Nasti>() {
             b.set_device_stock(i, c.stock, 0.);
-            b.every_owned_effect(i, T2_PERIOD, true, move |b| {
-                safety(b, i, c);
-                true
-            });
+            b.hold_aura(i, move |b| safety(b, i, c));
         } else if let Some(Device {
             kind: DeviceKind::Builder { sp, heal, loss },
             ..

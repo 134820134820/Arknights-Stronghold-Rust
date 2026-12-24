@@ -1,1 +1,11 @@
-abilities 2964 "self_fear"
+abilities 2964 "self_fear" |e| {
+    let mut tags = vec![speed_burst(e.t("SelfFear.move_speed"))];
+    match e.key {
+        "enemy_10084_hlegle" => tags.extend([ground_only(), sp_drain(0.)]),
+        "enemy_10085_hllevi_2" => {
+            tags.push(aspd_down(-e.s("Roar", "attack_speed"), 0., 99., e.s("Roar", "duration")));
+        }
+        _ => {}
+    }
+    tags
+}

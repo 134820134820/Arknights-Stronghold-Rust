@@ -17,7 +17,7 @@ const DELTA: f64 = 0.2; // Seconds between missiles.
 /// Missiles per cast.
 const SHOTS: usize = 3;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     cooldown: f64,
     initial: f64,

@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, hooks::Hooks};
-use std::{collections::HashSet, rc::Rc};
+use std::collections::HashSet;
 
 const S1: &str = "skchr_blkkgt_1";
 const S2: &str = "skchr_blkkgt_2";
@@ -118,7 +118,7 @@ pub(super) fn configure(
             mods: vec![("defIgnoreFlat".into(), pen), ("atkPct".into(), atk)],
         });
     }
-    unit.kit_config = Some(Rc::new(Legend {
+    unit.kit_config = Some(std::sync::Arc::new(Legend {
         probability,
         skill_probability: val("prob", probability),
         critical: n(talent, "atk_scale", 1.0),
@@ -155,6 +155,7 @@ fn pull(b: &mut Battle, i: usize, force: f64, finale: bool) {
         } else {
             b.pull_to_front(i, enemy, force);
         }
+        b.release_hook(i, enemy);
     }
 }
 

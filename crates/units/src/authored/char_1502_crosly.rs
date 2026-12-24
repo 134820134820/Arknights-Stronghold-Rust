@@ -2,7 +2,7 @@ use super::char_250_phatom::no_operator_beside;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, DamageCancellation, DamageEvent, Flag};
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 
 const S1: &str = "skchr_crosly_1";
 const S2: &str = "skchr_crosly_2";
@@ -105,7 +105,7 @@ pub(super) fn configure(
             s.attack.hits = Some(n(bb, "attack@times", 2.).max(1.) as usize);
         }
     }
-    unit.kit_config = Some(Rc::new(Crosly {
+    unit.kit_config = Some(std::sync::Arc::new(Crosly {
         phys_cut: n(t0, "damage_hitrate_physical", 0.).abs(),
         arts_cut: n(t0, "damage_hitrate_magical", 0.).abs(),
         cut_scale: n(bb, "talent_scale", 1.),
@@ -224,7 +224,7 @@ pub(super) fn install(h: &mut Hooks) {
     // Whether an operator stands beside her is checked again every tick.
     h.install_unit.on(0, false, |b, i| {
         if b.actors()[i].unit_config::<Crosly>().is_some() {
-            b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
+            b.hooks_mut().on_tick.watch(i, Watch::ALLIES, |b, _| {
                 if let Some(i) = b.hook_owner() {
                     lonely(b, i);
                 }

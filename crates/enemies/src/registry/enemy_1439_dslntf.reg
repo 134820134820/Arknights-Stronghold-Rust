@@ -1,1 +1,6 @@
-abilities 3038 "nucleus"
+abilities 3038 "nucleus" |e| vec![
+    dormant(),
+    speed_burst(1. + e.t("0.move_speed")),
+    damage_aura(0., e.t("1.range_radius")),
+    neural(e.t("1.ep_damage_ratio")),
+]

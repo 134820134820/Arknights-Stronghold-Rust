@@ -111,7 +111,7 @@ pub(super) fn configure(
             push_mod(&mut skill.mods, "aspd", n(bb, "attack_speed", 0.));
         }
     }
-    unit.kit_config = Some(Rc::new(Typhon {
+    unit.kit_config = Some(std::sync::Arc::new(Typhon {
         skill: selected,
         fang: n(fangs, "def_penetrate", 0.),
         fang_max: n(fangs, "max_stack_cnt", 5.).floor().max(1.) as usize,
@@ -384,7 +384,7 @@ pub(super) fn install(h: &mut Hooks) {
             arrow(b, i, &area, c);
             for k in 1..c.arrow_count {
                 let launch_area = area.clone();
-                b.after_effect(RAIN_GAP * k as f64, false, move |b| {
+                b.after_projectile("projectile_chr_typhon_s3", i, RAIN_GAP * k as f64, false, move |b| {
                     // Each volley reads the current mark, so later scans update its area. After the skill
                     // ends, the last scan stays in use.
                     let area = b.actors()[i].content().get::<State>().and_then(|state| {

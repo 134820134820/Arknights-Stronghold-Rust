@@ -56,83 +56,92 @@ pub const BOND_LAYER_CAP: f64 = 999.;
 #[derive(Debug, Default)]
 pub struct BondLayers {
     enabled: bool,
-    bonds: BTreeMap<String, (bool, f64)>,
-    temp: BTreeMap<String, f64>,
+    /// A player's few bonds, by id.
+    bonds: Vec<Bond>,
     gained: Map<String, Value>,
     used: BTreeMap<(String, String), f64>,
+}
+
+#[derive(Debug)]
+struct Bond {
+    id: String,
+    active: bool,
+    fixed: f64,
+    /// Only an active bond holds temporary layers.
+    temp: f64,
 }
 
 impl BondLayers {
     /// `bonds[id].tempLayers` carries temporary layers already held when the battle starts (联防 after the
     /// player's own battle).
     pub fn new(bonds: &Value, enabled: bool) -> Self {
-        let rows = || bonds.as_object().into_iter().flatten();
-        let temp = rows()
-            .filter(|(_, b)| b["active"] == true)
-            .filter_map(|(id, b)| {
-                let n = b["tempLayers"].as_f64()?.floor().clamp(0., BOND_LAYER_CAP);
-                (n > 0.).then(|| (id.clone(), n))
-            })
-            .collect();
-        let bonds = rows()
+        let number = |v: &Value| v.as_f64().unwrap_or(0.);
+        let mut bonds: Vec<_> = bonds
+            .as_object()
+            .into_iter()
+            .flatten()
             .map(|(id, b)| {
-                (
-                    id.clone(),
-                    (
-                        b["active"] == true,
-                        b["layers"].as_f64().unwrap_or(0.).max(0.),
-                    ),
-                )
+                let active = b["active"] == true;
+                Bond {
+                    id: id.clone(),
+                    active,
+                    fixed: number(&b["layers"]).max(0.),
+                    temp: if active {
+                        number(&b["tempLayers"]).floor().clamp(0., BOND_LAYER_CAP)
+                    } else {
+                        0.
+                    },
+                }
             })
             .collect();
+        bonds.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         Self {
             enabled,
             bonds,
-            temp,
             ..Self::default()
         }
     }
 
+    fn bond(&self, id: &str) -> Option<&Bond> {
+        self.bonds.iter().find(|b| b.id == id)
+    }
+
     /// Fixed (persistent) layers only.
     pub fn fixed(&self, id: &str) -> f64 {
-        self.bonds.get(id).map_or(0., |b| b.1)
+        self.bond(id).map_or(0., |b| b.fixed)
     }
 
     /// Temporary layers held in this battle.
     pub fn temp(&self, id: &str) -> f64 {
-        self.temp.get(id).copied().unwrap_or(0.)
+        self.bond(id).map_or(0., |b| b.temp)
     }
 
     /// Add temporary layers only while the bond is active and the battle permits
     /// gains. Clamp the count to 0 through 999 and return the actual change.
     pub fn add_temp(&mut self, id: &str, amount: f64) -> f64 {
-        if !self.enabled || !amount.is_finite() || !self.is_active(id) {
+        if !self.enabled || !amount.is_finite() {
             return 0.;
         }
-        let before = self.temp(id);
-        let after = (before + amount.floor()).clamp(0., BOND_LAYER_CAP);
-        if after == before {
+        let Some(bond) = self.bonds.iter_mut().find(|b| b.active && b.id == id) else {
             return 0.;
-        }
-        if after > 0. {
-            self.temp.insert(id.into(), after);
-        } else {
-            self.temp.remove(id);
-        }
-        after - before
+        };
+        let before = bond.temp;
+        bond.temp = (before + amount.floor()).clamp(0., BOND_LAYER_CAP);
+        bond.temp - before
     }
 
     /// The temporary layers still held, for the settlement (`tempLayerGains`).
-    pub fn temp_layers(&self) -> &BTreeMap<String, f64> {
-        &self.temp
+    pub fn temp_layers(&self) -> BTreeMap<&str, f64> {
+        let held = self.bonds.iter().filter(|b| b.temp > 0.);
+        held.map(|b| (b.id.as_str(), b.temp)).collect()
     }
 
     pub fn active_count(&self) -> usize {
-        self.bonds.values().filter(|(active, _)| *active).count()
+        self.bonds.iter().filter(|b| b.active).count()
     }
 
     pub fn is_active(&self, id: &str) -> bool {
-        self.bonds.get(id).is_some_and(|b| b.0)
+        self.bond(id).is_some_and(|b| b.active)
     }
 
     pub fn gains_enabled(&self) -> bool {
@@ -146,8 +155,8 @@ impl BondLayers {
 
     /// Exclude pending battle-start grants before applying the combined cap.
     pub fn live_excluding_temp(&self, id: &str, pending: f64) -> f64 {
-        let temp = self.temp(id) - pending;
-        let fixed = self.fixed(id);
+        let (fixed, temp) = self.bond(id).map_or((0., 0.), |b| (b.fixed, b.temp));
+        let temp = temp - pending;
         if temp > 0. {
             (fixed + temp).min(BOND_LAYER_CAP.max(fixed))
         } else {
@@ -158,9 +167,8 @@ impl BondLayers {
     /// Remaining capacity in the independent fixed-layer count.
     pub fn room(&self, id: &str) -> f64 {
         let fixed = self
-            .bonds
-            .get(id)
-            .map(|b| b.1)
+            .bond(id)
+            .map(|b| b.fixed)
             .or_else(|| self.gained.get(id)?.as_f64())
             .unwrap_or(0.);
         (BOND_LAYER_CAP - fixed).max(0.)
@@ -210,8 +218,8 @@ impl BondLayers {
         }
         let prev = self.gained.get(id).and_then(Value::as_f64).unwrap_or(0.);
         self.gained.insert(id.into(), json!(prev + added));
-        if let Some(b) = self.bonds.get_mut(id) {
-            b.1 += added;
+        if let Some(b) = self.bonds.iter_mut().find(|b| b.id == id) {
+            b.fixed += added;
         }
         if let Some((source, _)) = cap.filter(|(_, limit)| limit.is_finite()) {
             *self.used.entry((source.into(), id.into())).or_default() += requested;

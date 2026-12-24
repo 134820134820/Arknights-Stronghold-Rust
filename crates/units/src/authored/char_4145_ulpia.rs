@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, DT, HealOptions, RadiusOrder, TileCoverage, hooks::Hooks};
-use std::rc::Rc;
+use simcore_engine::engine::{Actor, Battle, Buff, DT, HealOptions, TileCoverage, hooks::Hooks};
 const S1: &str = "skchr_ulpia_1";
 const S2: &str = "skchr_ulpia_2";
 const S3: &str = "skchr_ulpia_3";
@@ -83,7 +82,7 @@ pub(super) fn configure(
         .unwrap_or(6)
         .max(1);
     unit.install_owned_hooks = Some(install_ulpia);
-    unit.kit_config = Some(Rc::new(Kit {
+    unit.kit_config = Some(std::sync::Arc::new(Kit {
         range: grid(&d["skill"]["rangeGrid"]).unwrap_or_else(|| unit.range.clone()),
         reach,
         scale: n(bb, "atk_scale", 0.),
@@ -117,7 +116,7 @@ pub(super) fn configure(
         u.initial_token_flags
             .after
             .push(("trait:untargetable", json!({"untargetable":true})));
-        u.kit_config = Some(Rc::new(BoardMarker));
+        u.kit_config = Some(std::sync::Arc::new(BoardMarker));
         Ok(true)
     });
     Ok(())
@@ -155,22 +154,26 @@ fn aim(b: &mut Battle, i: usize, c: &Kit) {
         .or(list.first());
     b.set_spell_targets(i, main.copied().into_iter().collect());
 }
+/// The net takes `max_target` of the ground enemies touching a 0.8 circle on its target, the target always among
+/// them, the farthest from him first.
 fn pull(b: &mut Battle, i: usize, main: usize, c: &Kit) {
     let center = b.actors()[main].position();
-    let mut near = b.ordered_foes_in_radius(center, 1.5, &[], RadiusOrder::Body);
+    let mut near = b.foes_overlapping_circle(center, 0.8);
     near.retain(|&j| !b.actors()[j].is_flying());
+    let home = b.actors()[i].position();
     near.sort_by(|&a, &z| {
         let dist = |j: usize| {
             let u = &b.actors()[j];
-            simcore_engine::math::hypot(u.x - center.0, u.y - center.1)
+            simcore_engine::math::hypot(u.x - home.0, u.y - home.1)
         };
         (a != main)
             .cmp(&(z != main))
-            .then_with(|| dist(a).total_cmp(&dist(z)))
+            .then_with(|| dist(z).total_cmp(&dist(a)))
             .then(a.cmp(&z))
     });
     for j in near.into_iter().take(c.limit) {
         b.pull_to_front(i, j, c.force);
+        b.release_hook(i, j);
         if b.actors()[j].alive {
             b.damage_non_attack(i, j, DamageType::Phys, b.actors()[i].s.atk * c.scale);
         }
@@ -342,7 +345,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_death.on(0, false, |b, i| {
         if b.actors()[i].unit_config::<Kit>().is_some() {
-            for j in 0..b.operator_count() {
+            for j in b.ally_indices().collect::<Vec<_>>() {
                 if b.actors()[j].unit_config::<BoardMarker>().is_some()
                     && b.actors()[j].summon_owner() == Some(i)
                 {

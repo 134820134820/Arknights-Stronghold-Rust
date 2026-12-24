@@ -1,1 +1,1 @@
-abilities 2841 "creation"
+abilities 2841 "creation" |e| vec![damage_reduction(e.t("dmg_res.damage_resistance")), blocker_bonus(e.t("buff_to_blocker.block_cnt"))]

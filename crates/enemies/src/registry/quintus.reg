@@ -1,1 +1,13 @@
-abilities 3000 "quintus"
+abilities 3000 "quintus" |e| vec![
+    unblockable(),
+    stationary(),
+    immovable(),
+    targets_high_def(),
+    multi_target(2.),
+    neural(e.t("epdamage.attack@ep_damage_ratio")),
+    global_attack(e.s("TidewaterG2", "atk_scale"), e.cd("TidewaterG2")),
+    skill_attack(e.s("RockfallG2", "atk_scale"), 0., 8., 0., e.cd("RockfallG2")),
+    phase_change(3.),
+    ramp_up(e.t("atkup2.atk"), 0.),
+    stun(5., 0.),
+]

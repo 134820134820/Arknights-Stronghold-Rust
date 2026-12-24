@@ -1,24 +1,20 @@
 // 号角.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Battle, Buff, DT, DamageEvent, HealOptions, UnitImpact};
-use std::rc::Rc;
+use simcore_engine::engine::{AttackType, Attr, Battle, Buff, DT, DamageEvent, HealOptions, UnitImpact};
 
 const S1: &str = "skchr_horn_1";
 const S2: &str = "skchr_horn_2";
 const S3: &str = "skchr_horn_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const OVERLOAD: &str = "horn:overload";
-// Seconds between aura refreshes, and the lifetime of each refreshed buff.
-const AURA_INTERVAL: f64 = 0.25;
-const AURA_DURATION: f64 = 0.5;
+// S1's flares look for enemies this often.
+const FLARE_EVERY: f64 = 0.25;
 // Each application of S1 reveals
 // the target for one second.
 const FLARE_REVEAL: f64 = 1.0;
-// S2 overloads once half of its ammo is used. Then the module's refresh interval and buff lifetime.
+// S2's overload starts here.
 const AMMO_OVERLOAD: f64 = 0.5;
-const MODULE_INTERVAL: f64 = 0.2;
-const MODULE_DURATION: f64 = 0.3;
 
 #[derive(Clone, Copy, Debug)]
 struct Horn {
@@ -97,7 +93,7 @@ pub(super) fn configure(
             S3
         }
     };
-    unit.kit_config = Some(Rc::new(Horn {
+    unit.kit_config = Some(std::sync::Arc::new(Horn {
         selected,
         defense_aura: n(t0, "atk", 0.),
         blood_hp: n(t1, "max_hp", 0.),
@@ -201,18 +197,20 @@ fn arts(b: &mut Battle, i: usize, j: usize, impact: UnitImpact) {
 fn install_owned(b: &mut Battle, i: usize) {
     let c = *b.actors()[i].unit_config::<Horn>().unwrap();
     if c.defense_aura != 0. {
-        b.every_owned_effect(i, AURA_INTERVAL, false, move |b| {
-            if b.actors()[i].is_alive() {
-                for j in 0..b.actors().len() {
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
+            let on = b.actors()[i].is_alive();
+            let all = 0..b.actors().len();
+            b.lease_strongest(
+                all,
+                "horn:fortress",
+                i,
+                c.defense_aura,
+                |b, j| {
                     let a = &b.actors()[j];
-                    if a.is_alive() && a.is_operator() && a.profession() == Some("TANK") {
-                        let mut buff = Buff::new("horn:fortress", json!({"atkPct":c.defense_aura}));
-                        buff.left = AURA_DURATION;
-                        b.actor_mut(j).put(buff);
-                    }
-                }
-            }
-            true
+                    on && a.is_alive() && a.is_operator() && a.profession() == Some("TANK")
+                },
+                |_, _| json!({"atkPct":c.defense_aura}),
+            );
         });
     }
     b.hooks_mut().on_deploy.on_owned(i, 0, false, |b, i, _| {
@@ -260,14 +258,10 @@ fn install_owned(b: &mut Battle, i: usize) {
             );
         });
     if c.module_speed != 0. {
-        b.every_owned_effect(i, MODULE_INTERVAL, false, move |b| {
-            let a = b.actor_mut(i);
-            if a.is_alive() && a.blocked_enemies().is_empty() {
-                let mut buff = Buff::new("horn:moduleY", json!({"aspd":c.module_speed}));
-                buff.left = MODULE_DURATION;
-                a.put(buff);
-            }
-            true
+        b.hold_block_aura_on(i, Watch::ANYONE, move |b| {
+            let a = &b.actors()[i];
+            let on = a.is_alive() && a.blocked_enemies().is_empty();
+            b.hold_stats(i, "horn:moduleY", on.then(|| [(Attr::Aspd, c.module_speed)]));
         });
     }
     if c.selected != S3 {
@@ -293,7 +287,7 @@ fn install_owned(b: &mut Battle, i: usize) {
             });
     }
     if c.selected == S1 {
-        b.every_owned_effect(i, AURA_INTERVAL, false, move |b| {
+        b.every_owned_effect(i, FLARE_EVERY, false, move |b| {
             reveal(b, i, c.flare_radius);
             true
         });

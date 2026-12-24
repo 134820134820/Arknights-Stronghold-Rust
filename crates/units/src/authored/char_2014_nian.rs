@@ -1,9 +1,8 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DT, DamageEvent, Flag, SpGainOptions, SpSource, StatusEvent,
+    Battle, Buff, DamageEvent, Flag, SpGainOptions, SpSource,
 };
-use std::rc::Rc;
 
 const S1: &str = "skchr_nian_1";
 const S2: &str = "skchr_nian_2";
@@ -18,8 +17,6 @@ const FORT: &str = "trait:nian:fortify";
 const BLOCK: &str = "trait:nian:block";
 const SEAL: &str = "nian:copperSeal";
 // S3 aura: seconds between pulses, and the lifetime of the buff each pulse gives.
-const AURA: f64 = 0.2;
-const AURA_DUR: f64 = 0.25;
 
 #[derive(Debug)]
 struct Nian {
@@ -45,7 +42,6 @@ struct Nian {
 struct Memory {
     layers: i32,
     fort_count: usize,
-    guard_elapsed: f64,
 }
 
 fn nonzero(values: &[(&str, f64)]) -> Value {
@@ -74,7 +70,7 @@ pub(super) fn configure(
         // operators other than 重装 gain no HP from it.
         u.talents.push(Talent::RosterPermanent {
             key: ARMOR.into(),
-            characters: &[],
+            covers: |_, _| true,
             sourced: false,
             mods: Vec::new(),
         });
@@ -102,7 +98,7 @@ pub(super) fn configure(
         }
         _ => return Err(format!("unknown Nian skill {}", s.id)),
     }
-    u.kit_config = Some(Rc::new(Nian {
+    u.kit_config = Some(std::sync::Arc::new(Nian {
         armor,
         shield: n(t1, "times", 0.) as i32,
         break_mods: nonzero(&[("atkPct", n(t1, "atk", 0.)), ("defPct", n(t1, "def", 0.))]),
@@ -262,34 +258,23 @@ fn copper_seal(b: &mut Battle, i: usize, _: &Buff, d: &DamageEvent, _: f64, _: b
 }
 
 fn iron_guard(b: &mut Battle, i: usize) {
-    let Some(c) = b.actors()[i].unit_config::<Nian>() else {
-        return;
-    };
-    let allies = b.side_units_in_grid(i, Some(&c.guard_grid), Some(false), 0, true);
+    let a = &b.actors()[i];
+    let c = a.unit_config::<Nian>().unwrap();
+    let on = a.alive && a.active && a.skill_definition().is_some_and(|s| s.id == S3);
+    let mut allies = Vec::new();
+    if on {
+        allies = b.side_units_in_grid(i, Some(&c.guard_grid), Some(false), 0, true);
+        allies.retain(|&j| {
+            let a = &b.actors()[j];
+            i != j && a.is_operator() && !a.flag(Flag::Isolated)
+        });
+    }
     let mods = c.guard_mods.clone();
     let strength = n(&mods, "defPct", 0.);
     let resist = c.guard_resist;
-    for j in allies {
-        let a = &b.actors()[j];
-        if i == j || !a.is_operator() || a.flag(Flag::Isolated) {
-            continue;
-        }
-        if !a.buffs().iter().any(|f| {
-            f.key == GUARD
-                && f.source != Some(i)
-                && n(f.mods(), "defPct", 0.) > strength
-                && f.left > 0.05
-        }) {
-            let mut buff = Buff::new(GUARD, mods.clone());
-            buff.left = AURA_DUR;
-            buff.source = Some(i);
-            b.actor_mut(j).put(buff);
-        }
-        if resist > 0. {
-            let mut event = StatusEvent::new(Status::Resist, AURA_DUR);
-            event.value = Some(resist);
-            b.apply_status(Some(i), j, event);
-        }
+    b.lease_on(&allies, GUARD, i, strength, || mods.clone());
+    if resist > 0. {
+        b.lease_status_on(&allies, Status::Resist, i, resist);
     }
 }
 
@@ -377,23 +362,13 @@ pub(super) fn install(h: &mut Hooks) {
             buff.injury.observe = Some(copper_seal);
             b.actor_mut(i).put(buff);
         }
-        S3 => {
-            b.actor_mut(i)
-                .content_mut()
-                .get_or_default::<Memory>()
-                .guard_elapsed = 0.;
-            iron_guard(b, i);
-        }
+        S3 => iron_guard(b, i),
         _ => {}
     });
-    h.on_skill_tick.on(0, false, |b, i, s| {
-        if s.id == S3 {
-            let mem = b.actor_mut(i).content_mut().get_or_default::<Memory>();
-            mem.guard_elapsed += DT;
-            if mem.guard_elapsed + 1e-9 >= AURA {
-                mem.guard_elapsed -= AURA;
-                iron_guard(b, i);
-            }
+    h.install_unit.on(0, false, |b, i| {
+        let a = &b.actors()[i];
+        if a.unit_config::<Nian>().is_some() && a.skill_definition().is_some_and(|s| s.id == S3) {
+            b.hold_aura_on(i, Watch::ANYONE, move |b| iron_guard(b, i));
         }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {

@@ -1,1 +1,4 @@
-abilities 2305 "blades"
+abilities 2305 "blades" |e| vec![
+    first_strike(1. + e.t(if e.is("enemy_1207_sfji") { "Atkup.atk" } else { "AtkUp.atk" }), 4.),
+    death_spawn(e.t("DeadSpawn.cnt")),
+]

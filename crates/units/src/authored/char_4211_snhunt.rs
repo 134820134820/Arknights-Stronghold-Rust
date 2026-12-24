@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, DT, DamageEvent, Flag};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_snhunt_1", "skchr_snhunt_2"];
 
@@ -37,7 +36,7 @@ pub(super) fn configure(
     }
     let moving_scale = n(bb, "atk_scale_1", 1.);
     unit.install_owned_hooks = Some(install_owner);
-    unit.kit_config = Some(Rc::new(Hunter {
+    unit.kit_config = Some(std::sync::Arc::new(Hunter {
         max: n(trait_bb, "value", 8.0).max(1.0) as usize,
         extra: n(trait_bb, "extra_add", 0.0).max(0.0) as usize,
         attack_scale: n(trait_bb, "atk_scale", 1.2),

@@ -272,17 +272,17 @@ fn tinman_zone_draws(away: Option<(usize, usize)>, total: usize) -> usize {
         .unwrap_or_else(|| panic!("{probe:?} {end:?}"))
 }
 
-// An entering enemy's first tick is drawn once: staying in draws nothing more, leaving and coming back
-// draws again, and nothing is drawn once the zone is gone. The bottle lands a frame before the slime
-// is first weakened, and the zone lasts 8 s (240 frames) from there.
+// S1 draws an entering enemy's first tick once: staying in draws nothing more, leaving and coming back draws
+// again, and nothing is drawn once the zone is gone. The bottle lands on the frame the slime is first weakened,
+// and the zone lasts 8 s (240 frames) from there.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn tinman_zone_draws_once_per_entry() {
     assert_eq!(tinman_zone_draws(None, 280), 1);
     assert_eq!(tinman_zone_draws(Some((60, 75)), 280), 2);
     // back for the zone's last frame, or for the frame it is gone
-    assert_eq!(tinman_zone_draws(Some((200, 237)), 280), 2);
-    assert_eq!(tinman_zone_draws(Some((200, 238)), 280), 1);
+    assert_eq!(tinman_zone_draws(Some((200, 238)), 280), 2);
+    assert_eq!(tinman_zone_draws(Some((200, 239)), 280), 1);
 }
 
 /// Tin Man's second skill with no ground enemy in range: one slime at `first` (flying if `flying`) and a ground

@@ -225,6 +225,8 @@ fn guard_system_still_attracts_susceptible_enemy_for_90_frames() {
     }
     step(&mut b, 1);
     assert!(!attracted(&b, i));
+    // The operator takes hold again on its next search, at most three frames later.
+    step(&mut b, 2);
     assert_eq!(b.actors()[i].blocker(), Some(0));
 }
 
@@ -513,7 +515,7 @@ fn spider_with_summon(key: &str) -> (Battle, usize) {
     token.id = "test:net-target".into();
     token.profession = "TOKEN".into();
     let mut b = build(&spec);
-    step(&mut b, 440);
+    step(&mut b, 410);
     let j = b
         .spawn_token(
             std::rc::Rc::new(token),
@@ -523,6 +525,7 @@ fn spider_with_summon(key: &str) -> (Battle, usize) {
             SummonPlacement::Mobile { x: 8., y: 3. },
         )
         .unwrap();
+    step(&mut b, 30);
     assert!(b.actors()[j].is_summon() && b.enemy_can_target(enemy_index(&b, key), j, true));
     (b, j)
 }
@@ -808,6 +811,37 @@ fn beast_delays_block_stomp_not_passive_pulses() {
         .map(|h| h.0)
         .collect();
     assert_eq!(frames, [74, 123, 149]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn beast_stomps_again_on_every_new_block() {
+    let run = |held: usize| {
+        let key = "enemy_2124_dyjsfg";
+        let mut b = build(&field(key));
+        b.actor_mut(0)
+            .put(Buff::new("test:block", json!({"blockCnt":3})));
+        step(&mut b, 90);
+        let i = enemy_index(&b, key);
+        b.actor_mut(i).set_position((9., 3.));
+        step(&mut b, held);
+        assert_eq!(b.actors()[i].blocker(), Some(0));
+        b.actor_mut(i).set_position((9., 9.));
+        b.release(i);
+        step(&mut b, 2);
+        assert_eq!(b.actors()[i].blocker(), None);
+        b.actor_mut(i).set_position((9., 3.));
+        step(&mut b, 60);
+        // The passive trample comes on frames 74, 149, ...
+        let hits = &b.content().get::<Hits>().unwrap().0;
+        let stomps = hits.iter().filter(|h| h.1 == 0 && h.0 % 75 != 74);
+        stomps.map(|h| h.0).collect::<Vec<_>>()
+    };
+    // Released once the stomp is over, but within its two-second cooldown.
+    // Back in contact on frame 142, it is held at the operator's next search, on 144.
+    assert_eq!(run(50), [123, 177]);
+    // Released before the stomp's attack event: the new block starts it over.
+    assert_eq!(run(10), [135]);
 }
 
 #[test]

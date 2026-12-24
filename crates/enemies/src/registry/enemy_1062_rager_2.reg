@@ -1,1 +1,1 @@
-abilities 2301 "ragerSelfDamage"
+abilities 2301 "ragerSelfDamage" |e| vec![self_decay(e.t("periodic_damage.damage"), 0.)]

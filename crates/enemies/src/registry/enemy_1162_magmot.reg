@@ -1,1 +1,1 @@
-abilities 3041 "tideBoat"
+abilities 3041 "tideBoat" |e| vec![splash(1.), erosion(e.t("EpDamage.attack@ep_damage_ratio")), death_spawn(1.)]

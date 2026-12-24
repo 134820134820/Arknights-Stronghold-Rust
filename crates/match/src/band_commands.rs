@@ -325,10 +325,7 @@ impl Match {
         } else {
             None
         };
-        let band = entries(&self.gd.raw()["bands"])
-            .map(|(_, b)| b)
-            .find(|b| array(&b["skills"]).iter().any(|row| row["effectId"] == id))
-            .unwrap_or(&Value::Null);
+        let band = self.gd.command_band(id).unwrap_or(&Value::Null);
         let targets = if s["type"] == "ACTIVE" {
             self.command_targets(seat, s)
         } else {
@@ -341,7 +338,7 @@ impl Match {
             "desc":s["desc"],"descRaw":s["descRaw"],"targets":targets})
     }
 
-    pub(crate) fn execute_command(&mut self, seat: usize, id: &str, target: &Value) -> MoveResult {
+    pub fn use_command(&mut self, seat: usize, id: &str, target: &Value) -> MoveResult {
         self.gate(seat)?;
         self.sync_command(seat);
         let skill = command_skill(&self.gd, &self.players[seat])

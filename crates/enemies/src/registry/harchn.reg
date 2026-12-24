@@ -1,1 +1,1 @@
-abilities 1501 "harchn"
+abilities 1501 "harchn" |e| vec![summon(e.s("SummonToken", "cnt"), e.cd("SummonToken")), death_spawn(e.t("deathrattle.cnt"))]

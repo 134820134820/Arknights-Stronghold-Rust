@@ -14,8 +14,8 @@ pub mod engine {
     /// A validated field and the season rows selected for it.
     pub struct PreparedBattle<'a> {
         input: BattleInput<'a>,
-        data: crate::pack::PackedField,
-        effects: &'a Value,
+        data: simcore_season::field::FieldRows,
+        effects: &'a std::sync::Arc<Value>,
     }
 
     impl PreparedBattle<'_> {
@@ -24,9 +24,21 @@ pub mod engine {
         }
 
         pub fn build(&self) -> Result<Battle, String> {
-            Core::from_closed_roster(CONTENT, &self.input, self.data.rows(), self.effects)
-                .map(Battle)
+            Core::from_closed_roster(CONTENT, &self.input, &self.data, self.effects).map(Battle)
         }
+    }
+
+    /// One unit on the field. `x` counts columns and `y` rows; `uid` is the caller's own number of a piece.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Unit<'a> {
+        pub id: usize,
+        pub key: &'a str,
+        pub uid: &'a Value,
+        pub enemy: bool,
+        pub x: f64,
+        pub y: f64,
+        pub hp: f64,
+        pub max_hp: f64,
     }
 
     pub struct Battle(pub(super) Core);
@@ -56,12 +68,16 @@ pub mod engine {
             Ok(PreparedBattle {
                 input,
                 data,
-                effects: pack.effects(),
+                effects: pack.shared_effects(),
             })
         }
 
         pub fn tick(&self) -> u32 {
             self.0.tick
+        }
+        /// Whether to check the battle for work wrongly skipped. See `simcore_engine::engine::Battle::audit`.
+        pub fn audit(&mut self, on: bool) {
+            self.0.audit(on);
         }
         pub fn result(&self) -> Option<&Value> {
             self.0.result.as_ref()
@@ -85,6 +101,22 @@ pub mod engine {
         }
         pub fn force_end(&mut self, reason: &str) {
             self.0.force_end(reason);
+        }
+        /// The units standing on the field, in the order they came.
+        pub fn units(&self) -> Vec<Unit<'_>> {
+            let shown = self.0.actors().iter().enumerate().filter(|(_, a)| a.is_alive() && !a.is_hidden());
+            shown
+                .map(|(id, a)| Unit {
+                    id,
+                    key: a.key(),
+                    uid: a.uid(),
+                    enemy: a.is_enemy(),
+                    x: a.x,
+                    y: a.y,
+                    hp: a.hp(),
+                    max_hp: a.max_hp(),
+                })
+                .collect()
         }
         pub fn dump(&self) -> Value {
             self.0.dump()

@@ -3,7 +3,7 @@ use super::*;
 const AXE_STACK: &str = "ab:axeStack";
 const CHECK_PERIOD: f64 = 0.5; // seconds between idle checks
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     attack: f64,
     speed: f64,

@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, BuffTicker, DT, HealOptions};
-use std::rc::Rc;
+use simcore_model::projectile_flight::flight;
 
 const S1: &str = "skchr_gvial2_1";
 const S2: &str = "skchr_gvial2_2";
@@ -60,7 +60,7 @@ pub(super) fn configure(
     }
     // The talent defaults differ between the two tiers' kits.
     unit.install_owned_hooks = Some(install_gavial);
-    unit.kit_config = Some(Rc::new(Gavial {
+    unit.kit_config = Some(std::sync::Arc::new(Gavial {
         tier5,
         atk: n(t0, "atk", if tier5 { 0. } else { 0.1 }),
         def: n(t0, "def", if tier5 { 0. } else { 0.1 }),
@@ -98,9 +98,7 @@ fn axe(b: &mut Battle, i: usize, c: Gavial) {
             obj.retain(|_, value| value.as_f64() != Some(0.));
         }
     }
-    if !a.buffs.iter().any(|v| v.key == key && v.mods() == &mods) {
-        b.actor_mut(i).put(Buff::new(key, mods));
-    }
+    b.hold_own(i, key, Some(mods));
 }
 
 fn bleed(b: &mut Battle, i: usize, buff: &Buff) {
@@ -119,11 +117,10 @@ fn install_gavial(b: &mut Battle, i: usize) {
             }
         });
     }
-    b.every_owned_effect(i, if c.tier5 { 0.2 } else { 0.1 }, false, move |b| {
+    b.hold_block_aura_on(i, Watch::ANYONE, move |b| {
         if b.actors()[i].alive && !b.actors()[i].hidden {
             axe(b, i, c);
         }
-        true
     });
     let h = b.hooks_mut();
     h.on_heal.on_owned(i, 0, false, |b, _, i, amount, _| {
@@ -212,7 +209,16 @@ fn install_gavial(b: &mut Battle, i: usize) {
             if let Some(force) = c.pull.filter(|_| {
                 hit.is_skill() && target.alive && target.is_enemy() && target.blocker().is_none()
             }) {
-                b.pull_to_front(i, j, force);
+                // S2 throws the harpoon as the hit lands on an unblocked target; the pull begins when it
+                // arrives.
+                let from = b.actors()[i].position();
+                let speed = flight("projectile_chr_gvial2_s2").speed;
+                b.projectile_from(i, from, j, speed, false, move |b, target, _, _| {
+                    if let Some(j) = target.filter(|_| b.actors()[i].alive) {
+                        b.pull_to_front(i, j, force);
+                        b.release_hook(i, j);
+                    }
+                });
             }
         });
     }

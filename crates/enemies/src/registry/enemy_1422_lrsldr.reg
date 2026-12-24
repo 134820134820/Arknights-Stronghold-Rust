@@ -1,1 +1,1 @@
-abilities 3670 "infectionArts"
+abilities 3670 "infectionArts" |_| vec![terrain()]

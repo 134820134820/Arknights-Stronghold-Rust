@@ -1,1 +1,1 @@
-abilities 2925 "acpara"
+abilities 2925 "acpara" |_| vec![summon(1., 0.), synergy()]

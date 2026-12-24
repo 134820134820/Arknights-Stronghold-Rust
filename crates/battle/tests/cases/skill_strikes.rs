@@ -413,3 +413,23 @@ fn zuole_s1_separates_the_extra_slashes() {
     });
     assert_eq!(rounds, [vec![0], vec![0, 3], vec![0, 3, 6]]);
 }
+
+// 山 S3 knocks back with its second strike.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn mountain_s3_knocks_back_with_the_second_strike() {
+    let mut b = field("chess_char_4_19_a", 2, 1);
+    let target = b.actors().iter().position(|a| a.is_enemy()).unwrap();
+    cast(&mut b);
+    let start = b.actors()[target].x;
+    let mut strikes = 0;
+    for _ in 0..150 {
+        let hp = b.actors()[target].hp();
+        support::step(&mut b).unwrap();
+        strikes += usize::from(b.actors()[target].hp() < hp);
+        if b.actors()[target].x > start + 0.05 {
+            break;
+        }
+    }
+    assert_eq!(strikes, 2);
+}

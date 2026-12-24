@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{AttackPath, Battle, Buff, BuffTicker, DT, DamageEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_liesel_1", "skchr_liesel_2"];
 const SPLASH: f64 = 1.7;
@@ -8,6 +7,8 @@ const SPLASH: f64 = 1.7;
 const SHOTS: usize = 3;
 /// Flight time of each S2 shot in seconds; it hits when it stops.
 const LIFE: [f64; SHOTS] = [1.2, 1.6, 2.0];
+const BOLTS: [&str; SHOTS] =
+    ["projectile_chr_liesel_s2_1", "projectile_chr_liesel_s2_2", "projectile_chr_liesel_s2_3"];
 /// Seconds for which a target just hit is excluded.
 const EXCLUDE: f64 = 1.5;
 /// Seconds between damage pulses. The first pulse waits this long too.
@@ -45,7 +46,7 @@ pub(super) fn configure(
         skill.kind = SkillKind::Instant;
     }
     unit.install_owned_hooks = num(&talent["damage_scale"]).map(|_| install_talent as _);
-    unit.kit_config = Some(Rc::new(Liesel {
+    unit.kit_config = Some(std::sync::Arc::new(Liesel {
         boost: num(&talent["damage_scale"]),
         min_targets: n(talent, "min_target_cnt", 3.),
         cast_scale: n(bb, "atk_scale", 1.),
@@ -85,12 +86,8 @@ fn fire(b: &mut Battle, i: usize, cfg: Liesel, shot: usize) {
     let locks = &mut b.actor_mut(primary).content_mut().get_or_default::<CastLocks>().0;
     locks.retain(|&(source, until)| source != i && until > now + 1e-9);
     locks.push((i, now + EXCLUDE));
-    // The shot follows its target and hits only at the end of its flight time.
-    // Nothing lands once Liesel is gone.
-    b.after_effect(LIFE[shot], false, move |b| {
-        if !b.actors()[i].alive {
-            return;
-        }
+    // S2's shot follows its target and hits only when it stops, at the end of its flight.
+    b.after_projectile(BOLTS[shot], i, LIFE[shot], false, move |b| {
         let targets = b.foes_overlapping_circle(b.actors()[primary].position(), SPLASH);
         let boost = cfg
             .boost
@@ -145,8 +142,7 @@ fn dot(b: &mut Battle, i: usize, j: usize, amount: f64, duration: f64) {
 /// Arts damage, fixed when the effect was applied.
 fn dot_tick(b: &mut Battle, j: usize, buff: &Buff) {
     let Some(amount) = buff.ticker.as_ref().map(|t| t.data) else { return };
-    let mut dot = DamageEvent::new(None, DamageType::Arts, amount);
-    dot.credit = buff.source;
+    let mut dot = DamageEvent::sourceless(DamageType::Arts, amount, buff.source, buff.source);
     dot.tags = vec!["liesel:dot", "dot"];
     b.deal_damage(j, dot);
 }

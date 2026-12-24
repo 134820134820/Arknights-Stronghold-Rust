@@ -1,1 +1,21 @@
-abilities 3000 "gun"
+abilities 3000 "gun" |e| {
+    let mut tags = vec![
+        unblockable(),
+        targets_high_def(),
+        ramp_up(0., e.t("2.attack_speed") * e.t("2.max_stack_cnt")),
+        erosion(e.t("1.ep_damage_ratio")),
+    ];
+    // The co-op templates put the charge off past the fight.
+    if e.cd("1") < 900. {
+        tags.push(charge(e.t("3.atk_scale"), 0.));
+    }
+    if e.is("enemy_9017_achunt_2") {
+        tags.extend([
+            damage_reduction(1. - e.t("4.damage_scale")),
+            damage_link(1.),
+            damage_over_time(e.s("3", "value") / e.s("3", "interval"), 0., 0., 0.),
+            synergy(),
+        ]);
+    }
+    tags
+}

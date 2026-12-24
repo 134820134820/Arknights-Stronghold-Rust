@@ -1,5 +1,6 @@
 //! Season tables and versioned battle definitions.
 pub mod bonds;
+pub mod field;
 pub mod gamedata;
 pub mod pack;
 pub mod spec_check;

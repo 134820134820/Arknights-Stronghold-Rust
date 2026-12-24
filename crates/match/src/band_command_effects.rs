@@ -404,7 +404,7 @@ impl Match {
                 }
             }
             CommandAction::Sell(uid, bonds, tier) => {
-                let _ = self.sell_by_effect(seat, uid);
+                let _ = self.sell(seat, uid);
                 for bond in bonds {
                     self.add_layers(seat, &bond, tier, false, "command");
                 }
@@ -428,7 +428,8 @@ impl Match {
     }
 
     pub(crate) fn command_passive(&mut self, seat: usize, hook: &str, ev: &mut Value) {
-        let Some(s) = command_skill(&self.gd, &self.players[seat]).cloned() else {
+        let gd = self.gd.clone();
+        let Some(s) = command_skill(&gd, &self.players[seat]) else {
             return;
         };
         let id = s["effectId"].as_str().unwrap();

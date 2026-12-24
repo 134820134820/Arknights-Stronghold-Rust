@@ -1,1 +1,1 @@
-abilities 1451 "lysdb"
+abilities 1451 "lysdb" |e| vec![hit_shield(e.t("Shield.max_block_damage_cnt"), 0.)]

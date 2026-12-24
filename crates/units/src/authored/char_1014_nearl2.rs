@@ -2,7 +2,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, hooks::Hooks};
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 const SUN: &str = "token_10019_nearl2_sword";
 const PLUS: [[i32; 2]; 5] = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]];
 pub(super) const SKILLS: &[&str] = &["skchr_nearl2_1", "skchr_nearl2_2", "skchr_nearl2_3"];
@@ -43,7 +43,7 @@ struct Dawn {
 fn sword(u: &mut UnitContent, d: &Value) {
     u.install_owned_hooks = Some(install_sword);
     u.profile.blocked_scale = n(&d["traitBb"], "atk_scale", 1.);
-    u.kit_config = Some(Rc::new(Sun {
+    u.kit_config = Some(std::sync::Arc::new(Sun {
         area: grid(&d["skill"]["rangeGrid"]).unwrap_or_else(|| PLUS.to_vec()),
         scale: n(&d["skill"]["bb"], "atk_scale", 0.),
         stun: n(&d["skill"]["bb"], "stun", 0.),
@@ -80,7 +80,7 @@ pub(super) fn configure(
             s.mods.push(("defPct".into(), n(bb, "def", 0.)));
         }
     }
-    u.kit_config = Some(Rc::new(Nearl {
+    u.kit_config = Some(std::sync::Arc::new(Nearl {
         mode,
         default: d["loadout"]["skillIsDefault"] != false,
         area: grid(&t[0]["rangeGrid"]).unwrap_or_else(|| PLUS.to_vec()),

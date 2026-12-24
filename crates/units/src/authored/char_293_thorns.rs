@@ -3,7 +3,6 @@ use serde_json::json;
 use simcore_engine::engine::{
     Actor, AttackType, Attr, Battle, Buff, BuffTicker, Calculation, DamageEvent, Flag,
 };
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", "skchr_thorns_2", "skchr_thorns_3"];
 const TIDE: &str = "talent:thorns:tide";
@@ -103,7 +102,7 @@ pub(super) fn configure(
         _ => return Err(format!("Thorns skill {}", k.id)),
     }
     u.install_owned_hooks = Some(install_tide);
-    u.kit_config = Some(Rc::new(Thorns {
+    u.kit_config = Some(std::sync::Arc::new(Thorns {
         poison: [
             n(poison, "damage[normal]", 0.),
             n(poison, "damage[ranged]", 0.),

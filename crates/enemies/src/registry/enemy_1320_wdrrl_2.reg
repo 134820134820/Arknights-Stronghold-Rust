@@ -1,1 +1,1 @@
-abilities 3650 "firstAoe"
+abilities 3650 "firstAoe" |e| vec![first_strike(e.t("AOEAttack.atk_scale"), 1.), splash(1.)]

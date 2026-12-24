@@ -1,1 +1,1 @@
-abilities 2400 "snsbr"
+abilities 2400 "snsbr" |e| vec![conditional_damage(e.t("atkup.atk_scale"))]

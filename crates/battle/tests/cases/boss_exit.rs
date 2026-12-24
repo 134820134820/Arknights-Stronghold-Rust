@@ -228,3 +228,35 @@ fn the_blow_that_ends_a_leader_battle_adds_no_layers() {
     }
     assert_eq!(layers, [2., 2.]);
 }
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_flyer_reaches_the_points_of_its_route_outside_the_field_and_a_walker_stays_inside() {
+    let pack = support::pack();
+    let mut spec = field("enemy_9035_acspider", false);
+    // The way of the drones a pair's helm calls: along the row below the field, then back up into it.
+    let below = |motion: &str| json!({"motion":motion,"start":[6,10],"end":[5,15],"checkpoints":[[6,17],[5,17]]});
+    spec["routes"].as_array_mut().unwrap().extend([below("FLY"), below("WALK")]);
+    spec["spawns"].as_array_mut().unwrap().extend([
+        json!({"enemyKey":"enemy_1005_yokai","time":0,"count":1,"routeIndex":1}),
+        json!({"enemyKey":"enemy_1007_slime","time":0,"count":1,"routeIndex":2}),
+    ]);
+    let mut b = build(pack, &spec);
+    let (mut turned, mut left) = (false, false);
+    for _ in 0..60 * 30 {
+        support::step(&mut b).unwrap();
+        for a in b.actors().iter().filter(|a| a.is_alive()) {
+            let (x, y) = a.position();
+            match a.key() {
+                "enemy_1005_yokai" => {
+                    assert!(turned || y == 6., "flew at {x}, {y}");
+                    turned |= x > 16.9;
+                }
+                "enemy_1007_slime" => assert!(y < 5.5, "walked out to {x}, {y}"),
+                _ => {}
+            }
+        }
+        left |= b.take_match_events().iter().any(|e| e[0] == "enemyLeak");
+    }
+    assert!(turned && left);
+}

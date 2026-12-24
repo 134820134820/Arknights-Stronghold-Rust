@@ -5,7 +5,7 @@ use simcore_model::math::{hypot, powi};
 
 const CLIP: f64 = 50. / 30.; // ChainBuff cast length
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     skill: Value,
     cold: f64,

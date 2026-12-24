@@ -1,1 +1,1 @@
-abilities 2835 "c4"
+abilities 2835 "c4" |e| vec![skill_attack(e.s("C4", "atk_scale"), 0., 1., 0., e.cd("C4")), phase_change(2.)]

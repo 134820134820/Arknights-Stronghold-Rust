@@ -1,1 +1,5 @@
-abilities 700 "peerGuard"
+abilities 700 "peerGuard" |e| vec![
+    refraction(e.t("refracting.magic_resistance"), 0.),
+    ally_defense(e.t("auraDefup.def"), 0., 0., num(e.record, "radius", 1.5)),
+    synergy(),
+]

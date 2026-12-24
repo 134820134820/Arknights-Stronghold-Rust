@@ -13,7 +13,7 @@ const WILD_CALLING_COOLDOWN: f64 = 40.;
 const WILD_CALLING_INITIAL: f64 = 5.;
 const WILD_CALLING_CAST: f64 = 5.5;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     skill: Value,
     guard: f64,
@@ -126,17 +126,26 @@ fn cage_tick(battle: &mut Battle, target: usize, _: &Buff) {
 }
 
 // Ancient Awe is an aura, so it also reaches airborne allies.
-fn awe(battle: &mut Battle, source: usize) {
-    let (x, y) = battle.actors()[source].position();
-    for actor in battle
-        .actors_mut()
-        .iter_mut()
-        .filter(|a| a.overlaps_circle(x, y, AWE_RADIUS) && a.is_ally_aura_target())
-    {
-        let mut buff = Buff::new("ab:ancientAwe", json!({"aspd": AWE_ASPD}));
-        buff.left = 0.2 + 0.1; // lingers 0.3 s after the last refresh
-        actor.put(buff);
-    }
+fn hold_awe(battle: &mut Battle, source: usize) {
+    let wolf = &battle.actors()[source];
+    let up = wolf.is_alive()
+        && wolf
+            .content()
+            .get::<Wolf>()
+            .is_some_and(|w| matches!(w.form, Form::Second | Form::Rebirth(_)));
+    let (x, y) = wolf.position();
+    let all = 0..battle.actors().len();
+    battle.lease_strongest(
+        all,
+        "ab:ancientAwe",
+        source,
+        AWE_ASPD,
+        |b, j| {
+            let a = &b.actors()[j];
+            up && a.overlaps_circle(x, y, AWE_RADIUS) && a.is_ally_aura_target()
+        },
+        |_, _| json!({"aspd": AWE_ASPD}),
+    );
 }
 
 // HP refills gradually during the rebirth, and the aura stays active.
@@ -150,7 +159,6 @@ fn during_rebirth(battle: &mut Battle, source: usize, buff: &Buff) {
     battle
         .actor_mut(source)
         .restore_enemy_rebirth_progress(progress);
-    awe(battle, source);
 }
 
 // The second form attacks at range, with a different ATK and attack interval.
@@ -160,6 +168,7 @@ fn finish_rebirth(actor: &mut Actor, params: &Params) {
     };
     let (kind, base_interval) = (def.dmg_type, def.bat);
     actor.set_enemy_attack_form(kind, false);
+    actor.set_enemy_mode(1); // the second form
     if let Some(wolf) = actor.content_mut().get_mut::<Wolf>() {
         wolf.form = Form::Second;
     }
@@ -199,6 +208,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(p) = ability.config::<Params>() else {
             return;
         };
+        battle.hold_aura(source, move |b| hold_awe(b, source));
         let actor = battle.actor_mut(source);
         actor.content_mut().insert(Wolf {
             form: Form::Opening,
@@ -311,11 +321,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         wolf.elapsed -= AWE_INTERVAL;
         match wolf.form {
-            Form::Second => {
-                awe(battle, source);
-                return;
-            }
-            Form::Rebirth(_) => return,
+            Form::Second | Form::Rebirth(_) => return,
             Form::Opening => {}
         }
         let caught = battle

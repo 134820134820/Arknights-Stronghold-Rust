@@ -1,1 +1,7 @@
-abilities 3042 "syufo"
+abilities 3042 "syufo" |e| vec![
+    hovering(),
+    unblockable_phase(),
+    ground_only(),
+    phase_change(2.),
+    erosion(e.t("EpDamage.attack@ep_damage_ratio")),
+]

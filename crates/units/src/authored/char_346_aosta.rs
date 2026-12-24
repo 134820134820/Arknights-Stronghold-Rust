@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{AttackType, Battle, Buff, BuffTicker, DamageEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_aosta_2"];
 
@@ -31,7 +30,7 @@ pub(super) fn configure(
     } else {
         push_mod(&mut skill.mods, "aspd", n(bb, "attack_speed", 0.0));
     }
-    unit.kit_config = Some(Rc::new(Aosta {
+    unit.kit_config = Some(std::sync::Arc::new(Aosta {
         bleed: n(talent, "atk_scale", 0.0),
         duration: n(talent, "duration", 0.0),
         boost: n(bb, "talent_scale", 1.0),
@@ -41,16 +40,12 @@ pub(super) fn configure(
 }
 
 fn pulse(battle: &mut Battle, target: usize, buff: &Buff) {
-    let source = buff.source.unwrap();
-    let actor = &battle.actors()[source];
-    if !actor.alive || battle.actors()[target].blocker().is_some() {
+    // The bleed checks the target alone: it goes on without its source.
+    if battle.actors()[target].blocker().is_some() {
         return;
     }
-    let mut damage = DamageEvent::new(
-        Some(source),
-        DamageType::Arts,
-        buff.ticker.as_ref().unwrap().data,
-    );
+    let mut damage =
+        DamageEvent::sourceless(DamageType::Arts, buff.ticker.as_ref().unwrap().data, None, buff.source);
     damage.attack_type = AttackType::Buff;
     damage.is_skill = true;
     damage.tags = vec!["aosta:bleed", "dot"];

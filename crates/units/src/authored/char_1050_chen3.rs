@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag, HealOptions, InjuryDodge};
 use simcore_model::grid::Tile;
-use std::{collections::HashSet, rc::Rc};
+use std::{collections::HashSet, sync::Arc};
 
 const S1: &str = "skchr_chen3_1";
 const S2: &str = "skchr_chen3_2";
@@ -49,7 +49,7 @@ struct Chen {
     dodge_interval: usize,
     heal_minimum: f64,
     heal_width: f64,
-    dash: Option<Rc<DashProfile>>,
+    dash: Option<Arc<DashProfile>>,
     wave: Option<WaveProfile>,
 }
 
@@ -140,7 +140,7 @@ pub(super) fn configure(
             mods: insight,
         });
     }
-    unit.kit_config = Some(Rc::new(Chen {
+    unit.kit_config = Some(Arc::new(Chen {
         unblocked: n(&d["traitBb"], "attack_speed", 0.),
         dodge_interval: n(seasons, "stack_time", 7.).floor().max(1.) as usize,
         heal_minimum: minimum,
@@ -148,7 +148,7 @@ pub(super) fn configure(
             .floor()
             .max(1.),
         dash: (skill.id == S2).then(|| {
-            Rc::new(DashProfile {
+            Arc::new(DashProfile {
                 grid: grid(&d["skill"]["rangeGrid"]).unwrap_or_else(|| X_1.to_vec()),
                 slashes: n(bb, "times", 10.).floor().max(1.) as usize,
                 scale: n(bb, "atk_scale", 1.),

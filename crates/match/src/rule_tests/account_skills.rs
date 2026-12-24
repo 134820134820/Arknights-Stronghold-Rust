@@ -81,9 +81,9 @@ fn skill(
         .iter()
         .find(|row| row["uid"] == uid)
         .unwrap();
-    let (data, _) = pack.chess_data(row).unwrap();
-    assert_eq!(data["definition"]["skill"]["id"], expect);
-    assert_eq!(data["definition"]["golden"], golden);
+    let data = pack.chess_row(row).unwrap();
+    assert_eq!(data.definition["skill"]["id"], expect);
+    assert_eq!(data.definition["golden"], golden);
     let mut battle = input.prepare(pack).unwrap().build().unwrap();
     battle.step().unwrap();
     let actors = battle.dump();

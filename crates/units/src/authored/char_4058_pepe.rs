@@ -2,7 +2,6 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, RadiusOrder, SkillActivation};
 use simcore_engine::engine::{SpGainOptions, SpSource};
-use std::rc::Rc;
 
 const S1: &str = "skchr_pepe_1";
 const S2: &str = "skchr_pepe_2";
@@ -69,7 +68,7 @@ pub(super) fn configure(
         }
     };
     let stun = n(bb, "attack@stun", 0.);
-    unit.kit_config = Some(Rc::new(Pepe {
+    unit.kit_config = Some(std::sync::Arc::new(Pepe {
         skill: selected,
         kill_sp: n(t0, "sp", 0.),
         kill_cap: n(t0, "max_sp", f64::INFINITY),
@@ -127,21 +126,24 @@ fn install_pepe(battle: &mut Battle, i: usize) {
         });
     let lotus = battle.actors()[i].unit_config::<Pepe>().unwrap().lotus;
     if lotus != 0. {
-        battle.every_owned_effect(i, 0.5, false, move |battle| {
-            if battle.actors()[i].is_alive() && !battle.actors()[i].is_hidden() {
-                let mut buff = Buff::new("pepe:lotus", json!({"atkPct": lotus}));
-                buff.left = 0.75;
-                for actor in battle.actors_mut() {
-                    if actor.is_alive()
-                        && !actor.is_hidden()
-                        && !actor.is_summon()
-                        && actor.profession() == Some("WARRIOR")
-                    {
-                        actor.put(buff.clone());
-                    }
-                }
-            }
-            true
+        battle.hold_aura_on(i, Watch::ANYONE, move |battle| {
+            let all = 0..battle.actors().len();
+            battle.lease_strongest(
+                all,
+                "pepe:lotus",
+                i,
+                lotus,
+                |b, j| {
+                    let (source, a) = (&b.actors()[i], &b.actors()[j]);
+                    a.profession() == Some("WARRIOR")
+                        && !a.is_summon()
+                        && a.is_alive()
+                        && !a.is_hidden()
+                        && source.is_alive()
+                        && !source.is_hidden()
+                },
+                |_, _| json!({"atkPct": lotus}),
+            );
         });
     }
     let hooks = battle.hooks_mut();

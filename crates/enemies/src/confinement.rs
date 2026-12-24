@@ -125,6 +125,8 @@ fn free_prisoner(actor: &mut Actor) {
             .get_or_default::<ConfinementState>()
             .liberate()
     {
+        // The liberator's second mode.
+        actor.set_enemy_mode(2);
         actor.remove(CONFINED_BUFF);
         actor.put(Buff::new(LIBERTY_BUFF, liberty_mods(ab)));
     }

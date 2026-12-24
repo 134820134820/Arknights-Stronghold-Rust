@@ -1,6 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, hooks::Hooks};
-use std::rc::Rc;
+use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, hooks::Hooks};
 
 pub(super) const SKILLS: &[&str] = &["skchr_pasngr_1", "skchr_pasngr_2", "skchr_pasngr_3"];
 const S3: &str = "skchr_pasngr_3";
@@ -94,7 +93,7 @@ pub(super) fn configure(
     let t0 = &d["talents"][0]["bb"];
     let t1 = &d["talents"][1]["bb"];
     unit.install_owned_hooks = Some(install_owned);
-    unit.kit_config = Some(Rc::new(Config {
+    unit.kit_config = Some(std::sync::Arc::new(Config {
         storm,
         threshold: n(t0, "hp_ratio", 0.8),
         enhance: bv(t0, "damage_scale", 1.0),
@@ -306,39 +305,21 @@ fn enhance(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
     }
 }
 
-// 孤卒: every 0.25 s, no enemy body on the 4 surrounding tiles ⇒ a 0.4 s ATK / SP buff.
+// 孤卒: ATK and SP recovery while no enemy body is on the 4 surrounding tiles.
 fn lone(battle: &mut Battle, i: usize) {
-    if !up(battle, i) {
-        return;
-    }
-    let (atk, sp) = {
-        let c = battle.actors()[i].unit_config::<Config>().unwrap();
-        (c.lone_atk, c.lone_sp)
-    };
+    let c = battle.actors()[i].unit_config::<Config>().unwrap();
+    let (atk, sp) = (c.lone_atk, c.lone_sp);
     let (r, c) = battle.actors()[i].tile();
     let near = keys_around(r, c, &N4);
-    let crowded = (0..battle.actors().len()).any(|j| {
-        let e = &battle.actors()[j];
-        e.is_enemy() && e.alive && !e.hidden && battle.body_in_keys(j, &near)
-    });
-    if crowded {
-        return;
-    }
-    let mut b = Buff::new(
-        "pasngr:lone",
-        serde_json::json!({"atkPct": atk, "spRecoveryFlat": sp}),
-    );
-    b.left = 0.4;
-    battle.actor_mut(i).put(b);
+    let on = up(battle, i)
+        && !battle.field_foes().any(|(j, e)| !e.hidden && battle.body_in_keys(j, &near));
+    battle.hold_stats(i, "pasngr:lone", on.then(|| [(Attr::AtkPct, atk), (Attr::SpRecoveryFlat, sp)]));
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
     hooks.install_unit.on(0, false, |b, i| {
         if b.actors()[i].unit_config::<Config>().is_some() {
-            b.every_owned_effect(i, 0.25, false, move |b| {
-                lone(b, i);
-                true
-            });
+            b.hold_aura_on(i, Watch::ANYONE, move |b| lone(b, i));
         }
     });
 }

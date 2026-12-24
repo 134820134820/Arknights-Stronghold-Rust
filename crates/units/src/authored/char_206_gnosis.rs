@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, Flag, StatusEvent};
-use std::rc::Rc;
+use simcore_engine::engine::{Battle, Flag, StatusEvent};
 
 pub(super) const SKILLS: &[&str] = &["skchr_gnosis_1", "skchr_gnosis_2", "skchr_gnosis_3"];
 
@@ -51,7 +50,7 @@ pub(super) fn configure(
         }
     }
     unit.install_owned_hooks = Some(install_gnosis);
-    unit.kit_config = Some(Rc::new(Gnosis {
+    unit.kit_config = Some(std::sync::Arc::new(Gnosis {
         cold: n(t0, "cold", 1.0),
         fragile_cold: n(t0, "damage_scale_cold", 1.25),
         fragile_freeze: n(t0, "damage_scale_freeze", 1.5),
@@ -67,10 +66,6 @@ pub(super) fn configure(
     Ok(())
 }
 
-/// skchr_gnosis_2: the cast started with full charges.
-#[derive(Debug, Default)]
-struct Enhanced(bool);
-
 fn visible_enemies(battle: &Battle, unit: usize) -> Vec<usize> {
     battle
         .actors()
@@ -83,76 +78,65 @@ fn visible_enemies(battle: &Battle, unit: usize) -> Vec<usize> {
         .collect()
 }
 
-fn apply_fragile(battle: &mut Battle, unit: usize, target: usize, config: Gnosis) {
-    let enemy = &battle.actors()[target];
-    let value = if enemy.flag(Flag::Freeze) {
-        config.fragile_freeze
-    } else if enemy.flag(Flag::Cold) {
-        config.fragile_cold
-    } else {
-        return;
-    };
-    if value != 0.0 {
-        battle.apply_strongest(
-            target,
-            "gnosis:fragile",
-            0.15,
-            value,
-            json!({"dmgTakenMul": value}),
-            Some(unit),
-        );
-    }
+/// Every cold or frozen enemy in her range takes more damage: cold and freeze each carry their own strength,
+/// from the moment they land. Returns the enemies in range.
+fn hold_fragile(battle: &mut Battle, unit: usize, config: Gnosis) -> Vec<usize> {
+    let up = battle.actors()[unit].alive;
+    let foes = if up { visible_enemies(battle, unit) } else { Vec::new() };
+    // one for each source
+    let key = format!("gnosis:fragile:{}", unit + 1);
+    let all = 0..battle.actors().len();
+    battle.lease_strongest_by(
+        all,
+        &key,
+        unit,
+        |b, j| {
+            let enemy = &b.actors()[j];
+            let value = if enemy.flag(Flag::Freeze) {
+                config.fragile_freeze
+            } else if enemy.flag(Flag::Cold) {
+                config.fragile_cold
+            } else {
+                0.
+            };
+            (value != 0. && foes.contains(&j)).then_some(value)
+        },
+        |_, _, value| json!({"dmgTakenMul": value}),
+    );
+    foes
 }
 
 fn setup(battle: &mut Battle, unit: usize, config: Gnosis) {
-    battle.every_owned_effect(unit, 0.1, false, move |battle| {
-        if battle.actors()[unit].alive {
-            for target in visible_enemies(battle, unit) {
-                apply_fragile(battle, unit, target, config);
-            }
+    battle.hold_aura_on(unit, Watch::ANYONE, move |battle| {
+        let foes = hold_fragile(battle, unit, config);
+        if config.recovery > 0.0 {
+            let elite = foes.iter().any(|&i| {
+                battle.actors()[i]
+                    .enemy_definition()
+                    .is_some_and(|def| matches!(def.rank.as_str(), "ELITE" | "BOSS"))
+            });
+            let mods = elite.then(|| json!({"spRecoveryFlat": config.recovery}));
+            battle.hold_own(unit, "gnosis:module", mods);
         }
-        true
     });
-    battle.every_owned_effect(unit, 0.2, false, move |battle| {
-        let actor = &battle.actors()[unit];
-        if actor.alive
-            && config.resist > 0.0
-            && battle.time() - actor.content.get::<Deployment>().map_or(0.0, |d| d.at)
-                >= config.resist_delay - 1e-9
-        {
-            let seat = actor.field_seat();
-            let allies: Vec<_> = battle
-                .deployment_members(false)
-                .filter(|(_, a)| {
-                    a.field_seat() == seat && super::group_tag::has_group_tag(a, "kjerag")
-                })
-                .map(|(i, _)| i)
-                .collect();
-            for target in allies {
-                let mut event = StatusEvent::new(Status::Resist, 0.25);
-                event.value = Some(config.resist);
-                battle.apply_status(Some(unit), target, event);
+    if config.resist > 0.0 {
+        battle.hold_aura(unit, move |battle| {
+            let actor = &battle.actors()[unit];
+            let mut allies = Vec::new();
+            if actor.alive
+                && battle.time() - actor.content.get::<Deployment>().map_or(0.0, |d| d.at)
+                    >= config.resist_delay - 1e-9
+            {
+                let seat = actor.field_seat();
+                allies = battle
+                    .deployment_members(false)
+                    .filter(|(_, a)| {
+                        a.field_seat() == seat && super::group_tag::has_group_tag(a, "kjerag")
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
             }
-        }
-        true
-    });
-    if config.recovery > 0.0 {
-        battle.every_owned_effect(unit, 0.1, false, move |battle| {
-            if battle.actors()[unit].alive {
-                let elite = visible_enemies(battle, unit).iter().any(|&i| {
-                    battle.actors()[i]
-                        .enemy_definition()
-                        .is_some_and(|def| matches!(def.rank.as_str(), "ELITE" | "BOSS"))
-                });
-                let actor = battle.actor_mut(unit);
-                let key = "gnosis:module";
-                if elite && !actor.buffs.iter().any(|buff| buff.key == key) {
-                    actor.put(Buff::new(key, json!({"spRecoveryFlat": config.recovery})));
-                } else if !elite {
-                    actor.remove(key);
-                }
-            }
-            true
+            battle.lease_status_on(&allies, Status::Resist, unit, config.resist);
         });
     }
 }
@@ -206,10 +190,8 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
             {
                 let unit = battle.hook_owner().unwrap();
                 let actor = &battle.actors()[unit];
-                if actor.alive && battle.body_in_current_range(unit, target) {
-                    let config = *actor.unit_config::<Gnosis>().unwrap();
-                    apply_fragile(battle, unit, target, config);
-                }
+                let config = *actor.unit_config::<Gnosis>().unwrap();
+                hold_fragile(battle, unit, config);
             }
         });
     if config.hypothermia {
@@ -256,12 +238,8 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
             let Some(config) = battle.actors()[unit].unit_config::<Gnosis>().copied() else {
                 return;
             };
-            // S2 checks whether it is fully charged and chooses its targets at the start of the cast, before the
-            // skill spends its SP.
+            // S2 takes its targets at the cast's start
             if skill.id == SKILLS[1] {
-                let charged =
-                    skill.charges > 1 && battle.actors()[unit].charges() >= skill.charges;
-                battle.actor_mut(unit).content_mut().get_or_default::<Enhanced>().0 = charged;
                 let targets = battle.current_range_targets(unit, true, false, None, 0);
                 battle.set_spell_targets(unit, targets);
             } else if config.hypothermia {
@@ -283,7 +261,7 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
             let Some(config) = battle.actors()[unit].unit_config::<Gnosis>().copied() else {
                 return;
             };
-            let charged = battle.actors()[unit].content().get::<Enhanced>().is_some_and(|e| e.0);
+            let charged = battle.actors()[unit].charged_cast();
             for target in battle.spell_targets(unit) {
                 if !battle.actors()[target].alive {
                     continue;

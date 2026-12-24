@@ -1,6 +1,6 @@
 use super::*;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag};
-use std::rc::Rc;
+use simcore_engine::engine::{Actor, Battle, Buff, DT, DamageEvent, Flag};
+use simcore_model::{clip::playback_scale, wave_content::event_steps_from};
 
 const S1: &str = "skchr_jaksel_1";
 const S2: &str = "skchr_jaksel_2";
@@ -14,8 +14,21 @@ struct Jack {
     interval: f64,
 }
 
+/// The counter: its clip over the attack interval, and its strike.
+const COUNTER_CLIP: f64 = 0.666667;
+const COUNTER_EVENT: f32 = 0.333333;
+
+/// When the counter's cooldown is over and until when its clip plays.
 #[derive(Debug, Default)]
-struct CounterReady(f64);
+struct Counter {
+    ready: f64,
+    busy: f64,
+}
+
+/// The counter is the skill's attack: out of the skill, stunned or disarmed there is none.
+fn can_counter(a: &Actor) -> bool {
+    a.alive && !a.hidden && a.active && !a.flag(Flag::Stun) && !a.flag(Flag::Disarm)
+}
 
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -49,7 +62,7 @@ pub(super) fn configure(
         skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
     }
     unit.install_owned_hooks = Some(install_jaksel);
-    unit.kit_config = Some(Rc::new(Jack {
+    unit.kit_config = Some(std::sync::Arc::new(Jack {
         aspd: n(t, "charge_atk_speed_on_evade.attack_speed", 0.),
         duration: n(t, "charge_atk_speed_on_evade.duration", 0.),
         counter: if counter_skill {
@@ -90,16 +103,10 @@ fn install_jaksel(b: &mut Battle, owner: usize) {
             let a = &b.actors()[i];
             let now = b.time();
             if c.counter <= 0.
-                || !a.alive
-                || a.hidden
-                || !a.active
-                || a.flag(Flag::Stun)
-                || a.flag(Flag::Disarm)
-                || a.flag(Flag::Freeze)
-                || a.flag(Flag::Sleep)
+                || !can_counter(a)
                 || a.content()
-                    .get::<CounterReady>()
-                    .is_some_and(|r| now + 1e-9 < r.0)
+                    .get::<Counter>()
+                    .is_some_and(|r| now + 1e-9 < r.ready.max(r.busy))
             {
                 return;
             }
@@ -111,14 +118,30 @@ fn install_jaksel(b: &mut Battle, owner: usize) {
             else {
                 return;
             };
-            let ready = now + c.interval.max(0.) * a.interval();
-            b.actor_mut(i).content_mut().insert(CounterReady(ready));
-            let mut event = DamageEvent::new(
-                Some(i),
-                DamageType::Phys,
-                b.actors()[i].attack() * c.counter,
-            );
-            event.tags.push("jaksel:counter");
-            b.deal_damage(j, event);
+            let scale = playback_scale(COUNTER_CLIP, None, None, a.interval(), a.slow_down());
+            let hit_at = now + f64::from(event_steps_from(COUNTER_EVENT, 0., 1. / scale as f32)) * DT;
+            let deployment = a.deployment();
+            let counter = Counter {
+                ready: now + c.interval.max(0.) * a.interval(),
+                busy: now + (COUNTER_CLIP * scale / DT).round() * DT,
+            };
+            b.actor_mut(i).content_mut().insert(counter);
+            b.every_owned_effect(i, DT, false, move |b| {
+                let a = b.actor_mut(i);
+                if !can_counter(a) || a.deployment() != deployment {
+                    a.content_mut().get_or_default::<Counter>().busy = 0.;
+                    return false;
+                }
+                if b.time() + 1e-9 < hit_at {
+                    return true;
+                }
+                let amount = b.actors()[i].attack() * c.counter;
+                if b.actors()[j].alive {
+                    let mut event = DamageEvent::new(Some(i), DamageType::Phys, amount);
+                    event.tags.push("jaksel:counter");
+                    b.deal_damage(j, event);
+                }
+                false
+            });
         });
 }

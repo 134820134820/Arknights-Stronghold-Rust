@@ -3,7 +3,7 @@
 
 mod calculation;
 mod effects;
-mod element;
+pub(super) mod element;
 pub(super) mod heal;
 mod health;
 pub(super) mod helpers;

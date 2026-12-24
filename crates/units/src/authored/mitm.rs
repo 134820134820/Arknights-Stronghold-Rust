@@ -1,9 +1,8 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DT, DamageEvent, DeathReason, StatusEvent, TileCoverage, hooks::Hooks,
+    Battle, Buff, DT, DamageEvent, RedeployCost, StatusEvent, TileCoverage, hooks::Hooks,
 };
-use std::rc::Rc;
 
 const TOKEN: &str = "token_10037_mitm_trshrb";
 const S2_BUFF: &str = "mitm:s2";
@@ -55,17 +54,17 @@ pub(super) fn configure(
         }
     };
     unit.board_token = Some(|_, u, def| {
-        if u.id != TOKEN || def["skill"]["id"] != "sktok_mitm_trshrb_2" {
+        if u.id != TOKEN {
             return Ok(false);
         }
         let mut passive = skill_definition(&def["skill"])?;
         passive.kind = SkillKind::Passive;
         u.skill = Some(passive);
-        u.kit_config = Some(Rc::new(BoardCar));
+        car_kit(u, def);
         Ok(true)
     });
     unit.install_owned_hooks = Some(install_owned);
-    unit.kit_config = Some(Rc::new(config));
+    unit.kit_config = Some(std::sync::Arc::new(config));
     Ok(())
 }
 
@@ -159,8 +158,6 @@ fn end_dp(b: &mut Battle, owner: usize, packets: f64, per: f64) {
     }
 }
 
-#[derive(Debug)]
-struct BoardCar;
 #[derive(Clone, Copy, Debug)]
 struct Car {
     block: f64,
@@ -176,26 +173,25 @@ struct Point {
     sweeping: bool,
 }
 
-// Resolved talent values of the car; `old` names the packed field that holds the same value.
 fn car_stats(def: &Value) -> Car {
-    let get = |key: &str, old: &str, default: f64| {
+    let get = |key: &str, default: f64| {
         def["talents"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|t| t["bb"][key].as_f64())
             .last()
-            .unwrap_or_else(|| n(&def["packed"], old, default))
+            .unwrap_or(default)
     };
     Car {
-        block: get("block_cnt", "block", 0.),
-        taunt: get("taunt_level", "taunt", 0.),
-        respawn: get("interval", "respawn", 15.).max(0.05),
+        block: get("block_cnt", 0.),
+        taunt: get("taunt_level", 0.),
+        respawn: get("interval", 15.).max(0.05),
         wreck: [
-            get("trshrb_t_1[trash_born].max_hp", "wreckHp", 0.),
-            get("trshrb_t_1[trash_born].atk", "wreckAtk", 0.),
-            get("trshrb_t_1[trash_born].def", "wreckDef", 0.),
-            get("trshrb_t_1[trash_born].block_cnt", "wreckBlock", 0.),
+            get("trshrb_t_1[trash_born].max_hp", 0.),
+            get("trshrb_t_1[trash_born].atk", 0.),
+            get("trshrb_t_1[trash_born].def", 0.),
+            get("trshrb_t_1[trash_born].block_cnt", 0.),
         ],
     }
 }
@@ -205,21 +201,22 @@ fn living_car(b: &Battle, owner: usize) -> Option<usize> {
         .filter(|&i| b.actors()[i].unit_config::<Car>().is_some())
         .or_else(|| {
             b.actors().iter().position(|a| {
-                a.alive && a.summon_owner() == Some(owner) && a.unit_config::<BoardCar>().is_some()
+                a.alive && a.summon_owner() == Some(owner) && a.unit_config::<Car>().is_some()
             })
         })
 }
 
 fn car_kit(u: &mut UnitContent, def: &Value) {
     let c = car_stats(def);
-    if c.block != 0. {
-        u.talents.push(Talent::Permanent {
-            key: "mitm:block".into(),
-            mods: vec![("blockCnt".into(), c.block)],
-        });
-    }
     u.install_owned_hooks = Some(install_car);
-    u.kit_config = Some(Rc::new(c));
+    u.kit_config = Some(std::sync::Arc::new(c));
+}
+
+/// The car the player placed: only one can be deployed at a time, so it is the tactical point's only car.
+fn placed_car(b: &Battle, owner: usize) -> Option<usize> {
+    b.actors().iter().position(|a| {
+        a.summon_owner() == Some(owner) && a.unit_config::<Car>().is_some() && !a.uid().is_null()
+    })
 }
 
 fn try_spawn(b: &mut Battle, owner: usize) {
@@ -229,18 +226,25 @@ fn try_spawn(b: &mut Battle, owner: usize) {
     {
         return;
     }
-    let Some(p) = point
-        .and_then(|p| p.tile)
-        .or_else(|| b.tactical_point(owner))
-    else {
-        return;
-    };
-    if let Some(i) = b.spawn_kit_token(owner, TOKEN, p, car_kit) {
-        b.actor_mut(owner)
-            .content_mut()
-            .get_or_default::<Point>()
-            .tile = Some(p);
-        b.set_reinforcement(owner, Some(i));
+    let tile = point.and_then(|p| p.tile);
+    if let Some(car) = placed_car(b, owner) {
+        b.redeploy_home(car, RedeployCost::Free);
+    } else if let Some(p) = tile.or_else(|| b.tactical_point(owner)) {
+        b.spawn_kit_token(owner, TOKEN, p, car_kit);
+    }
+}
+
+fn car_deployed(b: &mut Battle, owner: usize, car: usize) {
+    let tile = b.actors()[car].tile();
+    b.actor_mut(owner)
+        .content_mut()
+        .get_or_default::<Point>()
+        .tile = Some(tile);
+    b.set_reinforcement(owner, Some(car));
+    let block = b.actors()[car].unit_config::<Car>().unwrap().block;
+    if block != 0. {
+        b.actor_mut(car)
+            .put(Buff::new("mitm:block", json!({"blockCnt": block})));
     }
 }
 
@@ -253,12 +257,9 @@ fn clear_owned(b: &mut Battle, owner: usize) {
     for i in 0..b.actors().len() {
         if b.actors()[i].alive
             && b.actors()[i].summon_owner() == Some(owner)
-            && matches!(
-                b.actors()[i].key(),
-                TOKEN | crate::professions::GENERIC_REINFORCEMENT
-            )
+            && b.actors()[i].key() == TOKEN
         {
-            b.retreat(i, DeathReason::Expired, true, false);
+            b.withdraw_token(i);
         }
     }
     b.actor_mut(owner)
@@ -319,6 +320,19 @@ fn on_car_down(b: &mut Battle, owner: usize, car: usize, c: Car) {
 
 pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, owner| {
+        if let Some(c) =
+            b.actors()[owner].unit_config::<Car>().copied().filter(|c| c.taunt != 0.)
+        {
+            b.hold_block_aura_on(owner, Watch::ANYONE, move |b| {
+                let up = b.actors()[owner].alive;
+                let mut taunt = StatusEvent::new(Status::Taunt, 0.);
+                taunt.value = Some(c.taunt);
+                let all = 0..b.actors().len();
+                b.lease_timed_event(owner, all, taunt, |b, j| {
+                    up && b.actors()[j].alive && b.actors()[j].blocker() == Some(owner)
+                });
+            });
+        }
         if b.actors()[owner].unit_config::<Skill>().is_some() {
             b.every_owned_effect(owner, 0.5, false, move |b| {
                 try_spawn(b, owner);
@@ -327,24 +341,10 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_deploy.on(-1, false, |b, i, _| {
-        if let Some(c) = b.actors()[i]
-            .unit_config::<Car>()
-            .copied()
-            .filter(|c| c.taunt != 0.)
+        if b.actors()[i].unit_config::<Car>().is_some()
+            && let Some(owner) = b.actors()[i].summon_owner()
         {
-            b.every_owned_effect(i, 0.25, false, move |b| {
-                if !b.actors()[i].alive {
-                    return false;
-                }
-                for j in b.actors()[i].blocked_enemies().to_vec() {
-                    if b.actors()[j].alive && b.actors()[j].blocker() == Some(i) {
-                        let mut e = StatusEvent::new(Status::Taunt, 0.4);
-                        e.value = Some(c.taunt);
-                        b.apply_status(Some(i), j, e);
-                    }
-                }
-                true
-            });
+            car_deployed(b, owner, i);
         }
     });
     h.on_skill_open.on(0, false, |b, i, _| {
@@ -386,7 +386,7 @@ pub(super) fn install(h: &mut Hooks) {
                 b.actor_mut(car).remove(S2_BUFF);
                 b.actor_mut(car).set_no_attack(false);
                 // The tactical kit replaces a recalled car with its own summon.
-                b.retreat(car, DeathReason::Expired, true, false);
+                b.withdraw_token(car);
             }
         }
     });
@@ -408,6 +408,13 @@ fn install_owned(b: &mut Battle, owner: usize) {
 }
 
 fn install_car(b: &mut Battle, car: usize) {
+    // A downed car comes back in its own time, not by its card.
+    b.set_summon_deployment_condition(car, |b, i, _| {
+        b.actors()[i]
+            .summon_owner()
+            .and_then(|o| b.actors()[o].content().get::<Point>())
+            .is_none_or(|p| !p.waiting)
+    });
     b.hooks_mut().on_death.on_owned(car, 0, false, |b, i| {
         if b.hook_owner() == Some(i)
             && let Some(owner) = b.actors()[i].summon_owner()

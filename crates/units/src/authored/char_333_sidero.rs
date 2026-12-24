@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, StatusEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skcom_heal_self[3]", "skchr_sidero_2"];
 
@@ -40,7 +39,7 @@ pub(super) fn configure(
         0.
     };
     unit.install_owned_hooks = Some(install_sidero);
-    unit.kit_config = Some(Rc::new(Sidero {
+    unit.kit_config = Some(std::sync::Arc::new(Sidero {
         kills_needed: n(t, "times", 0.),
         aspd: n(t, "attack_speed", 0.),
         resistance: (-n(t, "one_minus_status_resistance", 0.)).clamp(0., 0.95),
@@ -115,18 +114,6 @@ fn install_sidero(battle: &mut Battle, owner: usize) {
             });
     }
     if fragile > 0. {
-        battle.every_owned_effect(owner, 0.25, false, move |battle| {
-            if battle.actors()[owner].is_alive() && battle.actors()[owner].is_blocking() {
-                let mut status = StatusEvent::new(Status::ArtsFragile, 0.4);
-                status.value = Some(fragile);
-                for j in battle.operator_count()..battle.actors().len() {
-                    let target = &battle.actors()[j];
-                    if target.is_alive() && target.blocker() == Some(owner) {
-                        battle.apply_status(Some(owner), j, status);
-                    }
-                }
-            }
-            true
-        });
+        battle.hold_blockee_status(owner, Status::ArtsFragile, fragile);
     }
 }

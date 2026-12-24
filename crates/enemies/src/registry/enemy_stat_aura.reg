@@ -1,1 +1,11 @@
-abilities 1500 "enemyStatAura"
+abilities 1500 "enemyStatAura" |e| match e.key {
+    "enemy_10229_agactr_2" => {
+        let radius = e.t("AuraAttributeUp.range_radius");
+        vec![
+            ally_defense(0., e.t("AuraAttributeUp.magic_resistance"), 0., radius),
+            ally_offense(0., e.t("AuraAttributeUp.attack_speed"), 0., radius),
+        ]
+    }
+    "enemy_1017_defdrn" => vec![ally_defense(e.t("defup.def"), 0., 0., e.t("defup.range_radius"))],
+    _ => vec![ally_defense(0., e.t("magdef_add.magic_resistance"), 0., 2.5)],
+}

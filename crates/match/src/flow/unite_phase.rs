@@ -43,13 +43,14 @@ impl Match {
             },
         );
         let seed = derive(self.state.seed, &format!("u:{}", self.state.round));
+        let overrides = self.state.wave.parsed(0).map_or_else(|_| json!({}), |w| w.overrides.clone());
         let mut flags = self.gd.dp();
         flags["layerGainsEnabled"] = json!(false);
         let header = self.battle_header(json!({
             "fieldId":"u","kind":"unite","seed":seed,
             "rect":{"r0":9,"r1":12,"c0":0,"c1":20},"timeLimit":limit,
             "routes":wave["routes"],"flags":flags,
-            "enemyOverrides":self.state.wave.get("overrides").cloned().unwrap_or_else(||json!({})),
+            "enemyOverrides":overrides,
             "waveId":wave["templateId"]
         }));
         self.field(

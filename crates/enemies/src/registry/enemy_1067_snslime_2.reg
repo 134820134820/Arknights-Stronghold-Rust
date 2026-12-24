@@ -1,1 +1,1 @@
-abilities 2500 "snslime"
+abilities 2500 "snslime" |e| vec![death_blast(e.t("boom.atk_scale"), 1.65), cold(e.t("boom.freeze"))]

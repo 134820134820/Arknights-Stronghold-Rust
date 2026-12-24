@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, StatusEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_sntlla_2"];
 
@@ -39,7 +38,7 @@ pub(super) fn configure(
         k.attack.enabled = true;
         k.attack.no_attack = true;
     }
-    u.kit_config = Some(Rc::new(Sntlla {
+    u.kit_config = Some(std::sync::Arc::new(Sntlla {
         after: n(t, "interval", 20.),
         attack: n(t, "atk", 0.),
         resist: (-n(t, "one_minus_status_resistance", 0.)).clamp(0., 1.),

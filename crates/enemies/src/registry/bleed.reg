@@ -1,1 +1,1 @@
-abilities 1700 "bleed"
+abilities 1700 "bleed" |e| vec![damage_over_time(e.t("Bleeding.attack@bleeding_damage"), 0., 0., e.t("Bleeding.attack@duration"))]

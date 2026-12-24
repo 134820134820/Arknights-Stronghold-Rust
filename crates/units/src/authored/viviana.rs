@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{AttackPath, AttackType, Battle, Buff, ConditionalShield, DamageEvent};
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 
 const S1: &str = "skchr_vvana_1";
 const S2: &str = "skchr_vvana_2";
@@ -87,7 +87,7 @@ pub(super) fn configure(
         push_mod(&mut skill.mods, "defPct", n(bb, "def", 0.));
         push_mod(&mut skill.mods, "resFlat", n(bb, "magic_resistance", 0.));
     }
-    u.kit_config = Some(Rc::new(Viviana {
+    u.kit_config = Some(std::sync::Arc::new(Viviana {
         arts: n(first, "damage_scale_m", 0.),
         resistance: n(first, "damage_resistance_pm", 0.),
         elite_factor: n(first, "super_scale", 1.),
@@ -285,17 +285,17 @@ pub(super) fn install(hooks: &mut Hooks) {
                 steal(battle, unit, target, cfg);
             }
         });
-    // S1 cast at full charges is the charged version.
+    // The mark of a full set of charges is used by this cast even if SP was drained since.
     hooks.on_skill_open.on(0, false, |battle, unit, skill| {
         if skill.id != S1 || battle.actors()[unit].unit_config::<Viviana>().is_none() {
             return;
         }
         let actor = battle.actor_mut(unit);
-        let full = skill.charges > 1 && actor.charges() >= skill.charges; // Check for maximum charges before the skill spends SP.
+        let full = actor.charged_cast();
         let state = actor.content_mut().get_or_default::<CandleState>();
         state.charged_cast = state.charged || full;
         if state.charged_cast {
-            actor.clear_skill_points();
+            actor.use_charge_mark();
         }
     });
     // S3's extended range applies only from the second cast on.
@@ -525,23 +525,8 @@ pub(super) fn install(hooks: &mut Hooks) {
                     battle.set_base_attack_range(unit, Some(CHARGED_RANGE));
                 }
             });
-        // AFT-Y: only the enemies she is blocking become arts-fragile, renewed every 0.2 s.
-        if kit.fragile <= 0. {
-            return;
+        if kit.fragile > 0. {
+            battle.hold_blockee_status(unit, Status::ArtsFragile, kit.fragile);
         }
-        battle.every_owned_effect(unit, 0.2, false, move |battle| {
-            let actor = &battle.actors()[unit];
-            if actor.alive && !actor.hidden {
-                for target in actor.blocked_enemies().to_vec() {
-                    if battle.actors()[target].alive {
-                        let mut status =
-                            simcore_engine::engine::StatusEvent::new(Status::ArtsFragile, 0.3); // outlasts the 0.2 s renewal
-                        status.value = Some(kit.fragile);
-                        battle.apply_status(Some(unit), target, status);
-                    }
-                }
-            }
-            true
-        });
     });
 }

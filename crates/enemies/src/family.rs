@@ -191,7 +191,7 @@ pub(super) fn pickable(actor: &Actor, mask: u8) -> bool {
 }
 
 /// An enemy's skill record (Null when the enemy lacks it) with its family mask.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct EnemySkill {
     pub(super) record: Value,
     pub(super) family: u8,

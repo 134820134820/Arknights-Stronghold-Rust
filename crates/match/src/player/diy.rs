@@ -240,7 +240,7 @@ impl PlayerState {
         if kept.len() != picks.len() {
             return false;
         }
-        self.diy = kept;
+        self.diy = kept.into();
         self.diy_records = records.into();
         true
     }

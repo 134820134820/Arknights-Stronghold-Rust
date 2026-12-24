@@ -1,1 +1,14 @@
-abilities 3000 "blade"
+abilities 3000 "blade" |e| vec![
+    unblockable(),
+    immovable(),
+    stationary(),
+    invulnerable_phase(),
+    takes_off(),
+    ground_only(),
+    damage_link(1.),
+    targets_low(),
+    splash(1.6),
+    stun(e.s("1", "stun"), 1.5),
+    damage_over_time(e.s("1", "dot_damage"), 0., 0., e.s("1", "dot_duration")),
+    vulnerable(e.s("1", "damage_scale")),
+]

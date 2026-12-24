@@ -1,1 +1,1 @@
-abilities 1600 "shadowKiller"
+abilities 1600 "shadowKiller" |e| vec![stealth(), first_strike(e.s("InvisibleCombat", "atk_scale"), 1.)]

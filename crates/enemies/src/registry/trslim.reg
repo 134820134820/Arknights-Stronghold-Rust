@@ -1,1 +1,1 @@
-abilities 2976 "trslim"
+abilities 2976 "trslim" |e| vec![unblockable_phase(), speed_burst(1. + e.s("StartRun", "move_speed"))]

@@ -3,10 +3,7 @@ use serde_json::json;
 use simcore_model::math::hypot;
 use simcore_engine::engine::{Actor, AttackType, Battle, Buff, DT, DamageEvent, Flag};
 use simcore_engine::engine::{SpGainOptions, SpSource};
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use std::collections::{HashMap, HashSet};
 
 pub(super) const SKILLS: &[&str] = &["skchr_lemuen_1", "skchr_lemuen_2", "skchr_lemuen_3"];
 const WANTED: &str = "lemuen:wanted";
@@ -113,7 +110,7 @@ pub(super) fn configure(
         _ => return Err(format!("{}: the module's distance trait is incomplete", u.id)),
     };
     u.install_owned_hooks = Some(install_lemuen);
-    u.kit_config = Some(Rc::new(Lemuen {
+    u.kit_config = Some(std::sync::Arc::new(Lemuen {
         wanted_interval: n(t0, "interval", 8.),
         wanted_scale: n(t0, "damage_scale", 1.),
         wanted_self_add: n(t0, "damage_scale_add", 0.),
@@ -158,9 +155,8 @@ fn selectable(a: &Actor) -> bool {
 
 fn reconcile(b: &mut Battle) {
     let marked: HashSet<_> = b
-        .actors()
-        .iter()
-        .take(b.operator_count())
+        .ally_indices()
+        .map(|i| &b.actors()[i])
         .filter(|a| on_field(a))
         .filter_map(|a| a.content.get::<Wanted>())
         .flat_map(|w| w.marks.iter().copied())
@@ -212,7 +208,7 @@ fn set_range(b: &mut Battle, i: usize, targets: &[usize]) {
 }
 
 fn wanted_pulse(b: &mut Battle) {
-    let laterano: Vec<_> = (0..b.operator_count())
+    let laterano: Vec<_> = b.ally_indices()
         .filter(|&j| on_field(&b.actors()[j]) && laterano(&b.actors()[j]))
         .collect();
     let enemies: Vec<_> = b
@@ -230,7 +226,7 @@ fn wanted_pulse(b: &mut Battle) {
             (j, in_range, selectable(e))
         })
         .collect();
-    for i in 0..b.operator_count() {
+    for i in b.ally_indices().collect::<Vec<_>>() {
         let a = b.actor_mut(i);
         let Some(c) = a.unit_config::<Lemuen>().copied().filter(|_| on_field(a)) else {
             continue;
@@ -444,7 +440,7 @@ fn install_lemuen(b: &mut Battle, i: usize) {
             d.multiplier *= 1. + scale * (dist.min(max) - min).max(0.) / (max - min);
         });
     }
-    h.on_tick.on_owned(i, 0, false, |b, _| {
+    h.on_tick.watch(i, Watch::ANYONE, |b, _| {
         let i = b.hook_owner().unwrap();
         let targets = wanted_targets(b);
         set_range(b, i, &targets);
@@ -581,9 +577,8 @@ fn install_wanted(h: &mut Hooks) {
             .filter(|c| c.wanted_self_add != 0.)
             .map(|c| c.wanted_scale + c.wanted_self_add);
         if let Some(scale) = own.or_else(|| {
-            b.actors()
-                .iter()
-                .take(b.operator_count())
+            b.ally_indices()
+                .map(|i| &b.actors()[i])
                 .filter(|a| on_field(a))
                 .filter_map(|a| a.unit_config::<Lemuen>().map(|c| c.wanted_scale))
                 .reduce(f64::max)

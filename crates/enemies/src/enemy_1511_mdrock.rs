@@ -5,7 +5,7 @@ const CHARGE: &str = "ab:rockCharge";
 /// Charge stacks up to 6 times.
 const MAX_STACKS: usize = 6;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     amount: f64,
     hp: f64,

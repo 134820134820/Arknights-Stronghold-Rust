@@ -4,7 +4,6 @@ use serde_json::json;
 use simcore_engine::engine::TileCoverage;
 use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, StatusEvent};
 use simcore_model::grid::Tile;
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_doroth_1", "skchr_doroth_2", "skchr_doroth_3"];
 const TRAP: &str = "token_10025_doroth_recttp";
@@ -86,7 +85,7 @@ pub(super) fn configure(
     let limit = n(&d["summonDeckStats"][TRAP], "deployLimit", 0.);
     k.kind = SkillKind::Instant;
     k.rule = SkillTrigger::SpFull;
-    u.kit_config = Some(Rc::new(Dorothy {
+    u.kit_config = Some(std::sync::Arc::new(Dorothy {
         limit: if limit > 0. {
             limit.floor() as usize
         } else {
@@ -128,7 +127,7 @@ fn trap_kit(u: &mut UnitContent, d: &Value) {
             duration,
         },
     };
-    u.kit_config = Some(Rc::new(Resonator {
+    u.kit_config = Some(std::sync::Arc::new(Resonator {
         scale: n(bb, "atk_scale", 0.),
         effect,
         respawn: u.stats.respawn_time.max(0.),
@@ -301,8 +300,8 @@ fn fire(b: &mut Battle, i: usize, j: usize, trigger: Option<usize>) {
             if let Some(e) = trigger.filter(|&e| b.actors()[e].alive) {
                 hurt(b, j, e, DamageType::Phys, amount);
                 if defense > 0. && duration > 0. {
-                    let mut s = StatusEvent::new(Status::DefDown, duration);
-                    s.value = Some(defense);
+                    // S1's DEF cut
+                    let s = StatusEvent::scaler(Status::DefDown, "doroth:defDown", duration, defense);
                     b.apply_status(Some(j), e, s);
                 }
             }
@@ -469,7 +468,7 @@ pub(super) fn install(h: &mut Hooks) {
 // Among the ground enemies standing on the trap's tile, the earliest spawned one sets it off.
 fn trap_tick(b: &mut Battle, j: usize) {
     let t = &b.actors()[j];
-    if !t.alive || t.unit_config::<Resonator>().is_none() {
+    if !t.alive || t.is_entering() || t.unit_config::<Resonator>().is_none() {
         return;
     }
     if t.content().get::<TrapState>().is_some_and(|s| s.fired) {

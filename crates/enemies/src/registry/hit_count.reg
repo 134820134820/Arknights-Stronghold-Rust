@@ -1,1 +1,1 @@
-abilities 800 "hitCount"
+abilities 800 "hitCount" |e| vec![hit_counted(f64::from(e.record["artsOnly"] == true)), unblockable()]

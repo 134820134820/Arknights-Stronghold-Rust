@@ -2,7 +2,6 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{AuraClock, Battle, Buff, DamageEvent};
 use std::collections::BTreeSet;
-use std::rc::Rc;
 
 const S1: &str = "skchr_mizuki_1";
 const S2: &str = "skchr_mizuki_2";
@@ -53,7 +52,7 @@ pub(super) fn configure(
             Some((Status::Stun, n(bb, "attack@stun", 0.7)))
         }
     };
-    unit.kit_config = Some(Rc::new(Mizuki {
+    unit.kit_config = Some(std::sync::Arc::new(Mizuki {
         talent_targets: n(first, "attack@max_target", 1.).max(1.) as usize,
         skill_targets: n(bb, "attack@max_target", 1.).max(0.) as usize,
         talent_scale: n(first, "attack@mizuki_t_1.atk_scale", 0.5),
@@ -79,7 +78,7 @@ struct Low(BTreeSet<usize>);
 /// Second talent: ATK up while any enemy in range was at or below the HP threshold at its last check. Each enemy
 /// is checked on entering the range and every 0.2 s after. The bonus does not stack over enemies, and an
 /// enemy that leaves or dies stops counting that frame.
-fn transference(b: &mut Battle, i: usize) {
+fn transference(b: &mut Battle, i: usize) -> f64 {
     let a = &b.actors()[i];
     let c = a.unit_config::<Mizuki>().unwrap();
     let (threshold, atk) = (c.threshold, c.atk);
@@ -113,6 +112,7 @@ fn transference(b: &mut Battle, i: usize) {
     } else if !want && has {
         a.remove(TRANSFERENCE);
     }
+    b.next_pulse(i, TRANSFERENCE)
 }
 
 /// Module: slows the ground enemies in range, held each frame. The slows of several Mizukis all count.
@@ -191,11 +191,12 @@ fn install_owned(b: &mut Battle, i: usize) {
                 }
             }
         });
-    b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
-        transference(b, i);
+    b.hooks_mut().on_tick.when(i, 0, Watch::ANYONE, move |b, _| {
+        let next = transference(b, i);
         if slow != 0. {
             slowdown(b, i);
         }
+        next
     });
     if hp_loss > 0. {
         b.hooks_mut()

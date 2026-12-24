@@ -35,16 +35,17 @@ impl Battle {
         let start = actor.tile();
         let flying = actor.enemy.as_ref().is_some_and(|e| e.flying);
         actor.moving = false;
+        let (mut x, mut y) = actor.position();
         let Some(a) = actor.fields.content.get_mut::<AttractPath>() else {
             return;
         };
-        if a.version != self.grid.version || a.last != Some((actor.fields.x, actor.fields.y)) {
+        if a.version != self.grid.version || a.last != Some((x, y)) {
             a.path = if flying {
                 vec![a.goal]
             } else {
                 let mut path = self.grid.field_path(start, a.goal);
-                let at_start = (actor.fields.x - f64::from(start.1)).abs() < 1e-6
-                    && (actor.fields.y - f64::from(start.0)).abs() < 1e-6;
+                let at_start = (x - f64::from(start.1)).abs() < 1e-6
+                    && (y - f64::from(start.0)).abs() < 1e-6;
                 if path.is_empty() {
                     path.push(a.goal);
                 } else if at_start && start == a.goal {
@@ -64,20 +65,20 @@ impl Battle {
                 break;
             };
             actor.moving = true;
-            let (dx, dy) = (c as f64 - actor.fields.x, r as f64 - actor.fields.y);
+            let (dx, dy) = (c as f64 - x, r as f64 - y);
             let d = hypot(dx, dy);
             if d <= distance {
-                actor.fields.x = c as f64;
-                actor.fields.y = r as f64;
+                (x, y) = (c as f64, r as f64);
                 distance -= d;
                 a.next += 1;
             } else {
-                actor.fields.x += (dx / d) * distance;
-                actor.fields.y += (dy / d) * distance;
+                x += (dx / d) * distance;
+                y += (dy / d) * distance;
                 distance = 0.;
             }
             actor.route.path.clear();
         }
-        a.last = Some((actor.fields.x, actor.fields.y));
+        a.last = Some((x, y));
+        actor.place(x, y);
     }
 }

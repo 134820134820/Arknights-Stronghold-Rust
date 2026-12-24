@@ -118,7 +118,7 @@ pub struct Match {
     pub item_pool: SharedItemPool,
     pub fields: Vec<String>,
     pub(crate) base_maps: Arc<crate::flow::infra::BaseMaps>,
-    pub wave_setup: Value,
+    pub wave_setup: Arc<Value>,
     pub(crate) effect_dispatch: crate::effects_meta::EffectDispatch,
 }
 
@@ -216,7 +216,7 @@ impl Match {
             pool,
             item_pool,
             fields: vec![],
-            wave_setup: setup,
+            wave_setup: setup.into(),
             effect_dispatch: Default::default(),
         })
     }

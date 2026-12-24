@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, Buff, Flag, hooks::Hooks};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_ctrail_1", "skchr_ctrail_2"];
 
@@ -36,7 +35,7 @@ pub(super) fn configure(
         k.sp_type = SpType::None;
         push_mod(&mut k.mods, "dodgePhys", n(bb, "prob", 0.));
     }
-    unit.kit_config = Some(Rc::new(Flight {
+    unit.kit_config = Some(std::sync::Arc::new(Flight {
         air_scale: n(t, "atk_scale", 1.),
         ground_def: n(t, "def", 0.),
         ground_cap: n(bb, "attack@max_walk_target", 2.).max(0.) as usize,

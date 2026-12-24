@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, BuffTicker, Flag, RedeployCost};
-use std::rc::Rc;
 const PHANTOM: &str = "token_10003_cgbird_bird";
 const BARRIER: &str = "cgbird:barrier";
 const RES: &str = "cgbird:barrierRes";
@@ -54,7 +53,7 @@ pub(super) fn configure(
         }
     }
     u.install_owned_hooks = Some(install_nightingale);
-    u.kit_config = Some(Rc::new(Nightingale {
+    u.kit_config = Some(std::sync::Arc::new(Nightingale {
         mode,
         res: n(&t[0]["bb"], "magic_resistance", 0.),
         heal: n(&t[0]["bb"], "heal_scale", 1.),
@@ -77,7 +76,7 @@ pub(super) fn configure(
             .filter(|t| t["prob"].is_number())
             .last()
             .unwrap_or(&Value::Null);
-        u.kit_config = Some(Rc::new(Phantom {
+        u.kit_config = Some(std::sync::Arc::new(Phantom {
             delay: u.stats.respawn_time,
             prob: n(bb, "prob", 0.),
             hp: n(bb, "hp_ratio", 0.),
@@ -113,9 +112,11 @@ fn aura(b: &mut Battle, i: usize, key: &'static str, on: bool, mods: Value) {
         },
     );
 }
-fn sync(b: &mut Battle, j: usize, _: &Buff) {
-    if !b.actors()[j].buffs.iter().any(|v| v.key == BARRIER) {
-        b.actor_mut(j).remove(RES);
+// Each 夜莺's barrier carries its own RES.
+fn sync(b: &mut Battle, j: usize, gone: &Buff) {
+    let Some(i) = gone.source else { return };
+    if !b.actors()[j].buffs.iter().any(|v| v.key == BARRIER && v.source == gone.source) {
+        b.actor_mut(j).remove(&format!("{RES}:{}", i + 1));
     }
 }
 fn install_nightingale(b: &mut Battle, owner: usize) {
@@ -130,7 +131,7 @@ fn install_nightingale(b: &mut Battle, owner: usize) {
         if c.heal != 1. {
             mods["healingTakenMul"] = json!(c.heal);
         }
-        b.hooks_mut().on_tick.on_owned(owner, 0, false, move |b, _| {
+        b.hooks_mut().on_tick.watch(owner, Watch::ALLIES, move |b, _| {
             let on = b.actors()[i].alive && !b.actors()[i].hidden;
             aura(b, i, "talent:cgbird:res", on, mods.clone());
         });
@@ -178,7 +179,7 @@ fn install_nightingale(b: &mut Battle, owner: usize) {
     }
     if c.mode == 3 && (c.sanctuary > 0. || c.dodge > 0.) {
         let mods = json!({"resMul":1.+c.sanctuary,"dodgeArts":c.dodge});
-        b.hooks_mut().on_tick.on_owned(owner, 0, false, move |b, _| {
+        b.hooks_mut().on_tick.watch(owner, Watch::ALLIES, move |b, _| {
             let a = &b.actors()[i];
             let on = a.alive && !a.hidden && a.active;
             aura(b, i, "skill:cgbird:sanctuary", on, mods.clone());
@@ -216,11 +217,9 @@ fn install_nightingale(b: &mut Battle, owner: usize) {
             // Barriers run on independent timers, at most 99 at once.
             v.independent_limit = Some(99);
             a.put(v);
-            let mut stat = Buff::new(RES, json!({"resFlat":res}));
-            // A refreshed RES buff keeps its first source and the longer time.
-            let held = a.buffs.iter().find(|v| v.key == RES);
-            stat.left = held.map_or(duration, |v| duration.max(v.left));
-            stat.source = held.map_or(Some(i), |v| v.source);
+            let mut stat = Buff::new(&format!("{RES}:{}", i + 1), json!({"resFlat":res}));
+            stat.left = duration;
+            stat.source = Some(i);
             a.put(stat);
         });
 }

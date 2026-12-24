@@ -1,1 +1,1 @@
-abilities 3100 "dsflys"
+abilities 3100 "dsflys" |e| vec![immovable(), targets_high_ground(), neural(e.t("0.attack@ep_damage_ratio"))]

@@ -1,7 +1,7 @@
 use super::helpers::{elem, front_guard};
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     neural: f64,
     cut: f64,

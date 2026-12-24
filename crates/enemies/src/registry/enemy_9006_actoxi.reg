@@ -1,1 +1,3 @@
-abilities 3056 "actoxi"
+abilities 3056 "actoxi" |e| vec![
+    death_zone(0., e.t("1.damage_atk_scale"), e.t("1.projectile_range"), e.t("1.projectile_life_time")),
+]

@@ -2,20 +2,18 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, BuffTicker, DT, DamageEvent, SpGainOptions, SpSource};
 use simcore_model::math::hypot;
-use std::rc::Rc;
 
 const S1: &str = "skchr_ifrit_1";
 const S2: &str = "skchr_ifrit_2";
 const S3: &str = "skchr_ifrit_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
+// The talent, S2 and S3 each stack once per 伊芙利特
 const MELT: &str = "ifrit:meltdown";
 const PYRO_DEF: &str = "ifrit:pyroDef";
 const PYRO_BURN: &str = "ifrit:pyroBurn";
 const SCORCH_RES: &str = "ifrit:scorchRes";
 const SCORCH: &str = "ifrit:scorch";
-const AURA_IV: f64 = 0.25; // aura refresh interval, in seconds
-const AURA_DUR: f64 = 0.4; // aura duration, in seconds
 
 #[derive(Clone, Copy, Debug)]
 struct Ifrit {
@@ -76,7 +74,7 @@ pub(super) fn configure(
     let t1 = &d["namedTalents"][1]["bb"];
     let tr = &d["traitBb"];
     let interval = n(t1, "interval", 6.).max(DT / 8.);
-    unit.kit_config = Some(Rc::new(Ifrit {
+    unit.kit_config = Some(std::sync::Arc::new(Ifrit {
         melt: n(&d["namedTalents"][0]["bb"], "magic_resistance", 0.),
         sp: n(t1, "sp", 0.),
         sp_interval: interval,
@@ -132,7 +130,7 @@ fn pyroclasm(b: &mut Battle, i: usize, target: usize, c: Ifrit) {
     if c.pyro_def != 0. {
         b.apply_strongest(
             target,
-            PYRO_DEF,
+            &format!("{PYRO_DEF}:{}", i + 1),
             c.pyro_duration,
             c.pyro_def,
             json!({"defFlat": c.pyro_def}),
@@ -140,7 +138,7 @@ fn pyroclasm(b: &mut Battle, i: usize, target: usize, c: Ifrit) {
         );
     }
     if c.pyro_scale > 0. {
-        let mut burn = Buff::new(PYRO_BURN, Value::Null);
+        let mut burn = Buff::new(&format!("{PYRO_BURN}:{}", i + 1), Value::Null);
         burn.left = c.pyro_duration;
         burn.source = Some(i);
         burn.ticker = Some(BuffTicker {
@@ -159,7 +157,7 @@ fn scorch(b: &mut Battle, i: usize, c: Ifrit) {
             // The RES cut also affects the tick that applies it.
             b.apply_strongest(
                 target,
-                SCORCH_RES,
+                &format!("{SCORCH_RES}:{}", i + 1),
                 1.,
                 c.scorch_res,
                 res_cut(c.scorch_res),
@@ -241,17 +239,24 @@ pub(super) fn install(h: &mut Hooks) {
             .copied()
             .filter(|c| c.melt != 0.)
         {
-            b.every_owned_effect(i, AURA_IV, true, move |b| {
-                if !b.actors()[i].alive {
-                    return true;
-                }
-                for j in 0..b.actors().len() {
-                    let e = &b.actors()[j];
-                    if e.is_enemy() && e.alive && !e.hidden && b.body_in_current_range(i, j) {
-                        b.apply_strongest(j, MELT, AURA_DUR, c.melt, res_cut(c.melt), Some(i));
-                    }
-                }
-                true
+            let melt = format!("{MELT}:{}", i + 1);
+            b.hold_aura_on(i, Watch::ANYONE, move |b| {
+                let up = b.actors()[i].alive;
+                let all = 0..b.actors().len();
+                b.lease_strongest(
+                    all,
+                    &melt,
+                    i,
+                    c.melt,
+                    |b, j| {
+                        let e = &b.actors()[j];
+                        up && e.is_enemy()
+                            && e.alive
+                            && !e.hidden
+                            && b.body_in_current_range(i, j)
+                    },
+                    |_, _| res_cut(c.melt),
+                );
             });
         }
     });

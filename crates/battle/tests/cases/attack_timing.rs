@@ -127,7 +127,7 @@ fn duskls_strike_follows_its_animator_speed() {
         trigger_delta: None,
         mode_volley: None,
         from_animation: false,
-        delay_only: false,
+        whole_interval: false,
         wait: true,
         max_scale: 1.,
         pre_delay: 0.,
@@ -135,9 +135,14 @@ fn duskls_strike_follows_its_animator_speed() {
         cycle: false,
         interrupt: false,
         back: None,
+        down: None,
+        channel: None,
+        pick: [None; 3],
         select: 0,
         three: None,
         reload: None,
+        slowed: true,
+        later: None,
     };
     let (strike, cast) = t.swing(2., 1.);
     assert!((cast - 1.5 / 1.399999976158142).abs() < 1e-12, "{cast}");

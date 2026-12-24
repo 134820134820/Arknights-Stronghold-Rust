@@ -3,7 +3,7 @@ use serde_json::json;
 use simcore_engine::engine::{
     Battle, Buff, BuffTicker, DamageEvent, DeathReason, SkillActivation, stage::COLS,
 };
-use std::{collections::HashSet, rc::Rc};
+use std::collections::HashSet;
 
 const S1: &str = "skchr_ines_1";
 const S2: &str = "skchr_ines_2";
@@ -38,6 +38,8 @@ struct Shadows {
     sentry_keys: Vec<u16>,
     sentry_point: Option<(f64, f64)>,
     first_placement: bool,
+    /// On the field only to leave the sentry.
+    leaves: bool,
     first_retreat: bool,
 }
 
@@ -70,7 +72,7 @@ pub(super) fn configure(
         _ => return Err(format!("Ines skill {}", s.id)),
     }
     u.install_owned_hooks = Some(install_ines);
-    u.kit_config = Some(Rc::new(Ines {
+    u.kit_config = Some(std::sync::Arc::new(Ines {
         s3: s.id == S3,
         dp: n(bb, "cost", if s.id == S1 { 2. } else { 1. }),
         bind: n(t0, "duration", 5.),
@@ -95,7 +97,7 @@ fn bleed_tick(b: &mut Battle, j: usize, buff: &Buff) {
         let mut damage = DamageEvent::from_tags(
             Some(i),
             DamageType::Arts,
-            b.actors()[i].attack() * clock.data,
+            clock.data,
             vec!["skill", "dot"],
         );
         damage.is_skill = true;
@@ -108,22 +110,17 @@ fn bleed(b: &mut Battle, i: usize, j: usize, c: Ines) {
     if !b.actors()[j].is_alive() || !b.actors()[j].is_enemy() {
         return;
     }
-    let key = format!("ines:bleed:{}", i + 1);
-    let mut buff = Buff::new(&key, Value::Null);
+    // one bleed, at the ATK of the stab that opened it
+    let mut buff = Buff::new("ines:bleed", Value::Null);
     buff.left = c.bleed_duration;
     buff.source = Some(i);
     buff.ticker = Some(BuffTicker {
         interval: 1.,
         acc: 0.,
-        data: c.bleed_scale,
+        data: b.actors()[i].attack() * c.bleed_scale,
         tick: bleed_tick,
     });
-    if let Some(old) = b.actors()[j].buffs().iter().find(|f| f.key == key) {
-        // A refreshed bleed keeps its clock, source and place in the order; only its time is extended.
-        buff = old.clone();
-        buff.left = buff.left.max(c.bleed_duration);
-    }
-    b.actor_mut(j).put(buff);
+    b.actor_mut(j).put_or_extend(buff);
 }
 
 fn clear_aspd(b: &mut Battle, i: usize) {
@@ -218,21 +215,29 @@ fn sentry_aura(b: &mut Battle, i: usize, c: Ines) {
     let mut keys = a
         .content
         .get::<Shadows>()
+        .filter(|_| !a.is_removed())
         .map_or_else(Vec::new, |s| s.sentry_keys.clone());
     if a.is_alive() && !a.is_hidden() {
         keys.extend_from_slice(a.range_keys());
     }
     let key = format!("ines:sentry:{}", i + 1);
-    for j in b.operator_count()..b.actors().len() {
-        let e = &b.actors()[j];
-        if e.is_enemy() && e.is_alive() && !e.is_hidden() && b.body_in_keys(j, &keys) {
-            // Refreshed every 0.2 s, so it outlasts the interval slightly.
+    let foes = b.operator_count()..b.actors().len();
+    b.lease_aura(
+        foes,
+        &key,
+        None,
+        Some(i),
+        |b, j| {
+            let e = &b.actors()[j];
+            e.is_enemy() && e.is_alive() && !e.is_hidden() && b.body_in_keys(j, &keys)
+        },
+        || {
             let mut buff = Buff::new(&key, json!({"moveMul": c.move_mul}));
             buff.flags = json!({"reveal": true});
-            buff.left = 0.25;
-            b.actor_mut(j).put(buff);
-        }
-    }
+            buff.source = Some(i);
+            buff
+        },
+    );
 }
 
 // S3 recalls the shadow sentry, if one is out, at the spell point. The ATK bonus is on from the start of the
@@ -322,10 +327,7 @@ fn install_ines(b: &mut Battle, owner: usize) {
                     .sentry_keys = keys;
             }
         });
-    b.every_owned_effect(owner, 0.2, false, move |b| {
-        sentry_aura(b, owner, c);
-        true
-    });
+    b.hold_aura_on(owner, Watch::ANYONE, move |b| sentry_aura(b, owner, c));
     if c.s3 {
         b.hooks_mut()
             .on_deploy
@@ -338,13 +340,21 @@ fn install_ines(b: &mut Battle, owner: usize) {
                     b.activate_ready_skill(i, SkillActivation::Explicit);
                 } else {
                     state.first_placement = true;
-                    b.after_effect(0., false, move |b| {
-                        if b.actors()[i].is_alive() && !b.actors()[i].is_hidden() {
-                            b.retreat(i, DeathReason::Retreat, false, false);
-                            let now = b.time();
-                            b.actor_mut(i).scale_redeployment_delay(now, 0.);
-                        }
-                    });
+                    state.leaves = true;
+                }
+            });
+        // S3: her first placement only leaves the sentry. She withdraws at the end of her entrance.
+        b.hooks_mut()
+            .on_located
+            .on_owned(owner, 0, false, |b, i, _| {
+                if b.hook_owner() != Some(i) {
+                    return;
+                }
+                let state = b.actor_mut(i).content_mut().get_or_default::<Shadows>();
+                if std::mem::take(&mut state.leaves) {
+                    b.retreat(i, DeathReason::Retreat, false, false);
+                    let now = b.time();
+                    b.actor_mut(i).scale_redeployment_delay(now, 0.);
                 }
             });
         let h = b.hooks_mut();

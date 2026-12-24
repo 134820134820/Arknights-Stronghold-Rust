@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
+    hash::{BuildHasherDefault, Hasher},
 };
 pub type Tile = (i32, i32);
 
@@ -48,7 +49,7 @@ fn key((r, c): Tile) -> usize {
     r as usize * W + c as usize
 }
 /// Battle limits, inclusive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FieldRect([i32; 4]);
 
 impl FieldRect {
@@ -92,6 +93,26 @@ struct FlowField {
     distance: [i32; N],
 }
 
+/// Mixes the small integers of a tile. Every walking enemy looks its flow field up several times a frame.
+#[derive(Default)]
+struct TileHasher(u64);
+impl Hasher for TileHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u8(b);
+        }
+    }
+    fn write_u8(&mut self, x: u8) {
+        self.write_i32(x.into());
+    }
+    fn write_i32(&mut self, x: i32) {
+        self.0 = (self.0 ^ x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+    }
+}
+
 #[derive(Debug)]
 pub struct Grid {
     pub rect: [i32; 4],
@@ -102,7 +123,7 @@ pub struct Grid {
     pub obstacle: [u8; N],
     pub version: u32,
     routes: RefCell<HashMap<(Tile, Tile), Vec<Tile>>>,
-    flow_fields: RefCell<HashMap<(Tile, bool), FlowField>>,
+    flow_fields: RefCell<HashMap<(Tile, bool), FlowField, BuildHasherDefault<TileHasher>>>,
 }
 impl Grid {
     pub fn new(rect: &Value, cells: &Value) -> Result<Self, String> {

@@ -2,13 +2,15 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, DeathReason, Flag, RedeployCost};
 use simcore_model::grid::Tile;
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const S1: &str = "skchr_closur_1";
 const S2: &str = "skchr_closur_2";
 const S3: &str = "skchr_closur_3";
 const BASE: &str = "token_10066_closur_ourbase";
+// two 可露希尔 raise one ally once
+const GUARD: &str = "closur:s2";
 const RHODES: &str = "talent:closur:rhodes";
 
 #[derive(Clone, Copy, Debug)]
@@ -18,7 +20,6 @@ struct Base(f64);
 struct Setup {
     scale: f64,
     guard: f64,
-    rhodes: f64,
     skill: Ability,
 }
 
@@ -138,14 +139,21 @@ pub(super) fn configure(
         _ => return Err(format!("unsupported skill {}", skill.id)),
     };
     // The selected kit's base replaces the profession's generic reinforcement.
-    u.profile.trait_behavior = None;
     u.profile.reinforcement_scale = None;
     u.uses_ground_path_tiles = true;
     u.board_token = Some(board_base);
-    u.kit_config = Some(Rc::new(Setup {
+    let rhodes = n(&d["namedTalents"][1]["bb"], "atk", 0.);
+    if rhodes > 0. {
+        u.talents.push(Talent::RosterPermanent {
+            key: RHODES.into(),
+            mods: vec![("atkPct".into(), rhodes)],
+            covers: |id, nation| super::group_tag::in_group(id, nation, "rhodes"),
+            sourced: true,
+        });
+    }
+    u.kit_config = Some(std::sync::Arc::new(Setup {
         skill: ability,
         scale: n(&d["traitBb"], "atk_scale", 1.5),
-        rhodes: n(&d["namedTalents"][1]["bb"], "atk", 0.),
         guard: n(&d["moduleTalents"], "damage_scale", 1.),
     }));
     Ok(())
@@ -158,7 +166,7 @@ fn configure_base(u: &mut UnitContent, def: &Value) {
         .flatten()
         .find_map(|t| num(&t["bb"]["interval"]))
         .unwrap_or(15.); // 精准投放 fallback.
-    u.kit_config = Some(Rc::new(Base(refresh)));
+    u.kit_config = Some(std::sync::Arc::new(Base(refresh)));
     u.profile.no_attack = true;
     u.initial_token_flags
         .after
@@ -307,9 +315,8 @@ fn slow(b: &mut Battle, i: usize, j: usize) {
     };
     if step <= 0.
         || duration <= 0.
-        // Only enemies can be slowed. Enemy-side devices are excluded.
+        // Only enemies can be slowed. Enemy-side devices are excluded; leaders are not.
         || !b.actors()[j].is_field_enemy()
-        || b.actors()[j].is_boss()
         || !b.actors()[j].alive
     {
         return;
@@ -354,7 +361,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let (seat, cost) = (a.field_seat(), a.base_deployment_cost());
-        for j in 0..b.operator_count() {
+        for j in b.ally_indices().collect::<Vec<_>>() {
             let a = &b.actors()[j];
             let Some(Setup {
                 skill: Ability::Guard { refund, .. },
@@ -373,31 +380,6 @@ pub(super) fn install(h: &mut Hooks) {
                     .any(|t| up(b, t) && b.in_current_range(t, i))
             {
                 b.add_dp(j, (cost * refund - 1e-9).ceil());
-            }
-        }
-    });
-    h.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
-            let a = &b.actors()[i];
-            let Some(c) = a.unit_config::<Setup>().filter(|c| c.rhodes > 0.) else {
-                continue;
-            };
-            let (seat, atk) = (a.field_seat(), c.rhodes);
-            for j in 0..b.operator_count() {
-                let a = &b.actors()[j];
-                if a.is_operator()
-                    && a.field_seat() == seat
-                    && super::group_tag::has_group_tag(a, "rhodes")
-                    && !a
-                        .buffs()
-                        .iter()
-                        .any(|f| f.key == RHODES && n(f.mods(), "atkPct", 0.) >= atk)
-                {
-                    let mut buff = Buff::new(RHODES, json!({"atkPct":atk}));
-                    buff.source = Some(i);
-                    buff.persist = true;
-                    b.actor_mut(j).put(buff);
-                }
             }
         }
     });
@@ -441,7 +423,7 @@ pub(super) fn install(h: &mut Hooks) {
             d.amount *= c.scale;
         }
         if let Some(blocker) = b.actors()[i].blocker().filter(|&a| a == j) {
-            for o in 0..b.operator_count() {
+            for o in b.ally_indices().collect::<Vec<_>>() {
                 let Some(c) = b.actors()[o]
                     .unit_config::<Setup>()
                     .filter(|c| c.guard != 1.)
@@ -526,19 +508,13 @@ pub(super) fn install(h: &mut Hooks) {
         tiles.sort_unstable();
         tiles.dedup();
         if let Ability::Guard { def, block, .. } = c.skill {
-            let key = format!("closur:s2:{}", i + 1);
-            for &j in &units {
-                if b.actors()[j].buffs().iter().any(|f| f.key == key) {
-                    continue;
-                }
-                let mut f = Buff::new(&key, json!({"defPct":def,"blockCnt":block}));
-                f.source = Some(i);
-                b.actor_mut(j).put(f);
-            }
+            b.lease_strongest(units.iter().copied(), GUARD, i, def, |_, _| true, |_, _| {
+                json!({"defPct": def, "blockCnt": block})
+            });
             let old = std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<State>().guarded);
             for j in old {
                 if !units.contains(&j) {
-                    b.actor_mut(j).remove(&key);
+                    b.withdraw_strongest(j, GUARD, i);
                 }
             }
             b.actor_mut(i).content_mut().get_or_default::<State>().guarded = units;
@@ -561,7 +537,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.add_dp(i, dp.total - dp.given);
         }
         for j in guarded {
-            b.actor_mut(j).remove(&format!("closur:s2:{}", i + 1));
+            b.withdraw_strongest(j, GUARD, i);
         }
         b.actor_mut(i).remove("closur:s3");
         b.set_extra_range(i, Vec::new());

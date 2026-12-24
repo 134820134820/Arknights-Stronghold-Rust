@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skcom_def_up[3]", "skchr_bison_2"];
 
@@ -52,7 +51,7 @@ pub(super) fn configure(
     } else {
         push_mod(&mut skill.mods, "defPct", val("def", 0.0));
     }
-    unit.kit_config = Some(Rc::new(cover));
+    unit.kit_config = Some(std::sync::Arc::new(cover));
     Ok(())
 }
 
@@ -151,7 +150,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             }
         });
         if behind || s2 {
-            b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
+            b.hooks_mut().on_tick.watch(i, Watch::ALLIES, move |b, _| {
                 if behind {
                     hold(b, i, true);
                 }

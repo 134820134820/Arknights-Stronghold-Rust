@@ -1,1 +1,6 @@
-abilities 2820 "barrel"
+abilities 2820 "barrel" |e| vec![
+    speed_burst(e.t("1.move_speed")),
+    first_strike(e.s("BlockedBoom", "blockee_atk_scale"), 1.),
+    ally_offense(0., e.s("BlockedBoom", "attack_speed"), 0., 1.5),
+    ally_defense(0., 0., e.s("BlockedBoom", "prob"), 1.5),
+]

@@ -1,1 +1,4 @@
-abilities 2844 "cross_bomb"
+abilities 2844 "cross_bomb" |e| vec![
+    unblocked_reduction(e.t("DmgResist.damage_resistance")),
+    line_attack(e.s("CrossBomb", "times") * e.s("CrossBomb", "atk_scale"), e.cd("CrossBomb")),
+]

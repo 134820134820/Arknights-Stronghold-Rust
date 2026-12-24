@@ -1,8 +1,6 @@
 // Touch, the medic who comes with the map or as a 补位 stand-in.
 use super::*;
-use simcore_engine::engine::Flag;
-use simcore_engine::engine::{Battle, SpGainOptions, SpSource};
-use std::rc::Rc;
+use simcore_engine::engine::{Battle, Flag, HealFilter, SpGainOptions, SpSource};
 
 pub(super) const SKILLS: &[&str] = &["skchr_acmedc_3"];
 #[derive(Debug, Clone, Copy)]
@@ -50,7 +48,7 @@ pub(super) fn configure(
         }
     }
     u.install_owned_hooks = Some(install_touch);
-    u.kit_config = Some(Rc::new(c));
+    u.kit_config = Some(std::sync::Arc::new(c));
     Ok(())
 }
 fn install_touch(b: &mut Battle, unit: usize) {
@@ -135,7 +133,9 @@ fn install_touch(b: &mut Battle, unit: usize) {
             }
             let primary = &b.actors()[j];
             let (r, c) = primary.tile();
-            let mut best = j;
+            // S3's extra heal: the lowest ally around the patient, the patient included and Touch herself left
+            // out.
+            let mut best = (j != i).then_some(j);
             for (k, a) in b.actors().iter().enumerate() {
                 let (dx, dy) = (a.x - primary.x, a.y - primary.y);
                 // The other allies within radius 1 of the healed target.
@@ -145,10 +145,11 @@ fn install_touch(b: &mut Battle, unit: usize) {
                     || a.device
                     || dx * dx + dy * dy > 1. + 1e-9
                     || k == j
+                    || k == i
                 {
                     continue;
                 }
-                if a.is_isolated() && k != i
+                if a.is_isolated()
                     || a.flag(Flag::NoHeal)
                     || a.unit_content().is_some_and(|u| u.profile.no_heal)
                 {
@@ -156,11 +157,13 @@ fn install_touch(b: &mut Battle, unit: usize) {
                 }
                 let (y, x) = a.tile();
                 if (y - r).abs() + (x - c).abs() == 1
-                    && a.hp_ratio() < b.actors()[best].hp_ratio() - 1e-9
+                    && best.is_none_or(|best| b.heal_order(HealFilter::HpRatio, k, best).is_lt())
                 {
-                    best = k;
+                    best = Some(k);
                 }
             }
-            b.heal(i, best, amount * cfg.extra, false);
+            if let Some(best) = best {
+                b.heal(i, best, amount * cfg.extra, false);
+            }
         });
 }

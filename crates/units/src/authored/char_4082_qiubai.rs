@@ -1,14 +1,15 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, Calculation, DamageEvent, Flag,
+    AttackType, Attr, Battle, Buff, Calculation, DamageEvent, Flag,
 };
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 
 const S1: &str = "skchr_qiubai_1";
 const S2: &str = "skchr_qiubai_2";
 const S3: &str = "skchr_qiubai_3";
 const SNOW: &str = "qiubai:snow";
+const FEATHER: &str = "qiubai_skill_1[aoe]";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 #[derive(Debug, Clone, Copy)]
@@ -71,7 +72,7 @@ pub(super) fn configure(
         _ => unreachable!(),
     }
     let upgraded = num(&t0["atk_scale_t"]);
-    unit.kit_config = Some(Rc::new(Qiubai {
+    unit.kit_config = Some(std::sync::Arc::new(Qiubai {
         skill: SKILLS.iter().find(|&&id| id == skill.id).unwrap(),
         gap_key: if upgraded.is_some() {
             "qiubai_e_002_t[damage]"
@@ -211,47 +212,40 @@ fn module_addition(b: &mut Battle, j: usize, d: &mut DamageEvent) {
     }
 }
 
+/// S1: the bind, and beside it a burst after the same `duration`: when its time is up, or at once if the bearer
+/// dies, whether or not she still stands. A bearer that cannot be bound does not burst.
 fn feather(b: &mut Battle, i: usize, j: usize, c: Qiubai) {
-    b.status(i, j, Status::Bind, c.feather_time);
-    let seq = b.actors()[i].deployment();
-    b.after_effect(c.feather_time, false, move |b| {
-        if !b.actors()[i].alive || b.actors()[i].deployment() != seq {
-            return;
+    if !b.status(i, j, Status::Bind, c.feather_time) {
+        return;
+    }
+    let mut buff = Buff::new(FEATHER, Value::Null);
+    buff.source = Some(i);
+    buff.left = c.feather_time;
+    buff.independent_limit = Some(usize::MAX);
+    buff.on_expire = Some(burst);
+    b.actor_mut(j).put(buff);
+}
+
+fn burst(b: &mut Battle, j: usize, feather: &Buff) {
+    let i = feather.source.unwrap();
+    let scale = b.actors()[i].unit_config::<Qiubai>().unwrap().feather_scale;
+    let (x, y) = b.actors()[j].position();
+    for target in 0..b.actors().len() {
+        let a = &b.actors()[target];
+        let (dx, dy) = (a.x - x, a.y - y);
+        if a.is_area_target() && !a.stealthed() && dx * dx + dy * dy <= 1.2 * 1.2 + 1e-9 {
+            let kind = if target == j { AttackType::Normal } else { AttackType::Splash };
+            damage(b, i, target, DamageType::Arts, scale, vec!["skill"], kind);
         }
-        let (x, y) = b.actors()[j].position();
-        for target in 0..b.actors().len() {
-            let a = &b.actors()[target];
-            let (dx, dy) = (a.x - x, a.y - y);
-            if a.is_area_target() && !a.stealthed() && dx * dx + dy * dy <= 1.2 * 1.2 + 1e-9 {
-                let kind = if target == j {
-                    AttackType::Normal
-                } else {
-                    AttackType::Splash
-                };
-                damage(
-                    b,
-                    i,
-                    target,
-                    DamageType::Arts,
-                    c.feather_scale,
-                    vec!["skill"],
-                    kind,
-                );
-            }
-        }
-    });
+    }
 }
 
 fn install_qiubai(b: &mut Battle, i: usize) {
     let c = *b.actors()[i].unit_config::<Qiubai>().unwrap();
     if c.crowd_count != 0 && c.crowd_speed != 0. {
-        b.every_owned_effect(i, 0.25, false, move |b| {
-            if b.actors()[i].alive && b.range_has(i, false, c.crowd_count) {
-                let mut buff = Buff::new("qiubai:crowd", json!({"aspd":c.crowd_speed}));
-                buff.left = 0.4;
-                b.actor_mut(i).put(buff);
-            }
-            true
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
+            let on = b.actors()[i].alive && b.range_has(i, false, c.crowd_count);
+            b.hold_stats(i, "qiubai:crowd", on.then(|| [(Attr::Aspd, c.crowd_speed)]));
         });
     }
     let h = b.hooks_mut();
@@ -274,6 +268,16 @@ fn install_qiubai(b: &mut Battle, i: usize) {
             feather(b, i, j, c);
         }
     });
+    if c.skill == S1 {
+        h.on_enemy_death.on_owned(i, 0, false, |b, j, _| {
+            let owner = b.hook_owner();
+            let ours = |f: &Buff| f.key == FEATHER && f.source == owner;
+            while let Some(feather) = b.actors()[j].buffs().iter().find(|f| ours(f)).cloned() {
+                b.actor_mut(j).remove_by_seq(feather.seq);
+                burst(b, j, &feather);
+            }
+        });
+    }
     h.on_skill_open.on_owned(i, 0, false, |b, i, k| {
         if b.hook_owner() != Some(i) {
             return;
@@ -315,7 +319,7 @@ fn install_qiubai(b: &mut Battle, i: usize) {
     // S2: sluggish on ground enemies in range while the skill runs. It is held each frame and gone the frame an
     // enemy leaves or the skill ends.
     if c.skill == S2 {
-        h.on_tick.on_owned(i, 0, false, |b, _| {
+        h.on_tick.watch(i, Watch::ANYONE, |b, _| {
             let i = b.hook_owner().unwrap();
             let a = &b.actors()[i];
             let inside = if a.alive && !a.hidden && a.active { b.range_targets_in_index_order(i, true) } else { vec![] };

@@ -115,13 +115,13 @@ fn equipment_command_replaces_two_slots_and_promotes_once_per_round() {
     game.set_shop_slot(0, first_item_slot, "item", Some(item), None, None);
     for _ in 0..2 {
         let before = game.players[0].shop.slots[first_item_slot]["id"].clone();
-        game.execute_command(0, EQUIPMENT, &json!({})).unwrap();
+        game.use_command(0, EQUIPMENT, &json!({})).unwrap();
         let after = &game.players[0].shop.slots[first_item_slot];
         assert_eq!(after["kind"], "item");
         assert_ne!(after["id"], before);
         assert_eq!(game.players[0].funds, funds);
     }
-    assert!(game.execute_command(0, EQUIPMENT, &json!({})).is_err());
+    assert!(game.use_command(0, EQUIPMENT, &json!({})).is_err());
     assert_eq!(game.players[0].funds, funds);
 
     let merge = |game: &mut Match| {
@@ -180,7 +180,7 @@ fn equipment_command_replaces_two_slots_and_promotes_once_per_round() {
     assert_eq!(game.players[0].offers.len(), 1);
     assert_eq!(game.command_view(0)["reason"], "specialRecruit");
     let before = game.players[0].funds;
-    assert!(game.execute_command(0, EQUIPMENT, &json!({})).is_err());
+    assert!(game.use_command(0, EQUIPMENT, &json!({})).is_err());
     assert_eq!(game.players[0].funds, before);
     game.pick_reward(0, 0).unwrap();
 

@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Attr, Battle, Buff, HealOptions};
-use std::rc::Rc;
 pub(super) const SKILLS: &[&str] = &["skchr_monstr_1", "skchr_monstr_2", "skchr_monstr_3"];
 const PIECE: &str = "token_10050_monstr_prosts";
 const UNDEAD: &str = "skill:monstr:undead";
@@ -28,7 +27,6 @@ struct Prosthesis {
 struct Return {
     home: Option<((i32, i32), String)>,
     fatal: bool,
-    immune_until: f64,
 }
 fn state(b: &mut Battle, i: usize) -> &mut Return {
     b.actor_mut(i).content_mut().get_or_default::<Return>()
@@ -93,7 +91,7 @@ pub(super) fn configure(
             u.profile.ground_only = true;
         }
     }
-    u.kit_config = Some(Rc::new(c));
+    u.kit_config = Some(std::sync::Arc::new(c));
     u.board_token = Some(prosts_kit);
     Ok(())
 }
@@ -103,7 +101,7 @@ fn prosts_kit(_: &UnitContent, u: &mut UnitContent, d: &Value) -> Result<bool, S
     }
     u.skill = None;
     u.profile.no_attack = true;
-    u.kit_config = Some(Rc::new(Prosthesis {
+    u.kit_config = Some(std::sync::Arc::new(Prosthesis {
         dps: n(&d["traitBb"], "damage_per_second", 80.),
         respawn: u.stats.respawn_time,
     }));
@@ -113,7 +111,7 @@ fn mine(b: &Battle, i: usize, j: usize) -> bool {
     b.actors()[j].summon_owner() == Some(i) && b.actors()[j].unit_config::<Prosthesis>().is_some()
 }
 fn standing(b: &Battle, i: usize, in_range: bool) -> Option<usize> {
-    (0..b.operator_count())
+    b.ally_indices()
         .find(|&j| mine(b, i, j) && b.actors()[j].alive && (!in_range || b.in_current_range(i, j)))
 }
 fn chain_from(
@@ -176,38 +174,28 @@ fn s2_can_attack(b: &mut Battle, i: usize) -> bool {
 }
 fn atk_aura(b: &mut Battle, j: usize, value: f64) {
     let a = &b.actors()[j];
-    if !a.alive || a.hidden {
-        return;
-    }
+    let up = a.alive && !a.hidden;
     let (r, c) = a.tile();
-    for t in 0..b.actors().len() {
-        let x = &b.actors()[t];
-        let (y, z) = x.tile();
-        if t == j
-            || x.is_enemy()
-            || !x.alive
-            || x.hidden
-            || x.is_device()
-            || x.is_isolated()
-            || (y - r).abs() > 1
-            || (z - c).abs() > 1
-        {
-            continue;
-        }
-        let key = "talent:monstr:prostsAtk";
-        if x.buffs().iter().any(|v| {
-            v.key == key
-                && v.source != Some(j)
-                && n(v.mods(), "atkPct", 0.) > value
-                && v.left > 0.05
-        }) {
-            continue;
-        }
-        let mut v = Buff::stats(key, [(Attr::AtkPct, value)]);
-        v.left = 0.2;
-        v.source = Some(j);
-        b.actor_mut(t).put(v);
-    }
+    let all = 0..b.actors().len();
+    b.lease_strongest(
+        all,
+        "talent:monstr:prostsAtk",
+        j,
+        value,
+        |b, t| {
+            let x = &b.actors()[t];
+            let (y, z) = x.tile();
+            up && t != j
+                && !x.is_enemy()
+                && x.alive
+                && !x.hidden
+                && !x.is_device()
+                && !x.is_isolated()
+                && (y - r).abs() <= 1
+                && (z - c).abs() <= 1
+        },
+        |_, _| json!({"atkPct":value}),
+    );
 }
 fn start_bleeding(b: &mut Battle, j: usize, c: Prosthesis) {
     let seq = b.actors()[j].deployment();
@@ -250,7 +238,6 @@ fn return_home(b: &mut Battle, i: usize) {
         if !b.move_redeploy(i, p, true) {
             b.face_direction(i, &old);
         }
-        state(b, i).immune_until = b.time() + 1.;
     }
 }
 pub(super) fn install(h: &mut Hooks) {
@@ -274,10 +261,7 @@ pub(super) fn install(h: &mut Hooks) {
                 // The medic's talent sets up its prepared tokens at the owner's roster position.
                 for token in 0..b.operator_count() {
                     if mine(b, i, token) {
-                        b.every_owned_effect(token, 0.1, true, move |b| {
-                            atk_aura(b, token, c.atk);
-                            true
-                        });
+                        b.hold_aura_on(token, Watch::ANYONE, move |b| atk_aura(b, token, c.atk));
                     }
                 }
             }
@@ -332,7 +316,8 @@ pub(super) fn install(h: &mut Hooks) {
         for t in std::iter::once(j).chain((j != i && b.actors()[i].alive).then_some(i)) {
             b.apply_strongest(
                 t,
-                "talent:monstr:aspd",
+                // one for each source
+                &format!("talent:monstr:aspd:{}", i + 1),
                 c.duration,
                 v,
                 json!({"aspd":v}),
@@ -458,8 +443,6 @@ pub(super) fn install(h: &mut Hooks) {
                 b.actor_mut(i).put(v);
                 b.release_held(i);
             }
-        } else if b.time() < s.immune_until - 1e-9 {
-            *prevented = true;
         }
     });
 }

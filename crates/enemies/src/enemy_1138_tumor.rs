@@ -6,16 +6,16 @@ pub(super) fn read(input: AbilityInput<'_>) -> f64 {
 
 pub(super) const HOOKS: Hooks = Hooks {
     supports_child: true,
-    tick_hidden: true,
-    tick: Some(|battle, source, ability| {
+    spawn: Some(|battle, i, ability| {
         let v = *ability.config::<f64>().unwrap();
-        let Some(blocker) = battle.actors()[source].blocker() else {
-            return;
-        };
-        if v < 0. && v > -1. && battle.actors()[blocker].is_alive() {
-            let mut buff = Buff::new("reg:tumor", json!({"batPct": -v / (1. + v)}));
-            buff.left = 0.25 + 0.1;
-            battle.actor_mut(blocker).put(buff);
+        if v < 0. && v > -1. {
+            // an attack speed multiplier, ranked by its signed value
+            let slower = -v / (1. + v);
+            battle.hold_block_aura_on(i, Watch::ANYONE, move |b| {
+                let e = &b.actors()[i];
+                let blocker = e.blocker().filter(|&j| e.is_alive() && b.actors()[j].is_alive());
+                b.lease_on(blocker.as_slice(), "reg:tumor", i, Grant::ranked(slower, v), || json!({"batPct": slower}));
+            });
         }
     }),
     ..Hooks::EMPTY

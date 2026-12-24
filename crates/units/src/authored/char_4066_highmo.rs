@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, HealOptions};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_highmo_1", "skchr_highmo_2"];
 
@@ -59,7 +58,7 @@ pub(super) fn configure(
         }
         config.kill_heal = n(bb, "hp_ratio", 0.0);
     }
-    unit.kit_config = Some(Rc::new(config));
+    unit.kit_config = Some(std::sync::Arc::new(config));
     unit.install_owned_hooks = Some(install_highmo);
     Ok(())
 }

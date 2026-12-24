@@ -1,1 +1,1 @@
-abilities 3044 "crhro"
+abilities 3044 "crhro" |e| vec![neural(e.t("inside.attack@ep_damage_ratio")), rebirth(e.t("reborn.duration"), 1.)]

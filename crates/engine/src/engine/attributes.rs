@@ -133,11 +133,23 @@ ids!(Flag, FLAG_KEYS,
     BaseAspdFloor => "baseAspdFloor",
 );
 
+const _: () = assert!(FLAG_KEYS.len() <= u64::BITS as usize);
+
+pub(super) const fn flag_mask<const N: usize>(flags: [Flag; N]) -> u64 {
+    let (mut mask, mut i) = (0, 0);
+    while i < N {
+        mask |= 1 << flags[i] as u8;
+        i += 1;
+    }
+    mask
+}
+
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub(super) struct Attributes {
-    // One accumulator per key. Each modifier is exclusively additive or multiplicative.
-    values: [f64; MOD_KEYS.len()],
     pub flags: u64,
+    /// The `key_bit` of every buff held: a clear bit means no buff of such a key.
+    pub keys: u64,
     pub permanent_range: f64,
     pub slow_down: f64,
     pub has_palsy: bool,
@@ -146,6 +158,8 @@ pub(super) struct Attributes {
     pub buff_count: u32,
     // Only the order, keys and timer classes affect the per-frame plan.
     pub buff_work: Option<super::BuffWork>,
+    // One accumulator per key. Each modifier is exclusively additive or multiplicative.
+    values: [f64; MOD_KEYS.len()],
 }
 impl Default for Attributes {
     fn default() -> Self {
@@ -154,6 +168,7 @@ impl Default for Attributes {
         Self {
             values: NEUTRAL,
             flags: 0,
+            keys: 0,
             permanent_range: 0.,
             slow_down: 1.,
             has_palsy: false,
@@ -162,6 +177,17 @@ impl Default for Attributes {
             buff_work: None,
         }
     }
+}
+/// One of 64 bits for a buff key, from its length and its last eight bytes.
+#[inline]
+pub(super) fn key_bit(key: &str) -> u64 {
+    let bytes = key.as_bytes();
+    let tail = match bytes.last_chunk() {
+        Some(tail) => u64::from_le_bytes(*tail),
+        None => bytes.iter().fold(0, |tail, &b| tail << 8 | u64::from(b)),
+    };
+    let mixed = (tail ^ bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    1 << (mixed >> 58)
 }
 // Only installed buffs use this cache. Hooks may edit a detached descriptor
 // before put(), so decode on installation, never when a descriptor is built.
@@ -205,6 +231,15 @@ impl Compiled {
             out.injury_mod |= attr.affects_injury();
         }
         out
+    }
+
+    /// Whether these are exactly the modifiers held.
+    pub fn is<const N: usize>(&self, stats: [(Attr, f64); N]) -> bool {
+        !self.overflow
+            && (0..2).all(|k| match stats.get(k) {
+                Some(&(attr, x)) => self.ids[k] == Some(attr) && self.values[k] == x,
+                None => self.ids[k].is_none(),
+            })
     }
 
     pub fn as_json(&self) -> serde_json::Value {
@@ -341,6 +376,7 @@ impl Attributes {
         for buff in buffs {
             let c = &buff.compiled;
             self.flags |= c.flags;
+            self.keys |= key_bit(&buff.key);
             self.has_palsy |= buff.key == "palsy";
             if buff.key == "slowdown"
                 && let Some(slow) = buff.value

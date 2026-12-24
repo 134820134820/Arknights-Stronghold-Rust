@@ -92,8 +92,8 @@ pub(super) fn menu(game: &Match, seat: usize) -> Menu<'_> {
     let ps = &game.players[seat];
     let shop = &ps.shop;
     let mut scratch: Option<Match> = None;
-    // The reward screen covers the normal cards. Do not expose the shop
-    // behind it or run any of its price hooks while choosing a reward.
+    // A reward replaces the normal cards. Do not expose the shop behind it
+    // or run any of its price hooks. Everything but the goods stays open.
     let covered = !ps.offers.is_empty();
     let source = ps
         .offers
@@ -161,7 +161,7 @@ pub(super) fn menu(game: &Match, seat: usize) -> Menu<'_> {
     view["frozen"] = json!((!covered).then_some(shop.frozen));
     view["refreshPrice"] = json!((!covered).then_some(refresh));
     view["freeRefreshes"] = json!((!covered).then_some(shop.free_refreshes));
-    view["upgradePrice"] = json!(upgrade.filter(|_| !covered));
+    view["upgradePrice"] = json!(upgrade);
     Menu {
         shop: view,
         source,
@@ -228,11 +228,10 @@ pub(super) fn options(
             legal.push(json!([action, i]));
         }
     }
-    if reward {
-        return Ok(Value::Null);
+    if !reward {
+        legal.push(json!(["freeze"]));
     }
-    legal.push(json!(["freeze"]));
-    if number(&menu.shop["refreshPrice"]).trunc() <= ps.funds {
+    if menu.shop["refreshPrice"].as_f64().is_some_and(|price| price.trunc() <= ps.funds) {
         legal.push(json!(["refresh"]));
     }
     if menu.shop["upgradePrice"]

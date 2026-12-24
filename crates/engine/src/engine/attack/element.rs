@@ -3,6 +3,8 @@ use super::super::*;
 const BURN_BURST: &str = "burnBurst";
 const RAMPAGE_BURST: &str = "rampageBurst";
 
+/// The unit whose damage filled the gauge. A burst's own damage only names it as original source: the burst
+/// itself has no source, so what it kills is nobody's.
 #[derive(Debug)]
 struct BurstCredit(Option<usize>);
 
@@ -12,19 +14,40 @@ struct Rampage {
     credit: Option<usize>,
 }
 
+/// The element injury of one actor, per element.
 #[derive(Debug, Default)]
-struct Gauges {
+pub(in crate::engine) struct Gauges {
+    burn: f64,
     neural: f64,
     erosion: f64,
     necrosis: f64,
     apoptosis: f64,
     rampage: f64,
+    /// A gauge is full and its burst is being resolved.
     pending: bool,
 }
 
 impl Gauges {
-    fn largest(&self, burn: f64) -> f64 {
-        burn.max(self.neural)
+    fn get(&self, element: &str) -> f64 {
+        match element {
+            "burn" => self.burn,
+            "apoptosis" => self.apoptosis,
+            "neural" => self.neural,
+            "erosion" => self.erosion,
+            "necrosis" => self.necrosis,
+            "rampage" => self.rampage,
+            _ => 0.,
+        }
+    }
+
+    fn total(&self) -> f64 {
+        self.burn + self.neural + self.necrosis + self.apoptosis + self.erosion + self.rampage
+    }
+
+    fn largest(&self) -> f64 {
+        self.burn
+            .max(0.)
+            .max(self.neural)
             .max(self.necrosis)
             .max(self.apoptosis)
             .max(self.erosion)
@@ -39,52 +62,39 @@ impl Actor {
     }
 
     pub fn element_gauge(&self, element: &str) -> f64 {
-        match element {
-            "burn" => self.burn,
-            "apoptosis" => self.content.get::<Gauges>().map_or(0., |g| g.apoptosis),
-            "neural" => self.content.get::<Gauges>().map_or(0., |g| g.neural),
-            "erosion" => self.content.get::<Gauges>().map_or(0., |g| g.erosion),
-            "necrosis" => self.content.get::<Gauges>().map_or(0., |g| g.necrosis),
-            "rampage" => self.content.get::<Gauges>().map_or(0., |g| g.rampage),
-            _ => 0.,
-        }
+        self.gauges.get(element)
     }
 
     pub fn element_total(&self) -> f64 {
-        let Some(g) = self.content.get::<Gauges>() else {
-            return self.burn;
-        };
-        self.burn + g.neural + g.necrosis + g.apoptosis + g.erosion + g.rampage
+        self.gauges.total()
     }
 
     pub fn largest_gauge(&self) -> f64 {
-        self.content
-            .get::<Gauges>()
-            .map_or(self.burn.max(0.), |g| g.largest(self.burn))
+        self.gauges.largest()
     }
 
     /// The element injury a heal can treat: the largest single gauge, or none while the unit recovers from
     /// a burst.
     pub fn healable_element_injury(&self) -> f64 {
-        if self.flag(Flag::BurstLock) {
-            return 0.;
-        }
-        match self.content.get::<Gauges>() {
-            Some(g) if g.pending => 0.,
-            Some(g) => g.largest(self.burn),
-            None => self.burn.max(0.),
+        if self.gauges.pending || self.flag(Flag::BurstLock) {
+            0.
+        } else {
+            self.gauges.largest()
         }
     }
 
-    pub fn reset_element_gauges(&mut self) {
-        self.burn = 0.;
-        if let Some(g) = self.fields.content.get_mut::<Gauges>() {
-            g.neural = 0.;
-            g.erosion = 0.;
-            g.necrosis = 0.;
-            g.apoptosis = 0.;
-            g.rampage = 0.;
+    /// Change the gauges; whether the unit is injured at all is part of the battle's revision (see `presence`).
+    pub(in crate::engine) fn edit_gauges<T>(&mut self, edit: impl FnOnce(&mut Gauges) -> T) -> T {
+        let injured = self.gauges.total() > 0.;
+        let out = edit(&mut self.gauges);
+        if (self.gauges.total() > 0.) != injured {
+            self.buff_seq.bump(self.is_enemy());
         }
+        out
+    }
+
+    pub fn reset_element_gauges(&mut self) {
+        self.edit_gauges(|g| *g = Gauges { pending: g.pending, ..Gauges::default() });
     }
 
     pub fn in_burn_burst(&self) -> bool {
@@ -96,10 +106,7 @@ impl Actor {
     }
 
     fn burst_locked(&self) -> bool {
-        if self.content.get::<Gauges>().is_some_and(|g| g.pending) {
-            return true;
-        }
-        self.flag(Flag::BurstLock)
+        self.gauges.pending || self.flag(Flag::BurstLock)
     }
 }
 
@@ -118,29 +125,27 @@ impl Battle {
 
     pub fn heal_element(&mut self, target: usize, amount: f64, element: Option<&str>) -> f64 {
         let a = &mut self.actors[target];
-        if a.content.get::<Gauges>().is_some_and(|g| g.pending) {
+        if a.gauges.pending || !(amount > 0.) || !(a.gauges.total() > 0.) || a.flag(Flag::BurstLock) {
             return 0.;
         }
-        if a.flag(Flag::BurstLock) || !(amount > 0.) {
-            return 0.;
-        }
-        let mut removed = 0.;
-        let mut reduce = |name: &str, value: &mut f64| {
-            if element.is_none_or(|kind| kind == name) {
-                let delta = value.min(amount);
-                *value -= delta;
-                removed += delta;
+        a.edit_gauges(|g| {
+            let mut removed = 0.;
+            for (name, value) in [
+                ("burn", &mut g.burn),
+                ("neural", &mut g.neural),
+                ("necrosis", &mut g.necrosis),
+                ("apoptosis", &mut g.apoptosis),
+                ("erosion", &mut g.erosion),
+                ("rampage", &mut g.rampage),
+            ] {
+                if element.is_none_or(|kind| kind == name) {
+                    let delta = value.min(amount);
+                    *value -= delta;
+                    removed += delta;
+                }
             }
-        };
-        reduce("burn", &mut a.burn);
-        if let Some(g) = a.fields.content.get_mut::<Gauges>() {
-            reduce("neural", &mut g.neural);
-            reduce("necrosis", &mut g.necrosis);
-            reduce("apoptosis", &mut g.apoptosis);
-            reduce("erosion", &mut g.erosion);
-            reduce("rampage", &mut g.rampage);
-        }
-        removed
+            removed
+        })
     }
 
     fn apoptosis_burst(&mut self, target: usize, credit: Option<usize>) {
@@ -159,7 +164,6 @@ impl Battle {
             json!({"burstLock":true,"noSp":true,"silence":true})
         };
         lock.left = 15.;
-        // The burst itself has no source, so kill credit is stored separately.
         self.actors[target]
             .fields
             .content
@@ -402,14 +406,16 @@ impl Battle {
         let before = t.element_gauge(element);
         let fill = (before + amount).min(max);
         let t = &mut self.actors[target];
-        match element {
-            "apoptosis" => t.fields.content.get_or_default::<Gauges>().apoptosis = fill,
-            "neural" => t.fields.content.get_or_default::<Gauges>().neural = fill,
-            "erosion" => t.fields.content.get_or_default::<Gauges>().erosion = fill,
-            "necrosis" => t.fields.content.get_or_default::<Gauges>().necrosis = fill,
-            "rampage" => t.fields.content.get_or_default::<Gauges>().rampage = fill,
-            _ => t.burn = fill,
-        }
+        t.edit_gauges(|g| {
+            *match element {
+                "apoptosis" => &mut g.apoptosis,
+                "neural" => &mut g.neural,
+                "erosion" => &mut g.erosion,
+                "necrosis" => &mut g.necrosis,
+                "rampage" => &mut g.rampage,
+                _ => &mut g.burn,
+            } = fill;
+        });
         self.on_modifier_applied(
             event.source,
             event.credit,
@@ -425,7 +431,7 @@ impl Battle {
         if t.element_gauge(element) < max || !t.alive || t.burst_locked() {
             return;
         }
-        t.fields.content.get_or_default::<Gauges>().pending = true;
+        t.gauges.pending = true;
         self.notify_element_burst(event.source, event.credit, target, element);
         if self.actors[target].alive && element == "rampage" {
             self.rampage_burst(target, event.credit);
@@ -483,22 +489,16 @@ impl Battle {
         } else {
             self.actors[target].reset_element_gauges();
         }
-        self.actors[target]
-            .fields
-            .content
-            .get_or_default::<Gauges>()
-            .pending = false;
+        self.actors[target].gauges.pending = false;
     }
 }
 
 #[test]
 fn element_priority_uses_the_largest_healable_gauge() {
-    let mut a = Actor {
-        burn: 2.,
-        ..Default::default()
-    };
+    let mut a = Actor::default();
+    a.gauges.burn = 2.;
     assert_eq!(a.healable_element_injury(), 2.);
-    let g = a.fields.content.get_or_default::<Gauges>();
+    let g = &mut a.gauges;
     g.neural = 3.;
     g.erosion = 4.;
     g.necrosis = 5.;
@@ -506,7 +506,7 @@ fn element_priority_uses_the_largest_healable_gauge() {
     g.rampage = 7.;
     assert_eq!(a.element_total(), 27.);
     assert_eq!(a.healable_element_injury(), 7.);
-    a.fields.content.get_or_default::<Gauges>().pending = true;
+    a.gauges.pending = true;
     assert_eq!(a.largest_gauge(), 7.);
     assert_eq!(a.healable_element_injury(), 0.);
     a.reset_element_gauges();

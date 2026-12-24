@@ -1,6 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Battle, Flag, hooks::Hooks};
-use std::rc::Rc;
+use simcore_engine::engine::{Battle, Flag, HealFilter, hooks::Hooks};
 pub(super) const SKILLS: &[&str] = &["skchr_chnut_1", "skchr_chnut_2"];
 #[derive(Debug, Copy, Clone)]
 struct Chestnut {
@@ -29,7 +28,7 @@ pub(super) fn configure(
     } else {
         s.kind = instant_kind(s.charges);
     }
-    u.kit_config = Some(Rc::new(Chestnut {
+    u.kit_config = Some(std::sync::Arc::new(Chestnut {
         ground: n(&d["namedTalents"][0]["bb"], "ep_heal_scale", 1.),
         ratio: n(&d["traitBb"], "ep_heal_ratio", 0.5),
         direct: n(bb, "trait_scale", 1.),
@@ -60,12 +59,8 @@ fn patient(b: &Battle, i: usize) -> Option<usize> {
     if list.iter().any(|&j| needs(j)) {
         list.retain(|&j| needs(j));
     }
-    list.into_iter().min_by(|&j, &k| {
-        let (a, z) = (&b.actors()[j], &b.actors()[k]);
-        z.healable_element_injury()
-            .total_cmp(&a.healable_element_injury())
-            .then_with(|| a.hp_ratio().total_cmp(&z.hp_ratio()))
-    })
+    list.into_iter()
+        .min_by(|&j, &k| b.heal_order(HealFilter::ElementThenHpRatio, j, k))
 }
 pub(super) fn install(h: &mut Hooks) {
     h.on_skill_open.on(0, false, |b, i, _| {

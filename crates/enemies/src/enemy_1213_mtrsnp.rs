@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     ammo: f64,
     scale: f64,
@@ -19,11 +19,18 @@ struct Headshot {
     shot: bool,
 }
 
+/// An attack begun with SP left is a head shot, any other one an ordinary attack.
+pub(super) fn headshot_mode(ammo: f64) -> usize {
+    usize::from(ammo > 0.)
+}
+
 pub(super) const HOOKS: Hooks = Hooks {
     spawn: Some(|battle, i, ability| {
         let actor = battle.actor_mut(i);
+        let ammo = ability.config::<Params>().unwrap().ammo;
+        actor.set_enemy_mode(headshot_mode(ammo));
         actor.content_mut().insert(Headshot {
-            ammo: ability.config::<Params>().unwrap().ammo,
+            ammo,
             shot: false,
         });
     }),
@@ -35,12 +42,12 @@ pub(super) const HOOKS: Hooks = Hooks {
         shot.shot = shot.ammo > 0.;
     }),
     after_attack: Some(|battle, i, _, target| {
-        let shot = battle.actors_mut()[i]
-            .content_mut()
-            .get_mut::<Headshot>()
-            .unwrap();
+        let actor = battle.actor_mut(i);
+        let shot = actor.content_mut().get_mut::<Headshot>().unwrap();
         if shot.shot && !target.is_empty() {
             shot.ammo -= 1.;
+            let mode = headshot_mode(shot.ammo);
+            actor.set_enemy_mode(mode);
         }
     }),
     hit_out: Some(|battle, i, _, ability, damage| {

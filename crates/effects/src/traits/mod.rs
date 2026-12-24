@@ -110,7 +110,6 @@ pub(super) fn install_late(
     let (effects, local) = battle
         .owner_effects_mut(unit)
         .expect("bench actor has a seat");
-    effects.buffs.resize_with(local + 1, Vec::new);
     let first_damage = effects.seat_hooks::<DamageGarrison>().len();
     install_instances(
         player,
@@ -126,12 +125,7 @@ pub(super) fn install_late(
         .map(|rule| (seat, unit - local, rule))
         .collect();
     let buffs = std::mem::take(&mut effects.buffs[local]);
-    for record in buffs {
-        let mut buff = simcore_engine::engine::Buff::new(&record.key, record.mods);
-        buff.flags = record.flags;
-        buff.persist = true;
-        battle.actor_mut(unit).put(buff);
-    }
+    put_all(battle, unit, buffs);
     // This batch is registered after the arriving operator's kit.
     register_damage_garrisons(battle, damage);
     deploy_layers::install_late(battle, unit);
@@ -194,16 +188,6 @@ fn install_instances<'a>(
                 by_key.push((key, vec![ctx]));
             }
         }
-    }
-    // Effect groups run in the order of their first occurrence in the roster.
-    if !late
-        && let Some(order) = by_key.iter().find_map(|(key, _)| match *key {
-            "act2autochess_gar_event_onstart" => Some(deploy_layers::OpeningOrder::Own),
-            "act3autochess_gar_event_onstart_inrange" => Some(deploy_layers::OpeningOrder::InRange),
-            _ => None,
-        })
-    {
-        effects.seat_state.insert(order);
     }
     for (key, instances) in by_key {
         for ctx in instances {

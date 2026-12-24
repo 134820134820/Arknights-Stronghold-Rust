@@ -54,13 +54,26 @@ fn fire(b: &mut Battle, unit: usize, reason: DeathReason, late: bool) {
         .cloned()
         .collect();
     for rule in rules {
-        let arrived = b.summon_from_bench(unit, &rule.required);
+        b.mark_bench_switch(unit, &rule.required);
         if let Some(grant) = rule.grant {
             LayerGrant::give_to(b, grant, unit, unit, None);
-            if let Some(arrived) = arrived {
-                LayerGrant::give_to(b, grant, unit, arrived, None);
-            }
         }
+    }
+}
+
+/// The trait fires once more on the chess that came in.
+fn arrived(b: &mut Battle, left: usize, arrived: usize) {
+    let Some((effects, local)) = b.owner_effects(left) else {
+        return;
+    };
+    let grants: Vec<_> = effects
+        .seat_hooks::<Switch>()
+        .iter()
+        .filter(|rule| rule.unit == local)
+        .filter_map(|rule| rule.grant)
+        .collect();
+    for grant in grants {
+        LayerGrant::give_to(b, grant, left, arrived, None);
     }
 }
 
@@ -71,6 +84,7 @@ pub(super) fn install(h: &mut Hooks) {
             .on(0, false, |b, unit, reason, _, _| {
                 fire(b, unit, reason, false);
             });
+        b.hooks_mut().on_bench_switch.on(0, false, arrived);
     });
 }
 

@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 default-run = "simcore"
 
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
+
 [[bin]]
 name = "simcore"
 path = "src/main.rs"
@@ -22,6 +26,7 @@ simcore-model.workspace = true
 simcore-season.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+mimalloc = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
 use super::*;
 use simcore_engine::engine::{AttackType, DamageEvent};
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Params {
     Diver(f64),
     Sailor(f64, strike_stun::StrikeStun),
@@ -50,8 +50,11 @@ pub(super) const HOOKS: Hooks = Hooks {
                     let mut f = Buff::new("ab:swim", json!({"atkPct":atk}));
                     f.flags = json!({"stealth":true});
                     e.put(f);
+                    // It swims while in the sea.
+                    e.restart_in_enemy_mode(1);
                 } else if old && !wet {
                     e.remove("ab:swim");
+                    e.restart_in_enemy_mode(0);
                 }
                 if wet {
                     e.remove("terrain:deepsea");

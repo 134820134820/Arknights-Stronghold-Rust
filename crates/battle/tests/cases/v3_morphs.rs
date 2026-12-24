@@ -295,6 +295,10 @@ fn v3_morphs_crash_picks_from_the_x1_diamond() {
     for &j in &spawned[1..] {
         b.withdraw_token(j);
     }
+    // Nothing can kill it before its entrance is over.
+    while b.actors()[token].is_entering() {
+        step(&mut b, 1);
+    }
     let (row, col) = b.actors()[token].tile();
     let (inside, outside) = (enemies[0], enemies[1]);
     // Two tiles straight ahead: inside x-1, outside a 1.5 radius.
@@ -303,12 +307,14 @@ fn v3_morphs_crash_picks_from_the_x1_diamond() {
     // Manhattan distance 3: outside x-1.
     b.actor_mut(outside)
         .set_position((f64::from(col + 2), f64::from(row + 1)));
-    let lethal = b.actors()[token].current_hp() * 10.;
-    b.deal_damage(
-        token,
-        DamageEvent::new(Some(inside), DamageType::True, lethal),
-    );
-    assert!(!b.actors()[token].alive);
+    // It may have grown layers meanwhile: each takes one lethal hit.
+    while b.actors()[token].alive {
+        let lethal = b.actors()[token].current_hp() * 10.;
+        b.deal_damage(
+            token,
+            DamageEvent::new(Some(inside), DamageType::True, lethal),
+        );
+    }
     let has_crash = |b: &Battle, j: usize| {
         b.actors()[j]
             .buffs()
@@ -381,6 +387,26 @@ fn v3_morphs_nightmare_only_stops_the_enemy() {
     step(&mut b, 2);
     assert!(nightmare(&b));
     assert_eq!(b.actors()[enemy].blocker, Some(free));
+}
+
+// The victim reacts to damage whether or not it has a source.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn v3_morphs_sourceless_damage_wakes_a_nightmare() {
+    let mut b = field(support::pack(), "chess_char_5_diy1_a", 1);
+    step(&mut b, 10);
+    b.gain_skill_points(0, 100., SpSource::Init, SpGainOptions::IGNORE_LOCK);
+    step(&mut b, 55);
+    let held = |b: &Battle, j: usize| b.actors()[j].buffs().iter().any(|buff| buff.key == "nightmare");
+    let enemy = (0..b.actors().len())
+        .find(|&j| b.actors()[j].alive && b.actors()[j].is_enemy() && !b.actors()[j].flag(Flag::Stun) && !held(&b, j))
+        .unwrap();
+    b.status(0, enemy, Status::Sleep, 3.);
+    step(&mut b, 2);
+    assert!(held(&b, enemy));
+    let amount = b.actors()[enemy].max_hp() * 0.5;
+    b.deal_damage(enemy, DamageEvent::sourceless(DamageType::True, amount, None, None));
+    assert!(!held(&b, enemy));
 }
 
 // The nightmare lives on its victim: it counts the damage taken there, blocks sleep and keeps the ATK for

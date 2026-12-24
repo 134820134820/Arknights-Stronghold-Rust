@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::Buff;
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_snakek_2", "skcom_def_up[2]"];
 
@@ -38,7 +37,7 @@ pub(super) fn configure(
     });
     let def = n(tb, "def", 0.0);
     if def > 0.0 {
-        unit.kit_config = Some(Rc::new(BlockingDefense(def)));
+        unit.kit_config = Some(std::sync::Arc::new(BlockingDefense(def)));
     }
     Ok(())
 }

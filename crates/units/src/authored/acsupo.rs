@@ -1,14 +1,11 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageCancellation, DamageEvent, StatusEvent};
-use std::rc::Rc;
+use simcore_engine::engine::{Battle, DamageCancellation, DamageEvent, StatusEvent};
 
 const S1: &str = "skchr_acsupo_1";
 const S2: &str = "skchr_acsupo_2";
 const S3: &str = "skchr_acsupo_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
-const AURA_IV: f64 = 0.25; // aura refresh interval, in seconds
-const AURA_DUR: f64 = 0.4;
 const SYNC: &str = "acsupo:t1";
 
 #[derive(Clone, Copy, Debug)]
@@ -70,7 +67,7 @@ pub(super) fn configure(
             mods: vec![("aspd".into(), own_speed)],
         });
     }
-    unit.kit_config = Some(Rc::new(Raidian {
+    unit.kit_config = Some(std::sync::Arc::new(Raidian {
         ally_speed: n(sync, "acsupo_t_1[ally].attack_speed", 0.),
         boost,
         phys_cut: n(lure, "damage_hitrate_physical", 0.).abs(),
@@ -88,51 +85,47 @@ fn s3_active(b: &Battle, i: usize) -> bool {
     u.active && u.skill_definition().is_some_and(|s| s.id == S3)
 }
 
-fn pulse_enemies(b: &mut Battle, i: usize, c: Raidian) {
-    for j in b.range_targets_in_index_order(i, false) {
-        if c.fragile > 0. {
-            let mut effect = StatusEvent::new(Status::Fragile, AURA_DUR);
-            effect.value = Some(c.fragile);
-            b.apply_status(Some(i), j, effect);
-        }
-        if c.atk_ratio > 0. && c.atk_ratio < 1. {
-            let mut effect = StatusEvent::new(Status::Weaken, AURA_DUR);
-            effect.value = Some(1. - c.atk_ratio);
-            effect.stack_as = Some(c.atk_ratio);
-            b.apply_status(Some(i), j, effect);
-        }
+fn hold_enemies(b: &mut Battle, i: usize, c: Raidian) {
+    let foes = if s3_active(b, i) && !b.actors()[i].is_hidden() {
+        b.range_targets_in_index_order(i, false)
+    } else {
+        Vec::new()
+    };
+    if c.fragile > 0. {
+        b.lease_status_on(&foes, Status::Fragile, i, c.fragile);
+    }
+    if c.atk_ratio > 0. && c.atk_ratio < 1. {
+        let mut effect = StatusEvent::new(Status::Weaken, f64::INFINITY);
+        effect.value = Some(1. - c.atk_ratio);
+        effect.rank = Some(c.atk_ratio);
+        let all = 0..b.actors().len();
+        b.lease_status_by(all, Status::Weaken.key(), i, |_, j| foes.contains(&j).then_some(effect));
     }
 }
 
-fn pulse_allies(b: &mut Battle, i: usize, c: Raidian) {
+fn hold_allies(b: &mut Battle, i: usize, c: Raidian) {
     let u = &b.actors()[i];
     let (r, col) = u.tile();
+    let on = u.is_alive() && !u.is_hidden();
     let speed = c.ally_speed * if s3_active(b, i) { c.boost } else { 1. };
-    for j in 0..b.actors().len() {
-        let a = &b.actors()[j];
-        // Every deployed ally but a device counts, summons and hidden ones too, unless it is isolated.
-        // Reading another ally's isolated flag also syncs its HP.
-        if a.is_enemy() || !a.is_alive() || a.is_device() || (j != i && a.is_isolated()) {
-            continue;
-        }
-        let (ar, ac) = a.tile();
-        if j == i
-            || !a.is_operator()
-            || (r - ar).abs() + (col - ac).abs() != 1
-            || a.buffs().iter().any(|buff| {
-                buff.key == SYNC
-                    && buff.source != Some(i)
-                    && n(buff.mods(), "aspd", 0.) > speed
-                    && buff.left > 0.05
-            })
-        {
-            continue;
-        }
-        let mut buff = Buff::new(SYNC, json!({"aspd":speed}));
-        buff.left = AURA_DUR;
-        buff.source = Some(i);
-        b.actor_mut(j).put(buff);
-    }
+    let all = 0..b.actors().len();
+    b.lease_strongest(
+        all,
+        SYNC,
+        i,
+        speed,
+        |b, j| {
+            let a = &b.actors()[j];
+            let (ar, ac) = a.tile();
+            on && j != i
+                && a.is_operator()
+                && a.is_alive()
+                && !a.is_device()
+                && !a.is_isolated()
+                && (r - ar).abs() + (col - ac).abs() == 1
+        },
+        |_, _| json!({"aspd":speed}),
+    );
 }
 
 fn lure_hit(b: &mut Battle, _: usize, d: &mut DamageEvent) {
@@ -190,13 +183,7 @@ fn install_raidian(b: &mut Battle, i: usize) {
     let c = *u.unit_config::<Raidian>().unwrap();
     let has_s3 = u.skill_definition().is_some_and(|s| s.id == S3);
     if c.ally_speed != 0. {
-        b.every_owned_effect(i, AURA_IV, true, move |b| {
-            let a = &b.actors()[i];
-            if a.is_alive() && !a.is_hidden() {
-                pulse_allies(b, i, c);
-            }
-            true
-        });
+        b.hold_aura_on(i, Watch::ALLIES, move |b| hold_allies(b, i, c));
     }
     if c.phys_cut > 0. || c.arts_cut > 0. {
         if b.content().get::<LureOwners>().is_none() {
@@ -206,12 +193,7 @@ fn install_raidian(b: &mut Battle, i: usize) {
         b.content_mut().get_or_default::<LureOwners>().0.push(i);
     }
     if has_s3 {
-        b.every_owned_effect(i, AURA_IV, false, move |b| {
-            if b.actors()[i].is_alive() && !b.actors()[i].is_hidden() && s3_active(b, i) {
-                pulse_enemies(b, i, c);
-            }
-            true
-        });
+        b.hold_aura_on(i, Watch::ANYONE, move |b| hold_enemies(b, i, c));
     }
 
     super::tier1::sp_time_bonus(b, i, c.module_sp, super::tier1::enemy_in_range);
@@ -221,7 +203,7 @@ fn install_raidian(b: &mut Battle, i: usize) {
             .on_owned(i, 0, false, |b, i, skill| {
                 if b.hook_owner() == Some(i) && skill.id == S3 {
                     let c = *b.actors()[i].unit_config::<Raidian>().unwrap();
-                    pulse_enemies(b, i, c);
+                    hold_enemies(b, i, c);
                 }
             });
     }

@@ -1,1 +1,1 @@
-abilities 3107 "mpbarr"
+abilities 3107 "mpbarr" |e| vec![summon(1., e.cd("Spawn"))]

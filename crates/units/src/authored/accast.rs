@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent};
-use std::rc::Rc;
+use simcore_engine::engine::{Battle, DamageEvent};
 
 const S1: &str = "skchr_accast_1";
 const S2: &str = "skchr_accast_2";
@@ -9,9 +8,6 @@ const S3: &str = "skchr_accast_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 // Refresh interval of the talent aura; refresh interval and duration of the S2 aura, in seconds.
-const TALENT_INTERVAL: f64 = 0.5;
-const S2_INTERVAL: f64 = 0.25;
-const S2_DURATION: f64 = 0.4;
 
 #[derive(Clone, Copy, Debug)]
 struct Pith {
@@ -57,7 +53,7 @@ pub(super) fn configure(
         });
     }
     let nearby_atk = n(&talents[1]["bb"], "atk", 0.);
-    unit.kit_config = Some(Rc::new(Pith {
+    unit.kit_config = Some(std::sync::Arc::new(Pith {
         nearby_atk,
         skill_atk: n(bb, "atk", 0.),
         burst_scale: n(bb, "atk_scale_aoe", 1.),
@@ -68,38 +64,27 @@ pub(super) fn configure(
     Ok(())
 }
 
-fn caster_aura(b: &mut Battle, i: usize, key: &str, atk: f64, duration: f64, adjacent: bool) {
+fn caster_aura(b: &mut Battle, i: usize, key: &str, atk: f64, on: bool, adjacent: bool) {
     let (r, c) = b.actors()[i].tile();
-    for j in 0..b.actors().len() {
-        let a = &b.actors()[j];
-        let (ar, ac) = a.tile();
-        if !a.alive
-            || a.is_enemy()
-            || a.is_device()
-            || (j != i && a.is_isolated())
-            || !a.is_operator()
-            || a.profession() != Some("CASTER")
-            || (adjacent && j != i && (r - ar).abs() + (c - ac).abs() != 1)
-            || a.buffs().iter().any(|buff| {
-                buff.key == key
-                    && buff.source != Some(i)
-                    && n(buff.mods(), "atkPct", 0.) > atk
-                    && buff.left > 0.05
-            })
-        {
-            continue;
-        }
-        let mut buff = Buff::new(key, json!({"atkPct": atk}));
-        buff.left = duration;
-        buff.source = Some(i);
-        b.actor_mut(j).put(buff);
-    }
-}
-
-fn caster_atk(b: &mut Battle, i: usize, atk: f64) {
-    if atk > 0. {
-        caster_aura(b, i, "accast:s2", atk, S2_DURATION, false);
-    }
+    let all = 0..b.actors().len();
+    b.lease_strongest(
+        all,
+        key,
+        i,
+        atk,
+        |b, j| {
+            let a = &b.actors()[j];
+            let (ar, ac) = a.tile();
+            on && a.alive
+                && !a.is_enemy()
+                && !a.is_device()
+                && (j == i || !a.is_isolated())
+                && a.is_operator()
+                && a.profession() == Some("CASTER")
+                && (!adjacent || j == i || (r - ar).abs() + (c - ac).abs() == 1)
+        },
+        |_, _| json!({"atkPct": atk}),
+    );
 }
 
 fn install_pith(b: &mut Battle, i: usize) {
@@ -108,26 +93,15 @@ fn install_pith(b: &mut Battle, i: usize) {
     let has_skill_hook = u.skill_definition().is_some_and(|skill| skill.id != S1);
     let has_s2 = u.skill_definition().is_some_and(|skill| skill.id == S2);
     if c.nearby_atk != 0. {
-        b.every_owned_effect(i, TALENT_INTERVAL, true, move |b| {
-            if b.actors()[i].alive {
-                caster_aura(
-                    b,
-                    i,
-                    "talent:accast",
-                    c.nearby_atk,
-                    TALENT_INTERVAL + 0.1,
-                    true,
-                );
-            }
-            true
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
+            let on = b.actors()[i].alive;
+            caster_aura(b, i, "talent:accast", c.nearby_atk, on, true);
         });
     }
     if has_s2 {
-        b.every_owned_effect(i, S2_INTERVAL, false, move |b| {
-            if b.actors()[i].alive && b.actors()[i].active {
-                caster_atk(b, i, c.skill_atk);
-            }
-            true
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
+            let on = b.actors()[i].alive && b.actors()[i].active;
+            caster_aura(b, i, "accast:s2", c.skill_atk, on, false);
         });
     }
 
@@ -140,7 +114,7 @@ fn install_pith(b: &mut Battle, i: usize) {
                 }
                 let c = *b.actors()[i].unit_config::<Pith>().unwrap();
                 match skill.id.as_str() {
-                    S2 => caster_atk(b, i, c.skill_atk),
+                    S2 => caster_aura(b, i, "accast:s2", c.skill_atk, true, false),
                     S3 => {
                         for target in b.unsorted_range_targets(i) {
                             let amount = b.actors()[i].s.atk * c.burst_scale;

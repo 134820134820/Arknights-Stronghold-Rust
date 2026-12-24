@@ -2,11 +2,12 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, HealOptions};
-use std::rc::Rc;
 
 const S1: &str = "skchr_haak_1";
 const S2: &str = "skchr_haak_2";
 const S3: &str = "skchr_haak_3";
+/// Seconds between the shots of one cast: one per frame.
+const SHOT_DELTA: f64 = 0.03;
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const RECOVERY: &str = "module:haak:sp";
 
@@ -88,7 +89,7 @@ pub(super) fn configure(
             shots,
         })
     };
-    unit.kit_config = Some(Rc::new(Haak {
+    unit.kit_config = Some(std::sync::Arc::new(Haak {
         stimulant,
         dice: Dice {
             heal: n(mix, "hp_ratio", 0.),
@@ -142,34 +143,63 @@ fn front_ally(b: &Battle, i: usize, heal: bool) -> Option<usize> {
         .map(|(j, _, _)| j)
 }
 
-// S2 and S3 choose the ally at the start of the cast. The shot and its buff land at the spell point, and
-// 阿's own buff follows.
+/// The shots of one S2/S3 cast still to land on its ally.
+#[derive(Debug)]
+struct Volley {
+    target: usize,
+    shots: usize,
+    damage: f64,
+}
+
+// S2 and S3 take their ally at the cast's start; the first shot lands on the strike and 14 more follow 0.03 s
+// apart. Aak's own buff follows once the attack is over; a stun or either's death ends the attack with neither
+// the shots still to come nor the buff.
 fn stimulant(b: &mut Battle, i: usize) {
     let Some(target) = b.spell_targets(i).first().copied().filter(|&t| b.actors()[t].is_alive()) else {
         return;
     };
-    let Some(c) = b.actors()[i].unit_config::<Haak>() else {
+    let Some(stim) = b.actors()[i].unit_config::<Haak>().and_then(|c| c.stimulant.as_ref()) else {
         return;
     };
-    let Some(stim) = &c.stimulant else { return };
+    let mut volley = Volley { target, shots: stim.shots, damage: stim.damage };
+    shot(b, i, &mut volley);
+    b.every_owned_effect(i, SHOT_DELTA, false, move |b| {
+        if !b.actors()[i].is_alive()
+            || b.actors()[i].cannot_use_abilities()
+            || !b.actors()[volley.target].is_alive()
+        {
+            return false;
+        }
+        if volley.shots > 0 {
+            shot(b, i, &mut volley);
+            return true;
+        }
+        if b.actors()[i].in_skill_state() {
+            return true;
+        }
+        inject(b, i, volley.target);
+        false
+    });
+}
+
+fn shot(b: &mut Battle, i: usize, volley: &mut Volley) {
+    let mut hit = DamageEvent::new(Some(i), DamageType::Phys, volley.damage);
+    hit.is_skill = true;
+    hit.tags = vec!["skill", "haak:stim"];
+    volley.shots -= 1;
+    b.deal_damage(volley.target, hit);
+}
+
+fn inject(b: &mut Battle, i: usize, target: usize) {
     let duration = b.actors()[i]
         .skill_definition()
         .map_or(0., |skill| skill.duration);
-    let (shots, damage, key, mods) = (stim.shots, stim.damage, stim.key, stim.mods.clone());
-    for _ in 0..shots {
-        if !b.actors()[target].is_alive() || !b.actors()[i].is_alive() {
-            break;
-        }
-        let mut hit = DamageEvent::new(Some(i), DamageType::Phys, damage);
-        hit.is_skill = true;
-        hit.tags = vec!["skill", "haak:stim"];
-        b.deal_damage(target, hit);
-    }
+    let Some(stim) = b.actors()[i].unit_config::<Haak>().and_then(|c| c.stimulant.as_ref()) else {
+        return;
+    };
+    let (key, mods) = (stim.key, stim.mods.clone());
     if duration > 0. {
         for (j, suffix) in [(i, "self".into()), (target, (i + 1).to_string())] {
-            if !b.actors()[j].is_alive() {
-                continue;
-            }
             let mut buff = Buff::new(&format!("{key}:{suffix}"), mods.clone());
             buff.source = Some(i);
             buff.left = duration;

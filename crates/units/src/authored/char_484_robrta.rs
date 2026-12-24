@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, RedeployCost, hooks::Hooks};
-use std::rc::Rc;
 #[derive(Debug)]
 struct Owner {
     cap: f64,
@@ -39,7 +38,7 @@ pub(super) fn configure(
         skill.attack.enabled = true;
         skill.attack.no_attack = true;
     }
-    unit.kit_config = Some(Rc::new(Owner {
+    unit.kit_config = Some(std::sync::Arc::new(Owner {
         cap: (n(&d["namedTalents"][0]["bb"], "cnt", 3.) + n(&d["traitBb"], "cnt", 0.))
             .floor()
             .max(1.),
@@ -76,7 +75,7 @@ pub(super) fn configure(
         u.skill = None;
         u.initial_token_flags.after.push(("trait:untargetable",json!({"untargetable":true})));
         u.install_owned_hooks = Some(install_device);
-        u.kit_config = Some(Rc::new(Device {
+        u.kit_config = Some(std::sync::Arc::new(Device {
             def: n(&t["bb"], "def", 0.),
             life: n(&t["bb"], "duration", 0.),
             delay: u.stats.respawn_time,

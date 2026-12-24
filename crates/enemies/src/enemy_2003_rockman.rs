@@ -2,7 +2,7 @@ use super::*;
 use simcore_engine::engine::EnemyShotTarget;
 use simcore_model::combat::Status;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     skill: Value,
     radius: f64,

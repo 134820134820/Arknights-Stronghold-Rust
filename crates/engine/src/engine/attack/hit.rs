@@ -264,7 +264,7 @@ impl Battle {
         if (cancelled || hit_cancelled) && !stopped && !event.tags.contains(&CANCELLED) {
             event.tags.push(CANCELLED);
         }
-        if !stopped && !hit_cancelled && source.is_some() {
+        if !stopped && !hit_cancelled {
             self.on_damage_landing(j, &event, damage);
         }
         // Callbacks wait until HP loss and any resulting departure have settled.
@@ -291,15 +291,15 @@ fn nation_bonus_rechecks_provider_life_on_each_hit() {
     };
     let mut roster = [Actor::default(), Actor::default(), Actor::default()];
     // Another player's provider never counts.
-    roster[2].fields.alive = true;
+    roster[2].fields.presence.set_alive(true);
     roster[2].field_owner = Some(1);
-    roster[0].fields.alive = true;
-    roster[1].fields.alive = false;
+    roster[0].fields.presence.set_alive(true);
+    roster[1].fields.presence.set_alive(false);
     assert_eq!(bonuses.strongest(&roster, None), 0.1);
-    roster[1].fields.alive = true;
+    roster[1].fields.presence.set_alive(true);
     assert_eq!(bonuses.strongest(&roster, None), 0.3);
-    roster[1].fields.alive = false;
+    roster[1].fields.presence.set_alive(false);
     assert_eq!(bonuses.strongest(&roster, None), 0.1);
-    roster[0].fields.alive = false;
+    roster[0].fields.presence.set_alive(false);
     assert_eq!(bonuses.strongest(&roster, None), 0.);
 }

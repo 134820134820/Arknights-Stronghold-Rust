@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, hooks::Hooks};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_pianst_1", "skchr_pianst_2"];
 
@@ -23,7 +22,7 @@ pub(super) fn configure(
     }
     skill.attack.enabled = true;
     skill.attack.damage = Some(DamageType::Arts);
-    unit.kit_config = Some(Rc::new(EchoContent {
+    unit.kit_config = Some(std::sync::Arc::new(EchoContent {
         reflection: n(t, "atk_scale", 0.0),
         skill_hit: n(tb, "atk_scale", 0.0),
         stack: if skill.id == SKILLS[1] {

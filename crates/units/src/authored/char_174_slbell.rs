@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, StatusEvent, hooks::Hooks};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_slbell_1", "skchr_slbell_2"];
 const S1: &str = "skchr_slbell_1";
@@ -46,7 +45,7 @@ pub(super) fn configure(
         unit.profile.max_targets = mt as usize;
     }
     unit.install_owned_hooks = Some(install_fragile);
-    unit.kit_config = Some(Rc::new(Slbell {
+    unit.kit_config = Some(std::sync::Arc::new(Slbell {
         key: if skill.id == S1 { SLOW } else { SHRED },
         skill_mods,
         hp_ratio: n(t0, "hp_ratio", 0.4),
@@ -126,7 +125,7 @@ pub(super) fn install(hooks: &mut Hooks) {
 }
 
 fn install_fragile(b: &mut Battle, i: usize) {
-    b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
+    b.hooks_mut().on_tick.watch(i, Watch::ANYONE | Watch::HEALTH, move |b, _| {
         fragile_aura(b, i);
         skill_aura(b, i);
     });

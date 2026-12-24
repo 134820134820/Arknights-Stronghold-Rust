@@ -210,17 +210,20 @@ pub(in crate::engine) struct DeployTerms {
     pub force_reduce: bool,
 }
 
-fn board_piece(actor: usize, a: &Actor) -> BoardPiece {
-    let dir = match a.direction() {
+pub(super) fn board_dir(a: &Actor) -> &'static str {
+    match a.direction() {
         "UP" => "UP",
         "DOWN" => "DOWN",
         "LEFT" => "LEFT",
         _ => "RIGHT",
-    };
+    }
+}
+
+fn board_piece(actor: usize, a: &Actor) -> BoardPiece {
     BoardPiece {
         actor,
         tile: a.home,
-        dir,
+        dir: board_dir(a),
     }
 }
 
@@ -285,6 +288,28 @@ impl Battle {
         pieces.insert(at, piece);
     }
 
+    /// A chess that went to the hand is no longer one of the board's cards.
+    pub(super) fn remove_board_piece(&mut self, i: usize) {
+        let seat = self.field_slot(i);
+        self.seat_deployments[seat].pieces.retain(|p| p.actor != i);
+    }
+
+    /// Whether the tile takes the piece; a melee piece placeable on ranged tiles fits both kinds.
+    pub(super) fn tile_suits(&self, i: usize, p: Tile) -> bool {
+        let ground = self.grid.can_stand(p);
+        let ranged = self.grid.can_stand_ranged(p);
+        let op = self.actors[i].op.as_ref();
+        match op.and_then(|u| u.deployment_position) {
+            Some(DeploymentPosition::Melee) if op.is_some_and(|u| u.place_on_ranged) => {
+                ground || ranged
+            }
+            Some(DeploymentPosition::Melee) => ground,
+            Some(DeploymentPosition::Ranged) => ranged,
+            Some(DeploymentPosition::Either) => ground || ranged,
+            _ => true,
+        }
+    }
+
     pub fn suppress_auto_deploy_next_poll(&mut self, actor: usize) {
         let seat = self.field_slot(actor);
         self.seat_deployments[seat].suppress_next = true;
@@ -330,18 +355,7 @@ impl Battle {
         if !self.grid.combat_tile(p) || self.reserved(p, Some(i)) {
             return false;
         }
-        let ground = self.grid.can_stand(p);
-        let ranged = self.grid.can_stand_ranged(p);
-        // A melee piece that can be placed on ranged tiles accepts both kinds of tile.
-        let buildable = match a.op.as_ref().and_then(|u| u.deployment_position) {
-            Some(DeploymentPosition::Melee) if a.op.as_ref().is_some_and(|u| u.place_on_ranged) => {
-                ground || ranged
-            }
-            Some(DeploymentPosition::Melee) => ground,
-            Some(DeploymentPosition::Ranged) => ranged,
-            Some(DeploymentPosition::Either) => ground || ranged,
-            _ => true,
-        };
+        let buildable = self.tile_suits(i, p);
         if a.summon_excludes_walk_enemy
             && self.walk_enemy_on(p)
             && !(a.summon_allows_walk_enemy_in_range

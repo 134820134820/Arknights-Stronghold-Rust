@@ -2,7 +2,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, Flag, HealOptions};
-use std::{collections::BTreeSet, rc::Rc};
+use std::collections::BTreeSet;
 
 pub(super) const SKILLS: &[&str] = &["skchr_kalts2_1", "skchr_kalts2_2", "skchr_kalts2_3"];
 const ANCHOR: &str = "token_10068_kalts2_mtship";
@@ -11,8 +11,7 @@ const T1: &str = "talent:kalts2:t1";
 const SHIELD: &str = "talent:kalts2:shield";
 const REGEN: &str = "talent:kalts2:regen";
 const AURA: &str = "skill:kalts2:blockRadius";
-// S1 aura refresh interval in seconds, and S2 burst radius in tiles.
-const AURA_INTERVAL: f64 = 0.3;
+// S2's radius.
 const BURST_RADIUS: f64 = 1.5;
 
 #[derive(Clone, Debug)]
@@ -86,7 +85,7 @@ pub(super) fn configure(
         }
     }
 
-    u.kit_config = Some(Rc::new(Kaltsit {
+    u.kit_config = Some(std::sync::Arc::new(Kaltsit {
         mode,
         regen: n(t1, "hp_recovery_per_sec", 0.),
         regen_time: n(t1, "buff_duration", 0.),
@@ -166,27 +165,19 @@ fn range_entries(b: &mut Battle, i: usize) {
 
 fn block_aura(b: &mut Battle, i: usize, value: f64) {
     let owner = &b.actors()[i];
-    if !owner.alive || !owner.active {
-        return;
-    }
-    let targets: Vec<_> = other_operators(b, i)
-        .filter(|&j| b.actors()[j].flag(Flag::Liftoff))
-        .collect();
-    for j in targets {
-        let a = &b.actors()[j];
-        let current = a.buffs().iter().find(|f| f.key == AURA);
-        let current_value = current.map_or(0., |f| n(f.mods(), "blockRadiusScale", 0.));
-        if a.add(Attr::BlockRadiusScale) - current_value >= value - 1e-9
-            || current
-                .is_some_and(|f| f.source != Some(i) && current_value > value && f.left > 0.05)
-        {
-            continue;
-        }
-        let mut f = Buff::new(AURA, json!({"blockRadiusScale":value}));
-        f.left = AURA_INTERVAL + 0.1;
-        f.source = Some(i);
-        b.actor_mut(j).put(f);
-    }
+    let aloft: Vec<_> = if owner.alive && owner.active {
+        other_operators(b, i)
+            .filter(|&j| {
+                let a = &b.actors()[j];
+                let current = a.buffs().iter().find(|f| f.key == AURA);
+                let current = current.map_or(0., |f| n(f.mods(), "blockRadiusScale", 0.));
+                a.flag(Flag::Liftoff) && a.add(Attr::BlockRadiusScale) - current < value - 1e-9
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    b.lease_on(&aloft, AURA, i, value, || json!({"blockRadiusScale":value}));
 }
 
 fn s2_can_attack(b: &mut Battle, i: usize) -> bool {
@@ -248,7 +239,6 @@ fn s2_burst(b: &mut Battle, i: usize, j: usize, attack: Option<u32>) {
     };
     // The second effect follows the first at the same impact point, even on the final shot.
     let gap = 13. * simcore_engine::engine::DT;
-    let deployment = b.actors()[i].deployment();
     if on_enemy {
         hurt(b);
     } else {
@@ -256,11 +246,7 @@ fn s2_burst(b: &mut Battle, i: usize, j: usize, attack: Option<u32>) {
     }
     // Both sub-projectiles stop when their source becomes invalid. Ending
     // the skill alone does not invalidate the original deployment.
-    b.after_effect(gap, !on_enemy, move |b| {
-        let a = &b.actors()[i];
-        if !a.alive || a.deployment() != deployment {
-            return;
-        }
+    b.after_projectile("projectile_chr_kalts2_s3_2", i, gap, !on_enemy, move |b| {
         if on_enemy {
             mend(b);
         } else {
@@ -299,22 +285,19 @@ pub(super) fn install(h: &mut Hooks) {
         if mode == 1 {
             b.set_attack_action(i, s2_can_attack);
         } else if mode == 0 && aura > 0. {
-            b.every_owned_effect(i, AURA_INTERVAL, true, move |b| {
-                block_aura(b, i, aura);
-                true
-            });
+            b.hold_aura_on(i, Watch::ANYONE, move |b| block_aura(b, i, aura));
         }
     });
     h.on_deploy.on(0, false, |b, j, _| {
         if b.actors()[j].unit_config::<Kaltsit>().is_some() {
             memory(b, j).inside.clear();
-            for k in 0..b.operator_count() {
+            for k in b.ally_indices().collect::<Vec<_>>() {
                 if b.actors()[k].key() == MON3TR && b.actors()[k].is_summon() {
                     b.actor_mut(k).allow_heal_from(j);
                 }
             }
         } else if b.actors()[j].key() == MON3TR && b.actors()[j].is_summon() {
-            for i in 0..b.operator_count() {
+            for i in b.ally_indices().collect::<Vec<_>>() {
                 if b.actors()[i].unit_config::<Kaltsit>().is_some() {
                     b.actor_mut(j).allow_heal_from(i);
                 }

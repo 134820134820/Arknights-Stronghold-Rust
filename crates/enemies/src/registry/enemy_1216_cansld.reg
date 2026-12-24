@@ -1,1 +1,1 @@
-abilities 2800 "cansld"
+abilities 2800 "cansld" |_| vec![ground_only(), splash(1.5), phase_change(2.)]

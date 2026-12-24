@@ -12,6 +12,8 @@
 //! | `live_plan` | `game_id`, `seat`, `decision_id`, one of `layout` and `action`, optional `unsupported: ["turn"]` | `steps`, empty when the board matches |
 //! | `live_battle` | `game_id`, `seat`, `round`, `result`, `victory` for a leader battle | `issues`, `unknown` |
 //! | `live_export` / `live_import` | `game_id`, `snapshot` | the followed match as text, and back. Decision IDs from before an import are void |
+//! | `enemy_traits` | `mode` | what every enemy of the mode is and does, see below |
+//! | `wave_sites` | `mode` | where flying enemies pass and leaders' parts and summons appear, see below |
 //! | `live_detail` | `mode`, base `id`, `level`, optional `tier` | the form of the operator: `id`, `tier`, `golden` |
 //!
 //! # Views
@@ -26,7 +28,9 @@
 //!   `{uid, kind, id}` with `kind` `chess`, `item` or `token`. The caller picks `uid` and keeps it all match. An
 //!   operator lists its equipment in `items`, `[]` for none; a summon names its `owner` and `count`, or leaves `owner` out when two operators could own it;
 //! - `shop`: `level`, `slots` of `{kind, id, price}`, `frozen`, `freeRefreshes`, `refreshPrice`, `upgradePrice`, and
-//!   `offer: {slots}` when a reward page covers it, with the shop's own `slots` empty;
+//!   `offer: {slots}` when a reward takes the place of the goods. The shop's own `slots` are then empty, `frozen`,
+//!   `freeRefreshes` and `refreshPrice` may be `null`, and `upgradePrice` still counts: a pending reward only stops
+//!   buying, refreshing and freezing;
 //! - optional `bonds: [{bondId, layers}]`, `command` (`effectId`, `lit`, `currentCost`, `cooldown`, `usesLeft`),
 //!   `deployCap` or `slotsLeft`, `deployMap`, `canArrange`, `overflowWarning`, and `deployField` (`bossL` or `bossR`),
 //!   which leader rounds require.
@@ -58,13 +62,50 @@
 //! active bond stay unknown until a view shows them. Rewards that a bond pays per layer step count as paid up to the
 //! layers in view. `result.totals` may hold the enemy totals shown.
 //! Without a view of the start, as when a countdown ends the preparation, report the battle right away.
+//!
+//! # What enemies do
+//!
+//! `enemy_traits` depends on nothing but the mode and is the same on every call. `mode` is any mode of the season.
+//!
+//! - `vocabulary`: every closed list of the table, in a fixed order. `traits` explains each tag (`name`, `meaning`,
+//!   `values` with their units); the others are `elements`, `immunities`, `ranks`, `attacks` and `damage`.
+//! - `enemies`: one row per enemy key. `hp`, `atk`, `def`, `res`, `attack_interval` (seconds), `attack_speed` (100 is
+//!   normal), `move_speed`, `range` (tiles; 0 is melee, 99 the whole field), `weight`, `block`, `life_cost`,
+//!   `element_resistance` and `element_reduction` are its numbers; `name`, `rank`, `attack`, `damage`, `elements`,
+//!   `immune`, `flying`, `counted` (among the wave's total) and `friendly` (not an enemy at all) say what it is;
+//!   `summons` names the enemies it brings, and `traits` holds its tags as `{tag: {value: number}}`.
+//! - `round_scale`: per round `hpMul`, `atkMul`, `speedMul` and, where they apply, `aspdAdd` and `supplyHpMul`. The
+//!   rows are not scaled yet. A leader's HP is final; an enemy tagged `hit_counted` has its scaled HP divided by
+//!   `supplyHpMul`.
+//! - `leaders`: per leader its `enemy`, whether it is `hidden`, its `parts`, and in `changed` the whole rows of other
+//!   enemies whose numbers differ in its battle.
+//!
+//! # Where they come
+//!
+//! `wave_sites` is just as fixed. Tiles are `[row, col]` of `observation.self.deployMap`. Leader fields are given for
+//! the left seat; the right seat reads `20 - col`. `paired` is `true` when two co-op seats share the leader's field,
+//! `false` for one alone, and `null` in every other round.
+//!
+//! - `flights`: one row per way to fly, for a `round` (and `leader`). `cells` are the tiles passed in order; at each
+//!   index in `jumps` the enemy reappears there about 3 s after leaving the field. `source` is `wave` or `summon`,
+//!   `gate` `upper` or `lower`, and `bounty` tells whether flying bounties take it too. `groups` lists who comes
+//!   (`{time, slot, enemy}`): a fixed `enemy` comes in every match, a `slot` only when the round has drawn a flying
+//!   enemy for it.
+//! - `parts` and `summons`: per leader, rows of `enemy`, `cells` (empty with `fixed: false`, when the place depends on
+//!   the operators), `trigger` (`start`, `timer`, `leader_hp` with its `hp_ratio`, `skill`), the first `time`, the
+//!   period `every`, and `count`; `null` where nothing is known beforehand.
+//!
+//! Both replies carry a `table_digest` (SHA-256 of their content), and `enemy_traits` also a `vocabulary_digest`, so
+//! that a program can tell whether a table it has kept is still the same.
 mod choice;
+mod enemy_traits;
 mod ledger;
 mod pieces;
 mod port;
 mod projection;
 mod replay;
 mod seat;
+mod wave_sites;
 
 #[cfg(test)]
 mod tests;
@@ -407,7 +448,7 @@ fn observed_game(
         .collect::<Result<Vec<_>, _>>()?;
     // Only the tables and seats of this new match are used. Its random opening is replaced by what is read.
     let mut game = Match::new(gd, MatchOptions { seed: 1 }, players)?;
-    game.wave_setup = Value::Null;
+    game.wave_setup = Value::Null.into();
     game.state.round = round;
     game.state.stage_id = map;
     game.state.bond_choice = None;

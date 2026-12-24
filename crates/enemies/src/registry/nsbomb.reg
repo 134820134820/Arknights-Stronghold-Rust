@@ -1,1 +1,4 @@
-abilities 3106 "nsbomb"
+abilities 3106 "nsbomb" |e| vec![
+    skill_attack(e.t("Passive.atk_scale"), 0., 0., e.t("Passive.range_radius"), e.t("Passive.interval")),
+    ground_only(),
+]

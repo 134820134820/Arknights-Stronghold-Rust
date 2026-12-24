@@ -131,48 +131,11 @@ fn silence_from_summon(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64)
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_roster_setup.on(0, false, |battle| {
-        let haste: Vec<_> = battle
-            .player_effect_rosters()
-            .skip(1)
-            .flat_map(|(effects, roster)| {
-                hammers(effects)
-                    .iter()
-                    .filter(|h| h.haste_count > 0)
-                    .map(move |h| (roster.start + h.unit, h.unit))
-            })
-            .collect();
-        for (unit, local) in haste {
-            let old_key = format!("item:hammer#{}:aspd", local + 1);
-            let actor = battle.actor_mut(unit);
-            if let Some(mut buff) = actor
-                .buffs()
-                .iter()
-                .find(|buff| buff.key == old_key)
-                .cloned()
-            {
-                // The key carries the unit's number, so each hammer bearer has its own buff; install order is
-                // preserved.
-                buff.key = format!("item:hammer#{}:aspd", unit + 1);
-                actor.put(buff);
-            }
-        }
-    });
+    hooks.on_roster_setup.on(0, false, |battle| name_hammers(battle, Landing::Opening));
     hooks.on_fatal.on(-99, false, hold_undying);
     hooks.on_fatal.on(-100, false, start_undying);
     hooks.on_effect_setup.on(0, true, |battle| {
-        let damage: Vec<_> = battle
-            .player_effect_rosters()
-            .flat_map(|(effects, roster)| {
-                effects
-                    .seat_hooks::<DamageRegistration>()
-                    .iter()
-                    .map(move |entry| (roster.start + entry.0, entry.1))
-            })
-            .collect();
-        for (unit, proc) in damage {
-            proc.register(battle, unit);
-        }
+        start_damage(battle, Landing::Opening);
         if may_have_item::<Pegasus>(battle) {
             battle.hooks_mut().on_damage_taken.on(0, false, pegasus);
         }
@@ -182,38 +145,47 @@ pub(super) fn install(hooks: &mut Hooks) {
                 .on_damage_taken
                 .on(0, false, silence_from_summon);
         }
-        let ultimates: Vec<_> = battle
-            .player_effect_rosters()
-            .flat_map(|(effects, roster)| {
-                hammers(effects)
-                    .iter()
-                    .filter(|h| h.ultimate > 0)
-                    .map(move |h| roster.start + h.unit)
-            })
-            .collect();
-        for unit in ultimates {
-            battle.every_owned_effect(unit, 0.5, true, move |b| {
-                refresh_hammer(b, unit);
-                true
-            });
-        }
-        let sides: Vec<_> = battle
-            .player_effect_rosters()
-            .flat_map(|(effects, roster)| {
-                effects
-                    .seat_hooks::<SideAspd>()
-                    .iter()
-                    .cloned()
-                    .map(move |mut side| {
-                        side.unit += roster.start;
-                        side
-                    })
-            })
-            .collect();
-        for effect in sides {
-            effect.start(battle, &shadow::ItemScope::default());
-        }
+        start_timers(battle, Landing::Opening);
     });
+}
+
+/// The haste buff is named by its unit's place on the field, which keeps the order of installation.
+pub(super) fn name_hammers(battle: &mut Battle, landing: Landing) {
+    for (unit, h) in landing.items::<Hammer>(battle, |h| h.unit) {
+        if h.haste_count == 0 || h.unit == unit {
+            continue;
+        }
+        let old_key = format!("item:hammer#{}:aspd", h.unit + 1);
+        let actor = battle.actor_mut(unit);
+        if let Some(mut buff) = actor
+            .buffs()
+            .iter()
+            .find(|buff| buff.key == old_key)
+            .cloned()
+        {
+            buff.key = format!("item:hammer#{}:aspd", unit + 1);
+            actor.put(buff);
+        }
+    }
+}
+
+pub(super) fn start_damage(battle: &mut Battle, landing: Landing) {
+    for (unit, entry) in landing.items::<DamageRegistration>(battle, |entry| entry.0) {
+        entry.1.register(battle, unit);
+    }
+}
+
+pub(super) fn start_timers(battle: &mut Battle, landing: Landing) {
+    for (unit, _) in landing
+        .items::<Hammer>(battle, |h| h.unit)
+        .into_iter()
+        .filter(|(_, h)| h.ultimate > 0)
+    {
+        battle.hold_aura(unit, move |b| refresh_hammer(b, unit));
+    }
+    for (unit, side) in landing.items::<SideAspd>(battle, |side| side.unit) {
+        SideAspd { unit, ..side }.start(battle, &shadow::ItemScope::default());
+    }
 }
 
 #[derive(Debug)]
@@ -283,11 +255,8 @@ pub(super) fn lend_side(
 impl SideAspd {
     fn start(self, battle: &mut Battle, scope: &shadow::ItemScope) {
         let effect = self;
-        scope.every(battle, effect.unit, 0.5, true, move |battle, scope| {
+        scope.hold(battle, effect.unit, move |battle, scope| {
             let actor = &battle.actors()[effect.unit];
-            if !actor.alive {
-                return;
-            }
             let seat = actor.field_seat();
             let (r, c) = actor.tile();
             let tiles = if matches!(actor.dir.as_str(), "UP" | "DOWN") {
@@ -295,19 +264,19 @@ impl SideAspd {
             } else {
                 [(r - 1, c), (r + 1, c)]
             };
-            for tile in tiles {
-                let target = battle.deployment_members(false).find_map(|(i, actor)| {
-                    (actor.field_seat() == seat && actor.tile() == tile).then_some(i)
-                });
-                if let Some(target) = target {
-                    let mut buff = simcore_engine::engine::Buff::new(
-                        &effect.key,
-                        json!({"aspd": effect.speed}),
-                    );
-                    buff.left = 0.6;
-                    scope.buff(battle, target, buff);
-                }
+            let beside: Vec<_> = battle
+                .deployment_members(false)
+                .filter(|(_, ally)| {
+                    actor.alive && ally.field_seat() == seat && tiles.contains(&ally.tile())
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for &j in &beside {
+                scope.track(j, &effect.key);
             }
+            battle.lease_on(&beside, &effect.key, effect.unit, effect.speed, || {
+                json!({"aspd": effect.speed})
+            });
         });
     }
 }
@@ -738,11 +707,9 @@ fn pegasus(b: &mut Battle, target: usize, hit: &DamageEvent, amount: f64) {
     let items = effects.seat_hooks::<Pegasus>().to_vec();
     for item in items.into_iter().filter(|item| item.unit == local) {
         if b.actors()[target].current_hp() > 0. {
-            let mut event = DamageEvent::new(
-                Some(unit),
-                DamageType::True,
-                b.actors()[unit].s.atk * item.scale,
-            );
+            // The attack the hit was dealt with, its attack scale included.
+            let amount = hit.amount * item.scale;
+            let mut event = DamageEvent::sourceless(DamageType::True, amount, None, Some(unit));
             // This item deals additional true damage. Arcane, Kazimierz, Iberia and
             // Yan effects that exclude additional damage do not trigger from it.
             event.attack_type = simcore_engine::engine::AttackType::Addition;

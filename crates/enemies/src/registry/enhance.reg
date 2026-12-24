@@ -1,1 +1,7 @@
-abilities 2931 "enhance"
+abilities 2931 "enhance" |e| {
+    let casts = f64::from(enhance::max_sp(e.key));
+    vec![
+        ramp_up(casts * e.s("ForeverEnhance", "atk_add"), 0.),
+        speed_burst(1. + casts * e.s("ForeverEnhance", "move_speed_add")),
+    ]
+}

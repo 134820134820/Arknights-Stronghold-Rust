@@ -67,7 +67,7 @@ impl Battle {
         while moved + 1e-9 < limit {
             let step = (limit - moved).min(0.1);
             let (x, y) = (a.x + ux * step, a.y + uy * step);
-            let tile = ((y + 0.5).floor() as i32, (x + 0.5).floor() as i32);
+            let tile = (crate::math::floor_to_i32(y + 0.5), crate::math::floor_to_i32(x + 0.5));
             if !(if flying {
                 self.grid.inside(tile)
             } else {
@@ -75,8 +75,7 @@ impl Battle {
             }) {
                 break;
             }
-            a.fields.x = x;
-            a.fields.y = y;
+            a.place(x, y);
             moved += step;
         }
         if moved > 0. {
@@ -140,7 +139,7 @@ impl Battle {
                 return 0.;
             }
         }
-        let row = ((level + 0.5).floor() as i32).min(3);
+        let row = (crate::math::floor_to_i32(level + 0.5)).min(3);
         if row < -2 {
             return 0.;
         }
@@ -180,7 +179,7 @@ impl Battle {
             return 0.;
         }
         let level = (force + 0.5).floor() - e.mass();
-        let row = (level + 0.5).floor() as i32;
+        let row = crate::math::floor_to_i32(level + 0.5);
         if row < -2 {
             return 0.;
         }
@@ -220,6 +219,14 @@ impl Battle {
         };
         self.hold_unbalanced(target, hold);
         moved
+    }
+
+    /// A hook, chain or net that reached its target lets go: the unit that threw it searches for enemies to
+    /// block at once. Pulls made by a skill itself do not search.
+    pub fn release_hook(&mut self, source: usize, target: usize) {
+        if self.actors[target].alive {
+            self.search_blockees(source);
+        }
     }
 
     /// Hook pull to half a tile ahead of the operator, stopping at the contact radius.

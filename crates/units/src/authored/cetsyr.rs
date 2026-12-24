@@ -1,9 +1,7 @@
 use super::*;
 use radian::NoInspire;
-use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag};
+use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, Flag};
 use simcore_engine::math::{cos, hypot, sin};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_cetsyr_1", "skchr_cetsyr_2", "skchr_cetsyr_3"];
 #[derive(Debug, Clone, Copy)]
@@ -84,7 +82,7 @@ pub(super) fn configure(
     let ratio = n(&d["traitBb"], "attack@atk_to_hp_recovery_ratio", 0.1);
     u.profile.trait_behavior = None; // The kit supplies the active-skill ratio.
     u.install_owned_hooks = Some(install_cetsyr);
-    u.kit_config = Some(Rc::new(Bard {
+    u.kit_config = Some(std::sync::Arc::new(Bard {
         ratio,
         active_ratio: n(bb, "attack@atk_to_hp_recovery_ratio", ratio),
         count: n(t, "cnt", 3.).floor() as usize,
@@ -270,9 +268,7 @@ fn attack_motes(b: &mut Battle, i: usize, c: Bard) {
 
 fn module_pulse(b: &mut Battle, i: usize, c: Bard) {
     let a = &b.actors()[i];
-    if !a.alive || a.hidden {
-        return;
-    }
+    let live = a.alive && !a.hidden;
     let count = b
         .actors()
         .iter()
@@ -286,12 +282,8 @@ fn module_pulse(b: &mut Battle, i: usize, c: Bard) {
                 && b.base_range_tiles_of(i).any(|t| t == ally.tile())
         })
         .count();
-    if count >= c.module_count {
-        b.actor_mut(i)
-            .put(Buff::new("cetsyr:module", json!({"atkPct": c.module_atk})));
-    } else {
-        b.actor_mut(i).remove("cetsyr:module");
-    }
+    let on = live && count >= c.module_count;
+    b.hold_stats(i, "cetsyr:module", on.then(|| [(Attr::AtkPct, c.module_atk)]));
 }
 
 fn install_cetsyr(b: &mut Battle, i: usize) {
@@ -351,10 +343,7 @@ fn install_cetsyr(b: &mut Battle, i: usize) {
             }
         });
     if c.module_atk != 0. {
-        b.every_owned_effect(i, 0.2, false, move |b| {
-            module_pulse(b, i, c);
-            true
-        });
+        b.hold_aura_on(i, Watch::ANYONE, move |b| module_pulse(b, i, c));
     }
     let h = b.hooks_mut();
     h.on_skill_open.on_owned(i, 0, false, |b, i, _| {

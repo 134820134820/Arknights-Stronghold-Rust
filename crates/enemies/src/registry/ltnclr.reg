@@ -1,1 +1,6 @@
-abilities 1450 "ltnclr"
+abilities 1450 "ltnclr" |e| {
+    // Its charge is flat ATK, against its own 500 or 600.
+    let charge = e.t("atkboostCore.atk") * e.t("atkboostCore.max_stack_count");
+    let atk = if e.is("enemy_1375_ltnclr") { 500. } else { 600. };
+    vec![conditional_damage(1. + charge / atk)]
+}

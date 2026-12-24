@@ -108,20 +108,30 @@ fn scaled_hypot(x: f64, y: f64) -> f64 {
 pub fn round_half_even(x: f64) -> f64 {
     x.round_ties_even() + 0.
 }
-/// `x.round() as i32` (halves away from zero, then the saturating cast) without the C library call that
-/// `f64::round` compiles to on x86-64: the truncating cast is one instruction and the fraction left over is exact.
-/// Every input gives the same result, including halves, values next to a half, NaN and out-of-range values.
+/// `x.round() as i32` (halves away from zero) without the C library call `f64::round` compiles to on x86-64, and
+/// without a branch on the fraction, which on positions is a coin toss. The constant is the last value below a half.
 #[inline]
 pub fn round_to_i32(x: f64) -> i32 {
-    let whole = x as i32;
-    let rest = x - f64::from(whole);
-    if rest >= 0.5 {
-        whole.saturating_add(1)
-    } else if rest <= -0.5 {
-        whole.saturating_sub(1)
+    (x + 0.5_f64.next_down().copysign(x)) as i32
+}
+/// `x.round_ties_even() as i32`: adding 1.5 * 2^52 leaves the rounded integer in the low bits.
+#[inline]
+pub fn round_even_to_i32(x: f64) -> i32 {
+    if x.abs() < 1e9 {
+        (x + 6_755_399_441_055_744.).to_bits() as i32
     } else {
-        whole
+        x.round_ties_even() as i32
     }
+}
+/// `x.round()` without the C library call, except that a zero is always positive.
+#[inline]
+pub fn round(x: f64) -> f64 {
+    if x.abs() < 1e9 { f64::from(round_to_i32(x)) } else { x.round() }
+}
+/// `x.floor()` without the C library call, except that a zero is always positive.
+#[inline]
+pub fn floor(x: f64) -> f64 {
+    if x.abs() < 1e9 { f64::from(floor_to_i32(x)) } else { x.floor() }
 }
 /// `x.floor() as i32` without the C library call (see `round_to_i32`); the same result for every input.
 #[inline]
@@ -374,7 +384,7 @@ pub fn atan2(y: f64, x: f64) -> f64 {
 
 #[cfg(test)]
 mod round_tests {
-    use super::{ceil_to_i32, floor_to_i32, round_to_i32};
+    use super::{ceil_to_i32, floor_to_i32, round_even_to_i32, round_to_i32};
 
     #[test]
     fn map_distances_match_the_scaled_kernel_at_both_boundaries() {
@@ -464,6 +474,15 @@ mod round_tests {
                 "{x:e} ({:#x})",
                 x.to_bits()
             );
+            assert_eq!(
+                round_even_to_i32(x),
+                x.round_ties_even() as i32,
+                "{x:e} ({:#x})",
+                x.to_bits()
+            );
+            // Equal as numbers: the sign of a zero is the one difference.
+            assert!(super::round(x) == x.round() || x.is_nan(), "{x:e}");
+            assert!(super::floor(x) == x.floor() || x.is_nan(), "{x:e}");
             assert_eq!(
                 ceil_to_i32(x),
                 x.ceil() as i32,

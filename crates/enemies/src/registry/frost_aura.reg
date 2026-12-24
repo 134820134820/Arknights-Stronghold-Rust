@@ -1,1 +1,1 @@
-abilities 2943 "frost_aura"
+abilities 2943 "frost_aura" |e| vec![aspd_down(0., -e.t("atkSpeedDown.attack_speed"), e.t("defup.range_radius"), 0.)]

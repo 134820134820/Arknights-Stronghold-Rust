@@ -34,7 +34,7 @@ fn slime(battle: &Battle) -> Option<usize> {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn contact_radius_and_tile_order_choose_the_blocker() {
+fn contact_radius_and_the_first_search_choose_the_blocker() {
     // Deliberately put the right-hand operator first in the roster.
     let units = json!([
         {"uid":1, "kind":"chess", "chessId":"chess_char_1_09_a", "row":10, "col":6, "dir":"UP", "items":[]},
@@ -48,10 +48,11 @@ fn contact_radius_and_tile_order_choose_the_blocker() {
     assert_eq!(battle.actors()[0].tile(), (10, 6));
     assert_eq!(battle.actors()[1].tile(), (10, 5));
     battle.reposition_enemy(enemy, (6.71, 10.));
-    battle.refresh_block_contacts(0);
+    battle.search_blockees(0);
     assert_eq!(battle.actors()[enemy].blocker(), None);
     battle.reposition_enemy(enemy, (5.5, 10.));
-    battle.refresh_block_contacts(0);
+    battle.search_blockees(1);
+    battle.search_blockees(0);
     assert_eq!(battle.actors()[enemy].blocker(), Some(1));
 }
 

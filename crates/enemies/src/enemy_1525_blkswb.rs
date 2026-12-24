@@ -4,7 +4,7 @@ use simcore_model::{math::hypot, unit_content::SkillKind};
 
 const CIRCLE_CLIP: f64 = 62. / 30.;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     resist: f64,
     penetration: [f64; 2],
@@ -229,6 +229,7 @@ fn clear_skill_points(
 // The second form starts with stealth and full HP.
 fn finish(actor: &mut Actor, p: &Params) {
     actor.content_mut().insert(Mace::new(p, Form::Second));
+    actor.set_enemy_mode(1); // reborn
     let mut stealth = Buff::new("ab:stealth", Value::Null);
     stealth.persist = true;
     stealth.flags = json!({"stealth": true});

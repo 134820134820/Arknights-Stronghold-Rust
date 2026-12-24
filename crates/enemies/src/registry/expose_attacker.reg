@@ -1,1 +1,1 @@
-abilities 2934 "expose_attacker"
+abilities 2934 "expose_attacker" |e| vec![retaliate(), fragile(e.t("Expose.damage_scale"), e.t("Expose.weak[limit]"))]

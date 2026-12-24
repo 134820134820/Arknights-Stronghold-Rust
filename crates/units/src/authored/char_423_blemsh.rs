@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{AuraClock, Battle, Buff, DamageEvent, Flag, SpGainOptions, SpSource};
-use std::rc::Rc;
 
 const S1: &str = "skchr_blemsh_1";
 const S2: &str = "skchr_blemsh_2";
@@ -64,7 +63,7 @@ pub(super) fn configure(
             mods: vec![("dmgTakenMul".into(), 1. - guard)],
         });
     }
-    u.kit_config = Some(Rc::new(Blemsh {
+    u.kit_config = Some(std::sync::Arc::new(Blemsh {
         grid: grid(&raw["rangeGrid"]).unwrap_or_else(|| {
             (-1..=1)
                 .flat_map(|r| (-1..=1).map(move |c| [r, c]))

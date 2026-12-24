@@ -2,9 +2,9 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::TileCoverage;
-use simcore_engine::engine::{Attr, Battle, Buff, BuffTicker, DamageEvent};
+use simcore_engine::engine::{AttackType, Attr, Battle, Buff, BuffTicker, DamageEvent};
 use simcore_model::grid::Tile;
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 
 pub(super) const SKILLS: &[&str] = &["skchr_wang_1", "skchr_wang_2", "skchr_wang_3"];
 const STONE: &str = "token_10064_wang_stone1";
@@ -87,7 +87,7 @@ pub(super) fn configure(
     } else {
         s.rule = SkillTrigger::SpFull;
     }
-    u.kit_config = Some(Rc::new(Wang {
+    u.kit_config = Some(std::sync::Arc::new(Wang {
         initial: n(t0, "cnt", 0.).max(0.) as usize,
         cap: n(stone, "deckStack", 7.).max(1.) as usize,
         follower_cap: n(t0, "attack@max_spawn_cnt", 0.).max(0.) as usize,
@@ -123,7 +123,7 @@ fn board_token(_: &UnitContent, unit: &mut UnitContent, _: &Value) -> Result<boo
     if unit.id != STONE {
         return Ok(false);
     }
-    unit.kit_config = Some(Rc::new(Stone(unit.stats.respawn_time.max(0.))));
+    unit.kit_config = Some(std::sync::Arc::new(Stone(unit.stats.respawn_time.max(0.))));
     unit.install_owned_hooks = Some(install_stone);
     unit.terrain_immune = true;
     unit.profile.no_attack = true;
@@ -307,8 +307,9 @@ fn dot_tick(b: &mut Battle, target: usize, buff: &Buff) {
     else {
         return;
     };
-    let mut hit = DamageEvent::from_tags(None, DamageType::Arts, t.data, vec!["skill", "dot", DOT]);
-    hit.credit = buff.source;
+    let mut hit = DamageEvent::sourceless(DamageType::Arts, t.data, buff.source, buff.source);
+    hit.attack_type = AttackType::Buff;
+    hit.tags = vec!["skill", "dot", DOT];
     hit.can_dodge = false;
     hit.is_skill = true;
     hit.res_ignore_flat = flat;

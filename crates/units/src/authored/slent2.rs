@@ -1,15 +1,11 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, Flag};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const SKILLS: &[&str] = &["skchr_slent2_1", "skchr_slent2_2", "skchr_slent2_3"];
 const LAMP: &str = "token_10029_slent2_protrb";
 const GRAVE: &str = "slent2:grave";
-const HOLD: f64 = 0.1 + 0.05;
 const X4: &[[i32; 2]] = &[
     [1, -1],
     [1, 0],
@@ -67,6 +63,8 @@ struct Lamp {
 }
 #[derive(Debug, Default)]
 struct Memory {
+    /// The battle's revision `previous` was worked out at.
+    seen: Option<simcore_engine::engine::Revision>,
     regen: BTreeMap<usize, f64>,
     previous: BTreeSet<usize>,
     marked: BTreeSet<usize>,
@@ -91,7 +89,7 @@ fn track_grave_aura(b: &mut Battle, owner: usize) {
     let a = &b.actors()[owner];
     if a.alive && !a.hidden {
         order.retain(|&j, _| b.actors()[j].alive && in_keys(b, owner, j));
-        for j in 0..b.operator_count() {
+        for j in b.ally_indices().collect::<Vec<_>>() {
             if b.actors()[j].alive && in_keys(b, owner, j) {
                 order.entry(j).or_insert_with(|| {
                     let seq = b.content_mut().get_or_default::<AuraSequence>();
@@ -134,7 +132,7 @@ pub(super) fn configure(
     } else {
         attack_bonus(k, bb);
     }
-    u.kit_config = Some(Rc::new(Keeper {
+    u.kit_config = Some(std::sync::Arc::new(Keeper {
         shelter: Shelter::from(&t[0]["bb"]),
         mode,
         talent_scale: n(bb, "talent_scale", 1.),
@@ -169,7 +167,7 @@ fn lamp_kit(owner: &UnitContent, u: &mut UnitContent, raw: &Value) -> Result<boo
         .unwrap_or_else(|| X4.to_vec());
     u.profile.no_attack = true;
     u.skill = None;
-    u.kit_config = Some(Rc::new(Lamp {
+    u.kit_config = Some(std::sync::Arc::new(Lamp {
         shelter: tal.map_or(c.shelter, |t| Shelter::from(&t["bb"])),
         scale: n(&raw["skill"]["bb"], "damage_resistance_scale", c.lamp_scale),
         grid: area,
@@ -216,20 +214,21 @@ fn allies_on(b: &Battle, o: usize, grid: Option<&[[i32; 2]]>) -> Vec<usize> {
         })
         .collect()
 }
-// Damage reduction based on the ally's current HP; only the strongest source counts.
-fn protect(b: &mut Battle, o: usize, j: usize, s: Shelter, scale: f64) {
-    let a = &b.actors()[j];
-    let v = s.value(a.hp() / a.max_hp(), scale);
-    if v > 0. {
-        b.apply_strongest(
-            j,
-            "protect",
-            HOLD,
-            v,
-            json!({"physTakenMul":1.-v,"artsTakenMul":1.-v}),
-            Some(o),
-        );
-    }
+/// Each of `allies` is sheltered by `o` at the strength its HP asks for; the rest of `units` lose it.
+fn protect(
+    b: &mut Battle,
+    o: usize,
+    units: impl IntoIterator<Item = usize>,
+    allies: &[usize],
+    s: Shelter,
+    scale: f64,
+) {
+    b.lease_protect(units, o, |b, j| {
+        let a = &b.actors()[j];
+        let share =
+            if allies.contains(&j) { s.value(a.hp() / a.max_hp(), scale) } else { 0. };
+        (share > 0.).then_some(share)
+    });
 }
 // An operator that is already marked gets no second barrier.
 fn give_barrier(b: &mut Battle, o: usize, j: usize, c: Keeper, damage: Option<&mut f64>) {
@@ -256,43 +255,66 @@ fn give_barrier(b: &mut Battle, o: usize, j: usize, c: Keeper, damage: Option<&m
         b.actor_mut(j).put(v);
     }
 }
-fn talent_tick(b: &mut Battle, o: usize, c: Keeper) {
-    let key = format!("talent:slent2:regen#{}", o + 1);
+fn regen_key(o: usize) -> String {
+    format!("talent:slent2:regen#{}", o + 1)
+}
+fn talent_tick(b: &mut Battle, o: usize, c: Keeper) -> f64 {
     let active = b.actors()[o].alive && !b.actors()[o].hidden;
-    let allies = if active {
+    let revision = b.revision();
+    let memory = b.actor_mut(o).content_mut().get_or_default::<Memory>();
+    let mut previous = std::mem::take(&mut memory.previous);
+    // Until something moves, `previous` is who she covers and only their HP and the clocks matter.
+    let seen = memory.seen.replace(revision);
+    let moved = !b.unmoved(seen, revision);
+    let allies = if !active {
+        vec![]
+    } else if moved {
         allies_on(b, o, None)
     } else {
-        vec![]
+        previous.iter().copied().collect()
     };
     let scale = if c.mode == 3 && b.actors()[o].active {
-        track_grave_aura(b, o);
+        if moved {
+            track_grave_aura(b, o);
+        }
         c.talent_scale
     } else {
         1.
     };
     let now = b.time();
     let owner_atk = b.actors()[o].attack();
-    let mut previous =
-        std::mem::take(&mut b.actor_mut(o).content_mut().get_or_default::<Memory>().previous);
+    if moved {
+        protect(b, o, 0..b.actors().len(), &allies, c.shelter, scale);
+    } else {
+        protect(b, o, allies.iter().copied(), &allies, c.shelter, scale);
+    }
+    if moved && c.max_hp > 0. {
+        let all = 0..b.actors().len();
+        b.lease_strongest_by(
+            all,
+            "slent2:maxhp",
+            o,
+            |b, j| {
+                let mult = if rhine(&b.actors()[j]) { 2. } else { 1. };
+                allies.contains(&j).then_some(c.max_hp * mult)
+            },
+            |_, _, v| json!({"hpPct":v}),
+        );
+    }
     for &j in &allies {
-        protect(b, o, j, c.shelter, scale);
         let mult = if rhine(&b.actors()[j]) { 2. } else { 1. };
-        if c.max_hp > 0. {
-            let v = c.max_hp * mult;
-            b.apply_strongest(j, "slent2:maxhp", HOLD, v, json!({"hpPct":v}), Some(o));
-        }
         let hp = b.actors()[j].hp() / b.actors()[j].max_hp();
         let m = b.actor_mut(o).content_mut().get_or_default::<Memory>();
         if c.regen > 0. && hp < c.below - 1e-9 {
             let at = m.regen.entry(j).or_insert(now + 1.);
             if now + 1e-9 >= *at {
                 *at += 1.;
-                let mut v = Buff::new(&key, json!({"hpRegen":owner_atk*c.regen*mult}));
+                let mut v = Buff::new(&regen_key(o), json!({"hpRegen":owner_atk*c.regen*mult}));
                 v.source = Some(o);
                 b.actor_mut(j).put(v);
             }
         } else if m.regen.remove(&j).is_some() {
-            b.actor_mut(j).remove(&key);
+            b.actor_mut(j).remove(&regen_key(o));
         }
         if c.barrier > 0. && !previous.contains(&j) && hp < c.barrier_below - 1e-9 {
             give_barrier(b, o, j, c, None);
@@ -311,9 +333,11 @@ fn talent_tick(b: &mut Battle, o: usize, c: Keeper) {
     for j in &left {
         m.regen.remove(j);
     }
+    let next = m.regen.values().copied().fold(ON_CHANGE, f64::min);
     for j in left {
-        b.actor_mut(j).remove(&key);
+        b.actor_mut(j).remove(&regen_key(o));
     }
+    next
 }
 fn withdraw_lamps(b: &mut Battle, o: usize) {
     b.clear_skill_summon_stock(o, LAMP);
@@ -322,22 +346,16 @@ fn withdraw_lamps(b: &mut Battle, o: usize) {
 pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
         if let Some(c) = b.actors()[i].unit_config::<Keeper>().copied() {
-            b.every_owned_effect(i, 0.1, true, move |b| {
-                talent_tick(b, i, c);
-                true
-            });
+            b.hold_timed_aura(i, Watch::ANYONE | Watch::HEALTH, move |b, _| talent_tick(b, i, c));
         }
         if b.actors()[i].unit_config::<Lamp>().is_some() {
-            b.every_owned_effect(i, 0.1, true, move |b| {
+            b.hold_aura_on(i, Watch::ALLIES | Watch::HEALTH, move |b| {
                 let a = &b.actors()[i];
-                if a.alive && !a.hidden {
-                    let c = a.unit_config::<Lamp>().unwrap();
-                    let (s, v, js) = (c.shelter, c.scale, allies_on(b, i, Some(&c.grid)));
-                    for j in js {
-                        protect(b, i, j, s, v);
-                    }
-                }
-                true
+                let c = a.unit_config::<Lamp>().unwrap();
+                let up = a.alive && !a.hidden;
+                let (s, v) = (c.shelter, c.scale);
+                let js = if up { allies_on(b, i, Some(&c.grid)) } else { Vec::new() };
+                protect(b, i, 0..b.actors().len(), &js, s, v);
             });
         }
     });
@@ -402,7 +420,7 @@ pub(super) fn install(h: &mut Hooks) {
         if d.amount <= 0. || !b.actors()[j].is_operator() {
             return;
         }
-        for o in 0..b.operator_count() {
+        for o in 0..b.actors().len() {
             let a = &b.actors()[o];
             if let Some(c) = a
                 .unit_config::<Keeper>()
@@ -425,7 +443,7 @@ pub(super) fn install(h: &mut Hooks) {
         {
             return;
         }
-        let first = (0..b.operator_count())
+        let first = b.ally_indices()
             .filter_map(|o| {
                 let a = &b.actors()[o];
                 let c = a.unit_config::<Keeper>()?;

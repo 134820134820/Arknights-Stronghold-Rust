@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Attr, Battle, DT, DamageEvent, Flag, hooks::Hooks};
-use std::rc::Rc;
 
 const S1: &str = "skchr_gdglow_1";
 const S2: &str = "skchr_gdglow_2";
@@ -64,7 +63,7 @@ pub(super) fn configure(
         )],
     });
     let t = &talent[0]["bb"];
-    unit.kit_config = Some(Rc::new(Goldenglow {
+    unit.kit_config = Some(std::sync::Arc::new(Goldenglow {
         funnel: unit
             .profile
             .funnel

@@ -1,1 +1,1 @@
-abilities 2985 "wdarft"
+abilities 2985 "wdarft" |e| vec![no_attack(), summon(3., e.cd("BornBugs"))]

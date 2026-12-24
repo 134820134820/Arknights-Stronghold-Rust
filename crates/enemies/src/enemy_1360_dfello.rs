@@ -1,7 +1,7 @@
 use super::{enemy_1363_spnshd_2 as blood_amber, *};
 use simcore_engine::engine::HealOptions;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     block_scale: f64,
     add_on: f64,

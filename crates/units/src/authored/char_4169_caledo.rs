@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Buff, DamageEvent, Flag, InjuryReaction, InjurySettled};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_caledo_1", "skchr_caledo_2"];
 const CONVERT: &str = "caledo:s2-convert";
@@ -43,7 +42,7 @@ pub(super) fn configure(
             mods: vec![("hpPct".into(), hp)],
         });
     }
-    unit.kit_config = Some(Rc::new(Caleido {
+    unit.kit_config = Some(std::sync::Arc::new(Caleido {
         attack_ratio: n(
             bb,
             if cut {

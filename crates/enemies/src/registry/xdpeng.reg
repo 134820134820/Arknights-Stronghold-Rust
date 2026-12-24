@@ -1,1 +1,1 @@
-abilities 2988 "xdpeng"
+abilities 2988 "xdpeng" |e| vec![ground_only(), push_weakness(), unblockable_phase(), speed_burst(e.t("speed.move_speed"))]

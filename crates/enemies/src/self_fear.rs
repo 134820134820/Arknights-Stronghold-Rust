@@ -1,5 +1,5 @@
 use super::*;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     fear: f64,
     speed: f64,

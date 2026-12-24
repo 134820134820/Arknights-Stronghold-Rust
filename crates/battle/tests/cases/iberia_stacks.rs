@@ -142,3 +142,15 @@ fn iberia_dynamic_tree_splash_uses_centres() {
         assert_eq!(b.actors()[first].hp() < before, splash, "{gap}");
     }
 }
+
+// With no living source it asks the original source.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn iberia_counts_sourceless_damage_for_its_original_source() {
+    for (original, stacks) in [(Some(0), 1.), (None, 0.)] {
+        let (mut b, t) = iberia(3);
+        let atk = b.actors()[0].attack();
+        b.deal_damage(t, DamageEvent::sourceless(DamageType::True, 1., original, original));
+        check(loss(&mut b, t, 31), atk * 0.11 * stacks);
+    }
+}

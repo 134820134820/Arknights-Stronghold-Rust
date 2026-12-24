@@ -13,7 +13,11 @@ struct Flow {
     movement: [f64; 2],
 }
 
-struct Blower([Option<Flow>; TILES]);
+struct Blower {
+    flow: [Option<Flow>; TILES],
+    /// The tiles in the wind and those around them.
+    near: [bool; TILES],
+}
 
 #[derive(Debug, Default)]
 struct BlowerState {
@@ -90,7 +94,13 @@ pub(super) fn build(owners: DeviceOwners, data: &Value, grid: &Grid) -> Option<B
     let flow = cells(owners, data, grid);
     flow.iter()
         .any(Option::is_some)
-        .then(|| Box::new(Blower(flow)) as Box<dyn Rule>)
+        .then(|| {
+            let near = std::array::from_fn(|i| {
+                let (r, c) = (i as i32 / COLS, i as i32 % COLS);
+                (r - 1..=r + 1).any(|r| (c - 1..=c + 1).any(|c| index((r, c)).is_some_and(|i| flow[i].is_some())))
+            });
+            Box::new(Blower { flow, near }) as Box<dyn Rule>
+        })
 }
 
 /// Facing the wind adds to percentage ATK bonuses. The
@@ -115,8 +125,8 @@ impl Rule for Blower {
         }
     }
 
-    fn refresh(&self, actor: &mut Actor, tile: Option<usize>, _now: f64) {
-        let flow = tile.and_then(|i| self.0[i]);
+    fn refresh(&self, actor: &mut Actor, tile: Option<usize>, now: f64) -> f64 {
+        let flow = tile.and_then(|i| self.flow[i]);
         if !actor.is_enemy() {
             let atk = flow.filter(|_| !actor.is_flying()).map_or(0., |f| {
                 let dir = facing(&actor.dir).unwrap_or((1., 0.));
@@ -142,7 +152,7 @@ impl Rule for Blower {
                     actor.remove(AIRFLOW);
                 }
             }
-            return;
+            return ON_CHANGE;
         }
         let (cx, cy) = actor.position();
         let hidden = actor.hidden;
@@ -184,6 +194,8 @@ impl Rule for Blower {
                 actor.remove(AIRFLOW);
             }
         }
+        // Which way it goes from one frame to the next counts in the wind and as it comes in.
+        if tile.is_none_or(|i| self.near[i]) { now } else { ON_CHANGE }
     }
 }
 

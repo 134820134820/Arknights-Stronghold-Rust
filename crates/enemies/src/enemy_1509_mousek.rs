@@ -11,7 +11,7 @@ const MARK_INITIAL: f64 = 1.;
 const MARK_COOLDOWN: f64 = 9999.;
 const MARK_CLIP: f64 = 2.333333;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     skills: [Value; 2],
     shield: f64,

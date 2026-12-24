@@ -37,22 +37,18 @@ fn round_clock(r: i32, listed: f64) -> f64 {
         .map_or(listed, |(_, _, shown)| *shown)
 }
 
-const FUNNY: &str = "mode_multi_funny";
-const NORMAL: &str = "mode_multi_normal";
+#[cfg(test)]
 const HARD: &str = "mode_multi_hard";
 #[cfg(test)]
 const ABYSS: &str = "mode_multi_abyss";
-
-/// Co-op tables between which solo levels without their own schedule are fitted, along 模拟强度
-/// (solo level N sits at N-1).
-const SOLO_SCALE_ANCHORS: [(f64, &str); 3] = [(8., FUNNY), (13., NORMAL), (19., HARD)];
 
 /// Round effects of the solo levels with a fixed schedule: the effects each round adds, from round 1,
 /// as the suffix of `aceffect_enemy_*`. Effects accumulate across rounds. Their values and exclusion
 /// lists come from the season's effects.json.
 ///
-/// Levels 15..19 are approximated by the co-op fit instead (normal@13 to hard@19). Level 19 therefore
-/// exceeds level 20 in some rounds: attack by up to 3.3% in rounds 7-9, health by up to 1.1% in 9-12.
+/// Every other level reads its rows from config.json. Levels 9..19 are approximations fitted between the
+/// co-op modes. Level 19 therefore exceeds level 20 in some rounds: attack by up to 3.3% in rounds 7-9,
+/// health by up to 1.1% in 9-12.
 const SOLO_SERVER_SCHEDULES: &[(i32, &[&[&str]])] = &[(
     20,
     &[
@@ -73,10 +69,6 @@ const SOLO_SERVER_SCHEDULES: &[(i32, &[&[&str]])] = &[(
         &["2"],
     ],
 )];
-
-fn round_decimals(x: f64, scale: f64) -> f64 {
-    (x * scale).round() / scale
-}
 
 /// The enemyScale rows a schedule gives, one per round, from the season's effects.json.
 ///
@@ -184,79 +176,28 @@ fn solo_scale_rows(raw: &Value, rounds: &[&[&str]]) -> Result<Map<String, Value>
     Ok(rows)
 }
 
-/// Solo enemyScale for levels 9..20. A level with a schedule takes its rows; the others interpolate
-/// geometrically between the co-op anchors along 模拟强度 (N-1). Levels 1..8 and other seasons keep
-/// their table.
-fn fit_solo_enemy_scale(raw: &Value, mode_id: &str) -> Result<Option<Value>, String> {
+/// The enemyScale of a solo level with a schedule. Every other mode keeps its table.
+fn scheduled_solo_scale(raw: &Value, mode_id: &str) -> Result<Option<Value>, String> {
     let level = mode_id
         .strip_prefix("mode_single_")
         .and_then(|s| s.parse::<i32>().ok());
-    let Some(level @ 9..=20) = level else {
+    let Some((level, rounds)) = SOLO_SERVER_SCHEDULES
+        .iter()
+        .find(|(l, _)| Some(*l) == level)
+    else {
         return Ok(None);
     };
-    let modes = &raw["config"]["modes"];
-    let Some(mode_es) = modes[mode_id]["enemyScale"].as_object() else {
+    let Some(mode_es) = raw["config"]["modes"][mode_id]["enemyScale"].as_object() else {
         return Ok(None); // Synthetic fixtures may only describe a clock.
     };
-    if let Some((_, rounds)) = SOLO_SERVER_SCHEDULES.iter().find(|(l, _)| *l == level) {
-        let rows = solo_scale_rows(raw, rounds)
-            .map_err(|error| format!("solo level {level} schedule: {error}"))?;
-        let mut out = Map::new();
-        for round in mode_es.keys() {
-            let row = rows
-                .get(round)
-                .ok_or_else(|| format!("solo level {level} schedule has no round {round}"))?;
-            out.insert(round.clone(), row.clone());
-        }
-        return Ok(Some(Value::Object(out)));
-    }
-    let table = |id: &str| {
-        modes[id]["enemyScale"]
-            .as_object()
-            .ok_or_else(|| format!("solo level {level} fit: {id} has no enemyScale"))
-    };
-    let at = f64::from(level) - 1.;
-    let ((low, lower_id), (high, upper_id)) = SOLO_SCALE_ANCHORS
-        .windows(2)
-        .find_map(|w| (w[0].0 <= at && at <= w[1].0).then_some((w[0], w[1])))
-        .ok_or_else(|| format!("no scale anchors for solo level {level}"))?;
-    let (lower, upper) = (table(lower_id)?, table(upper_id)?);
-    let last_key = lower
-        .keys()
-        .filter_map(|k| k.parse::<i32>().ok().map(|n| (n, k)))
-        .max_by_key(|(n, _)| *n)
-        .ok_or_else(|| format!("{lower_id} has no usable enemyScale"))?
-        .1;
-    let last = &lower[last_key];
-    let share = (at - low) / (high - low);
-
+    let rows = solo_scale_rows(raw, rounds)
+        .map_err(|error| format!("solo level {level} schedule: {error}"))?;
     let mut out = Map::new();
     for round in mode_es.keys() {
-        let hi = upper
+        let row = rows
             .get(round)
-            .ok_or_else(|| format!("{upper_id} has no enemyScale for round {round}"))?;
-        let lo = lower.get(round).unwrap_or(last);
-        let mut row = if share >= 0.5 { hi.clone() } else { lo.clone() };
-        if let Some(obj) = row.as_object_mut() {
-            for key in ["hp", "atk", "speed", "supplyHp"] {
-                let a = num(&lo[key], 1.).max(1e-9);
-                let b = num(&hi[key], 1.).max(1e-9);
-                let val = round_decimals(a.powf(1. - share) * b.powf(share), 1e6);
-                if key == "supplyHp" && (val - 1.).abs() < 1e-9 {
-                    obj.remove(key);
-                } else {
-                    obj.insert(key.into(), json!(val));
-                }
-            }
-            if lo.get("aspdAdd").is_some() || hi.get("aspdAdd").is_some() {
-                let val = round_decimals(
-                    num(&lo["aspdAdd"], 0.) * (1. - share) + num(&hi["aspdAdd"], 0.) * share,
-                    1e3,
-                );
-                obj.insert("aspdAdd".into(), json!(val));
-            }
-        }
-        out.insert(round.clone(), row);
+            .ok_or_else(|| format!("solo level {level} schedule has no round {round}"))?;
+        out.insert(round.clone(), row.clone());
     }
     Ok(Some(Value::Object(out)))
 }
@@ -412,10 +353,21 @@ pub struct GameData {
     config: Value,
     empty_object: Value,
     mode_id: String,
-    fitted_enemies: Option<Value>,
+    scheduled_enemies: Option<Value>,
     pub bond_rules: BondRules,
     pub mode_inactive_bonds: BTreeSet<String>,
     pub inactive_enemies: BTreeSet<String>,
+    /// The pieces of the shared pool in this mode, by id.
+    pub stock: Vec<StockPiece>,
+}
+
+/// A piece the shared pool can hold.
+pub struct StockPiece {
+    pub id: String,
+    pub copies: i32,
+    pub tier: i32,
+    /// `GameData::deciding_bonds`.
+    pub bonds: Vec<String>,
 }
 
 impl std::ops::Deref for GameData {
@@ -487,17 +439,33 @@ impl GameData {
         let mode_inactive_bonds = strings("inactiveBondIds");
         let bond_rules = BondRules::new(&raw["bonds"], &tables.bond_ids, &mode_inactive_bonds);
         let inactive_enemies = strings("inactiveEnemyKeys");
-        let fitted_enemies = fit_solo_enemy_scale(raw, mode_id)?;
-        Ok(Self {
+        let scheduled_enemies = scheduled_solo_scale(raw, mode_id)?;
+        let mut data = Self {
             tables,
             config,
             empty_object: json!({}),
             mode_id: mode_id.into(),
-            fitted_enemies,
+            scheduled_enemies,
             bond_rules,
             mode_inactive_bonds,
             inactive_enemies,
-        })
+            stock: Vec::new(),
+        };
+        data.stock = data
+            .visible_chess
+            .iter()
+            .map(|id| StockPiece {
+                id: id.clone(),
+                copies: data.pool_copies(id),
+                tier: data.tier_of(id),
+                bonds: data
+                    .deciding_bonds(data.chess(id).unwrap_or(&Value::Null))
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            })
+            .collect();
+        Ok(data)
     }
 
     pub fn raw(&self) -> &Value {
@@ -529,8 +497,13 @@ impl GameData {
         self.bond(id).is_some_and(|r| r["noStack"] == true)
     }
     pub fn command_skill(&self, id: &str) -> Option<&Value> {
-        let (band, index) = self.commands.get(id)?;
-        Some(&self.raw["bands"][band]["skills"][*index])
+        let (_, index) = self.commands.get(id)?;
+        Some(&self.command_band(id)?["skills"][*index])
+    }
+    /// The first strategy with the command `id`.
+    pub fn command_band(&self, id: &str) -> Option<&Value> {
+        let (band, _) = self.commands.get(id)?;
+        Some(&self.raw["bands"][band])
     }
     pub fn band(&self, id: &str) -> Option<&Value> {
         own(&self.raw["bands"], id)
@@ -935,12 +908,15 @@ impl GameData {
     }
     pub fn enemy_scale(&self, r: i32) -> Value {
         let scales = self
-            .fitted_enemies
+            .scheduled_enemies
             .as_ref()
             .unwrap_or_else(|| &self.mode()["enemyScale"]);
         let e = &scales[r.to_string()];
-        // This season has no per-round speed bonuses; the tables still carry the previous season's.
-        let mut scale = json!({"hpMul":num(&e["hp"],1.).max(0.01),"atkMul":num(&e["atk"],1.).max(0.),"speedMul":1.});
+        let speed = num(&e["speed"], 1.).max(0.01);
+        let mut scale = json!({"hpMul":num(&e["hp"],1.).max(0.01),"atkMul":num(&e["atk"],1.).max(0.),"speedMul":speed});
+        if num(&e["aspdAdd"], 0.) != 0. {
+            scale["aspdAdd"] = e["aspdAdd"].clone();
+        }
         let supply = num(&e["supplyHp"], 1.);
         if supply > 0. && supply != 1. {
             scale["supplyHpMul"] = json!(supply);
@@ -1021,7 +997,9 @@ impl GameData {
             .iter()
             .find(|s| s["step"] == "CUSTOM_CHECK")
     }
-    pub fn bonds_exclude(&self, rec: &Value, off: &BTreeSet<&str>) -> bool {
+    /// The bonds of a piece that keep it in the game while one of them is in: under the regulation draw its core bonds,
+    /// if it has any.
+    pub fn deciding_bonds<'a>(&self, rec: &'a Value) -> Vec<&'a str> {
         let bonds: Vec<_> = array(&rec["bonds"])
             .iter()
             .filter_map(Value::as_str)
@@ -1031,7 +1009,10 @@ impl GameData {
             .copied()
             .filter(|id| self.bond(id).is_some_and(|b| truthy(&b["isCore"])))
             .collect();
-        let relevant = if cores.is_empty() { bonds } else { cores };
+        if cores.is_empty() { bonds } else { cores }
+    }
+    pub fn bonds_exclude(&self, rec: &Value, off: &BTreeSet<&str>) -> bool {
+        let relevant = self.deciding_bonds(rec);
         !relevant.is_empty() && relevant.iter().all(|id| off.contains(id))
     }
     pub fn bans(&self, difficulty: &str) -> (i32, i32) {
@@ -1518,8 +1499,8 @@ mod mode_tests {
     }
 
     #[test]
-    fn round_speed_bonuses_in_the_tables_are_ignored() {
-        let row = json!({"3": {"hp": 4, "atk": 3, "speed": 1.3, "aspd": 10, "aspdAdd": 15, "supplyHp": 2}});
+    fn round_rows_carry_movement_and_attack_speed() {
+        let row = json!({"3": {"hp": 4, "atk": 3, "speed": 1.15, "aspdAdd": 10, "supplyHp": 2}});
         let modes = Modes::new(Arc::new(
             json!({"config":{"version":{"id":crate::Season::VERSION},"modes":{
                 (HARD): {"enemyScale":row}, (ABYSS): {"enemyScale":row}, "mode_single_8":{"enemyScale":row}
@@ -1528,7 +1509,7 @@ mod mode_tests {
         for mode in ["mode_single_8", ABYSS, HARD] {
             assert_eq!(
                 modes.get(mode).unwrap().enemy_scale(3),
-                json!({"hpMul":4., "atkMul":3., "speedMul":1., "supplyHpMul":2.})
+                json!({"hpMul":4., "atkMul":3., "speedMul":1.15, "aspdAdd":10, "supplyHpMul":2.})
             );
         }
     }
@@ -1593,7 +1574,7 @@ mod mode_tests {
     }
 
     #[test]
-    fn solo_scale_takes_the_recorded_schedule_and_fits_the_other_levels() {
+    fn only_a_scheduled_solo_level_leaves_its_table() {
         let stale = json!({"1": {"hp": 1., "atk": 1., "speed": 1.}});
         let mut effects = toy_effects();
         for id in SOLO_SERVER_SCHEDULES[0].1.iter().flat_map(|r| r.iter()) {
@@ -1602,30 +1583,19 @@ mod mode_tests {
         let raw = json!({"effects": effects, "config": {
             "version": {"id": crate::Season::VERSION},
             "modes": {
-                (FUNNY):  {"enemyScale": {"1": {"hp": 1., "atk": 1., "speed": 1.}}},
-                (NORMAL): {"enemyScale": {"1": {"hp": 4., "atk": 2., "speed": 1.}}},
-                (HARD):   {"enemyScale": {"1": {"hp": 16., "atk": 4., "speed": 1.}}},
-                "mode_single_8":  {"enemyScale": stale},
+                (ABYSS): {"enemyScale": stale},
                 "mode_single_9":  {"enemyScale": stale},
-                "mode_single_14": {"enemyScale": stale},
-                "mode_single_17": {"enemyScale": stale},
+                "mode_single_19": {"enemyScale": stale},
                 "mode_single_20": {"enemyScale": stale}
             }
         }});
-        let fit = |raw: &Value, level| {
-            fit_solo_enemy_scale(raw, level).unwrap().unwrap()["1"]["hp"]
-                .as_f64()
-                .unwrap()
-        };
-        assert!(
-            fit_solo_enemy_scale(&raw, "mode_single_8")
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(fit(&raw, "mode_single_9"), 1.);
-        assert_eq!(fit(&raw, "mode_single_14"), 4.);
-        assert_eq!(fit(&raw, "mode_single_17"), 8.);
-        assert_eq!(fit(&raw, "mode_single_20"), 2.);
+        for id in [ABYSS, "mode_single_9", "mode_single_19"] {
+            assert!(scheduled_solo_scale(&raw, id).unwrap().is_none(), "{id}");
+        }
+        let rows = scheduled_solo_scale(&raw, "mode_single_20")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows["1"]["hp"], 2.);
     }
 
     #[test]

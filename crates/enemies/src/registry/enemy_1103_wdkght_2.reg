@@ -1,1 +1,4 @@
-abilities 2600 "wdkght"
+abilities 2600 "wdkght" |e| {
+    let most = e.t("enhance.max_stack_cnt");
+    vec![enrage_ally_death(most * e.t("enhance.atk"), most * e.t("enhance.attack_speed"))]
+}

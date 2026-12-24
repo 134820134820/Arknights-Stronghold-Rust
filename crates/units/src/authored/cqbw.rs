@@ -4,7 +4,6 @@ use serde_json::json;
 use simcore_engine::engine::{
     Actor, UnitImpact, Attr, Battle, Buff, DamageEvent, EnemyShotTarget, Flag, hooks::Hooks,
 };
-use std::rc::Rc;
 const S1: &str = "skchr_cqbw_1";
 const S2: &str = "skchr_cqbw_2";
 const S3: &str = "skchr_cqbw_3";
@@ -78,7 +77,7 @@ pub(super) fn configure(
             mods: vec![("defIgnoreFlat".into(), pierce)],
         });
     }
-    u.kit_config = Some(Rc::new(W {
+    u.kit_config = Some(std::sync::Arc::new(W {
         mode,
         force: n(bb, "atk_scale", 1.),
         stun: n(bb, "stun", 0.),
@@ -162,7 +161,7 @@ fn mine(b: &mut Battle, i: usize) {
             sk.kind = SkillKind::Passive;
             u.skill = Some(sk);
         }
-        u.kit_config = Some(Rc::new(Mine {
+        u.kit_config = Some(std::sync::Arc::new(Mine {
             scale: n(bb, "atk_scale", 0.),
             stun: n(bb, "stun", 0.),
             blocked: n(&d["traitBb"], "atk_scale", 1.),
@@ -176,7 +175,7 @@ fn mine(b: &mut Battle, i: usize) {
 }
 fn arm(b: &mut Battle, i: usize, m: Mine) {
     let a = &b.actors()[i];
-    if a.content.get::<Armed>().is_some_and(|x| x.0) {
+    if a.is_entering() || a.content.get::<Armed>().is_some_and(|x| x.0) {
         return;
     }
     if !victims(b, a.position(), 1.35)
@@ -231,8 +230,7 @@ fn burst(b: &mut Battle, d: D12) {
         } else {
             1.
         };
-        let mut e = DamageEvent::new(None, DamageType::Phys, d.amount * m);
-        e.credit = Some(d.source);
+        let mut e = DamageEvent::sourceless(DamageType::Phys, d.amount * m, Some(d.source), Some(d.source));
         e.is_skill = true;
         e.tags = vec!["skill", "cqbw:d12"];
         b.deal_damage(j, e);
@@ -384,10 +382,10 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
         if e.kind == DamageType::Phys && b.actors()[j].buffs.iter().any(|x| x.key == "stun") {
-            let scale = (0..b.operator_count())
+            let scale = b.ally_indices()
                 .filter(|&i| b.actors()[i].alive && !b.actors()[i].hidden && b.body_in_current_range(i, j))
                 .filter_map(|i| b.actors()[i].unit_config::<W>().map(|c| c.stunned))
-                .fold(1., f64::max);
+                .product::<f64>(); // every W counts
             e.multiplier *= scale;
         }
     });
@@ -403,7 +401,7 @@ pub(super) fn install(h: &mut Hooks) {
         if !b.actors()[j].is_enemy() || b.actors()[j].hp() > 0. {
             return;
         }
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             let Some(c) = b.actors()[i].unit_config::<W>() else {
                 continue;
             };

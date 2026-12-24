@@ -1,13 +1,13 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, PushDirection};
-use std::{collections::HashSet, rc::Rc};
+use simcore_engine::engine::{Battle, DT, DamageEvent, PushDirection, Grant};
+use std::collections::HashSet;
 
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", "skchr_mostma_2", "skchr_mostma_3"];
 
 // Seconds between aura refreshes, and the lifetime of each refreshed buff.
-const AURA_PERIOD: f64 = 0.2;
-const AURA_DURATION: f64 = 0.25;
+
+
 const SP_AURA: &str = "aura:spRecovery";
 
 #[derive(Clone, Copy, Debug)]
@@ -23,7 +23,9 @@ struct Mostima {
 
 #[derive(Debug, Default)]
 struct TimeLock {
-    elapsed: f64,
+    /// Seconds to the next damage, from the spell on.
+    wait: f64,
+    done: bool,
     locked: HashSet<usize>,
 }
 
@@ -51,7 +53,7 @@ pub(super) fn configure(
     }
     let talents = &d["talents"];
     u.install_owned_hooks = Some(install_mostima);
-    u.kit_config = Some(Rc::new(Mostima {
+    u.kit_config = Some(std::sync::Arc::new(Mostima {
         personal_sp: n(&talents[0]["bb"], "mostma_003_t[self].sp_recovery_per_sec", 0.),
         sp_recovery: n(&talents[0]["bb"], "sp_recovery_per_sec", 0.4),
         global_slow: n(&talents[1]["bb"], "mostma_e_t_2[global].move_speed", 0.),
@@ -76,93 +78,86 @@ fn enemies_on_range(b: &Battle, i: usize) -> Vec<usize> {
 
 fn sp_aura(b: &mut Battle, i: usize, c: Mostima) {
     let source = &b.actors()[i];
-    if !source.is_alive() || source.is_hidden() {
-        return;
-    }
+    let on = source.is_alive() && !source.is_hidden();
     let owner = source.field_seat();
-    // Living allies of the same player, without devices or isolated allies.
-    let allies: Vec<_> = (0..b.actors().len())
-        .filter(|&j| {
+    let all = 0..b.actors().len();
+    b.lease_strongest_by(
+        all,
+        SP_AURA,
+        i,
+        |b, j| {
             let a = &b.actors()[j];
-            a.is_alive()
+            // Reading an ally as a target reads its stats first.
+            let casts = on
+                && a.is_alive()
                 && !a.is_enemy()
                 && !a.device
                 && a.field_seat() == owner
                 && (j == i || !a.is_isolated())
-        })
-        .collect();
-    for j in allies {
-        let a = &b.actors()[j];
-        if a.profession() != Some("CASTER") {
-            continue;
-        }
-        let value = if j == i { c.personal_sp.max(c.sp_recovery) } else { c.sp_recovery };
-        if a.buffs().iter().any(|buff| {
-            buff.key == SP_AURA
-                && buff
-                    .source
-                    .is_some_and(|source| source != i && b.actors()[source].is_alive())
-                && n(buff.mods(), "spRecoveryFlat", 0.) > value
-        }) {
-            continue;
-        }
-        let mut buff = Buff::new(SP_AURA, json!({"spRecoveryFlat": value}));
-        buff.source = Some(i);
-        buff.left = AURA_DURATION;
-        b.actor_mut(j).put(buff);
-    }
+                && a.profession() == Some("CASTER");
+            casts.then(|| if j == i { c.personal_sp.max(c.sp_recovery) } else { c.sp_recovery })
+        },
+        |_, _, value| json!({"spRecoveryFlat": value}),
+    );
 }
 
 fn slow_aura(b: &mut Battle, i: usize, c: Mostima) {
     let a = &b.actors()[i];
-    if !a.is_alive() || a.is_hidden() {
-        return;
-    }
+    let on = a.is_alive() && !a.is_hidden();
     let scale = if a.active { c.slow_scale } else { 1. };
-    let key = format!("mostma:slow:{}", i + 1);
-    // Local and global auras share the same override key. S3 only amplifies the local one.
-    for j in 0..b.actors().len() {
-        let e = &b.actors()[j];
-        if !e.is_enemy() || !e.is_alive() || e.is_hidden() {
-            continue;
-        }
-        let slow = if b.body_in_current_range(i, j) {
-            c.slow * scale
-        } else if c.global_slow != 0. {
-            c.global_slow
-        } else {
-            continue;
-        };
-        let mut buff = Buff::new_status(&key, json!({"moveMul": (1. + slow).max(0.)}));
-        buff.left = AURA_DURATION;
-        b.actor_mut(j).put(buff);
-    }
+    let all = 0..b.actors().len();
+    // Local and global auras are one effect, and so are two 莫斯提马. S3 only amplifies the local one. The first one
+    // stays; only her module with the global aura ranks it by the slow.
+    let grant = |slow: f64| {
+        if c.global_slow != 0. { Grant::ranked(slow, slow.abs()) } else { Grant::unranked(slow) }
+    };
+    b.lease_strongest_by(
+        all,
+        "mostma:slow",
+        i,
+        |b, j| {
+            let e = &b.actors()[j];
+            if !on || !e.is_enemy() || !e.is_alive() || e.is_hidden() {
+                None
+            } else if b.body_in_current_range(i, j) {
+                Some(grant(c.slow * scale))
+            } else {
+                (c.global_slow != 0.).then(|| grant(c.global_slow))
+            }
+        },
+        |_, _, slow| json!({"moveMul": (1. + slow).max(0.)}),
+    );
 }
 
+/// S2: nothing before the strike; from it on the stun, and the damage on the strike itself and every second
+/// after, as long as the cast has more than 1 s left.
 fn time_lock_tick(b: &mut Battle, i: usize, scale: f64) {
-    if !b.actors()[i].spell_pending() {
-        let duration = b.actors()[i].time_left.max(0.01);
-        for j in enemies_on_range(b, i) {
-            if b.actor_mut(i)
-                .content_mut()
-                .get_or_default::<TimeLock>()
-                .locked
-                .insert(j)
-            {
-                b.status(i, j, Status::Stun, duration);
-            }
+    if b.actors()[i].spell_pending() {
+        return;
+    }
+    let left = b.actors()[i].time_left;
+    for j in enemies_on_range(b, i) {
+        if b.actor_mut(i)
+            .content_mut()
+            .get_or_default::<TimeLock>()
+            .locked
+            .insert(j)
+        {
+            b.status(i, j, Status::Stun, left.max(0.01));
         }
     }
     let clock = b.actor_mut(i).content_mut().get_or_default::<TimeLock>();
-    clock.elapsed += DT;
-    if clock.elapsed + 1e-9 >= 1. {
-        clock.elapsed -= 1.;
-        for j in enemies_on_range(b, i) {
-            let mut hit = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].s.atk * scale);
-            hit.is_skill = true;
-            hit.tags = vec!["skill", "timeLock"];
-            b.deal_damage(j, hit);
-        }
+    clock.wait -= DT;
+    if clock.done || clock.wait > 1e-9 {
+        return;
+    }
+    clock.wait = 1.;
+    clock.done = left <= 1.;
+    for j in enemies_on_range(b, i) {
+        let mut hit = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].s.atk * scale);
+        hit.is_skill = true;
+        hit.tags = vec!["skill", "timeLock"];
+        b.deal_damage(j, hit);
     }
 }
 
@@ -171,13 +166,9 @@ fn install_mostima(b: &mut Battle, i: usize) {
     let skill = b.actors()[i].skill_definition().unwrap().id.as_str();
     let second = skill == "skchr_mostma_2";
     let third = skill == "skchr_mostma_3";
-    b.every_owned_effect(i, AURA_PERIOD, false, move |b| {
+    b.hold_aura_on(i, Watch::ANYONE, move |b| {
         sp_aura(b, i, c);
-        true
-    });
-    b.every_owned_effect(i, AURA_PERIOD, false, move |b| {
         slow_aura(b, i, c);
-        true
     });
     let h = b.hooks_mut();
     if second {

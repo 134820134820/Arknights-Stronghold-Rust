@@ -1,9 +1,7 @@
 use super::*;
-use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, BuffTicker, Calculation, DamageEvent, hooks::Hooks,
+    AttackType, Attr, Battle, Buff, BuffTicker, Calculation, DamageEvent, hooks::Hooks,
 };
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_bluep_1", "skchr_bluep_2"];
 
@@ -39,7 +37,7 @@ pub(super) fn configure(
         attack_bonus(skill, bb);
     }
     let t = &d["namedTalents"][0]["bb"];
-    unit.kit_config = Some(Rc::new(Poison {
+    unit.kit_config = Some(std::sync::Arc::new(Poison {
         duration: n(t, "duration", 0.0),
         damage: n(t, "poison_damage", 0.0),
         // MAR-Y module: "范围内存在地面敌人时攻击速度+8"
@@ -62,9 +60,9 @@ fn poison_tick(battle: &mut Battle, bearer: usize, buff: &Buff) {
     if !t.alive {
         return;
     }
-    // Poison deals periodic Arts damage without an attributed attacker. It grants
-    // no kill credit and cannot trigger bond effects that require an attacker.
-    let mut dmg = DamageEvent::new(None, DamageType::Arts, buff.ticker.unwrap().data);
+    // Damage without a source on a buff that keeps its operator: it cannot trigger bond effects that require an
+    // attacker, but the kill is the operator's.
+    let mut dmg = DamageEvent::sourceless(DamageType::Arts, buff.ticker.unwrap().data, None, buff.source);
     dmg.attack_type = AttackType::Buff;
     dmg.calculation = Calculation::Precomputed;
     dmg.tags = vec!["talent", "dot", "bluep:poison"];
@@ -103,14 +101,7 @@ fn ground_tick(battle: &mut Battle, i: usize, ground: f64) {
             .current_range_targets(i, true, false, None, 0)
             .iter()
             .any(|&j| !battle.actors()[j].is_flying());
-    let has = a.buffs.iter().any(|b| b.key == GROUND);
-    if want && !has {
-        battle
-            .actor_mut(i)
-            .put(Buff::new(GROUND, json!({"aspd": ground})));
-    } else if !want && has {
-        battle.actor_mut(i).remove(GROUND);
-    }
+    battle.hold_stats(i, GROUND, want.then(|| [(Attr::Aspd, ground)]));
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
@@ -118,10 +109,7 @@ pub(super) fn install(hooks: &mut Hooks) {
     hooks.install_unit.on(0, false, |b, i| {
         if let Some(c) = b.actors()[i].unit_config::<Poison>().copied() {
             if c.ground > 0.0 {
-                b.every_owned_effect(i, 0.1, false, move |b| {
-                    ground_tick(b, i, c.ground);
-                    true
-                });
+                b.hold_aura_on(i, Watch::ANYONE, move |b| ground_tick(b, i, c.ground));
             }
         }
     });

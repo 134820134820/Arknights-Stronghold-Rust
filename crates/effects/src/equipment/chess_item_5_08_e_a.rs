@@ -23,26 +23,13 @@ pub(super) fn lend(b: &mut Battle, unit: usize, tag: &str, p: &Value, scope: &sh
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_effect_setup.on(0, true, |battle| {
-        let effects: Vec<_> = battle
-            .player_effect_rosters()
-            .flat_map(|(effects, roster)| {
-                effects
-                    .seat_state
-                    .get::<Vec<Bonds>>()
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .map(move |mut effect| {
-                        effect.unit += roster.start;
-                        effect
-                    })
-            })
-            .collect();
-        for effect in effects {
-            effect.start(battle, &shadow::ItemScope::default());
-        }
-    });
+    hooks.on_effect_setup.on(0, true, |battle| start(battle, Landing::Opening));
+}
+
+pub(super) fn start(battle: &mut Battle, landing: Landing) {
+    for (unit, effect) in landing.items::<Bonds>(battle, |effect| effect.unit) {
+        Bonds { unit, ..effect }.start(battle, &shadow::ItemScope::default());
+    }
 }
 
 impl Bonds {

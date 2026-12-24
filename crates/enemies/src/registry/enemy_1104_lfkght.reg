@@ -1,1 +1,6 @@
-abilities 2880 "lfkght"
+abilities 2880 "lfkght" |e| vec![
+    rebirth(e.t("reborn.duration"), 1.),
+    atk_down(-e.s("AtkDesWeaken", "atk"), e.s("AtkDesWeaken", "duration")),
+    targets_high_atk(),
+    ground_only(),
+]

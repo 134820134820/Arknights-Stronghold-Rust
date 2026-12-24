@@ -41,7 +41,9 @@ const EXTRA_TAGS: &[(&str, &str)] = &[
 ];
 
 pub(super) fn has_group_tag(a: &Actor, tag: &str) -> bool {
-    a.nation() == Some(tag)
-        || a.character_id()
-            .is_some_and(|id| EXTRA_TAGS.iter().any(|&(c, t)| c == id && t == tag))
+    in_group(a.character_id().unwrap_or(""), a.nation(), tag)
+}
+
+pub(super) fn in_group(id: &str, nation: Option<&str>, tag: &str) -> bool {
+    nation == Some(tag) || EXTRA_TAGS.iter().any(|&(extra, group)| group == tag && extra == id)
 }

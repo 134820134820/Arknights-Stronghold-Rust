@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, PushDirection};
-use std::rc::Rc;
 
 const S1: &str = "skchr_f12yin_1";
 const S2: &str = "skchr_f12yin_2";
@@ -80,7 +79,7 @@ pub(super) fn configure(
     }
     let chance = n(t0, "prob", 0.);
     unit.install_owned_hooks = Some(install_mountain);
-    unit.kit_config = Some(Rc::new(Mountain {
+    unit.kit_config = Some(std::sync::Arc::new(Mountain {
         chance,
         skill_chance: (skill.id == S3).then(|| v("talent@prob", chance)),
         scale: n(t0, "atk_scale", 1.),
@@ -121,8 +120,9 @@ fn install_mountain(b: &mut Battle, owner: usize) {
             *amount *= a.unit_config::<Mountain>().unwrap().scale;
         }
     });
-    h.on_attack_hit
-        .on_owned(owner, 0, false, |b, i, j, impact| {
+    // The talent weakens at the first contact; S3's knockback comes with the last.
+    h.on_main_attack_hit
+        .on_owned(owner, 0, false, |b, i, j, _| {
             if b.hook_owner() != Some(i) {
                 return;
             }
@@ -131,13 +131,7 @@ fn install_mountain(b: &mut Battle, owner: usize) {
                 return;
             };
             let crit = a.content.get::<Critical>().is_some_and(|c| c.0);
-            if !b.actors()[j].alive {
-                return;
-            }
-            if b.actors()[j].is_enemy() && impact.is_skill() && c.skill_chance.is_some() {
-                b.push_enemy(i, j, c.push, PushDirection::Away, false);
-            }
-            if crit && c.weaken != 0. {
+            if crit && c.weaken != 0. && b.actors()[j].alive {
                 // The talent multiplies the target's ATK by one plus its negative modifier.
                 let mut buff = Buff::new_status(
                     "f12yin:punch",
@@ -145,6 +139,19 @@ fn install_mountain(b: &mut Battle, owner: usize) {
                 );
                 buff.left = c.duration;
                 b.actor_mut(j).put(buff);
+            }
+        });
+    h.on_attack_hit
+        .on_owned(owner, 0, false, |b, i, j, impact| {
+            if b.hook_owner() != Some(i) {
+                return;
+            }
+            let Some(c) = b.actors()[i].unit_config::<Mountain>().copied() else {
+                return;
+            };
+            let target = &b.actors()[j];
+            if target.alive && target.is_enemy() && impact.is_skill() && c.skill_chance.is_some() {
+                b.push_enemy(i, j, c.push, PushDirection::Away, false);
             }
         });
     if speed != 0. {

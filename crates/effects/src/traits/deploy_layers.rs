@@ -7,12 +7,6 @@ struct DeployTrait {
     late: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) enum OpeningOrder {
-    Own,
-    InRange,
-}
-
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     let (id, p) = (ctx.id, ctx.p);
     if matches!(
@@ -77,19 +71,10 @@ fn fire(b: &mut Battle, unit: usize, late: bool) {
 pub(super) fn install(h: &mut Hooks) {
     // Garrison deployment listeners follow the bonds, including Kazimierz and Skillful.
     h.on_effect_setup.on(0, true, |b| {
-        let order = b
-            .player_effect_rosters()
-            .find_map(|(effects, _)| effects.seat_state.get::<OpeningOrder>().copied())
-            .unwrap_or(OpeningOrder::Own);
-        let own: fn(&mut Battle, usize, bool) = |b, unit, _| fire(b, unit, false);
-        let in_range: fn(&mut Battle, usize, bool) = |b, unit, _| deploy_in_range::fire(b, unit);
-        let listeners = match order {
-            OpeningOrder::Own => [own, in_range],
-            OpeningOrder::InRange => [in_range, own],
-        };
-        for listener in listeners {
-            b.hooks_mut().on_deploy.on(-10, false, listener);
-        }
+        // The carrier's own trait fires as it lands, a trait that answers a deployment in its carrier's range
+        // once the arrival's entrance is over.
+        b.hooks_mut().on_deploy.on(-10, false, |b, unit, _| fire(b, unit, false));
+        b.hooks_mut().on_located.on(-10, false, |b, unit, _| deploy_in_range::fire(b, unit));
     });
 }
 

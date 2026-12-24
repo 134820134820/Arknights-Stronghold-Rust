@@ -1,8 +1,7 @@
 // 琳琅诗怀雅 and her champagne trap.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag};
-use std::rc::Rc;
+use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag, HealFilter};
 const BOMB: &str = "token_10031_swire2_gdtrap";
 const GRID: [[i32; 2]; 9] = [
     [2, 0],
@@ -73,7 +72,7 @@ pub(super) fn configure(
         });
     }
     u.install_owned_hooks = Some(install_swire);
-    u.kit_config = Some(Rc::new(Swire {
+    u.kit_config = Some(std::sync::Arc::new(Swire {
         mode,
         cap: n(bb, "sp", 3.),
         spend: {
@@ -105,7 +104,7 @@ pub(super) fn configure(
             sk.kind = SkillKind::Passive;
             u.skill = Some(sk);
         }
-        u.kit_config = Some(Rc::new(Bomb {
+        u.kit_config = Some(std::sync::Arc::new(Bomb {
             custom: false,
             scale: n(bb, "attack@atk_scale", n(bb, "atk_scale", 0.)),
             slow: n(bb, "attack@sluggish", n(bb, "sluggish", 0.)),
@@ -135,6 +134,7 @@ fn choose_attack(b: &mut Battle, i: usize) -> bool {
         return true;
     }
     let p = a.tile();
+    // At most 70% HP, the lowest first.
     let best = b
         .actors()
         .iter()
@@ -144,7 +144,7 @@ fn choose_attack(b: &mut Battle, i: usize) -> bool {
                 && !v.hidden
                 && !v.device
                 && !v.is_enemy()
-                && v.hp_ratio() < 0.7
+                && v.hp_ratio() <= 0.7 + 1e-9
                 && if *j == i {
                     !v.flag(Flag::HealFree)
                 } else {
@@ -152,12 +152,8 @@ fn choose_attack(b: &mut Battle, i: usize) -> bool {
                 }
                 && v.body_tile_reach(p) <= 1
         })
-        .min_by(|(_, x), (_, z)| {
-            x.hp_ratio()
-                .total_cmp(&z.hp_ratio())
-                .then(x.deployment().cmp(&z.deployment()))
-        })
-        .map(|(j, _)| j);
+        .map(|(j, _)| j)
+        .min_by(|&j, &k| b.heal_order(HealFilter::HpRatio, j, k));
     if let Some(j) = best {
         b.begin_attack(i, &[j]);
         return false;
@@ -194,7 +190,7 @@ fn place(b: &mut Battle, i: usize, c: &Swire) {
     if b.spawn_kit_token(i, BOMB, p, |u, d| {
         setup_bomb(u, true);
         u.profile.no_attack = true;
-        u.kit_config = Some(Rc::new(Bomb {
+        u.kit_config = Some(std::sync::Arc::new(Bomb {
             custom: true,
             scale: c.scale,
             slow: c.sluggish,
@@ -430,7 +426,7 @@ fn install_bomb(b: &mut Battle, unit: usize) {
         });
     }
     if custom {
-        h.on_tick.on_owned(unit, 0, false, |b, _| {
+        h.on_tick.watch(unit, Watch::ANYONE | Watch::PLACES, |b, _| {
             let i = b.hook_owner().unwrap();
             if b.actors()[i].alive {
                 let c = *b.actors()[i].unit_config::<Bomb>().unwrap();

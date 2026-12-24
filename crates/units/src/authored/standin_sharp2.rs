@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_sharp2_1"];
 
@@ -35,7 +34,7 @@ pub(super) fn configure(
             mods,
         });
     }
-    u.kit_config = Some(Rc::new(Sharp {
+    u.kit_config = Some(std::sync::Arc::new(Sharp {
         count: n(t1, "cnt", 2.).max(1.) as usize,
         speed: n(t1, "attack_speed", 0.),
         loss_scale: n(&d["moduleTalents"], "magic_atk_scale", 0.),
@@ -65,7 +64,7 @@ fn install_sharp(b: &mut Battle, i: usize) {
     let scale = b.actors()[i].unit_config::<Sharp>().unwrap().loss_scale;
     b.hooks_mut()
         .on_tick
-        .on_owned(i, 0, false, |b, _| check_speed(b));
+        .watch(i, Watch::ANYONE, |b, _| check_speed(b));
     b.hooks_mut()
         .on_battle_start
         .on_owned(i, 0, false, check_speed);

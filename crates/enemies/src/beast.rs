@@ -6,7 +6,7 @@ const OVERLOAD_HP: f64 = 0.5; // HP ratio that triggers the overload.
 // Only the matching tail enemy qualifies for this kill effect.
 const TAIL: &str = "enemy_2123_dyjsww";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Beast {
     resistance: f64,
     stationary_cut: f64,
@@ -21,7 +21,7 @@ pub(super) struct Beast {
     combat: Option<Shockwave>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Shockwave {
     cooldown: f64,
     radius: f64,
@@ -34,7 +34,6 @@ struct State {
     resistance_timer: f64,
     damage_cut: f64,
     elapsed: f64,
-    ready: f64,
 }
 
 pub(super) fn read(input: AbilityInput<'_>) -> Beast {
@@ -219,24 +218,20 @@ pub(super) const HOOKS: Hooks = Hooks {
         if !can_cast_skill(actor, now, "CombatAoe") {
             return;
         }
-        let state = actor.content_mut().get_or_default::<State>();
-        if now + 1e-9 >= state.ready {
-            state.ready = now + combat.cooldown;
-            // The area attack winds up for 0.6 s of its 1.5 s animation, then
-            // its damage comes a separate half second later.
-            let clip = Cast::Clip(1.5);
-            let wind = clip.at(actor, 0.6);
-            let (radius, scale) = (combat.radius, combat.scale);
-            actor.interrupt_swing();
-            begin_skill(actor, "CombatAoe", combat.cooldown, clip.seconds(actor));
-            on_skill_event(b, i, "CombatAoe", wind, move |b| {
-                b.after_effect(0.5, false, move |b| {
-                    if b.actors()[i].is_alive() {
-                        shockwave(b, i, radius, scale);
-                    }
-                });
+        // The stomp's damage follows the strike by half a second, on a clock of its own.
+        let clip = Cast::Clip(1.5);
+        let wind = clip.at(actor, 0.6);
+        let (radius, scale) = (combat.radius, combat.scale);
+        // It starts with every new block, restarting a stomp still being cast.
+        interrupt_casts(actor);
+        begin_skill(actor, "CombatAoe", combat.cooldown, clip.seconds(actor));
+        on_skill_event(b, i, "CombatAoe", wind, move |b| {
+            b.after_effect(0.5, false, move |b| {
+                if b.actors()[i].is_alive() {
+                    shockwave(b, i, radius, scale);
+                }
             });
-        }
+        });
     }),
     ..Hooks::EMPTY
 };

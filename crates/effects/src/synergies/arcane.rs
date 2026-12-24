@@ -1,8 +1,10 @@
 use super::*;
+use simcore_engine::engine::hooks::Watch;
 use simcore_engine::engine::{AttackType, Attr, Battle, Buff, DamageEvent, Flag};
 use simcore_model::combat::{DamageType, Status};
 
 const BOND: &str = "arcaneShip";
+const REVEAL: &str = "bond:arcane:reveal";
 
 #[derive(Debug)]
 struct ArcaneUpgrade {
@@ -144,33 +146,34 @@ fn additional_arts(b: &mut Battle, target: usize, event: &DamageEvent) {
 
 fn reveal(b: &mut Battle, target: usize) {
     let enemy = &b.actors()[target];
-    if !enemy.is_enemy() || !enemy.alive || !enemy.flag(Flag::Stealth) {
-        return;
-    }
-    if b.deployment_members(false).any(|(i, member)| {
-        !member.hidden
-            && b.owner_effects(i).is_some_and(|(effects, _)| {
-                effects
-                    .seat_state
-                    .get::<ArcaneUpgrade>()
-                    .is_some_and(|cfg| {
-                        cfg.reveal
-                            && member
-                                .bonds
-                                .iter()
-                                .any(|bond| bond == BOND || (cfg.harmony && bond == "maniShip"))
-                    })
-            })
-            // Reveal covers the member's base attack
-            // tiles. The simulation ignores skill-specific
-            // grids and later attack range extensions.
-            && b.inside_range(i, target, b.unextended_attack_grid(i))
-    }) {
-        let mut buff = Buff::new("bond:arcane:reveal", Value::Null);
-        buff.left = 0.15;
+    let seen = enemy.is_enemy()
+        && enemy.alive
+        && enemy.flag(Flag::Stealth)
+        && b.deployment_members(false).any(|(i, member)| {
+            !member.hidden
+                && b.owner_effects(i).is_some_and(|(effects, _)| {
+                    effects
+                        .seat_state
+                        .get::<ArcaneUpgrade>()
+                        .is_some_and(|cfg| {
+                            cfg.reveal
+                                && member
+                                    .bonds
+                                    .iter()
+                                    .any(|bond| bond == BOND || (cfg.harmony && bond == "maniShip"))
+                        })
+                })
+                // Reveal covers the member's base attack
+                // tiles. The simulation ignores skill-specific
+                // grids and later attack range extensions.
+                && b.inside_range(i, target, b.unextended_attack_grid(i))
+        });
+    let buff = seen.then(|| {
+        let mut buff = Buff::new(REVEAL, Value::Null);
         buff.flags = json!({"reveal": true});
-        b.actor_mut(target).put(buff);
-    }
+        buff
+    });
+    b.hold_own_buff(target, REVEAL, buff);
 }
 
 pub(super) fn install_hooks(h: &mut Hooks) {
@@ -203,15 +206,13 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                         reveal(b, target);
                     }
                 });
-            b.every_effect(0.1, false, |b| {
-                let hidden: Vec<_> = b
-                    .field_foes()
-                    .filter_map(|(i, enemy)| enemy.flag(Flag::Stealth).then_some(i))
-                    .collect();
-                for i in hidden {
-                    reveal(b, i);
+            b.hooks_mut().on_tick.watch(None, Watch::ANYONE, |b, _| {
+                for i in b.operator_count()..b.actors().len() {
+                    let unit = &b.actors()[i];
+                    if unit.flag(Flag::Stealth) || unit.buff(REVEAL).is_some() {
+                        reveal(b, i);
+                    }
                 }
-                true
             });
         }
     });

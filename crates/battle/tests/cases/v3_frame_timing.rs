@@ -345,6 +345,8 @@ fn reed_fireballs_spawn_on_six_explode_on_seven_and_repeat_after_47_ticks() {
     // A target one tile away instead moves in and out of each ball's path.
     let center = b.actors()[0].position();
     b.actor_mut(j).set_position(center);
+    // Held on the very centre it stays there; a step off it, it would be pushed out to half a tile.
+    b.search_blockees(0);
     let hits = track_hits(&mut b, "fireball");
     cast(&mut b);
     // The engine increments its clock at the end of the step.
@@ -382,7 +384,7 @@ fn angel_s2_self_barrier_is_two_ticks_after_ally() {
                 b.actors()[i]
                     .buffs()
                     .iter()
-                    .any(|x| x.key == "angel2:barrier"),
+                    .any(|x| x.key.starts_with("angel2:barrier")),
                 f >= first,
                 "{i} at {f}"
             );
@@ -588,8 +590,10 @@ fn ulpia_anchor_hits_and_moves_only_on_arrival() {
             assert_eq!(a.skill_points(), 0.);
             step(&mut b, 1);
         }
+        // Back home she plays her entrance again, blocking.
         assert_eq!(b.actors()[0].tile(), (9, 3));
-        assert!(!b.actors()[0].flag(simcore_engine::engine::Flag::Invulnerable));
+        assert!(b.actors()[0].is_entering());
+        assert!(!b.actors()[0].flag(simcore_engine::engine::Flag::NoBlock));
         assert!(!b.actors()[marker].alive);
     }
 }
@@ -620,7 +624,7 @@ fn ulpia_return_does_not_move_a_new_deployment() {
     assert!(b.redeploy_operator(0, Some((9, 4)), None));
     step(&mut b, 12);
     assert_eq!(b.actors()[0].tile(), (9, 4));
-    assert!(!b.actors()[0].flag(simcore_engine::engine::Flag::Invulnerable));
+    assert!(!b.actors()[0].flag(simcore_engine::engine::Flag::NoBlock));
     assert!(
         !b.actors()
             .iter()

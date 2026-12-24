@@ -1,7 +1,7 @@
 use super::*;
-use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, Flag, PushDirection, StatusEvent};
+use simcore_engine::engine::{Attr, Battle, DT, DamageEvent, Flag, PushDirection, StatusEvent};
 use simcore_model::{grid::Tile, math::hypot};
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 
 const ICE: &str = "token_10058_sbell2_icetgt";
 const PLUS: [Tile; 5] = [(0, 0), (1, 0), (0, -1), (0, 1), (-1, 0)];
@@ -70,7 +70,7 @@ pub(super) fn configure(
         3
     };
     u.install_owned_hooks = Some(install_sbell);
-    u.kit_config = Some(Rc::new(Config {
+    u.kit_config = Some(std::sync::Arc::new(Config {
         kind,
         max: n(t, "max_cast_cnt", 5.).floor().max(1.) as i32,
         first: n(t, "first_snow", 0.) > 0.,
@@ -187,6 +187,29 @@ fn damage(b: &mut Battle, i: usize, j: usize, scale: f64, skill: bool, tags: &[&
     b.deal_damage(j, d);
 }
 
+/// Snow slows an enemy by its layers while she is up and it stands on it.
+fn hold_snow(b: &mut Battle, i: usize, c: Config) {
+    if c.slow == 0. {
+        return;
+    }
+    let up = b.actors()[i].alive && !b.actors()[i].hidden;
+    let tiles = if up { snow(b, i).tiles.clone() } else { BTreeMap::new() };
+    let all = 0..b.actors().len();
+    b.lease_strongest_by(
+        all,
+        "sbell2:snow",
+        i,
+        |b, j| {
+            let e = &b.actors()[j];
+            if !e.is_enemy() || !e.alive || e.hidden {
+                return None;
+            }
+            tiles.get(&e.tile()).map(|&layers| f64::from(layers))
+        },
+        |_, _, layers| serde_json::json!({"moveMul": (1. + c.slow * layers).max(0.)}),
+    );
+}
+
 // sbell2 talents[0] tick
 fn snow_tick(b: &mut Battle, i: usize, c: Config) {
     let interval = if b.actors()[i].active {
@@ -226,17 +249,6 @@ fn snow_tick(b: &mut Battle, i: usize, c: Config) {
                 && c.skill_cold > 0.
             {
                 b.apply_status(Some(i), j, StatusEvent::new(Status::Cold, c.skill_cold));
-            }
-        }
-        if let Some(&layers) = snow(b, i).tiles.get(&p) {
-            if b.actors()[j].alive && c.slow != 0. {
-                let mut v = Buff::stats(
-                    "sbell2:snow",
-                    [(Attr::MoveMul, (1. + c.slow * f64::from(layers)).max(0.))],
-                );
-                v.left = 0.2;
-                v.source = Some(i);
-                b.actor_mut(j).put(v);
             }
         }
     }
@@ -360,10 +372,11 @@ fn install_sbell(b: &mut Battle, unit: usize) {
     h.on_tick.on_owned(unit, 0, false, |b, _| {
         let i = b.hook_owner().unwrap();
         let a = &b.actors()[i];
+        let c = *a.unit_config::<Config>().unwrap();
         if a.alive && !a.hidden {
-            let c = *a.unit_config::<Config>().unwrap();
             snow_tick(b, i, c);
         }
+        hold_snow(b, i, c);
     });
     h.on_deploy.on_owned(unit, 0, false, |b, i, _| {
         if b.hook_owner() == Some(i) {
@@ -444,16 +457,11 @@ fn install_sbell(b: &mut Battle, unit: usize) {
     }
     if c.module > 0. {
         let i = unit;
-        b.every_owned_effect(i, 0.25, false, move |b| {
-            if b.actors()[i].alive && !b.actors()[i].hidden {
-                let n = (b.range_targets_in_index_order(i, false).len() as f64).min(c.module_cap);
-                if n > 0. {
-                    let mut v = Buff::stats("sbell2:heart", [(Attr::DmgDealtMul, 1. + c.module * n)]);
-                    v.left = 0.4;
-                    b.actor_mut(i).put(v);
-                }
-            }
-            true
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
+            let up = b.actors()[i].alive && !b.actors()[i].hidden;
+            let n = if up { b.range_targets_in_index_order(i, false).len() as f64 } else { 0. };
+            let mul = 1. + c.module * n.min(c.module_cap);
+            b.hold_stats(i, "sbell2:heart", (n > 0.).then(|| [(Attr::DmgDealtMul, mul)]));
         });
     }
 }

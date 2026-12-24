@@ -1,13 +1,9 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, BuffTicker};
-use std::rc::Rc;
+use simcore_engine::engine::{Attr, Battle, Buff, BuffTicker};
 
 pub(super) const SKILLS: &[&str] = &["skchr_lisa_1", "skchr_lisa_2", "skchr_lisa_3"];
 
-// Seconds between aura refreshes, and the lifetime of each refreshed buff.
-const AURA_IV: f64 = 0.25;
-const AURA_DUR: f64 = 0.5;
 const SP_AURA: &str = "aura:spRecovery";
 
 #[derive(Clone, Debug)]
@@ -55,7 +51,7 @@ pub(super) fn configure(
     }
     let t1 = &d["namedTalents"][1]["bb"];
     unit.install_owned_hooks = Some(install_owner);
-    unit.kit_config = Some(Rc::new(Lisa {
+    unit.kit_config = Some(std::sync::Arc::new(Lisa {
         support_sp: n(&d["namedTalents"][0]["bb"], "sp_recovery_per_sec", 0.0),
         fragile: n(t1, "damage_scale", 1.0) - 1.0,
         boost: val("scale_delta_to_one", 1.0),
@@ -116,12 +112,6 @@ fn fragile_aura(b: &mut Battle, i: usize, k: &Lisa) {
     let on = a.alive && !a.hidden;
     let v = k.fragile * if a.active { k.boost } else { 1.0 };
     let enemies: Vec<usize> = (0..b.actors().len()).filter(|&j| b.actors()[j].is_enemy()).collect();
-    let last = b.actor_mut(i).content_mut().get_or_default::<FragileValue>();
-    let changed = last.0.is_some_and(|x| (x - v).abs() > 1e-12);
-    last.0 = Some(v);
-    if changed {
-        b.lease_status(enemies.clone(), Status::Fragile, i, v, |_, _| false);
-    }
     b.lease_status(enemies, Status::Fragile, i, v, |b, e| {
         let x = &b.actors()[e];
         on && x.alive
@@ -131,10 +121,6 @@ fn fragile_aura(b: &mut Battle, i: usize, k: &Lisa) {
             && x.buffs.iter().any(|f| f.status_key() == "sluggish")
     });
 }
-
-/// The Fragile value the talent aura granted last (fragile_aura).
-#[derive(Debug, Default)]
-struct FragileValue(Option<f64>);
 
 /// S3 狐火渺然: sluggish on enemies in range and healing for allies in the skill grid. Both are held each
 /// frame and end the frame a target leaves or the skill ends. The healing is HP regeneration of
@@ -190,7 +176,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
         return;
     };
     let auras = k.clone();
-    b.hooks_mut().on_tick.on_owned(owner, 0, false, move |b, _| {
+    b.hooks_mut().on_tick.watch(owner, Watch::ANYONE, move |b, _| {
         if auras.support_sp > 0.0 {
             sp_aura(b, i, auras.support_sp);
         }
@@ -203,16 +189,9 @@ fn install_owner(b: &mut Battle, owner: usize) {
     });
     if k.module_sp > 0.0 {
         let sp = k.module_sp;
-        b.every_owned_effect(owner, AURA_IV, false, move |b| {
-            if b.actors()[i].alive && b.range_has(i, false, 1) {
-                b.actor_mut(i).put(timed(
-                    "lisa:module",
-                    AURA_DUR,
-                    None,
-                    json!({"spRecoveryFlat": sp}),
-                ));
-            }
-            true
+        b.hold_aura_on(owner, Watch::ANYONE, move |b| {
+            let on = b.actors()[i].alive && b.range_has(i, false, 1);
+            b.hold_stats(i, "lisa:module", on.then(|| [(Attr::SpRecoveryFlat, sp)]));
         });
     }
 }

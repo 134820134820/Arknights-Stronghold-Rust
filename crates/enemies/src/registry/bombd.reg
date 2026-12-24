@@ -1,1 +1,1 @@
-abilities 2829 "bombd"
+abilities 2829 "bombd" |e| vec![no_attack(), skill_attack(1., 0., 0., 1.5, 0.), speed_burst(e.s("boomb", "move_speed"))]

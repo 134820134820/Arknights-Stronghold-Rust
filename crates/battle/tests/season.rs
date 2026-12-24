@@ -81,13 +81,13 @@ fn default_units_and_explicit_diy_choices_resolve_full_skills() {
         let mut input = serde_json::json!({"chessId":id});
         if chess["isDiy"] == true {
             // DIY is a slot, not a default character. Test one explicit selection in every slot.
-            assert!(season.pack.chess_data(&input).is_err(), "{id}");
+            assert!(season.pack.chess_row(&input).is_err(), "{id}");
             input["diy"] = serde_json::json!({"charId":"char_4152_morphs","skillIndex":0});
         }
         season
             .pack
-            .chess_data(&input)
-            .and_then(|(row, _)| simcore_units::from_data(&row, "full"))
+            .chess_row(&input)
+            .and_then(|row| simcore_units::load(&row.record(), "full"))
             .unwrap_or_else(|e| panic!("{id}: {e}"));
     }
 }
@@ -177,18 +177,23 @@ mod cases {
     mod attack_mode_switch;
     mod attack_timing;
     mod attack_triggers;
+    mod attack_windups;
     mod aura;
+    mod aura_hold;
     mod aura_lifetime;
     mod autocast;
     mod band_map_effects;
     mod bench_entry;
+    mod blaze2_effects;
     mod block_assignment;
     mod boss_exit;
     mod box_collision;
     mod candle_damage;
     mod cast_interruption;
     mod cast_trigger;
+    mod cello_apoptosis;
     mod chain_healing;
+    mod charge_up;
     mod collider_overlap;
     mod content_interfaces;
     mod control_during_attack;
@@ -196,6 +201,8 @@ mod cases {
     mod drone_attacks;
     mod drum_recovery;
     mod elemental_healing;
+    mod entrance;
+    mod enemy_attack_slots;
     mod fatal_hit_protection;
     mod freeling_lifetime;
     mod funnel_dispatch;
@@ -211,6 +218,9 @@ mod cases {
     mod health_thresholds;
     mod iberia_stacks;
     mod injury_healing;
+    mod kill_credit;
+    mod kit_clocks;
+    mod landing_effects;
     mod lemuen_wanted;
     mod life_steal;
     mod loss_without_hit;
@@ -223,14 +233,19 @@ mod cases {
     mod module_thresholds;
     mod opening_deploy_order;
     mod opening_mode;
+    mod operator_patients;
     mod pause_aura;
     mod periodic_refresh;
     mod precision_ranged;
     mod projectile_contact;
+    mod pipe_and_string;
+    mod projectile_source;
     mod rampage_tick;
     mod reborn_card;
     mod required_blackboard;
     mod roster_talent_bench;
+    mod same_operator_effects;
+    mod single_kits;
     mod skill_attack_events;
     mod skill_attack_state;
     mod skill_lifecycle;
@@ -238,6 +253,7 @@ mod cases {
     mod skill_projectiles;
     mod skill_recovery;
     mod skill_strikes;
+    mod sourceless_damage;
     mod spell_release;
     mod spell_sequences;
     mod spell_target_lock;
@@ -246,6 +262,8 @@ mod cases {
     mod strategy_seats;
     mod summon_recall;
     mod target_priority;
+    mod thorn_sea;
+    mod thrown_flights;
     mod ursus_bleed_clock;
     mod ursus_deferred_loss;
     mod v3_active_range;

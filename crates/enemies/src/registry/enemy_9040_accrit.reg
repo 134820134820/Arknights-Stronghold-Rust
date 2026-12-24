@@ -1,1 +1,1 @@
-abilities 2928 "accrit"
+abilities 2928 "accrit" |e| vec![first_strike(e.t("CriticalHit.damage_scale"), 1.), heal_block(e.t("CriticalHit.duration"))]

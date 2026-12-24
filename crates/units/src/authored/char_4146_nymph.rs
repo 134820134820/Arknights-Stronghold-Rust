@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{AttackType, Attr, Battle, Buff, BuffTicker, DT, DamageEvent, Flag};
-use std::rc::Rc;
 
 const S1: &str = "skchr_nymph_1";
 const S2: &str = "skchr_nymph_2";
@@ -84,7 +83,7 @@ pub(super) fn configure(
         }
     };
     unit.install_owned_hooks = Some(install_nymph);
-    unit.kit_config = Some(Rc::new(Nymph {
+    unit.kit_config = Some(std::sync::Arc::new(Nymph {
         generic_element_ratio,
         shock,
         soul,
@@ -165,20 +164,13 @@ fn install_nymph(b: &mut Battle, owner: usize) {
     if cfg.burst_sp > 0. {
         // The module accepts every recovery type. All matching
         // enemies feed the same override key on the caster.
-        b.every_owned_effect(owner, DT, false, move |b| {
-            let key = "nymph:burstSp";
+        b.hold_aura_on(owner, Watch::ANYONE, move |b| {
             let a = &b.actors()[owner];
-            let present = a.buffs().iter().any(|f| f.key == key);
             let enabled = a.is_alive() && !a.is_hidden() && b.actors().iter().enumerate().any(|(j, e)| {
                 e.is_enemy() && e.is_alive() && !e.is_hidden()
                     && e.flag(Flag::BurstLock) && b.body_in_current_range(owner, j)
             });
-            if enabled && !present {
-                b.actor_mut(owner).put(Buff::new(key, json!({"spRecoveryFlat": cfg.burst_sp})));
-            } else if !enabled && present {
-                b.actor_mut(owner).remove(key);
-            }
-            true
+            b.hold_stats(owner, "nymph:burstSp", enabled.then(|| [(Attr::SpRecoveryFlat, cfg.burst_sp)]));
         });
     }
     let h = b.hooks_mut();
@@ -302,7 +294,7 @@ fn install_nymph(b: &mut Battle, owner: usize) {
                 let caster = &b.actors()[i];
                 let amount = caster.attack() * shock.scale * caster.mul(Attr::AtkScaleMul);
                 // The second hit comes 0.33 s later and includes the main target.
-                b.after_effect(0.33, false, move |b| {
+                b.after_projectile("projectile_chr_nymph_s2", i, 0.33, false, move |b| {
                     for target in b.foes_overlapping_circle(centre, shock.radius) {
                         let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
                         hit.off_target = true;

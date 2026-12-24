@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag, hooks::Hooks};
-use std::rc::Rc;
+use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, Flag, hooks::Hooks};
 
 const S1: &str = "skchr_hsguma_1";
 const S2: &str = "skchr_hsguma_2";
@@ -12,9 +11,6 @@ const ARMOR: &str = "hsguma:armor";
 const THORNS: &str = "hsguma:thorns";
 const TANK_AURA: &str = "hsguma:def";
 const MODULE: &str = "hsguma:module";
-// Aura refresh period and duration, in seconds.
-const AURA_PERIOD: f64 = 0.2;
-const AURA_DURATION: f64 = 0.25;
 // Time the first shield cut from skill start and subsequent cuts from the preceding one.
 const SAW_FIRST: f64 = 0.4;
 const SAW_EVERY: f64 = 1.0;
@@ -63,7 +59,7 @@ pub(super) fn configure(
         }
         _ => return Err(format!("unsupported Hoshiguma skill {}", skill.id)),
     }
-    unit.kit_config = Some(Rc::new(Hoshiguma {
+    unit.kit_config = Some(std::sync::Arc::new(Hoshiguma {
         block_atk: n(&d["talents"][0]["bb"], "atk", 0.),
         block_duration: n(&d["talents"][0]["bb"], "duration", 0.),
         block: n(&d["talents"][0]["bb"], "prob", 0.25),
@@ -187,38 +183,31 @@ fn install_hoshiguma(b: &mut Battle, i: usize) {
     let c = *b.actors()[i].unit_config::<Hoshiguma>().unwrap();
     // Talent 特种作战策略: the player's 重装 allies DEF +6 %.
     let tank_def = c.tank_def;
-    b.every_owned_effect(i, AURA_PERIOD, false, move |b| {
-        if b.actors()[i].is_alive() {
-            let seat = b.actors()[i].field_seat();
-            for a in b.actors_mut() {
-                if a.field_seat() == seat
+    b.hold_aura_on(i, Watch::ANYONE, move |b| {
+        let (up, seat) = (b.actors()[i].is_alive(), b.actors()[i].field_seat());
+        let all = 0..b.actors().len();
+        b.lease_strongest(
+            all,
+            TANK_AURA,
+            i,
+            tank_def,
+            |b, j| {
+                let a = &b.actors()[j];
+                up && a.field_seat() == seat
                     && a.is_alive()
                     && !a.is_enemy()
                     && !a.is_device()
                     && a.profession() == Some("TANK")
-                {
-                    let mut buff = Buff::new(TANK_AURA, json!({"defPct": tank_def}));
-                    buff.left = AURA_DURATION;
-                    a.put(buff);
-                }
-            }
-        }
-        true
+            },
+            |_, _| json!({"defPct": tank_def}),
+        );
     });
     // Module: DEF +20 % while blocking (registered after the talents).
     let module_def = c.module_def;
     if module_def != 0. {
-        b.every_owned_effect(i, 0.1, false, move |b| {
-            let a = b.actor_mut(i);
-            if a.is_alive() {
-                let held = a.buffs().iter().any(|buff| buff.key == MODULE);
-                if a.is_blocking() && !held {
-                    a.put(Buff::new(MODULE, json!({"defPct": module_def})));
-                } else if !a.is_blocking() && held {
-                    a.remove(MODULE);
-                }
-            }
-            true
+        b.hold_block_aura_on(i, Watch::ANYONE, move |b| {
+            let on = b.actors()[i].is_alive() && b.actors()[i].is_blocking();
+            b.hold_stats(i, MODULE, on.then(|| [(Attr::DefPct, module_def)]));
         });
     }
 }

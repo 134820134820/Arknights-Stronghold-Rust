@@ -19,7 +19,7 @@ pub(super) fn apply(i: usize, p: Option<&Value>, effects: &mut PlayerEffects) {
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_deploy.on(0, false, deploy);
+    hooks.on_located.on(0, false, deploy);
 }
 
 fn deploy(battle: &mut Battle, unit: usize, initial: bool) {

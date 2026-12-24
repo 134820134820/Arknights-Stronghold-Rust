@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, DeathReason};
-use std::rc::Rc;
 
 const S1: &str = "skchr_fang2_1";
 pub(super) const SKILLS: &[&str] = &[S1, "skchr_fang2_2"];
@@ -38,7 +37,7 @@ pub(super) fn configure(
         f64::from(string(d, "trait", "").contains("撤退时返还"))
     };
     unit.install_owned_hooks = Some(install_fang);
-    unit.kit_config = Some(Rc::new(Fang {
+    unit.kit_config = Some(std::sync::Arc::new(Fang {
         skill_kill_dp: kill_dp,
         refund,
     }));

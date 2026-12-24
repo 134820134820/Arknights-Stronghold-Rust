@@ -4,16 +4,12 @@ use simcore_engine::engine::{
     Actor, AttackType, Attr, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealFilter, SkillActivation,
     SpGainOptions, SpSource, StatusEvent,
 };
-use std::{
-    collections::{HashMap, VecDeque},
-    rc::Rc,
-};
+use std::collections::{HashMap, VecDeque};
 
 const S1: &str = "skchr_tocka_1";
 const S2: &str = "skchr_tocka_2";
 const S3: &str = "skchr_tocka_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
-const BARRIER: &str = "tocka:s1:barrier";
 // SHOT_MAX_AGE: seconds after which a shot that never landed is forgotten.
 const SNOW_READY: &str = "tocka:snow";
 const SHOT_MAX_AGE: f64 = 10.;
@@ -121,7 +117,7 @@ pub(super) fn configure(
         skill.attack.attack_scale = Some(config.skill_scale);
         push_mod(&mut skill.mods, "aspd", n(bb, "attack_speed", 0.));
     }
-    unit.kit_config = Some(Rc::new(config));
+    unit.kit_config = Some(std::sync::Arc::new(config));
     Ok(())
 }
 
@@ -148,13 +144,8 @@ fn s1_picks(b: &Battle, i: usize) -> Vec<usize> {
         })
         .map(|(j, _)| j)
         .collect();
-    picks.sort_by(|&j, &k| {
-        let (a, d) = (&b.actors()[j], &b.actors()[k]);
-        a.hp_ratio()
-            .total_cmp(&d.hp_ratio())
-            .then(d.aggro_order().cmp(&a.aggro_order()))
-            .then(k.cmp(&j))
-    });
+    // S1 picks the lowest HP ratio.
+    b.sort_patients(HealFilter::HpRatioNewestFirst, &mut picks);
     picks
 }
 
@@ -272,16 +263,18 @@ fn decay_barrier(b: &mut Battle, holder: usize, buff: &Buff) {
     }
 }
 
+/// Each 冻河's shield stands beside the others'.
 fn barrier(b: &mut Battle, i: usize, holder: usize, s1: ShieldSkill) {
+    let key = format!("tocka:s1:barrier:{}", i + 1);
     let old = b.actors()[holder]
         .buffs()
         .iter()
-        .find(|buff| buff.key == BARRIER)
+        .find(|buff| buff.key == key)
         .map_or(0., Buff::absorption);
     let capacity = (b.actors()[i].attack() * s1.scale).max(old);
-    b.actor_mut(holder).remove(BARRIER);
+    b.actor_mut(holder).remove(&key);
     if capacity > 0. {
-        let mut buff = Buff::new(BARRIER, Value::Null);
+        let mut buff = Buff::new(&key, Value::Null);
         buff.source = Some(i);
         buff.set_absorption(capacity);
         if s1.duration > 0. {
@@ -732,7 +725,7 @@ pub(super) fn install(h: &mut Hooks) {
         if !b.actors()[target].is_enemy() {
             return;
         }
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             if let Some(state) = b.actor_mut(i).content_mut().get_mut::<State>() {
                 state.shots.remove(&target);
             }

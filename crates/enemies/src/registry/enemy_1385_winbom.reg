@@ -1,1 +1,5 @@
-abilities 1420 "winbom"
+abilities 1420 "winbom" |e| vec![
+    multi_hit(e.t("Boom.attack@times")),
+    death_blast(e.t("Boom.atk_scale"), 1.55),
+    cold(e.t("Boom.freeze")),
+]

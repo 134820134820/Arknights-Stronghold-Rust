@@ -143,12 +143,13 @@ fn taraxa_s2_splash(ratios: [f64; 3]) -> Vec<usize> {
             && let Some(&(first, main)) = heals.0.first()
         {
             assert_eq!(main, 1);
-            let mut splashed: Vec<_> = heals
-                .0
-                .iter()
-                .filter(|h| h.0 == first && h.1 != 1)
-                .map(|h| h.1)
-                .collect();
+            // The splashes fly at 5 tiles a second from her, at most 1.42 tiles away; her next attack comes later.
+            for _ in 0..10 {
+                step(&mut b);
+            }
+            let heals = b.content().get::<SplashHeals>().unwrap();
+            assert!(heals.0.iter().all(|h| h.1 != 1 || h.0 == first));
+            let mut splashed: Vec<_> = heals.0.iter().filter(|h| h.1 != 1).map(|h| h.1).collect();
             splashed.sort_unstable();
             return splashed;
         }
@@ -291,4 +292,56 @@ fn lumen_s3_abnormal_target_compares_hp_ratios_in_thousandths() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn lumen_s3_abnormal_target_takes_a_lower_bucket_first() {
     assert_eq!(lumen_s3_abnormal_target([0.5001, 0.4999]), 2);
+}
+
+/// 流明 with `skill` at (10,3), ahead of her a sluggish ally at `ratio` of its HP; the healer herself is held at
+/// `own`. Returns whether the sluggish is gone three seconds after she casts at full charges, and the rounds left.
+fn lumen_treats(skill: usize, own: f64, ratio: f64) -> (bool, usize) {
+    use simcore_engine::engine::{SkillActivation, SpGainOptions, SpSource, StatusEvent};
+    use simcore_model::combat::Status;
+    let mut b = build(
+        support::pack(),
+        &spec(json!([
+            unit(1, LUMEN, 10, 3, skill),
+            unit(2, "chess_char_4_02_a", 10, 4, 0)
+        ])),
+    );
+    step(&mut b);
+    let hold = |b: &mut Battle| {
+        for (j, ratio) in [(0, own), (1, ratio)] {
+            let max = b.actors()[j].max_hp();
+            b.actor_mut(j).set_current_hp(max * ratio);
+        }
+    };
+    hold(&mut b);
+    b.apply_status(None, 1, StatusEvent::new(Status::Sluggish, 1000.));
+    b.gain_skill_points(0, 1000., SpSource::Init, SpGainOptions::IGNORE_LOCK);
+    assert!(b.activate_ready_skill(0, SkillActivation::StoredCharge));
+    for _ in 0..90 {
+        hold(&mut b);
+        step(&mut b);
+    }
+    (
+        !b.actors()[1].has_catalogue_status("sluggish"),
+        b.actors()[0].skill_rounds(),
+    )
+}
+
+// S3 neither treats nor spends a round on an unhurt ally under a status.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn lumen_s3_leaves_an_unhurt_ally_under_a_status() {
+    let (cleansed, full) = lumen_treats(2, 1., 1.);
+    assert!(!cleansed);
+    let (cleansed, left) = lumen_treats(2, 1., 0.5);
+    assert!(cleansed);
+    assert_eq!(left, full - 1);
+}
+
+// S2 takes hurt allies only. The charge-up cleanses whom she heals; it does not add patients.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn lumen_s2_charge_up_adds_no_unhurt_patient() {
+    assert!(!lumen_treats(1, 0.5, 1.).0);
+    assert!(lumen_treats(1, 0.5, 0.5).0);
 }

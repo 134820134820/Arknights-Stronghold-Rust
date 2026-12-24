@@ -13,7 +13,7 @@ pub(super) fn configure(
     let talent = &d["namedTalents"][0]["bb"];
     // Roll the attack bonus separately for every damage instance before defence.
     // The body and drone can therefore get different results in the same volley.
-    unit.kit_config = Some(std::rc::Rc::new(Insight {
+    unit.kit_config = Some(std::sync::Arc::new(Insight {
         chance: n(talent, "prob", 0.),
         scale: n(talent, "atk_scale", 1.),
     }));

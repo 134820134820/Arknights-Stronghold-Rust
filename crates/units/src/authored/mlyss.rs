@@ -2,10 +2,10 @@ use super::*;
 use serde_json::json;
 use simcore_model::combat::TriggerCondition;
 use simcore_engine::engine::{
-    Actor, Battle, Buff, DT, DamageEvent, DeathReason, RedeployCost,
+    Attr, Actor, Battle, Buff, DT, DamageEvent, DeathReason, RedeployCost,
 };
 use simcore_engine::engine::{SpGainOptions, SpSource};
-use std::{collections::BTreeSet, rc::Rc};
+use std::collections::BTreeSet;
 const TOKEN: &str = "token_10030_mlyss_wtrman";
 pub(super) const SKILLS: &[&str] = &["skchr_mlyss_1", "skchr_mlyss_2", "skchr_mlyss_3"];
 const AROUND: &[[i32; 2]] = &[
@@ -144,7 +144,7 @@ pub(super) fn configure(
     if mode == 1 {
         k.mods.push(("aspd".into(), c.aspd));
     }
-    u.kit_config = Some(Rc::new(c));
+    u.kit_config = Some(std::sync::Arc::new(c));
     u.install_owned_hooks = Some(install_mlyss);
     u.board_token = Some(|_, u, raw| {
         if u.id != TOKEN {
@@ -180,7 +180,7 @@ fn manifold(
     let s = tal("steal_atk");
     let atk = n(s, "steal_atk", 0.);
     let cap = n(s, "steal_atk_max", f64::INFINITY);
-    u.kit_config = Some(Rc::new(Manifold {
+    u.kit_config = Some(std::sync::Arc::new(Manifold {
         copy: n(tal("scale"), "scale", 1.),
         respawn: n(tal("scale"), "interval", 25.),
         sp: n(tal("sp"), "sp", 0.),
@@ -205,15 +205,15 @@ fn manifold(
     u.skill = skill;
 }
 fn spawn(b: &mut Battle, o: usize, p: (i32, i32), copy: Option<usize>) -> Option<usize> {
-    let raw = b.actors()[o].summon_definition(TOKEN)?.clone();
+    let row = b.actors()[o].summon_row(TOKEN)?.clone();
     let skill = if copy.is_none() {
-        Some(copy_skill(&raw).ok()?)
+        Some(copy_skill(&row.definition).ok()?)
     } else {
         None
     };
     b.spawn_defined_token(
         o,
-        &raw,
+        &row,
         p,
         simcore_engine::engine::SummonPlacement::Tile,
         |u, raw| manifold(u, raw, copy, skill),
@@ -404,8 +404,9 @@ fn split_tile(b: &Battle, t: usize) -> Option<(i32, i32)> {
     best
 }
 // Upkeep of S2 and of the blocking token's module aura.
-fn eco_tick(b: &mut Battle, o: usize, c: Owner) {
+fn hold_eco(b: &mut Battle, o: usize, c: Owner) {
     let active = b.actors()[o].alive && b.actors()[o].active;
+    let mut sheltered = Vec::new();
     for t in 0..b.actors().len() {
         let a = &b.actors()[t];
         if a.summon_owner() != Some(o) {
@@ -421,32 +422,27 @@ fn eco_tick(b: &mut Battle, o: usize, c: Owner) {
             let copied = m.is_some_and(|m| m.from.is_some());
             // S2 mutates the profile held by shots already in flight, even when the source has fallen.
             b.actor_mut(t).content_mut().get_or_default::<EcoDouble>().0 = active && ranged && live;
-            if active && copied && !ranged && live {
-                let mut v = Buff::new("mlyss:eco", json!({"hpRegenRatio":c.regen}));
-                v.left = 0.4;
-                b.actor_mut(t).put(v);
-                if c.dr > 0. {
-                    b.apply_strongest(
-                        t,
-                        "protect",
-                        0.4,
-                        c.dr,
-                        json!({"physTakenMul":1.-c.dr,"artsTakenMul":1.-c.dr}),
-                        Some(o),
-                    );
-                }
+            let melee = active && copied && !ranged && live;
+            b.hold_stats(t, "mlyss:eco", melee.then(|| [(Attr::HpRegenRatio, c.regen)]));
+            if melee {
+                sheltered.push(t);
             }
         }
-        if live && def.taunt > 0. {
-            for j in b.actors()[t].blocked_enemies().to_vec() {
-                if b.actors()[j].alive {
-                    let mut v = Buff::new("mlyss:exposed", json!({"taunt":def.taunt}));
-                    v.left = 0.4;
-                    v.source = Some(t);
-                    b.actor_mut(j).put(v);
-                }
-            }
+        if def.taunt > 0. {
+            let all = 0..b.actors().len();
+            b.lease_strongest(
+                all,
+                "mlyss:exposed",
+                t,
+                def.taunt,
+                |b, j| live && b.actors()[j].alive && b.actors()[j].blocker() == Some(t),
+                |_, _| json!({"taunt":def.taunt}),
+            );
         }
+    }
+    if c.mode == 2 && c.dr > 0. {
+        let all = 0..b.actors().len();
+        b.lease_protect(all, o, |_, j| sheltered.contains(&j).then_some(c.dr));
     }
 }
 // The pulse of every melee copy when S3 starts.
@@ -582,6 +578,11 @@ fn deployed(b: &mut Battle, t: usize, o: usize, token: Manifold, c: Owner) {
         buff_manifold(b, o, t, c);
     }
 }
+fn cut_cost(b: &mut Battle, i: usize, change: f64) {
+    let a = b.actor_mut(i);
+    a.set_base_deployment_cost((a.base_deployment_cost() + change).max(0.));
+}
+
 pub(super) fn install(h: &mut Hooks) {
     h.on_battle_start.on(0, false, |b| {
         let mut handled = BTreeSet::new();
@@ -602,11 +603,28 @@ pub(super) fn install(h: &mut Hooks) {
                 .collect();
             ops.sort_by_key(|&j| b.actors()[j].deployment());
             for (idx, j) in ops.into_iter().enumerate() {
-                let a = b.actor_mut(j);
-                a.set_base_deployment_cost(
-                    (a.base_deployment_cost() + c.cut + if idx == 0 { c.first } else { 0. })
-                        .max(0.),
-                );
+                cut_cost(b, j, c.cut + if idx == 0 { c.first } else { 0. });
+            }
+        }
+    });
+    // A piece that joins mid-fight: a Rhine takes the cut of the owner already there, and an owner brings it to her
+    // seat, with herself the first Rhine to deploy.
+    h.install_unit.on(0, false, |b, i| {
+        if i < b.operator_count() || !b.actors()[i].is_operator() || !rhine(&b.actors()[i]) {
+            return;
+        }
+        let seat = b.actors()[i].field_seat();
+        let held = (0..i)
+            .filter(|&o| b.actors()[o].field_seat() == seat)
+            .find_map(|o| b.actors()[o].unit_config::<Owner>().copied());
+        if let Some(c) = held {
+            cut_cost(b, i, c.cut);
+        } else if let Some(c) = b.actors()[i].unit_config::<Owner>().copied() {
+            for j in 0..=i {
+                let a = &b.actors()[j];
+                if a.is_operator() && a.field_seat() == seat && rhine(a) {
+                    cut_cost(b, j, c.cut + if j == i { c.first } else { 0. });
+                }
             }
         }
     });
@@ -730,10 +748,7 @@ fn install_mlyss(b: &mut Battle, i: usize) {
         });
 
     b.set_skill_trigger_areas(i, copied, true, None);
-    b.every_owned_effect(i, 0.25, false, move |b| {
-        eco_tick(b, i, c);
-        true
-    });
+    b.hold_block_aura(i, move |b| hold_eco(b, i, c));
     if c.mode == 2 {
         b.hooks_mut()
             .on_before_attack

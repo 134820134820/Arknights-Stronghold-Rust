@@ -3,7 +3,6 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag};
 use simcore_model::math::hypot;
-use std::rc::Rc;
 
 const S1: &str = "skcom_atk_up[3]";
 const S2: &str = "skchr_poca_2";
@@ -11,8 +10,7 @@ const S3: &str = "skchr_poca_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const STUDENT: &str = "talent:poca:students";
 const DRIVE: &str = "talent:poca:studentSkills";
-const STUDENT_TICK: f64 = 0.3; // seconds between student checks
-/// Members of 【乌萨斯学生自治团】.
+/// 乌萨斯学生自治团, as `leto::is_student`.
 const STUDENTS: &[&str] = &[
     "char_196_sunbr",
     "char_115_headbr",
@@ -72,11 +70,11 @@ pub(super) fn configure(
         unit.talents.push(Talent::RosterPermanent {
             key: STUDENT.into(),
             mods: vec![("atkPct".into(), student_atk)],
-            characters: STUDENTS,
+            covers: |id, _| STUDENTS.contains(&id),
             sourced: false,
         });
     }
-    unit.kit_config = Some(Rc::new(Poca {
+    unit.kit_config = Some(std::sync::Arc::new(Poca {
         heavy_at: n(t0, "value", 3.),
         heavy_scale: if d["moduleActive"] == true {
             n(t0, "atk_scale", 1.)
@@ -104,9 +102,7 @@ fn heavy(a: &Actor, c: Poca) -> bool {
 }
 
 /// Count this player's student-group
-/// operators using a skill. Refresh
-/// every 0.3 seconds and whenever
-/// a student starts a skill.
+/// operators using a skill.
 fn team(b: &Battle, i: usize) -> Vec<usize> {
     let seat = b.actors()[i].field_seat();
     b.actors()
@@ -198,10 +194,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         if c.drive_step > 0. {
-            b.every_owned_effect(i, STUDENT_TICK, true, move |b| {
-                drive(b, i, c);
-                true
-            });
+            b.hold_aura_on(i, Watch::ALLIES, move |b| drive(b, i, c));
             b.hooks_mut()
                 .on_skill_start
                 .on_owned(i, 0, false, |b, caster, _| {

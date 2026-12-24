@@ -1,1 +1,9 @@
-abilities 2913 "xi"
+abilities 2913 "xi" |e| vec![
+    phase_change(2.),
+    rebirth(e.t("reborn.duration"), 1.),
+    invulnerable_phase(),
+    multi_hit(2.),
+    barrier(3. * e.s("ShieldBurst", "dynamic"), 0., e.cd("ShieldBurst")),
+    skill_attack(e.s("ShieldBurst", "atk_scale"), 0., 0., e.s("ShieldBurst", "range_radius"), e.cd("ShieldBurst")),
+    line_attack(e.s("CrossAttack", "atk_scale"), e.cd("CrossAttack")),
+]

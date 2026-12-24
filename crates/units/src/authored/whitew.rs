@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{AttackType, Calculation, DamageEvent, hooks::Hooks};
-use std::rc::Rc;
 
 #[derive(Debug)]
 struct ArtsRider(f64);
@@ -33,7 +32,7 @@ pub(super) fn configure(
     }
     let module_scale = n(tb, "atk_scale_m", 0.);
     if module_scale > 0. {
-        unit.kit_config = Some(Rc::new(ArtsRider(module_scale)));
+        unit.kit_config = Some(std::sync::Arc::new(ArtsRider(module_scale)));
     }
     Ok(())
 }

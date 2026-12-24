@@ -31,22 +31,14 @@ pub(super) fn apply(bearer: usize, tag: &str, _: &str, p: &Value, effects: &mut 
 
 // Install the buffs in equipment order, before the first stat snapshot.
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_roster_setup.on(0, false, |battle| {
-        let drains: Vec<_> = battle
-            .player_effect_rosters()
-            .flat_map(|(effects, roster)| {
-                effects.seat_hooks::<Solvent>().iter().map(move |solvent| {
-                    (
-                        roster.start + solvent.bearer,
-                        drain_buff(&solvent.key, solvent.amount),
-                    )
-                })
-            })
-            .collect();
-        for (bearer, drain) in drains {
-            battle.actor_mut(bearer).put(drain);
-        }
-    });
+    hooks.on_roster_setup.on(0, false, |battle| start(battle, Landing::Opening));
+}
+
+pub(super) fn start(battle: &mut Battle, landing: Landing) {
+    for (bearer, solvent) in landing.items::<Solvent>(battle, |solvent| solvent.bearer) {
+        let drain = drain_buff(&solvent.key, solvent.amount);
+        battle.actor_mut(bearer).put(drain);
+    }
 }
 
 pub(super) fn lend(b: &mut Battle, unit: usize, tag: &str, p: &Value, scope: &shadow::ItemScope) {

@@ -1,11 +1,11 @@
 use serde_json::{Map, Value, json};
-use simcore_engine::engine::hooks::Hooks;
+use simcore_engine::engine::{Actor, Battle, Buff, hooks::Hooks};
+use simcore_engine::unit_content::UnitRow;
 use simcore_model::{
-    battle_spec::{place_on_ranged, resolved_unit_bonds},
     effect_content::*,
     json::{list, number},
 };
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 macro_rules! register_handlers {
     ($lookup:ident, $table:ident: $handler:ty, $install_hooks:ident; $($module:ident => $key:literal $([$($alias:literal),+])? $(, $metadata:expr)? $(=> $install:ident)?);+ $(;)?) => {
@@ -31,7 +31,7 @@ macro_rules! register_handlers {
 /// Iberia's splash, the kinetic
 /// bombardment and the guard system's
 /// attraction share this targeting rule.
-fn foe_aoe_candidate(actor: &simcore_engine::engine::Actor) -> bool {
+fn foe_aoe_candidate(actor: &Actor) -> bool {
     actor.is_selectable_foe()
 }
 
@@ -39,7 +39,7 @@ fn foe_aoe_candidate(actor: &simcore_engine::engine::Actor) -> bool {
 /// still requires them to be on the map. The Siracusa pulse,
 /// riot gear and the periodic Kazimierz pulse use this rule, including
 /// when a struck enemy spreads an effect to its own side.
-fn located_enemy(actor: &simcore_engine::engine::Actor) -> bool {
+fn located_enemy(actor: &Actor) -> bool {
     actor.is_enemy() && actor.alive && !actor.is_hidden()
 }
 
@@ -75,8 +75,8 @@ fn non_addition_damage(hit: &simcore_engine::engine::DamageEvent) -> bool {
         })
 }
 
-/// For effects present on the opening roster. Bench garrisons install separately.
-fn has_seat_hooks<T: std::fmt::Debug + 'static>(battle: &simcore_engine::engine::Battle) -> bool {
+/// For effects present on the opening roster.
+fn has_seat_hooks<T: std::fmt::Debug + 'static>(battle: &Battle) -> bool {
     battle
         .player_effect_rosters()
         .any(|(effects, _)| !effects.seat_hooks::<T>().is_empty())
@@ -106,17 +106,84 @@ pub fn install_hooks(hooks: &mut Hooks) {
     choices::install_hooks(hooks);
 }
 
-/// An operator that joins from the hand takes the seat's bond effects and installs its own battle traits.
-pub fn install_late_garrison(
-    battle: &mut simcore_engine::engine::Battle,
+/// What an effect's filter reads off a character: its position, whether it is elite, and its record.
+struct Character {
+    position: &'static str,
+    elite: bool,
+    definition: Value,
+}
+
+/// A bond, strategy, choice or item effect covers every character that passes its filter, and each takes it as
+/// it lands. The opening roster lands together (`prepare_player_rows`). A hand piece and a unit preset on the
+/// map land alone: each is a roster of one for the same installers, and joins the running seat. A map unit has
+/// no bonds, garrisons or items and is not a chess piece, so it is never elite.
+pub fn land(
+    battle: &mut Battle,
     unit: usize,
     player: &Value,
     input: &Value,
     data: &Value,
     layer_gains: bool,
 ) -> Result<(), String> {
-    synergies::install_late(battle, unit, player, input, data)?;
-    traits::install_late(battle, unit, player, input, data, layer_gains)
+    use simcore_model::unit_content::DeploymentPosition;
+    let actor = &battle.actors()[unit];
+    let operator = actor.is_operator();
+    let id = s(&input["chessId"]);
+    let content = actor.unit_content().expect("a landing character has a kit");
+    let position = match content.deployment_position {
+        Some(DeploymentPosition::Melee) => "MELEE",
+        Some(DeploymentPosition::Ranged) => "RANGED",
+        _ => "",
+    };
+    let mut definition = if operator {
+        data["units"][id].clone()
+    } else {
+        json!({})
+    };
+    definition["synergies"] = json!(actor.bonds);
+    if content.place_on_ranged {
+        definition["placeOnRanged"] = json!(true);
+    }
+    let character = Character {
+        position,
+        elite: id.ends_with("_b"),
+        definition,
+    };
+    let (effects, local) = battle
+        .owner_effects_mut(unit)
+        .expect("a landing character has a seat");
+    effects.buffs.resize_with(local + 1, Vec::new);
+    synergies::land(battle, unit, player, input, data, &character)?;
+    if operator {
+        traits::install_late(battle, unit, player, input, data, layer_gains)?;
+        equipment::land(battle, unit, input, data, &character)?;
+    }
+    presets::land(battle, unit, player, data, &character)?;
+    choices::land(battle, unit);
+    Ok(())
+}
+
+/// Put an arrival's resolved buffs on it, as the engine does for the opening roster.
+fn put_all(battle: &mut Battle, unit: usize, records: Vec<EffectBuff>) {
+    for record in records {
+        let mut buff = Buff::new(&record.key, record.mods);
+        buff.flags = record.flags;
+        buff.persist = true;
+        battle.actor_mut(unit).put(buff);
+    }
+}
+
+/// The characters of a seat that such an effect can cover (every profession but tokens and traps), on or off the
+/// field: its operators, those that joined from the hand, and the map's own units.
+fn seat_characters(battle: &Battle, seat: usize) -> Vec<usize> {
+    battle
+        .ally_indices()
+        .filter(|&i| masked_in(&battle.actors()[i]) && battle.field_slot(i) == seat)
+        .collect()
+}
+
+fn masked_in(actor: &Actor) -> bool {
+    actor.is_operator() || actor.is_map_unit()
 }
 
 fn fields(value: &Value) -> impl Iterator<Item = (&String, &Value)> {
@@ -207,17 +274,19 @@ pub fn prepare_player(
     prepare_player_rows(
         player,
         data,
-        &resolved.iter().collect::<Vec<_>>(),
+        &resolved
+            .iter()
+            .map(|d| Arc::new(UnitRow::new(d.clone())))
+            .collect::<Vec<_>>(),
         layer_gains,
     )
 }
 
-/// `prepare_player` over borrowed unit definitions: the engine passes the roster rows as they are, without a
-/// copy of every definition per battle.
+/// `prepare_player` over the rows of the roster.
 pub fn prepare_player_rows(
     player: &Value,
     data: &Value,
-    resolved: &[&Value],
+    resolved: &[Arc<UnitRow>],
     layer_gains: bool,
 ) -> Result<PlayerEffects, String> {
     let units = list(&player["units"]);
@@ -238,7 +307,7 @@ pub fn prepare_player_rows(
     let mut definitions = Vec::with_capacity(units.len());
     let mut elite = Vec::with_capacity(units.len());
     let mut positions = Vec::with_capacity(units.len());
-    for (input, def) in units.iter().zip(resolved) {
+    for (input, unit) in units.iter().zip(resolved) {
         if input["kind"] == "token" {
             definitions.push(Cow::Borrowed(&Value::Null));
             elite.push(false);
@@ -247,25 +316,25 @@ pub fn prepare_player_rows(
         }
         let id = s(&input["chessId"]);
         let definition = &data["units"][id];
-        if definition.is_null() || def.is_null() {
+        if definition.is_null() || unit.definition.is_null() {
             return Err(unsupported("unit effect definition", id));
         }
-        let mut row = match resolved_unit_bonds(def) {
-            Some(bonds) if definition["synergies"].as_array() != Some(bonds) => {
+        let mut row = match &unit.bonds {
+            Some(bonds) if !list(&definition["synergies"]).iter().eq(bonds) => {
                 let mut row = definition.clone();
-                row["synergies"] = Value::Array(bonds.clone());
+                row["synergies"] = json!(bonds);
                 Cow::Owned(row)
             }
             _ => Cow::Borrowed(definition),
         };
-        if place_on_ranged(def) && row["placeOnRanged"] != true {
+        if unit.place_on_ranged && row["placeOnRanged"] != true {
             row.to_mut()["placeOnRanged"] = Value::Bool(true);
         }
         definitions.push(row);
-        elite.push(enabled(&def["golden"]) || id.ends_with("_b"));
+        elite.push(unit.golden || id.ends_with("_b"));
         positions.push(
-            def["position"]
-                .as_str()
+            unit.position
+                .as_deref()
                 .unwrap_or(s(&definition["position"])),
         );
     }
@@ -273,7 +342,11 @@ pub fn prepare_player_rows(
     traits::opening_temp_layers(player, &definitions, data, layer_gains, &mut effects);
     synergies::install(player, data, &positions, &elite, &definitions, &mut effects)?;
     traits::install(player, &definitions, data, layer_gains, &mut effects)?;
-    equipment::install(units, data, &positions, &mut effects)?;
+    equipment::install(
+        units.iter().zip(&positions).enumerate().map(|(i, (input, position))| (i, input, *position)),
+        data,
+        &mut effects,
+    )?;
     presets::install(player, data, &elite, &definitions, &mut effects)?;
     choices::prepare(player, data, &mut effects)?;
     effects

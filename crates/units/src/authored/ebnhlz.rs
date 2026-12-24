@@ -3,10 +3,7 @@ use serde_json::json;
 use simcore_engine::engine::{
     Attr, Battle, Buff, DamageEvent, Flag, PushDirection, hooks::Hooks,
 };
-use std::{
-    collections::{HashMap, VecDeque},
-    rc::Rc,
-};
+use std::collections::{HashMap, VecDeque};
 
 const S1: &str = "skchr_ebnhlz_1";
 const S2: &str = "skchr_ebnhlz_2";
@@ -90,7 +87,7 @@ pub(super) fn configure(
     };
     unit.store_energy = Some(store);
     unit.install_owned_hooks = Some(install_tick);
-    unit.kit_config = Some(Rc::new(Config {
+    unit.kit_config = Some(std::sync::Arc::new(Config {
         skill,
         normal: n(&d["traitBb"], "times", 3.).max(1.) as usize,
         elite: n(t, "times_2", 0.) as usize,
@@ -165,7 +162,7 @@ fn summon(b: &mut Battle, i: usize) {
     for p in tiles.into_iter().take(count) {
         if let Some(j) = b.spawn_kit_token(i, REMNANT, p, |unit, d| {
             unit.profile.no_attack = true;
-            unit.kit_config = Some(Rc::new(Flash {
+            unit.kit_config = Some(std::sync::Arc::new(Flash {
                 summoned_at,
                 force: n(&d["skill"]["bb"], "force", 1.),
                 scale: n(&d["skill"]["bb"], "atk_scale", 1.),
@@ -194,6 +191,10 @@ fn summon(b: &mut Battle, i: usize) {
 }
 
 fn flash(b: &mut Battle, i: usize) {
+    // The cube arms only after its entrance.
+    if b.actors()[i].is_entering() {
+        return;
+    }
     if b.actors()[i].content().get::<Armed>().is_some_and(|f| f.0) {
         return;
     }
@@ -373,7 +374,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
         if b.actors()[i].is_enemy() {
-            for j in 0..b.operator_count() {
+            for j in b.ally_indices().collect::<Vec<_>>() {
                 if let Some(v) = b.actor_mut(j).content_mut().get_mut::<Energy>() {
                     v.flights.remove(&i);
                 }

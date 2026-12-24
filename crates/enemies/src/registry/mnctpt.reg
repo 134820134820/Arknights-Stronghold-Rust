@@ -1,1 +1,1 @@
-abilities 2949 "mnctpt"
+abilities 2949 "mnctpt" |e| vec![multi_hit(e.t("Attack.attack@times")), splash(e.t("Attack.attack@projectile_range"))]

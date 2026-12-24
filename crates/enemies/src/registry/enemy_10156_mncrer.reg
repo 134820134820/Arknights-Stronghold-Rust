@@ -1,1 +1,1 @@
-abilities 1800 "enemy10156Mncrer"
+abilities 1800 "enemy10156Mncrer" |e| vec![ally_heal(e.t("Boom.heal_scale"), e.t("Boom.projectile_range"))]

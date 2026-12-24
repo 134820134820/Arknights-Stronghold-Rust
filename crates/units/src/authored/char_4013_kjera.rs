@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, DamageEvent};
-use std::rc::Rc;
 
 const S2: &str = "skchr_kjera_2";
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", S2];
@@ -45,7 +44,7 @@ pub(super) fn configure(
         skill.attack.suppress_funnel = true;
     }
     unit.install_owned_hooks = Some(install_owned);
-    unit.kit_config = Some(Rc::new(Kjera {
+    unit.kit_config = Some(std::sync::Arc::new(Kjera {
         atk,
         ground_atk: n(t, "kjera_t_1[high].atk", atk),
         ground_tiles: n(t, "cnt", 2.) as usize,

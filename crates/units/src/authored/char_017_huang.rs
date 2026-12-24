@@ -1,10 +1,12 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag, HealOptions, StatusEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_huang_1", "skchr_huang_2", "skchr_huang_3"];
 
+/// S3's cuts: 1.4 s to the first, then 1 s apart.
+const FIRST_CUT: f64 = 1.4;
+const CUTS: u32 = 8;
 const RAMP: &str = "skill:huang:ramp";
 const PENETRATION: &str = "talent:huang:defPen";
 // Range 3-6.
@@ -58,6 +60,7 @@ struct State {
 struct Ramp {
     elapsed: f64,
     cycles: u32,
+    cuts: u32,
 }
 
 pub(super) fn configure(
@@ -86,7 +89,7 @@ pub(super) fn configure(
         }
         _ => k.attack.no_attack = true,
     }
-    u.kit_config = Some(Rc::new(Huang {
+    u.kit_config = Some(std::sync::Arc::new(Huang {
         first: Defib {
             threshold: n(first, "hp_ratio", 0.25),
             heal: n(first, "huang_t_1[heal].hp_ratio", 0.5),
@@ -296,28 +299,32 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         ramp.elapsed += DT;
-        // Eight cuts one second apart, then the maximum ramp and the burst at nine seconds.
-        if ramp.cycles == 9 || ramp.elapsed < f64::from(ramp.cycles + 1) - 1e-9 {
-            return;
-        }
-        ramp.cycles += 1;
+        let elapsed = ramp.elapsed + 1e-9;
+        let cut = ramp.cuts < CUTS && elapsed >= FIRST_CUT + f64::from(ramp.cuts);
+        ramp.cuts += u32::from(cut);
+        // The stat increase steps every second on its own clock and the burst comes at nine seconds.
+        let step = ramp.cycles < 9 && elapsed >= f64::from(ramp.cycles + 1);
+        ramp.cycles += u32::from(step);
         let cycle = ramp.cycles;
-        // The S3 stat increase reaches its final value 1.05 s before the skill ends.
-        let rate = (f64::from(cycle) / (k.duration - 1.05).max(1e-6)).min(1.);
-        if let Some(buff) = a.buffs().iter().find(|buff| buff.key == RAMP) {
-            let mut updated = Buff::new(
-                RAMP,
-                json!({"atkPct": c.attack_ramp * rate, "defPct": c.defense_ramp * rate}),
-            );
-            updated.seq = buff.seq;
-            a.put(updated);
+        if step {
+            // The S3 stat increase reaches its final value 1.05 s before the skill ends.
+            let rate = (f64::from(cycle) / (k.duration - 1.05).max(1e-6)).min(1.);
+            if let Some(buff) = a.buffs().iter().find(|buff| buff.key == RAMP) {
+                let mut updated = Buff::new(
+                    RAMP,
+                    json!({"atkPct": c.attack_ramp * rate, "defPct": c.defense_ramp * rate}),
+                );
+                updated.seq = buff.seq;
+                a.put(updated);
+            }
         }
-        if cycle == 9 {
-            finish(b, i, c);
-        } else {
+        if cut {
             for j in b.attack_range_candidates(i) {
                 skill_damage(b, i, j, attack(b, i));
             }
+        }
+        if step && cycle == 9 {
+            finish(b, i, c);
         }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {

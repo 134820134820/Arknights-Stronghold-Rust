@@ -3,7 +3,6 @@ use serde_json::json;
 use simcore_engine::engine::{
     Actor, Battle, Buff, DamageEvent, DeathReason, InjuryDodge, PushDirection, StatusEvent,
 };
-use std::rc::Rc;
 
 const S2: &str = "skchr_lmlee_2";
 const S3: &str = "skchr_lmlee_3";
@@ -111,7 +110,7 @@ pub(super) fn configure(
         }
         None
     };
-    u.kit_config = Some(Rc::new(Lee {
+    u.kit_config = Some(std::sync::Arc::new(Lee {
         pay: n(guard, "extra_cost", 0.).abs(),
         stun: n(guard, "stun", 0.),
         self_aspd: n(t, "lmlee_t_1[self].attack_speed", 0.),
@@ -334,51 +333,20 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(config) = b.actors()[i].unit_config::<Lee>().copied() else {
             return;
         };
-        b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
-            let i = b.hook_owner().unwrap();
+        b.hold_block_aura_on(i, Watch::ANYONE, move |b| {
             let a = &b.actors()[i];
-            let c = *a.unit_config::<Lee>().unwrap();
-            let own = "talent:lmlee:self";
-            let blocked: Vec<_> = a
-                .blocked_enemies()
-                .iter()
-                .copied()
-                .filter(|&j| b.actors()[j].alive)
-                .collect();
-            if !a.alive || blocked.is_empty() {
-                if a.buffs.iter().any(|f| f.key == own) {
-                    b.actor_mut(i).remove(own);
-                }
-                return;
+            let mut blocked = if a.alive { a.blocked_enemies().to_vec() } else { Vec::new() };
+            blocked.retain(|&j| b.actors()[j].alive);
+            let near = b.side_units_in_grid(i, Some(&RING), Some(true), 0, false).len();
+            let k = if near == config.alone { 2. } else { 1. };
+            if config.self_aspd != 0. {
+                let mods = (!blocked.is_empty()).then(|| json!({"aspd":config.self_aspd*k}));
+                b.hold_own(i, "talent:lmlee:self", mods);
             }
-            let k = if b
-                .side_units_in_grid(i, Some(&RING), Some(true), 0, false)
-                .len()
-                == c.alone
-            {
-                2.
-            } else {
-                1.
-            };
-            if c.self_aspd != 0.
-                && !a
-                    .buffs
-                    .iter()
-                    .any(|f| f.key == own && f.mods()["aspd"] == c.self_aspd * k)
-            {
-                b.actor_mut(i)
-                    .put(Buff::new(own, json!({"aspd":c.self_aspd*k})));
-            }
-            if c.enemy_aspd != 0. {
-                for j in blocked {
-                    let mut f = Buff::new(
-                        &format!("talent:lmlee:foe:{}", i + 1),
-                        json!({"aspd":c.enemy_aspd*k}),
-                    );
-                    f.left = 0.1;
-                    f.source = Some(i);
-                    b.actor_mut(j).put(f);
-                }
+            if config.enemy_aspd != 0. {
+                let key = format!("talent:lmlee:foe:{}", i + 1);
+                let aspd = config.enemy_aspd * k;
+                b.lease_on(&blocked, &key, i, aspd, || json!({"aspd":aspd}));
             }
         });
         if config.paper.is_some() {

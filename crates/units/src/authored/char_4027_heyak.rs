@@ -1,9 +1,8 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DT, DamageEvent, Flag, MASS_LOSS, SpGainOptions, SpSource, StatusEvent, hooks::Hooks,
+    Battle, Buff, DT, DamageEvent, Flag, MASS_LOSS, SpGainOptions, SpSource, hooks::Hooks,
 };
-use std::rc::Rc;
 
 const S1: &str = "skchr_heyak_1";
 const S2: &str = "skchr_heyak_2";
@@ -12,7 +11,6 @@ pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 const WEIGHTLESS: &str = "heyak:weightless";
 const AWAY: &str = "heyak:away";
-const FRAGILE_EVERY: f64 = 0.2; // seconds between Fragile refreshes
 
 #[derive(Clone, Copy, Debug)]
 struct Hooleyak {
@@ -102,7 +100,7 @@ pub(super) fn configure(
         }
     }
     let min = n(bb, "attack@min_atk_scale", 0.);
-    unit.kit_config = Some(Rc::new(Hooleyak {
+    unit.kit_config = Some(std::sync::Arc::new(Hooleyak {
         lift: if k.id == S1 {
             n(bb, "levitate", 0.)
         } else {
@@ -236,7 +234,12 @@ fn update_weightless(b: &mut Battle, i: usize, c: Hooleyak) {
     } else {
         vec![]
     };
-    let enemies: Vec<_> = b.field_foes().map(|(j, _)| j).collect();
+    // Outside the range only one that still holds the state matters.
+    let enemies: Vec<_> = b
+        .field_foes()
+        .filter(|(j, e)| e.buff(WEIGHTLESS).is_some() || in_range.contains(j))
+        .map(|(j, _)| j)
+        .collect();
     b.lease_aura(
         enemies,
         WEIGHTLESS,
@@ -274,7 +277,7 @@ pub(super) fn install(h: &mut Hooks) {
                     b.status(i, j, Status::Silence, c.silence);
                 }
             });
-        b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
+        b.hooks_mut().on_tick.watch(i, Watch::ANYONE | Watch::HEALTH, |b, _| {
             let Some(i) = b.hook_owner() else { return };
             let Some(c) = b.actors()[i].unit_config::<Hooleyak>().copied() else {
                 return;
@@ -282,20 +285,15 @@ pub(super) fn install(h: &mut Hooks) {
             update_weightless(b, i, c);
         });
         if c.fragile > 0. {
-            b.every_owned_effect(i, FRAGILE_EVERY, true, move |b| {
-                if b.actors()[i].alive && !b.actors()[i].hidden {
-                    for j in b.range_targets_in_index_order(i, false) {
-                        if !b.actors()[j].flag(Flag::Sleep)
-                            && b.actors()[j].hp_ratio() < c.fragile_below - 1e-9
-                        {
-                            let mut event =
-                                StatusEvent::new(Status::ArtsFragile, FRAGILE_EVERY + 0.1);
-                            event.value = Some(c.fragile);
-                            b.apply_status(Some(i), j, event);
-                        }
-                    }
-                }
-                true
+            b.hold_aura_on(i, Watch::ANYONE | Watch::HEALTH, move |b| {
+                let on = b.actors()[i].alive && !b.actors()[i].hidden;
+                let mut foes =
+                    if on { b.range_targets_in_index_order(i, false) } else { Vec::new() };
+                foes.retain(|&j| {
+                    let e = &b.actors()[j];
+                    !e.flag(Flag::Sleep) && e.hp_ratio() < c.fragile_below - 1e-9
+                });
+                b.lease_status_on(&foes, Status::ArtsFragile, i, c.fragile);
             });
         }
         if b.actors()[i]

@@ -4,7 +4,7 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore::pack::Pack;
-use simcore_engine::engine::{Battle, SkillActivation, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Flag, SkillActivation, SpGainOptions, SpSource};
 use simcore_model::unit_content::{CastHit, CastHold, HoldEnd, SkillCast, SpellTargets};
 
 fn cast(skill: &str) -> Result<SkillCast, String> {
@@ -111,12 +111,12 @@ fn ability_cooldown_runs_past_a_capped_clip_unless_reset() {
     assert_eq!(turdus.hold.cooldown_past_cast(1.2), 0.0);
 }
 
-// skchr_aglna2_2 chants before the skill: a glide of 4 tiles at speed 4.8 (0.833 s), during which the takeoff
-// plays, then 1 s of landing.
+// skchr_aglna2_2 chants before the skill: the takeoff (0.333 s), a glide of 4 tiles at speed 4.8 along its curve
+// (23 frames), then the end of the takeoff (1 s).
 #[test]
 fn angelina_s2_chants_until_her_glide_lands() {
     let c = cast("skchr_aglna2_2").unwrap();
-    assert!((c.chant - 1.833333).abs() < 1e-6);
+    assert!((c.chant - 2.1).abs() < 1e-6);
 }
 
 // The skill takes effect after its pre-delay. skchr_turdus_2's heal lands 0.6 s into the clip, scaled with it
@@ -258,4 +258,123 @@ fn turdus_s2_pays_at_the_start_and_heals_on_the_attack_event() {
     }
     let spell = b.time() - cast;
     assert!((spell - 0.6).abs() < 0.05, "spell at {spell}");
+}
+
+/// Times at which unit 0 releases an attack.
+#[derive(Debug, Default)]
+struct Strikes(Vec<f64>);
+
+fn watch_strikes(b: &mut Battle) {
+    b.hooks_mut().on_attack.on(0, false, |b, i, _, _, _| {
+        if i == 0 {
+            let now = b.time();
+            b.content_mut().get_or_default::<Strikes>().0.push(now);
+        }
+    });
+}
+
+fn strikes_since(b: &Battle, start: f64) -> Vec<i32> {
+    b.content()
+        .get::<Strikes>()
+        .map(|s| s.0.iter().map(|t| ((t - start) * 30.).round() as i32).collect())
+        .unwrap_or_default()
+}
+
+// skchr_yu_3 leaves the SKILL state as its opening clip (1.6 s) ends, though its aura lasts the skill's 40 s:
+// she attacks through the skill. skchr_yu_2 keeps its whole clip.
+#[test]
+fn yu_s3_leaves_the_skill_state_with_its_opening_clip() {
+    let c = SkillCast::of_skill("skchr_yu_3", &json!({}), 40.0).unwrap();
+    let end = c.hold.end(1.6);
+    assert!(end.exit, "{:?}", c.hold);
+    assert!((end.seconds - 1.6).abs() < 1e-9);
+    let c = SkillCast::of_skill("skchr_yu_2", &json!({}), 0.0).unwrap();
+    assert_eq!(c.hold.end(1.6), HoldEnd { seconds: 1.6, exit: false });
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn yu_attacks_through_s3_and_recovers_sp_as_it_ends() {
+    let mut b = crate::spell_field::field("chess_char_4_07_a", 2);
+    watch_strikes(&mut b);
+    // her range is her own tile
+    while b.actors()[0].blocked_enemies().is_empty() {
+        support::step(&mut b).unwrap();
+    }
+    crate::spell_field::cast(&mut b);
+    let start = b.time();
+    b.content_mut().get_or_default::<Strikes>().0.clear();
+    let (mut end, mut sp) = (None, None);
+    for f in 1..=1400 {
+        support::step(&mut b).unwrap();
+        let a = &b.actors()[0];
+        if !a.active {
+            end.get_or_insert(f);
+        }
+        if a.skill_points() > 0. {
+            sp.get_or_insert(f);
+        }
+    }
+    let (end, sp) = (end.unwrap(), sp.unwrap());
+    let during: Vec<_> = strikes_since(&b, start)
+        .into_iter()
+        .filter(|&f| f <= end)
+        .collect();
+    // none in the 48-frame clip, the first within a wind-up of it, then one per attack interval
+    assert!((48..=66).contains(&during[0]), "{during:?}");
+    assert!(during.len() >= 20, "{during:?}");
+    assert!((0..=1).contains(&(sp - end)), "end {end}, SP {sp}");
+}
+
+/// The frame after the cast on which skchr_judge_1's hammer lands with `charges` stored.
+fn judge_hammer(charges: usize) -> (i32, bool) {
+    let mut b = crate::spell_field::field("chess_char_4_16_a", 0);
+    watch_strikes(&mut b);
+    let k = b.actors()[0].skill_definition().unwrap().clone();
+    assert!(k.charges > 1);
+    let j = crate::spell_field::enemy(&b);
+    for _ in b.actors()[0].charges()..charges.min(k.charges) {
+        b.add_skill_charge(0);
+    }
+    let casts = b.actors()[0].skill_casts();
+    let mut start = None;
+    for _ in 0..200 {
+        support::step(&mut b).unwrap();
+        if start.is_none() && b.actors()[0].skill_casts() > casts {
+            start = Some(b.time());
+            b.content_mut().get_or_default::<Strikes>().0.clear();
+        }
+        if let Some(start) = start
+            && let Some(&f) = strikes_since(&b, start).first()
+        {
+            return (f, b.actors()[j].flag(Flag::Stun));
+        }
+    }
+    panic!("no hammer");
+}
+
+// With every charge stored skchr_judge_1 plays another clip: the hammer lands at 0.3 s instead of 0.566667 s.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn judge_s1_strikes_faster_with_every_charge_stored() {
+    let (full, stunned) = judge_hammer(9);
+    let (single, _) = judge_hammer(1);
+    assert!(stunned);
+    assert_eq!((full, single), (9, 17));
+}
+
+// 30 frames of the skill's opening, 10 of the takeoff, the 23-frame glide, 30 of the takeoff's end.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn angelina_s2_opens_93_frames_after_the_cast() {
+    let mut b = crate::spell_field::field("char_1015_aglna2", 1);
+    crate::spell_field::cast(&mut b);
+    // the cast came after a frame: the first step is its frame 0
+    let open = (0..200)
+        .find(|_| {
+            support::step(&mut b).unwrap();
+            b.actors()[0].active
+        })
+        .unwrap();
+    assert_eq!(open, 93);
 }

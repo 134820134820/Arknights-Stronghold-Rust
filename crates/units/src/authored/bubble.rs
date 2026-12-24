@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, hooks::Hooks};
-use std::rc::Rc;
 const SPIKE_OBSERVER: &str = "bubble:spikeObserver";
 pub(super) const SKILLS: &[&str] = &["skcom_def_up[2]", "skchr_bubble_2"];
 #[derive(Debug, Clone, Copy)]
@@ -32,7 +31,7 @@ pub(super) fn configure(
     });
     u.install_owned_hooks = Some(install_bubble);
     let cut = n(t, "atk", 0.);
-    u.kit_config = Some(Rc::new(Bubble {
+    u.kit_config = Some(std::sync::Arc::new(Bubble {
         cut,
         cut_mod: crate::layers::passive_layer_mod(d, "天赋 1", "atk", Some(cut))
             .unwrap_or(("atkPct", cut)),

@@ -1,1 +1,5 @@
-abilities 3047 "courtMage"
+abilities 3047 "courtMage" |e| vec![
+    apoptosis(e.t("epdamage.attack@ep_damage_ratio")),
+    chain(e.t("epdamage.attack@max_target"), e.t("epdamage.attack@chain.atk_scale")),
+    death_spawn(1.),
+]

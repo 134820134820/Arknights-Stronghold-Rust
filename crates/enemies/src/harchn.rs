@@ -5,7 +5,7 @@ use super::*;
 const CLIP: f64 = 1.0;
 const SUMMON: f64 = 0.566667;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     skill: Value,
     summon_count: usize,

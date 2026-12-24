@@ -1,1 +1,12 @@
-abilities 2946 "mcmstr"
+abilities 2946 "mcmstr" |e| vec![
+    ground_only(),
+    splash(1.5),
+    conditional_damage(e.t("combat.attack@mcmstr_rage_attack.atk_scale")),
+    phase_change(2.),
+    rebirth(e.t("reborn.duration"), 1.),
+    death_blast(e.s("bomb[reborning]", "atk_scale"), 3.),
+    stun(e.s("bomb[reborning]", "stun"), 3.),
+    unblockable_phase(),
+    armor_up(e.t("bird_run.def"), 0., e.t("bird_run.magic_resistance")),
+    self_decay(e.t("bird_run.damage"), 0.),
+]

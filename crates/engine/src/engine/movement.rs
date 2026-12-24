@@ -38,12 +38,12 @@ pub(super) fn steering(key: &str) -> (f64, f64) {
     }
 }
 fn clamp_magnitude(x: f64, y: f64, max: f64) -> (f64, f64) {
-    let m = hypot(x, y);
-    if m > max && m > 0. {
-        (x * max / m, y * max / m)
-    } else {
-        (x, y)
+    // Most steps stay below the limit and need no length.
+    if x * x + y * y <= max * max {
+        return (x, y);
     }
+    let m = hypot(x, y);
+    (x * max / m, y * max / m)
 }
 
 // The same length decides arrival, movement and the steering direction.
@@ -57,7 +57,8 @@ fn predicted_position(
     (distance, (distance <= travel).then_some((tx - ox, ty - oy)))
 }
 
-fn position_tile((x, y): (f64, f64)) -> Tile {
+#[inline]
+pub(super) fn position_tile((x, y): (f64, f64)) -> Tile {
     (crate::math::round_to_i32(y), crate::math::round_to_i32(x))
 }
 
@@ -127,25 +128,25 @@ fn obstacle_avoid_force(grid: &Grid, (r, c): Tile, x: f64, y: f64) -> (f64, f64)
         let m = hypot(bx, by);
         return if m > 0. { (bx / m, by / m) } else { (0., 0.) };
     }
+    // Only the obstacles on the sides the footprint leans over push it.
+    let (dx, dy) = (x - f64::from(c), y - f64::from(r));
+    let (dc, dr) = (if dx > 0. { 1 } else { -1 }, if dy > 0. { 1 } else { -1 });
+    let probe_x = f64::from(dc) * HALF_BODY_WIDTH + x;
+    let (px, py) = ((probe_x - f64::from(c)).abs() - 0.25, dy.abs() - 0.25);
+    let blocked = |dr, dc| valid((r + dr, c + dc)) && grid.obstacle_like((r + dr, c + dc));
     let (mut fx, mut fy) = (0., 0.);
-    for (dr, dc) in EIGHT {
-        let t = (r + dr, c + dc);
-        if !valid(t) || !grid.obstacle_like(t) {
-            continue;
-        }
-        let probe_x = dc as f64 * HALF_BODY_WIDTH + x;
-        let px = f64::from(dc.abs()) * (((probe_x - c as f64) * dc as f64).max(0.) - 0.25);
-        let py = f64::from(dr.abs()) * (((y - r as f64) * dr as f64).max(0.) - 0.25);
-        if px > 0. && py > 0. {
-            let mean = (px + py) * 0.5;
-            fx -= 2. * mean * dc as f64;
-            fy -= 2. * mean * dr as f64;
-        } else if dr.abs() + dc.abs() == 1 && (px > 0. || py > 0.) {
-            fx -= 2. * px * dc as f64;
-            fy -= 2. * py * dr as f64;
-        }
+    if px > 0. && blocked(0, dc) {
+        fx += px;
     }
-    (fx, fy)
+    if py > 0. && blocked(dr, 0) {
+        fy += py;
+    }
+    if px > 0. && py > 0. && blocked(dr, dc) {
+        let mean = (px + py) * 0.5;
+        fx += mean;
+        fy += mean;
+    }
+    (-2. * fx * f64::from(dc), -2. * fy * f64::from(dr))
 }
 
 pub(super) struct BlockWalk {
@@ -153,188 +154,260 @@ pub(super) struct BlockWalk {
     detached: Option<Rc<[usize]>>,
 }
 
-/// A fixed ground blocker must occupy the same tile or an orthogonal neighbor.
-/// Store candidate slots by row and column, padded by one for edge queries.
-/// Mobile summons bypass the tile rule and must always get a distance check.
-#[derive(Default)]
-struct GroundContacts {
-    rows: [u64; targeting::ROWS as usize + 2],
-    cols: [u64; targeting::COLS as usize + 2],
-    anywhere: u64,
+/// Each blocker looks for enemies on the first turn of a deployment and on every third turn after it, whether or
+/// not it has a slot free.
+const BLOCK_SEARCH_TURNS: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct BlockTicker {
+    deployment: u32,
+    left: u8,
 }
 
-impl GroundContacts {
-    fn insert(&mut self, slot: usize, tile: Option<Tile>) {
-        let bit = 1_u64 << slot;
-        if let Some((r, c)) = tile.filter(|&p| Grid::on_stage(p)) {
-            self.rows[r as usize + 1] |= bit;
-            self.cols[c as usize + 1] |= bit;
-        } else {
-            self.anywhere |= bit;
-        }
-    }
+/// The least distance between a blocker and the enemy it holds.
+const MIN_BLOCK_DISTANCE: f64 = 0.5;
+/// Frames of the 0.2 s glide.
+const BLOCK_SLIDE_TURNS: u8 = 6;
 
-    fn near(&self, (r, c): Tile) -> u64 {
-        let (r, c) = (r as usize, c as usize);
-        self.anywhere
-            | (self.rows[r + 1] & (self.cols[c] | self.cols[c + 1] | self.cols[c + 2]))
-            | (self.cols[c + 1] & (self.rows[r] | self.rows[r + 2]))
-    }
+/// A held enemy on its way to where it will stand.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlockSlide {
+    from: (f64, f64),
+    to: (f64, f64),
+    turns: u8,
 }
 
-/// Deployment and block changes go through recalc; allied moves use set_position.
-/// A departed ally may remain in the list until the next refresh. Check liveness,
-/// capacity, terrain and exact distance at contact, never at indexing time.
-#[derive(Default)]
-pub(super) struct Blockers {
-    ground: Vec<usize>,
-    air: Vec<usize>,
-    tiles: GroundContacts,
-}
-
-impl Blockers {
-    fn candidates(&self, flying: bool, tile: Tile) -> impl Iterator<Item = usize> {
-        // Unusual rosters and enemies just outside the board use the full list.
-        let mut mask = 0;
-        let fallback = if flying {
-            &self.air[..]
-        } else if self.ground.len() <= u64::BITS as usize && Grid::on_stage(tile) {
-            mask = self.tiles.near(tile);
-            &[]
-        } else {
-            &self.ground[..]
-        };
-        std::iter::from_fn(move || {
-            if mask == 0 {
-                return None;
-            }
-            let slot = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            Some(self.ground[slot])
-        })
-        .chain(fallback.iter().copied())
+impl Actor {
+    /// Where the held enemy comes to stand.
+    fn block_position(&self) -> (f64, f64) {
+        self.block_slide.map_or(self.position(), |slide| slide.to)
     }
 }
 
 impl Battle {
-    fn refresh_blockers(&mut self) {
-        let list = &mut self.blockers;
-        list.ground.clear();
-        list.air.clear();
-        list.tiles = GroundContacts::default();
-        for i in (0..self.n_ops).chain(self.added_allies.iter().copied()) {
-            let ally = &self.actors[i];
-            if ally.alive && ally.s.block > 0. {
-                if list.ground.len() < u64::BITS as usize {
-                    let tile = (!ally.mobile_summon()).then(|| ally.tile());
-                    list.tiles.insert(list.ground.len(), tile);
+    /// Every ally on the field takes its turn, one after the other in deployment order: a unit acts, then looks
+    /// for enemies to block. So what a new block does to the enemy is there for the units deployed later, in the
+    /// same frame, and not for the blocker's own strike. A unit that comes in meanwhile takes its turn after all
+    /// others.
+    pub(super) fn ally_turns(&mut self) {
+        let mut order = std::mem::take(&mut self.ally_order);
+        // Nobody came or went since it was sorted: every deployment moves the revision on.
+        let mut sorted = self.buff_seq.unmoved(self.ally_order_at, self.buff_seq.allies());
+        self.ally_order_at = self.buff_seq.allies();
+        let mut done = 0;
+        loop {
+            let created = self.seq;
+            if !std::mem::take(&mut sorted) {
+                order.clear();
+                order.extend(self.allies().filter(|(_, a)| a.alive && a.seq > done).map(|(i, a)| (a.seq, i)));
+                order.sort_unstable();
+            }
+            if done > 0 {
+                // What is left is this frame's arrivals only.
+                self.ally_order_at = u64::MAX;
+            }
+            for &(seq, i) in &order {
+                done = seq;
+                let here = |b: &Self| b.actors[i].alive && b.actors[i].seq == seq;
+                if here(self) && self.actors[i].acting {
+                    self.ally_turn(i);
+                    if here(self) {
+                        self.entrance_tick(i);
+                    }
                 }
-                list.ground.push(i);
-                if ally.flag(Flag::BlockFly) {
-                    list.air.push(i);
+                if here(self) {
+                    self.block_turn(i);
                 }
             }
+            // Every unit that comes in takes a new sequence number.
+            if self.seq == created {
+                break;
+            }
         }
-        self.buff_seq.blockers_valid.set(true);
+        self.ally_order = order;
     }
 
-    pub(super) fn check_block(&mut self, i: usize) -> bool {
-        let a = &self.actors[i];
-        if a.blocker.is_some() {
-            return true;
+    /// The end of a unit's turn: a unit that cannot block lets go, then its search counter runs.
+    fn block_turn(&mut self, i: usize) {
+        let a = &mut self.actors[i];
+        if a.block_ticker.deployment != a.seq {
+            a.block_ticker = BlockTicker {
+                deployment: a.seq,
+                left: 0,
+            };
         }
-        if a.hidden
-            || [Flag::Unblockable, Flag::Levitate, Flag::Fear, Flag::Sleep]
-                .into_iter()
-                .any(|flag| a.flag(flag))
-        {
-            return false;
+        a.block_ticker.left = a.block_ticker.left.saturating_sub(1);
+        let search = a.block_ticker.left == 0;
+        if search {
+            a.block_ticker.left = BLOCK_SEARCH_TURNS;
         }
-        let flying = a.is_flying();
-        if !self.buff_seq.blockers_valid.get() {
-            self.refresh_blockers();
+        if !a.held.is_empty() && (a.hidden || a.flag(Flag::NoBlock) || a.flag(Flag::Sleep)) {
+            self.release_held(i);
         }
-        let a = &self.actors[i];
-        let (r, c) = a.tile();
-        let mut best = None;
-        for j in self.blockers.candidates(flying, (r, c)) {
-            let b = &self.actors[j];
-            if !b.alive || b.hidden {
-                continue;
-            }
-            // The tile masks only prune impossible contacts. The actual radius
-            // and block capacity can change between two enemies in the same tick.
-            let dist = Self::block_contact_distance(a, b, flying);
-            if dist.is_infinite() {
-                continue;
-            }
-            let mobile = b.mobile_summon();
-            let p = b.tile();
-            if !mobile
-                && ((r - p.0).abs() > 1 || (c - p.1).abs() > 1 || !flying && r != p.0 && c != p.1)
-                || !self.blocker_for(j, i, flying)
-            {
-                continue;
-            }
-            // Ordinary tiles are scanned in row/column order, then mobile allies in entity order.
-            // The first candidate wins an exact distance tie.
-            let scan = if mobile { (1, (0, 0), j) } else { (0, p, j) };
-            if best.is_none_or(|(bd, bp)| (dist, scan) < (bd, bp)) {
-                best = Some((dist, scan));
-            }
-        }
-        if let Some((_, (_, _, j))) = best {
-            self.actors[i].fields.blocker = Some(j);
-            self.actors[j].held.push(i);
-            self.on_blocked(j, i);
-            true
-        } else {
-            false
-        }
-    }
-    /// Refresh nearby live contacts before a just-redeployed blocker takes its first turn.
-    pub fn refresh_block_contacts(&mut self, blocker: usize) {
-        let (row, col) = self.actors[blocker].tile();
-        let mut candidates = Vec::new();
-        for (i, enemy) in self.field_foes() {
-            let (r, c) = enemy.tile();
-            if !enemy.hidden
-                && enemy.blocker.is_none()
-                && (r - row).abs() <= 1
-                && (c - col).abs() <= 1
-            {
-                candidates.push(i);
-            }
-        }
-        // Candidates are ranked by squared distance before block capacity is spent.
-        // Distances within the same 0.001 bucket keep the existing order.
-        let source = &self.actors[blocker];
-        candidates.sort_by_key(|&i| {
-            let enemy = &self.actors[i];
-            let dx = enemy.x - source.x;
-            let dy = enemy.y - source.y;
-            ((dx * dx + dy * dy) / 0.001).floor() as u32
-        });
-        for i in candidates {
-            // A previous contact may have consumed capacity or triggered a reaction.
-            if self.actors[i].alive {
-                self.check_block(i);
-            }
+        if search {
+            self.search_blockees(i);
         }
     }
 
-    // Check the blocker's contact radius separately.
-    pub(super) fn blocker_for(&self, blocker: usize, enemy: usize, flying: bool) -> bool {
+    /// One blocker fills its free slots from the enemies in contact, nearest first. An enemy too large for the
+    /// slots left is passed over for the next one. Enemies already held, by this unit or another, are not
+    /// candidates, so nobody is ever swapped out. Called directly it is an immediate search, which leaves the
+    /// counter's phase alone: when a liberator opens its skill, and when a hook or net lets go of its target
+    /// ([`Battle::release_hook`]).
+    pub fn search_blockees(&mut self, blocker: usize) {
         let b = &self.actors[blocker];
-        let Some(e) = &self.actors[enemy].enemy else {
-            return false;
+        // No contact radius reaches further than this on either axis.
+        let reach = 0.9 * (1. + b.add(Attr::BlockRadiusScale)).abs().max(1.);
+        let near = |e: &Actor| (e.x - b.x).abs() <= reach && (e.y - b.y).abs() <= reach;
+        if !self.field_foes().any(|(_, e)| near(e)) && self.buff_seq.may_skip() {
+            return;
+        }
+        let mut room = self.block_room(blocker);
+        if room <= 0. {
+            return;
+        }
+        // By the squared distance in steps of 0.001, then the first created.
+        let mut near: Vec<(u32, usize)> = self
+            .field_foes()
+            .filter_map(|(j, _)| {
+                let distance = self.block_contact(blocker, j)?;
+                Some(((distance / 0.001) as u32, j))
+            })
+            .collect();
+        near.sort_unstable();
+        near.retain(|&(_, j)| {
+            let volume = self.actors[j].enemy.as_ref().unwrap().block_cnt;
+            let fits = room > 0. && volume <= room;
+            if fits {
+                room -= volume;
+            }
+            fits
+        });
+        for (_, j) in near {
+            // Check again: an earlier contact may have triggered a reaction.
+            let volume = self.actors[j].enemy.as_ref().unwrap().block_cnt;
+            if volume <= self.block_room(blocker) && self.block_contact(blocker, j).is_some() {
+                self.hold_enemy(blocker, j);
+            }
+        }
+    }
+
+    /// Take an enemy, which then glides to where it will stand.
+    pub(crate) fn hold_enemy(&mut self, blocker: usize, enemy: usize) {
+        let to = self.block_stand(blocker, enemy);
+        let held = &mut self.actors[enemy];
+        held.block_slide = Some(BlockSlide {
+            from: held.position(),
+            to,
+            turns: 0,
+        });
+        held.fields.presence.set_blocker(Some(blocker));
+        self.actors[blocker].held.push(enemy);
+        self.on_blocked(blocker, enemy);
+    }
+
+    /// Where a newly held enemy comes to stand: at least half a tile from the blocker, and turned around it away
+    /// from any enemy already standing there.
+    fn block_stand(&self, blocker: usize, enemy: usize) -> (f64, f64) {
+        let normalized = |(x, y): (f64, f64)| {
+            let length = hypot(x, y);
+            if length > 1e-5 {
+                (x / length, y / length)
+            } else {
+                (0., 0.)
+            }
         };
+        let (cx, cy) = self.actors[blocker].position();
+        let e = &self.actors[enemy];
+        let mut offset = (e.x - cx, e.y - cy);
+        if hypot(offset.0, offset.1) < MIN_BLOCK_DISTANCE {
+            let (x, y) = normalized(offset);
+            offset = (x * MIN_BLOCK_DISTANCE, y * MIN_BLOCK_DISTANCE);
+        }
+        let gap = |j: usize| {
+            let (x, y) = self.actors[j].block_position();
+            (cx + offset.0 - x, cy + offset.1 - y)
+        };
+        let held = &self.actors[blocker].held;
+        if held.iter().all(|&j| {
+            let (x, y) = gap(j);
+            x * x + y * y >= 0.01
+        }) {
+            return (cx + offset.0, cy + offset.1);
+        }
+        let mut turn = (0., 0.);
+        for &j in held {
+            let away = gap(j);
+            let distance = hypot(away.0, away.1);
+            if distance < 0.1 {
+                let (x, y) = self.actors[j].block_position();
+                let (x, y) = normalized((y - cy, cx - x));
+                turn = (turn.0 + x, turn.1 + y);
+            } else if distance < 0.4 {
+                let (x, y) = normalized(away);
+                let weight = (0.4 - distance) * 50.;
+                turn = (turn.0 + x * weight, turn.1 + y * weight);
+            }
+        }
+        let (x, y) = normalized(turn);
+        let radius = hypot(offset.0, offset.1);
+        let (x, y) = normalized((x * 0.2 + offset.0, y * 0.2 + offset.1));
+        (cx + x * radius, cy + y * radius)
+    }
+
+    /// The 0.2 s glide of a held enemy to its stand.
+    pub(super) fn slide_to_stand(&mut self, i: usize) {
+        let enemy = &mut self.actors[i];
+        let Some(slide) = &mut enemy.block_slide else {
+            return;
+        };
+        slide.turns += 1;
+        let part = f64::from(slide.turns) / f64::from(BLOCK_SLIDE_TURNS);
+        let at = (
+            slide.from.0 + (slide.to.0 - slide.from.0) * part,
+            slide.from.1 + (slide.to.1 - slide.from.1) * part,
+        );
+        if slide.turns == BLOCK_SLIDE_TURNS {
+            enemy.block_slide = None;
+        }
+        enemy.place_at(at);
+        enemy.clear_route();
+    }
+
+    fn block_room(&self, blocker: usize) -> f64 {
+        let b = &self.actors[blocker];
+        let used: f64 = b
+            .held
+            .iter()
+            .filter_map(|&j| self.actors[j].enemy.as_ref())
+            .map(|e| e.block_cnt)
+            .sum();
+        b.s.block - used
+    }
+
+    /// The squared distance to an enemy this unit could hold now, slots aside.
+    fn block_contact(&self, blocker: usize, enemy: usize) -> Option<f64> {
+        let e = &self.actors[enemy];
+        if e.blocker.is_some()
+            || !e.alive
+            || e.hidden
+            || e.any_flag(const { flag_mask([Flag::Unblockable, Flag::Levitate, Flag::Fear, Flag::Sleep]) })
+        {
+            return None;
+        }
+        let b = &self.actors[blocker];
+        let flying = e.is_flying();
+        let distance = Self::block_contact_distance(e, b, flying)?;
+        self.blocker_for(blocker, flying).then_some(distance)
+    }
+
+    // Check the slots and the contact radius separately.
+    fn blocker_for(&self, blocker: usize, flying: bool) -> bool {
+        let b = &self.actors[blocker];
         if b.is_enemy()
             || !b.alive
             || b.hidden
-            || [Flag::NoBlock, Flag::Sleep, Flag::NoNewBlock]
-                .into_iter()
-                .any(|flag| b.flag(flag))
+            || b.any_flag(const { flag_mask([Flag::NoBlock, Flag::Sleep, Flag::NoNewBlock]) })
         {
             return false;
         }
@@ -347,16 +420,10 @@ impl Battle {
                 return false;
             }
         }
-        let used: f64 = b
-            .held
-            .iter()
-            .filter_map(|&j| self.actors[j].enemy.as_ref())
-            .map(|e| e.block_cnt)
-            .sum();
-        b.s.block > 0. && used + e.block_cnt <= b.s.block
+        true
     }
 
-    pub(super) fn block_contact_distance(enemy: &Actor, blocker: &Actor, flying: bool) -> f64 {
+    fn block_contact_distance(enemy: &Actor, blocker: &Actor, flying: bool) -> Option<f64> {
         let dx = enemy.x - blocker.x;
         let dy = enemy.y - blocker.y;
         let distance = dx * dx + dy * dy;
@@ -369,22 +436,20 @@ impl Battle {
         } else {
             0.49999037
         };
-        if distance < radius {
-            distance
-        } else {
-            f64::INFINITY
-        }
+        (distance <= radius).then_some(distance)
     }
 
     pub(super) fn unblock(&mut self, i: usize) {
         if let Some(owner) = self.actors[i].blocker {
             self.actors[owner].held.retain(|j| *j != i);
             self.unblock_from(i);
+            self.on_unblocked(owner, i);
         }
     }
     /// Clear the blocked state of an enemy already off its blocker's list; a hiding enemy re-hides later.
     fn unblock_from(&mut self, i: usize) {
-        self.actors[i].fields.blocker = None;
+        self.actors[i].fields.presence.set_blocker(None);
+        self.actors[i].block_slide = None;
         self.actors[i].suppress_stealth_on_release();
     }
     /// Change an enemy's exact coordinates without changing its route leg or blocker.
@@ -427,16 +492,25 @@ impl Battle {
         true
     }
 
+    /// The first and last row and column an enemy keeps to. A route in the air may pass outside the players' field, up
+    /// to the edge of the map: the helm of a pair sends its drones along the row below. A walker's route never leaves the field, so walkers are kept to it.
+    pub(super) fn enemy_bounds(&self, flies: bool) -> [f64; 4] {
+        if flies {
+            [0., f64::from(targeting::ROWS - 1), 0., f64::from(targeting::COLS - 1)]
+        } else {
+            self.grid.rect.map(f64::from)
+        }
+    }
+
     // Keep the position inside the outermost tile.
     pub(super) fn clamp_enemy_position(&mut self, enemy: usize) {
         if self.actors[enemy].fixed_device {
             return;
         }
         let margin = 0.5 - 1. / 1048576.;
-        let [r0, r1, c0, c1] = self.grid.rect.map(f64::from);
+        let [r0, r1, c0, c1] = self.enemy_bounds(self.actors[enemy].flies_route());
         let actor = &mut self.actors[enemy];
-        actor.fields.x = actor.x.clamp(c0 - margin, c1 + margin);
-        actor.fields.y = actor.y.clamp(r0 - margin, r1 + margin);
+        actor.place(actor.x.clamp(c0 - margin, c1 + margin), actor.y.clamp(r0 - margin, r1 + margin));
     }
 
     /// Hide an enemy on boarding and pin its position on each carrier tick.
@@ -461,14 +535,14 @@ impl Battle {
             None if !actor.hidden => {
                 let actor = &mut self.actors[passenger];
                 actor.enemy_carrier = Some(carrier);
-                actor.fields.hidden = true;
+                actor.fields.presence.set_hidden(true);
                 actor.swinging = false;
                 self.unblock(passenger);
             }
             _ => return false,
         }
         let actor = &mut self.actors[passenger];
-        (actor.fields.x, actor.fields.y) = position;
+        actor.place_at(position);
         actor.moving = false;
         true
     }
@@ -496,8 +570,8 @@ impl Battle {
         if !actor.alive {
             return;
         }
-        (actor.fields.x, actor.fields.y) = position;
-        actor.fields.hidden = false;
+        actor.place_at(position);
+        actor.fields.presence.set_hidden(false);
         actor.swinging = false;
         actor.stand = f64::NEG_INFINITY;
         self.clamp_enemy_position(passenger);
@@ -525,8 +599,8 @@ impl Battle {
         if !actor.alive {
             return;
         }
-        (actor.fields.x, actor.fields.y) = position;
-        actor.fields.hidden = false;
+        actor.place_at(position);
+        actor.fields.presence.set_hidden(false);
         actor.swinging = false;
         actor.stand = f64::NEG_INFINITY;
         self.clamp_enemy_position(passenger);
@@ -581,10 +655,14 @@ impl Battle {
                 ));
             }
         }
-        for j in held {
+        // Everything is let go before anyone hears of it.
+        for &j in &held {
             if self.actors[j].blocker == Some(i) {
                 self.unblock_from(j);
             }
+        }
+        for j in held {
+            self.on_unblocked(i, j);
         }
     }
     pub fn release(&mut self, i: usize) {
@@ -628,7 +706,7 @@ impl Battle {
             self.leaked += 1;
         }
         if !timeout {
-            self.actors[i].fields.alive = false;
+            self.actors[i].fields.presence.set_alive(false);
             self.actors[i].enemy_list_exit = Some(self.tick);
             self.release(i);
             self.notify_enemy_departure(i, DeathReason::Leak);
@@ -696,11 +774,10 @@ impl Battle {
             let (distance, arrival) =
                 predicted_position(position, target, (ox, oy), speed * *budget);
             if let Some((x, y)) = arrival {
-                a.fields.x = x;
-                a.fields.y = y;
+                a.place(x, y);
                 a.moving = distance > 0.;
                 *budget = 0.;
-                return !self.check_block(i);
+                return true;
             }
             (
                 (target.0 - position.0) / distance,
@@ -714,11 +791,10 @@ impl Battle {
         let delta = (velocity.0 * *budget, velocity.1 * *budget);
         let (dx, dy) = passable_delta(&self.grid, tile, position, delta);
         let a = &mut self.actors[i];
-        a.fields.x += dx;
-        a.fields.y += dy;
+        a.place(a.x + dx, a.y + dy);
         a.moving = dx != 0. || dy != 0.;
         *budget = 0.;
-        !self.check_block(i)
+        true
     }
 
     fn steering_velocity(
@@ -903,17 +979,12 @@ impl Battle {
                             let dy = target.1 - oy - a.y;
                             let d = hypot(dx, dy);
                             if d <= dist {
-                                a.fields.x = target.0 - ox;
-                                a.fields.y = target.1 - oy;
+                                a.place(target.0 - ox, target.1 - oy);
                                 dist -= d;
                                 a.route.point += 1;
                             } else {
-                                a.fields.x += (dx / d) * dist;
-                                a.fields.y += (dy / d) * dist;
+                                a.place(a.x + (dx / d) * dist, a.y + (dy / d) * dist);
                                 dist = 0.;
-                            }
-                            if self.check_block(i) {
-                                return;
                             }
                         }
                         budget = dist / speed;
@@ -953,7 +1024,7 @@ impl Battle {
                 Leg::Hide => {
                     // Leaving the field ends the attack stand and any block.
                     if !self.actors[i].hidden {
-                        self.actors[i].fields.hidden = true;
+                        self.actors[i].fields.presence.set_hidden(true);
                         self.unblock(i);
                     }
                     self.actors[i].stand = f64::NEG_INFINITY;
@@ -961,9 +1032,8 @@ impl Battle {
                 }
                 Leg::Appear(p) => {
                     let a = &mut self.actors[i];
-                    a.fields.hidden = false;
-                    a.fields.x = p.1 as f64;
-                    a.fields.y = p.0 as f64;
+                    a.fields.presence.set_hidden(false);
+                    a.place(p.1 as f64, p.0 as f64);
                 }
             }
             let r = &mut self.actors[i].route;
@@ -973,6 +1043,21 @@ impl Battle {
         }
     }
     fn flow_remaining(&self, a: &Actor) -> Option<f64> {
+        let route = &a.route;
+        let (leg, legs, version) = (route.leg, route.legs.len(), self.grid.version);
+        let flying = a.flies_route();
+        if let Some(known) = route.to_exit.get()
+            && self.buff_seq.may_skip()
+            && (known.from, known.leg, known.legs, known.version, known.flying) == ((a.x, a.y), leg, legs, version, flying)
+        {
+            return Some(known.distance);
+        }
+        let distance = self.flow_distance(a)?;
+        route.to_exit.set(Some(ToExit { from: (a.x, a.y), leg, legs, version, flying, distance }));
+        Some(distance)
+    }
+
+    fn flow_distance(&self, a: &Actor) -> Option<f64> {
         let route = &a.route;
         // The remaining distance skips waits and uses the flow field of the next move leg.
         // Later checkpoints contribute integer costs between tiles.
@@ -1070,100 +1155,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn contact_mask_preserves_the_first_visit_and_never_prunes_mobile_allies() {
-        let mut list = Blockers::default();
-        let mut placements = Vec::new();
-        for slot in 0..64 {
-            let tile = match slot {
-                0 => None, // mobile
-                1 => Some((-1, 2)),
-                2 | 3 => Some((0, 0)),
-                63 => Some((targeting::ROWS - 1, targeting::COLS - 1)),
-                _ => Some((
-                    (slot as i32 * 7) % targeting::ROWS,
-                    slot as i32 % targeting::COLS,
-                )),
-            };
-            list.tiles.insert(slot, tile);
-            list.ground.push(200 + slot);
-            placements.push(tile);
-        }
-        for r in 0..targeting::ROWS {
-            for c in 0..targeting::COLS {
-                let expected: Vec<_> = placements
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, tile)| {
-                        tile.is_none_or(|(y, x)| {
-                            !Grid::on_stage((y, x)) || (r - y).abs() + (c - x).abs() <= 1
-                        })
-                    })
-                    .map(|(slot, _)| 200 + slot)
-                    .collect();
-                assert_eq!(list.candidates(false, (r, c)).collect::<Vec<_>>(), expected);
-            }
-        }
-        list.air.push(205);
-        assert_eq!(list.candidates(true, (0, 0)).collect::<Vec<_>>(), list.air);
-        assert_eq!(
-            list.candidates(false, (-1, 0)).collect::<Vec<_>>(),
-            list.ground
-        );
-        list.ground.push(264);
-        assert_eq!(
-            list.candidates(false, (0, 0)).collect::<Vec<_>>(),
-            list.ground
-        );
-    }
-
-    #[test]
-    fn allied_position_changes_refresh_only_on_a_fixed_tile_crossing() {
-        let mut ally = Actor::new("ally".into(), (0, 0), Stats::default());
-        let field = Rc::clone(&ally.buff_seq);
-        field.blockers_valid.set(true);
-        ally.set_position((0.5_f64.next_down(), 0.));
-        assert!(field.blockers_valid.get());
-        ally.hover_to(0.5, 0.);
-        assert!(!field.blockers_valid.get());
-        field.blockers_valid.set(true);
-        assert!(!ally.step_toward((4., 0.), 1.));
-        assert!(!field.blockers_valid.get());
-        ally.token = Some(token_content::Token {
-            owner: None,
-            kind: token_content::TokenKind::Mobile,
-            removed: false,
-        });
-        field.blockers_valid.set(true);
-        ally.set_position((7., 8.));
-        assert!(field.blockers_valid.get());
-    }
-
-    #[test]
-    fn ally_modifiers_invalidate_contact_candidates_before_the_next_enemy() {
-        let mut ally = Actor::new("ally".into(), (0, 0), Stats::default());
-        ally.fields.alive = true;
-        let field = Rc::clone(&ally.buff_seq);
-        field.blockers_valid.set(true);
-        ally.put(Buff::stats("block", [(Attr::BlockCnt, 1.)]));
-        assert_eq!(ally.s.block, 1.);
-        assert!(!field.blockers_valid.get());
-
-        field.blockers_valid.set(true);
-        let mut air = Buff::new("air", Value::Null);
-        air.flags = json!({"blockFly": true});
-        ally.put(air);
-        assert!(ally.flag(Flag::BlockFly));
-        assert!(!field.blockers_valid.get());
-
-        field.blockers_valid.set(true);
-        ally.remove("air");
-        assert!(!ally.flag(Flag::BlockFly));
-        assert!(!field.blockers_valid.get());
+    fn a_part_that_only_waits_keeps_the_very_point_it_was_put_on() {
+        let grid = Grid::new(
+            &json!({"r0": 0, "r1": 5, "c0": 0, "c1": 20}),
+            &json!(vec![7; crate::engine::stage::ROWS as usize * crate::engine::stage::COLS as usize]),
+        )
+        .unwrap();
+        let end = |start: Value, end: Value| {
+            let route = json!({"start": start, "end": end, "checkpoints": [["WAIT", 99999]]});
+            compile_spawn_route(&grid, &RouteRow::from_value(&route).unwrap(), (3, 11))
+                .map(|route| route.stationary_end)
+        };
+        assert_eq!(end(json!([3., 11.]), json!([3., 11.])), Ok(Some((3., 11.))));
+        assert_eq!(end(json!([3.5, 11.]), json!([3.5, 11.])), Ok(Some((3.5, 11.))));
+        assert_eq!(end(json!([3, 11]), json!([1, 2])), Ok(None));
+        assert!(end(json!([3, 11]), json!([1.5, 2])).is_err());
     }
 
     #[test]
     fn checkpoint_uses_a_circle_including_its_edge_and_honours_the_offset() {
-        let point = MoveCheckpoint::new((4, 2), &json!({"x": 0.25, "y": -0.5}), &json!(0.5));
+        let point = MoveCheckpoint::new((4, 2), (0.25, -0.5), 0.5);
         assert!(point.reached(2.75, 3.5));
         assert!(!point.reached(2.75_f64.next_up(), 3.5));
         assert!(!point.reached(2.65, 3.9));

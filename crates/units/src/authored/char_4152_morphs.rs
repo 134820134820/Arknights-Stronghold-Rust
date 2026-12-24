@@ -5,10 +5,7 @@ use simcore_engine::engine::{
     AttackPath, AttackType, Buff, BuffTicker, DamageEvent, DeathReason, Flag, InjuryReaction,
     InjurySettled,
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    rc::Rc,
-};
+use std::collections::{BTreeMap, VecDeque};
 
 pub(super) const SKILLS: &[&str] = &["skchr_morphs_1", "skchr_morphs_2", "skchr_morphs_3"];
 const TOKEN: &str = "token_10073_morphs_ghost";
@@ -125,7 +122,7 @@ pub(super) fn configure(
     {
         return Err(format!("{} is missing Carlton's token or talents", unit.id));
     }
-    unit.kit_config = Some(Rc::new(Morphs {
+    unit.kit_config = Some(std::sync::Arc::new(Morphs {
         skill: skill_index,
         cap: n(first, "max_token_cnt", 4.) as usize,
         extra_cap: n(bb, "talent@skill_token_cnt_add", 0.) as usize,

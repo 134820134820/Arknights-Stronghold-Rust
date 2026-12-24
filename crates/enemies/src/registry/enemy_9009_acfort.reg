@@ -1,1 +1,4 @@
-abilities 2922 "acfort"
+abilities 2922 "acfort" |e| vec![
+    synergy(),
+    skill_attack(3. * e.s("FireWeapon", "atk_scale"), 0., 3., 0., e.cd("FireWeapon")),
+]

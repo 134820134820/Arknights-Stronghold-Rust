@@ -1,5 +1,8 @@
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, Buff, Flag, StatusEvent, SummonPlacement};
+use simcore_engine::engine::hooks::{ON_CHANGE, Watch};
+use simcore_engine::engine::{AttackType, Battle, Buff, Flag, HeldClock, StatusEvent, SummonPlacement};
+use simcore_engine::unit_content::UnitRow;
+use std::sync::LazyLock;
 use simcore_model::{combat::Status, grid::Tile};
 
 const BOND: &str = "kjeragShip";
@@ -31,6 +34,8 @@ struct Giant {
     parameters: GiantParameters,
     snowy: bool,
     sp: f64,
+    /// The frames her SP has been counted for.
+    clock: HeldClock,
     quiet_since: f64,
     lured: Vec<usize>,
 }
@@ -175,26 +180,30 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
     };
     let (attack, hp) = parameters.scaled_stats(battle.field_effects(seat).layers.live(BOND));
     // The giant's combat stats as a summoned token.
-    let def = json!({
+    static GIANT_ROW: LazyLock<UnitRow> = LazyLock::new(|| UnitRow::new(json!({
         "id":GIANT, "charId":GIANT, "name":"“不眠雪山”", "type":"token",
         "profession":"TOKEN", "attackKind":"ranged", "projectile":"bolt",
         "rangeGrid":[[0,0],[0,1]], "dmgType":"arts", "canHitFly":true, "splashRadius":1.1,
-        "stats":{"maxHp":hp,"atk":attack,"def":600,"res":30,"aspd":100,"bat":3,"blockCnt":0,
+        "stats":{"maxHp":0,"atk":0,"def":600,"res":30,"aspd":100,"bat":3,"blockCnt":0,
                  "cost":10,"respawnTime":70,"spRecovery":1,"tauntLevel":0,"massLevel":5,"hpRecoveryPerSec":0}
-    });
+    })));
     // The giant opens in its walking form, pursuing targets at
     // speed 0.4 with a ranged Arts splash attack and a range
     // of 2.4 tiles. The simulation uses ordinary summon pursuit
     // to choose its path. The seated form stays in place.
     let Some(unit) = battle.spawn_defined_token(
         Some(anchor),
-        &def,
+        &GIANT_ROW,
         tile,
         SummonPlacement::Mobile {
             x: f64::from(tile.1),
             y: f64::from(tile.0),
         },
-        |unit, _| unit.profile.radius = Some(GIANT_RADIUS),
+        |unit, _| {
+            unit.stats.max_hp = hp;
+            unit.stats.atk = attack;
+            unit.profile.radius = Some(GIANT_RADIUS);
+        },
     ) else {
         return;
     };
@@ -214,6 +223,7 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
             parameters,
             snowy: false,
             sp: 10.,
+            clock: HeldClock::default(),
             quiet_since: 0.,
             lured: vec![],
         });
@@ -288,14 +298,16 @@ fn set_form(battle: &mut Battle, giant: &mut Giant, snowy: bool) {
         .set_radial_attack_form(radius, block, snowy);
 }
 
-fn tick_giant(battle: &mut Battle, seat: usize, now: f64) {
+/// Returns when its next form or lure can come if nobody moves.
+fn tick_giant(battle: &mut Battle, seat: usize, now: f64) -> f64 {
+    let tick = battle.tick;
     let Some(mut giant) = battle
         .field_effects_mut(seat)
         .seat_state
         .get_mut::<Kjerag>()
         .and_then(|k| k.giant.take())
     else {
-        return;
+        return ON_CHANGE;
     };
     let actor = &battle.actors()[giant.unit];
     let (x, y) = actor.position();
@@ -319,9 +331,11 @@ fn tick_giant(battle: &mut Battle, seat: usize, now: f64) {
         true
     });
     if !alive {
-        return;
+        return ON_CHANGE;
     }
-    giant.sp = (giant.sp + 1. / 30.).min(18.);
+    let earned = -giant.clock.seconds + giant.clock.run(tick, true);
+    giant.sp = (giant.sp + earned).min(18.);
+    let before = (giant.sp, giant.snowy);
     if can_act {
         // Both the form switch and the pull measure from centre to centre.
         let radius = if giant.snowy { 1.5 } else { 0.8 };
@@ -363,8 +377,19 @@ fn tick_giant(battle: &mut Battle, seat: usize, now: f64) {
         .seat_state
         .get_mut::<Kjerag>()
     {
+        let next = if (giant.sp, giant.snowy) != before {
+            now
+        } else if giant.snowy && can_act {
+            let quiet = giant.quiet_since + SNOW_DELAY;
+            let missing = giant.parameters.attract_cost - giant.sp;
+            if missing > 1e-9 { quiet.min(now + missing) } else { quiet }
+        } else {
+            ON_CHANGE
+        };
         kjerag.giant = Some(giant);
+        return next;
     }
+    ON_CHANGE
 }
 
 fn gust(b: &mut Battle, seat: usize, base: f64, per_layer: f64) {
@@ -406,10 +431,10 @@ pub(super) fn install_hooks(h: &mut Hooks) {
         }) {
             return;
         }
-        b.hooks_mut().on_tick.on(0, false, |b, now| {
-            for seat in 0..b.player_effect_rosters().count() {
-                tick_giant(b, seat, now);
-            }
+        b.hooks_mut().on_tick.when(None, 0, Watch::ANYONE | Watch::PLACES, |b, now| {
+            (0..b.player_effect_rosters().count())
+                .map(|seat| tick_giant(b, seat, now))
+                .fold(ON_CHANGE, f64::min)
         });
     }));
     h.on_damage_hit.on(0, false, |battle, target, hit| {

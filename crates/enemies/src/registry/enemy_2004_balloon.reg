@@ -1,1 +1,1 @@
-abilities 3031 "balloon"
+abilities 3031 "balloon" |e| vec![hovering(), unblockable_phase(), speed_burst(1. + e.s("TakeOff", "balloon_s[fly].move_speed"))]

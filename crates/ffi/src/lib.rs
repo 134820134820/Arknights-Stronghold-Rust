@@ -12,6 +12,13 @@ use std::{
     ptr,
 };
 
+// Battles run about a tenth faster than on the system allocator. A program that links this crate and brings its own
+// allocator turns the default features off. On macOS mimalloc uses fixed TLS slots, which two such libraries in one
+// process would share.
+#[cfg(all(feature = "mimalloc", not(target_os = "macos")))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// One followed match and the reply last lent by [simcore_request_view].
 #[derive(Default)]
 pub struct Handle {
@@ -63,11 +70,11 @@ pub unsafe extern "C" fn simcore_request_view(
         return ptr::null();
     }
     let response = unsafe { reply(handle, request) };
-    let buf = unsafe { &mut (*handle).reply };
-    buf.clear();
-    if serde_json::to_writer(&mut *buf, &response).is_err() {
+    let Ok(reply) = serde_json::to_vec(&response) else {
         return ptr::null();
-    }
+    };
+    let buf = unsafe { &mut (*handle).reply };
+    *buf = reply;
     unsafe { *len = buf.len() };
     buf.as_ptr()
 }

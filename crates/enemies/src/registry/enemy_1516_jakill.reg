@@ -1,1 +1,11 @@
-abilities 2910 "warden"
+abilities 2910 "warden" |e| vec![
+    phase_change(2.),
+    rebirth(e.t("reborn.duration"), 1.),
+    armor_up(e.t("enhance.def"), 0., e.t("enhance.magic_resistance")),
+    power_attack(e.every("ironsandstorm"), 1.),
+    multi_target(e.s("ironsandstorm", "max_target")),
+    multi_hit(e.s("armorpiercing", "times")),
+    stun(e.s("ironsandstorm", "stun"), 0.),
+    def_penetration(e.s("armorpiercing", "def_penetrate")),
+    synergy(),
+]

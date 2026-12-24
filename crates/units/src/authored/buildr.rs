@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::{Map, json};
 use simcore_engine::engine::{Battle, Buff, DT, hooks::Hooks};
-use std::rc::Rc;
 
 const S1: &str = "skcom_charge_cost[3]";
 const S2: &str = "skchr_buildr_2";
@@ -41,7 +40,7 @@ pub(super) fn configure(
         // Use the native skill clock and cleanup. Infinity on later casts never
         // expires, and both versions lock SP until the ongoing skill ends.
         skill.kind = SkillKind::Duration;
-        unit.kit_config = Some(Rc::new(Engineering {
+        unit.kit_config = Some(std::sync::Arc::new(Engineering {
             cost: val("cost"),
             atk: [val("atk"), val("buildr_s_2[b].atk")],
             def: [val("def"), val("buildr_s_2[b].def")],

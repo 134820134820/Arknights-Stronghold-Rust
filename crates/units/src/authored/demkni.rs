@@ -2,7 +2,6 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, Flag};
 use simcore_engine::engine::{SpGainOptions, SpSource};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_demkni_1", "skchr_demkni_2", "skchr_demkni_3"];
 
@@ -65,7 +64,7 @@ pub(super) fn configure(
         skill.range = Some(area.clone());
         skill.attack.enabled = false;
     }
-    unit.kit_config = Some(Rc::new(Saria {
+    unit.kit_config = Some(std::sync::Arc::new(Saria {
         grid: area,
         heal_scale: n(bb, "attack@heal_scale", 0.0),
         medicine,
@@ -156,7 +155,7 @@ fn calcify(b: &mut Battle, i: usize) {
 }
 
 fn install_saria(b: &mut Battle, i: usize) {
-    b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| calcify_aura(b, b.hook_owner().unwrap()));
+    b.hooks_mut().on_tick.watch(i, Watch::ANYONE, |b, _| calcify_aura(b, b.hook_owner().unwrap()));
     b.every_owned_effect(i, 1.0, false, move |b| {
         charge_suit(b, i);
         true

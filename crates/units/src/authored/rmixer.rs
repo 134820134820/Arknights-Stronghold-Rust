@@ -2,7 +2,6 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag};
 use std::cmp::Reverse;
-use std::rc::Rc;
 
 const S1: &str = "skchr_rmixer_1";
 const S2: &str = "skchr_rmixer_2";
@@ -96,7 +95,7 @@ pub(super) fn configure(
             mods: vec![("rangeExtend".into(), range)],
         });
     }
-    u.kit_config = Some(Rc::new(Mixer {
+    u.kit_config = Some(std::sync::Arc::new(Mixer {
         reload: if k.id == S1 {
             n(bb, "charge", 1.)
         } else {
@@ -311,28 +310,33 @@ fn install_mixer(b: &mut Battle, i: usize) {
         // A full mark enables a global Laterano aura. Clamp the
         // final attribute so subsequent slows cannot undo the floor.
         let key = format!("rmixer:floor:{i}");
-        b.every_owned_effect(i, 0.1, false, move |b| {
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
             let source = &b.actors()[i];
             let full = source.is_alive()
                 && !source.is_hidden()
                 && source.buffs().iter().any(|f| f.key == STACK && f.stacks >= c.max_stacks);
-            if full {
-                let seat = source.field_seat();
-                for ally in b.actors_mut() {
-                    if ally.is_alive()
+            let seat = source.field_seat();
+            let all = 0..b.actors().len();
+            b.lease_aura(
+                all,
+                &key,
+                None,
+                Some(i),
+                |b, j| {
+                    let ally = &b.actors()[j];
+                    full && ally.is_alive()
                         && !ally.is_hidden()
                         && ally.is_operator()
                         && ally.field_seat() == seat
                         && ally.nation() == Some("laterano")
-                    {
-                        let mut floor = Buff::new(&key, Value::Null);
-                        floor.left = 0.15;
-                        floor.flags = json!({"baseAspdFloor": true});
-                        ally.put(floor);
-                    }
-                }
-            }
-            true
+                },
+                || {
+                    let mut floor = Buff::new(&key, Value::Null);
+                    floor.source = Some(i);
+                    floor.flags = json!({"baseAspdFloor": true});
+                    floor
+                },
+            );
         });
     }
     if c.reveal {

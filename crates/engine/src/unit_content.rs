@@ -2,7 +2,21 @@ pub use simcore_model::unit_content::*;
 
 use crate::engine::Battle;
 use simcore_model::state::ContentState;
-use std::{any::Any, rc::Rc};
+use std::{any::Any, sync::Arc};
+
+pub use simcore_season::field::{UnitRecord, UnitRow};
+
+pub type LoadUnit = fn(&UnitRecord, &str) -> Result<UnitContent, String>;
+
+/// A fight's own copy of a row's kit; the row is read the first time any fight fields it. `usage` is the unit's part:
+/// "full" for a chess piece, "none" for a token, "map" for a unit placed by the map or a bond.
+pub fn unit_content(load: LoadUnit, row: &UnitRow, usage: &str) -> Result<UnitContent, String> {
+    let slot = ["full", "none", "map"]
+        .iter()
+        .position(|u| *u == usage)
+        .ok_or_else(|| format!("unit content mode {usage}"))?;
+    row.loaded(slot, || load(&row.record(), usage)).clone()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum AttackCheck {
@@ -34,7 +48,7 @@ pub struct UnitContent {
     pub skill: Option<SkillContent>,
     pub talents: Vec<Talent>,
     pub immune: Vec<StatusImmunity>,
-    pub kit_config: Option<Rc<dyn Any>>,
+    pub kit_config: Option<Arc<dyn Any + Send + Sync>>,
     pub init_actor_state: Option<fn(&mut ContentState)>,
     /// Register listeners when this actor's kit is set up, once per actor identity.
     pub install_owned_hooks: Option<fn(&mut Battle, usize)>,
@@ -53,6 +67,9 @@ pub struct UnitContent {
     pub kit_trigger: Option<fn(&Battle, usize) -> bool>,
     /// A base attack profile can read source state when the hits resolve.
     pub attack_hit_count: Option<fn(&ContentState, usize) -> usize>,
+    /// The chance, read as an attack starts, that a talent replaces it by a double attack whose second strike the
+    /// kit makes (Profile::two_hit_chance: one the engine makes).
+    pub double_attack_chance: Option<fn(&crate::engine::Actor) -> f64>,
     pub store_energy: Option<fn(&mut Battle, usize) -> bool>,
     pub trait_attack_speed: Option<f64>,
     pub sp_recovery_condition: Option<fn(&ContentState) -> bool>,
@@ -62,7 +79,7 @@ pub struct UnitContent {
     pub cultivate_hp: f64,
     /// Seconds of wind-up for a timed normal attack.
     /// With no wind-up the strike is immediate.
-    pub attack_windup: Option<Rc<AttackWindup>>,
+    pub attack_windup: Option<Arc<AttackWindup>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,13 +128,23 @@ pub struct PreparedAttack {
     pub impacts: [crate::engine::UnitImpact; 2],
     pub is_skill: bool,
     pub skill_live: bool,
+    /// The attack strikes twice by the unit's talent.
+    pub double: bool,
 }
 
 /// Definition `attackWindup`: the default mode's attack and, per skill that
-/// changes it, the attack it makes while active (None: no record settled — that state strikes at once).
+/// changes it, the attack it makes while active (None: that state has no attack).
 #[derive(Clone, Debug, Default)]
 pub struct AttackWindup {
     pub melee: Option<simcore_model::wave_content::AttackTiming>,
     pub default: Option<simcore_model::wave_content::AttackTiming>,
     pub skills: Vec<(String, Option<simcore_model::wave_content::AttackTiming>)>,
+    /// The carried skill plays another clip for its attack on an ally, and for its action on the unit itself.
+    pub skill_heal: Option<simcore_model::wave_content::AttackTiming>,
+    pub skill_owner: Option<simcore_model::wave_content::AttackTiming>,
+    /// The clip of the attack a talent makes strike twice, by default and under the carried skill.
+    pub double: Option<simcore_model::wave_content::AttackTiming>,
+    pub skill_double: Option<simcore_model::wave_content::AttackTiming>,
+    /// Some state above, the default mode or a skill, has no attack.
+    pub some_state_idle: bool,
 }

@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Buff, BuffTicker, hooks::Hooks};
-use std::rc::Rc;
 pub(super) const SKILLS: &[&str] = &["skchr_rosesa_1", "skchr_rosesa_2"];
 #[derive(Debug, Copy, Clone)]
 struct Salt {
@@ -37,7 +36,7 @@ pub(super) fn configure(
         key: "rosesa:t1".into(),
         mods: vec![("atkPct".into(), n(t, "atk", -0.05))],
     });
-    u.kit_config = Some(Rc::new(Salt {
+    u.kit_config = Some(std::sync::Arc::new(Salt {
         heal: n(t, "heal_scale", 1.15),
         delay,
         scale: n(bb, "attack@damage_scale", 0.8),
@@ -53,7 +52,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         // Talent (`heal_scale`): it holds on the operators in her range while she is deployed and ends as soon as
         // they leave. The bonus of each Rosesa counts separately.
-        b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
+        b.hooks_mut().on_tick.watch(i, Watch::ALLIES, move |b, _| {
             let on = b.actors()[i].is_alive() && !b.actors()[i].is_hidden();
             let key = format!("rosesa:heal:{}", i + 1);
             let allies: Vec<usize> = b.ally_indices().collect();

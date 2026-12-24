@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, StatusEvent};
-use std::rc::Rc;
+use simcore_engine::engine::{Attr, Battle, Buff, StatusEvent};
 
 const S1: &str = "skchr_zumama_1";
 const S2: &str = "skchr_zumama_2";
@@ -50,7 +49,7 @@ pub(super) fn configure(
     }
     let valor = &d["namedTalents"][0]["bb"];
     let tb = &d["traitBb"];
-    unit.kit_config = Some(Rc::new(Duelist {
+    unit.kit_config = Some(std::sync::Arc::new(Duelist {
         threshold: n(valor, "hp_ratio", 0.5),
         attack_scale: n(valor, "atk_scale", 1.0),
         protect: n(valor, "damage_resistance", 0.0),
@@ -82,23 +81,8 @@ fn valor(b: &mut Battle, i: usize) {
         c.attack_scale,
         c.protect,
     );
-    let has = a.buffs().iter().any(|buff| buff.key == VALOR);
-    if high && !has && scale != 1.0 {
-        b.actor_mut(i)
-            .put(Buff::new(VALOR, json!({"atkScaleMul": scale})));
-    } else if !high && has {
-        b.actor_mut(i).remove(VALOR);
-    }
-    if up && !high && dr > 0.0 {
-        b.apply_strongest(
-            i,
-            "protect",
-            0.1 + 0.05,
-            dr,
-            json!({"physTakenMul": 1.0 - dr, "artsTakenMul": 1.0 - dr}),
-            Some(i),
-        );
-    }
+    b.hold_stats(i, VALOR, (high && scale != 1.0).then(|| [(Attr::AtkScaleMul, scale)]));
+    b.lease_protect([i], i, |_, _| (up && !high && dr > 0.0).then_some(dr));
 }
 
 fn toggle(b: &mut Battle, i: usize) {
@@ -138,9 +122,17 @@ fn toggle(b: &mut Battle, i: usize) {
 }
 
 fn install_duelist(b: &mut Battle, i: usize) {
-    b.every_owned_effect(i, 0.1, true, move |b| {
-        valor(b, i);
-        true
+    b.hold_aura(i, move |b| valor(b, i));
+    // S2: the enemies she blocks are stunned while she blocks them
+    b.hold_aura_on(i, Watch::ANYONE, move |b| {
+        let a = &b.actors()[i];
+        let on = a.alive && a.active && a.skill_definition().is_some_and(|k| k.id == S2);
+        let mut stun = StatusEvent::new(Status::Stun, 0.);
+        stun.resist_applied = true;
+        let all = 0..b.actors().len();
+        b.lease_timed_event(i, all, stun, |b, j| {
+            on && b.actors()[j].alive && b.actors()[j].blocker == Some(i)
+        });
     });
     let h = b.hooks_mut();
     h.on_deploy.on_owned(i, 0, false, |b, deployed, _| {
@@ -161,17 +153,6 @@ fn install_duelist(b: &mut Battle, i: usize) {
             && matches!(event.status, Status::Stun | Status::Freeze | Status::Silence)
         {
             event.cancel = true;
-        }
-    });
-    h.on_skill_tick.on_owned(i, 0, false, |b, i, skill| {
-        if b.hook_owner() == Some(i) && skill.id == S2 {
-            for enemy in b.actors()[i].blocked_enemies().to_vec() {
-                if b.actors()[enemy].blocker == Some(i) {
-                    let mut status = StatusEvent::new(Status::Stun, 0.1);
-                    status.resist_applied = true;
-                    b.apply_status(Some(i), enemy, status);
-                }
-            }
         }
     });
     h.on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {

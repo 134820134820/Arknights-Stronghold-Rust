@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent};
-use std::rc::Rc;
 
 const S3: &str = "skchr_acpion_3";
 pub(super) const SKILLS: &[&str] = &[S3];
@@ -46,7 +45,7 @@ pub(super) fn configure(
         });
     }
     skill.kind = SkillKind::Instant;
-    u.kit_config = Some(Rc::new(Tulip {
+    u.kit_config = Some(std::sync::Arc::new(Tulip {
         cost: n(bb, "cost", 0.),
         scale: n(bb, "atk_scale", 1.),
         penetration: n(bb, "def_penetrate", 0.),

@@ -3,7 +3,7 @@ use super::*;
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use serde_json::json;
 use simcore_engine::engine::{RedeployCost, Battle, Buff, DamageEvent, HealOptions};
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 
 pub(super) const SKILLS: &[&str] = &["skchr_ironmn_1", "skchr_ironmn_2", "skchr_ironmn_3"];
 const DEVICES: [&str; 3] = [
@@ -93,7 +93,7 @@ pub(super) fn configure(
     }
     let t = &d["namedTalents"];
     let tal = &t[1]["bb"];
-    u.kit_config = Some(Rc::new(Engineer {
+    u.kit_config = Some(std::sync::Arc::new(Engineer {
         mode,
         cap: n(&t[0]["bb"], "cnt", 3.) + n(&d["traitBb"], "cnt", 0.),
         prob: n(tal, "prob", 0.),
@@ -158,7 +158,7 @@ fn device_kit(owner: &UnitContent, dev: &mut UnitContent, raw: &Value) -> Result
         json!({"untargetable":true,"noHeal":true,"invulnerable":true})
     };
     dev.initial_token_flags.after.push(("ironmn:device", flags));
-    dev.kit_config = Some(Rc::new(Device {
+    dev.kit_config = Some(std::sync::Arc::new(Device {
         kind,
         speed: stat("attack_speed", 0.),
         recovery: stat("sp_recovery_per_sec", 0.),

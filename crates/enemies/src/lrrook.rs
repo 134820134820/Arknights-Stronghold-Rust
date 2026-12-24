@@ -55,10 +55,12 @@ fn chalice_share(battle: &mut Battle, target: usize, damage: &DamageEvent, hp: &
     }
     let source = damage.source;
     let credit = source.or(damage.credit);
+    let killer = damage.killer;
     // The share is reserved only once per event and keeps attribution for source-less damage.
     hp.reserve(1. - config.keep, SHARE_TAG, move |battle, amount, tags| {
         let mut shared = DamageEvent::new(source, DamageType::True, amount);
         shared.credit = credit;
+        shared.killer = killer;
         shared.can_dodge = false;
         shared.tags = tags.to_vec();
         battle.deal_damage(chalice, shared);

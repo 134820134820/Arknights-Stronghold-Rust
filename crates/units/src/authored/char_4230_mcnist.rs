@@ -1,10 +1,9 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DamageEvent, RedeployCost, StatusEvent, TileCoverage,
+    Battle, Buff, DamageEvent, RedeployCost, TileCoverage,
 };
 use simcore_model::{combat::Status, grid::Tile};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_mcnist_1", "skchr_mcnist_2", "skchr_mcnist_3"];
 const GRAF: &str = "token_10069_mcnist_mcgraf";
@@ -28,8 +27,6 @@ const X6: &[Tile] = &[
 const CHARGE_DELAY: f64 = 0.2;
 const CHARGE_SPEED: f64 = 20.;
 const X6_DELAY: f64 = 0.8;
-const AURA_INTERVAL: f64 = 0.2;
-const AURA_LIFE: f64 = 0.25;
 
 #[derive(Debug, Clone, Copy)]
 enum Mode {
@@ -73,7 +70,6 @@ struct GrafState {
     charging: bool,
     charge_landing: bool,
     weaken_from: Option<f64>,
-    deployment: u32,
 }
 
 #[derive(Debug, Default)]
@@ -143,7 +139,7 @@ pub(super) fn configure(
         _ => return Err("invalid Mechanist skill".into()),
     };
     let t2 = &d["namedTalents"][1]["bb"];
-    u.kit_config = Some(Rc::new(Mechanist {
+    u.kit_config = Some(std::sync::Arc::new(Mechanist {
         mode,
         shield: n(t2, "hp_ratio", 0.),
     }));
@@ -171,7 +167,7 @@ fn graf_kit(owner: &UnitContent, token: &mut UnitContent, def: &Value) -> Result
     };
     let aura = talent("atk_interval");
     let life = n(talent("skill@duration"), "skill@duration", 30.);
-    token.kit_config = Some(Rc::new(Graf {
+    token.kit_config = Some(std::sync::Arc::new(Graf {
         shield: n(talent("hp_ratio"), "hp_ratio", cfg.shield),
         // The negative module override is gated to Integrated Strategies.
         life: if life > 0. { life } else { 30. },
@@ -330,37 +326,39 @@ fn charge(b: &mut Battle, owner: usize, token: usize, mode: Mode) {
     );
 }
 
-fn refresh_aura(b: &mut Battle, token: usize, owner: usize, c: Graf) -> bool {
+fn hold_weaken(b: &mut Battle, token: usize, owner: usize, c: Graf) {
     let a = &b.actors()[token];
-    let Some(since) = a
+    let since = a
         .content()
         .get::<GrafState>()
         .and_then(|s| s.weaken_from)
-        .filter(|_| a.alive && !a.hidden && b.actors()[owner].active)
-    else {
-        return true;
-    };
-    let steps = ((b.time() - since) / c.aura_period + 1e-9).floor();
-    let value = (c.aura_start - c.aura_step * steps).max(0.);
-    if value > 0. {
-        // An enemy is weakened when its centre is within the aura radius and its body also overlaps a circle of
-        // radius 1 around this token. That circle does not grow with the aura.
-        let (x, y) = a.position();
-        for enemy in b.centre_foes_in_radius((x, y), c.aura_radius) {
-            if !b.actors()[enemy].overlaps_circle(x, y, 1.) {
-                continue;
-            }
-            let mut event = StatusEvent::new(Status::Weaken, AURA_LIFE);
-            event.value = Some(value);
-            b.apply_status(Some(token), enemy, event);
-        }
-    }
-    true
+        .filter(|_| a.alive && !a.hidden && b.actors()[owner].active);
+    let value = since.map_or(0., |since| {
+        let steps = ((b.time() - since) / c.aura_period + 1e-9).floor();
+        (c.aura_start - c.aura_step * steps).max(0.)
+    });
+    let (x, y) = a.position();
+    // The aura marks by overlap with an unscaled 1.0 circle. The effect refreshes by centre distance and
+    // requires this token's own mark on the target.
+    let mut foes =
+        if value > 0. { b.centre_foes_in_radius((x, y), c.aura_radius) } else { Vec::new() };
+    foes.retain(|&enemy| b.actors()[enemy].overlaps_circle(x, y, 1.));
+    b.lease_status_on(&foes, Status::Weaken, token, value);
 }
 
 fn on_graf_deploy(b: &mut Battle, token: usize, owner: usize, c: Graf, mode: Mode) {
     barrier(b, owner, token, TALENT_BARRIER, c.shield);
     b.expire_token_after(token, c.life);
+    b.actor_mut(token).content_mut().get_or_default::<GrafState>().weaken_from = None;
+    if b.actors()[owner].active
+        && let Mode::Barrier { hp, .. } = mode
+    {
+        barrier(b, owner, token, SKILL_BARRIER, hp);
+    }
+}
+
+/// 结构性原理 answers the end of its entrance with its weakening and, unless it has just charged, its charge.
+fn on_graf_located(b: &mut Battle, token: usize, owner: usize, mode: Mode) {
     let now = b.time();
     let active = b.actors()[owner].active;
     let state = b
@@ -368,24 +366,9 @@ fn on_graf_deploy(b: &mut Battle, token: usize, owner: usize, c: Graf, mode: Mod
         .content_mut()
         .get_or_default::<GrafState>();
     let charge_landing = std::mem::take(&mut state.charge_landing);
-    state.deployment += 1;
     state.weaken_from = (active && matches!(mode, Mode::Cross { .. })).then_some(now);
-    let deployment = state.deployment;
-    if active {
-        match mode {
-            Mode::Barrier { hp, .. } => barrier(b, owner, token, SKILL_BARRIER, hp),
-            Mode::Cross { .. } if !charge_landing => b.after_effect(0., false, move |b| {
-                if b.actors()[owner].active
-                    && b.actors()[token]
-                        .content()
-                        .get::<GrafState>()
-                        .is_some_and(|s| s.deployment == deployment)
-                {
-                    charge(b, owner, token, mode);
-                }
-            }),
-            _ => {}
-        }
+    if active && matches!(mode, Mode::Cross { .. }) && !charge_landing {
+        charge(b, owner, token, mode);
     }
 }
 
@@ -394,9 +377,7 @@ pub(super) fn install(h: &mut Hooks) {
         if let Some(c) = b.actors()[token].unit_config::<Graf>().copied()
             && let Some(owner) = b.actors()[token].summon_owner()
         {
-            b.every_owned_effect(token, AURA_INTERVAL, false, move |b| {
-                refresh_aura(b, token, owner, c)
-            });
+            b.hold_aura(token, move |b| hold_weaken(b, token, owner, c));
         }
     });
     h.on_deploy.on(0, false, |b, i, _| {
@@ -411,6 +392,13 @@ pub(super) fn install(h: &mut Hooks) {
             && let Some((owner, host)) = summon_owner_config::<Mechanist>(b, i)
         {
             on_graf_deploy(b, i, owner, c, host.mode);
+        }
+    });
+    h.on_located.on(0, false, |b, i, _| {
+        if b.actors()[i].unit_config::<Graf>().is_some()
+            && let Some((owner, host)) = summon_owner_config::<Mechanist>(b, i)
+        {
+            on_graf_located(b, i, owner, host.mode);
         }
     });
     h.on_death.on(-10, false, |b, i| {

@@ -1,1 +1,1 @@
-abilities 2919 "acbunn"
+abilities 2919 "acbunn" |_| vec![stealth(), ground_only(), multi_target(3.)]

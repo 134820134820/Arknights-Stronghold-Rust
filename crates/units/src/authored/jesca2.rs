@@ -5,7 +5,7 @@ use simcore_engine::{
     engine::{Actor, Battle, Buff, DT, DamageEvent, Flag},
     math::hypot,
 };
-use std::{collections::BTreeSet, rc::Rc};
+use std::collections::BTreeSet;
 pub(super) const SKILLS: &[&str] = &["skchr_jesca2_1", "skchr_jesca2_2", "skchr_jesca2_3"];
 const SHIELD: &str = "token_10032_jesca2_jckshd";
 const DEF: &str = "talent:jesca2:def";
@@ -121,7 +121,7 @@ pub(super) fn configure(
             mods: vec![("rangeExtend".into(), ext)],
         });
     }
-    u.kit_config = Some(Rc::new(c));
+    u.kit_config = Some(std::sync::Arc::new(c));
     u.board_token = Some(shield_kit);
     Ok(())
 }
@@ -136,7 +136,7 @@ fn shield_kit(_: &UnitContent, u: &mut UnitContent, raw: &Value) -> Result<bool,
         .unwrap_or(&Value::Null);
     u.profile.no_attack = true;
     u.skill = None;
-    u.kit_config = Some(Rc::new(Shield {
+    u.kit_config = Some(std::sync::Arc::new(Shield {
         life: n(t, "duration", 50.),
         taunt: n(t, "taunt_level", 1.),
         respawn: u.stats.respawn_time,
@@ -144,7 +144,7 @@ fn shield_kit(_: &UnitContent, u: &mut UnitContent, raw: &Value) -> Result<bool,
     Ok(true)
 }
 fn shields(b: &Battle, o: usize) -> Vec<usize> {
-    (0..b.operator_count())
+    b.ally_indices()
         .filter(|&j| {
             let a = &b.actors()[j];
             a.summon_owner() == Some(o) && a.unit_config::<Shield>().is_some()

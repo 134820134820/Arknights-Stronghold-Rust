@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{AttackPath, Battle, Buff, DamageEvent, HealOptions, hooks::Hooks};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_amiya3_1", "skchr_amiya3_2"];
 
@@ -64,7 +63,7 @@ pub(super) fn configure(
         None
     };
     unit.install_owned_hooks = Some(install_owner);
-    unit.kit_config = Some(Rc::new(Hope {
+    unit.kit_config = Some(std::sync::Arc::new(Hope {
         hp: n(t, "max_hp", 0.),
         regen: n(t, "hp_recovery_per_sec_by_max_hp_ratio", 0.),
         heal: n(&sk["bb"], "heal_scale", 0.),
@@ -79,37 +78,33 @@ fn install_owner(b: &mut Battle, owner: usize) {
     let c = b.actors()[i].unit_config::<Hope>().unwrap();
     let (hp, regen, opening) = (c.hp, c.regen, c.opening.is_some());
     if hp != 0. || regen != 0. {
-        b.every_owned_effect(owner, 0.25, true, move |b| {
+        b.hold_aura_on(owner, Watch::ANYONE, move |b| {
             let host = &b.actors()[i];
-            if !host.alive || host.hidden {
-                return true;
-            }
-            let mut mods = serde_json::Map::new();
-            if hp != 0. {
-                mods.insert("hpPct".into(), hp.into());
-            }
-            if regen != 0. && host.active {
-                mods.insert("hpRegenRatio".into(), regen.into());
-            }
-            for j in 0..b.actors().len() {
-                let a = b.actor_mut(j);
-                if !a.alive || a.is_enemy() || a.device || (i != j && a.is_isolated()) {
+            let on = host.alive && !host.hidden;
+            let casting = on && host.active;
+            for (key, stat, amount, on) in [
+                ("amiya3:hope", "hpPct", hp, on),
+                ("amiya3:hope:regen", "hpRegenRatio", regen, casting),
+            ] {
+                if amount == 0. {
                     continue;
                 }
-                if a.buffs.iter().any(|f| {
-                    f.key == "amiya3:hope"
-                        && f.source != Some(i)
-                        && f.left > 0.05
-                        && f.mods()["hpPct"].as_f64().unwrap_or(0.) > hp
-                }) {
-                    continue;
-                }
-                let mut buff = Buff::new("amiya3:hope", Value::Object(mods.clone()));
-                buff.source = Some(i);
-                buff.left = 0.25 + 0.1;
-                a.put(buff);
+                let all = 0..b.actors().len();
+                b.lease_strongest(
+                    all,
+                    key,
+                    i,
+                    amount,
+                    |b, j| {
+                        let a = &b.actors()[j];
+                        on && a.alive
+                            && !a.is_enemy()
+                            && !a.is_device()
+                            && (i == j || !a.is_isolated())
+                    },
+                    |_, _| serde_json::json!({(stat): amount}),
+                );
             }
-            true
         });
     }
     let h = b.hooks_mut();

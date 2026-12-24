@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_frncat_1", "skchr_frncat_2"];
 
@@ -36,7 +35,7 @@ pub(super) fn configure(
     unit.profile.two_hit_chance = n(t, "prob", 0.0);
     let aspd = n(tb, "attack_speed", 0.0);
     if aspd > 0.0 {
-        unit.kit_config = Some(Rc::new(UnblockedSpeed(aspd)));
+        unit.kit_config = Some(std::sync::Arc::new(UnblockedSpeed(aspd)));
     }
     Ok(())
 }

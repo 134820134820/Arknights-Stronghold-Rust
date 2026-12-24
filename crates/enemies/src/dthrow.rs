@@ -1,7 +1,7 @@
 use super::helpers::area_allies;
 use super::*;
 use simcore_engine::engine::{DamageEvent, EnemyShotTarget};
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     delay: f64,
     fuse: f64,

@@ -1,1 +1,9 @@
-abilities 2970 "shell_zone"
+abilities 2970 "shell_zone" |e| vec![
+    ground_only(),
+    splash(1.),
+    ground_zone(
+        e.t("ProjectileBoomRange.attack@value"),
+        1.5 * e.t("ProjectileBoomRange.attack@projectile_range"),
+        e.t("ProjectileBoomRange.attack@projectile_life_time"),
+    ),
+]

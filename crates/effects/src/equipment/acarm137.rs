@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Battle, Buff};
+use simcore_engine::engine::Battle;
 
 #[derive(Debug, Clone)]
 struct Watch {
@@ -20,33 +20,22 @@ pub(super) fn lend(b: &mut Battle, unit: usize, tag: &str, p: &Value, scope: &sh
     watch.install_timer(b, scope);
 }
 
-fn watches(b: &Battle) -> Vec<Watch> {
-    b.player_effect_rosters()
-        .flat_map(|(effects, roster)| {
-            effects
-                .seat_hooks::<Watch>()
-                .iter()
-                .cloned()
-                .map(move |mut watch| {
-                    watch.unit += roster.start;
-                    watch
-                })
-        })
-        .collect()
+pub(super) fn start_costs(b: &mut Battle, landing: Landing) {
+    for (unit, watch) in landing.items::<Watch>(b, |watch| watch.unit) {
+        Watch { unit, ..watch }.install_cost(b, &shadow::ItemScope::default());
+    }
+}
+
+pub(super) fn start_timers(b: &mut Battle, landing: Landing) {
+    for (unit, watch) in landing.items::<Watch>(b, |watch| watch.unit) {
+        Watch { unit, ..watch }.install_timer(b, &shadow::ItemScope::default());
+    }
 }
 
 pub(super) fn install(h: &mut Hooks) {
     // These effects start before Sunt's at the battle mode change.
-    h.on_roster_setup.on(2, true, |b| {
-        for watch in watches(b) {
-            watch.install_cost(b, &shadow::ItemScope::default());
-        }
-    });
-    h.on_effect_setup.on(0, true, |b| {
-        for watch in watches(b) {
-            watch.install_timer(b, &shadow::ItemScope::default());
-        }
-    });
+    h.on_roster_setup.on(2, true, |b| start_costs(b, Landing::Opening));
+    h.on_effect_setup.on(0, true, |b| start_timers(b, Landing::Opening));
 }
 
 impl Watch {
@@ -85,16 +74,12 @@ impl Watch {
                 .is_some_and(|cost| cost > 0.)
         {
             let key = format!("{}:slow", self.tag);
-            scope.every(b, self.unit, 0.5, true, move |b, scope| {
-                let a = b.actor_mut(self.unit);
-                if a.active && a.alive {
-                    // Starting a skill reduces attack speed by 25%.
-                    let mut buff = Buff::new(&key, self.slow_mods());
-                    buff.left = 0.6;
-                    scope.buff(b, self.unit, buff);
-                } else {
-                    a.remove(&key);
-                }
+            scope.track(self.unit, &key);
+            scope.hold(b, self.unit, move |b, _| {
+                let a = &b.actors()[self.unit];
+                // Starting a skill reduces attack speed by 25%.
+                let on = a.active && a.alive;
+                b.hold_own(self.unit, &key, on.then(|| self.slow_mods()));
             });
         }
     }

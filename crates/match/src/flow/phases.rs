@@ -456,12 +456,11 @@ impl Flow {
         } else {
             let m = &mut self.game;
             let factions = if m.wave_setup.is_null() {
-                json!(m.state.factions)
+                json!(m.state.factions).into()
             } else {
                 m.wave_setup.clone()
             };
-            m.state.wave =
-                json!(build_normal_wave(&m.gd, &mut m.rng.waves, &factions, round)).into();
+            m.state.wave = build_normal_wave(&m.gd, &mut m.rng.waves, &factions, round).into();
         }
         let alive = self.alive_seats();
         self.game.start_round_seats(&alive);
@@ -692,8 +691,10 @@ mod tests {
         assert!(m.step_preparation(0, &json!(["freeze"])).is_err());
         assert!(m.plan_layout(0, &empty).is_err());
         m.players[0].command_drafts.clear();
+        // A reward is no such choice: it only closes the shop's goods.
         m.players[0].offers.push(json!({"due":0}));
-        assert!(m.plan_layout(0, &empty).is_err());
+        assert!(m.step_preparation(0, &json!(["freeze"])).is_err());
+        assert!(m.plan_layout(0, &empty).is_ok());
         m.step_preparation(0, &json!(["end"])).unwrap();
         assert!(m.players[0].ready);
         m.end_player_prep(0);

@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, hooks::Hooks};
-use std::rc::Rc;
 pub(super) const SKILLS: &[&str] = &["skchr_kaitou_1", "skchr_kaitou_2"];
 
 #[derive(Clone, Copy, Debug)]
@@ -31,7 +30,7 @@ pub(super) fn configure(
         }
     }
     u.install_owned_hooks = Some(install_warning);
-    u.kit_config = Some(Rc::new(Kaitou {
+    u.kit_config = Some(std::sync::Arc::new(Kaitou {
         warn: n(&d["namedTalents"][0]["bb"], "atk", 0.),
         burst_scale: n(&d["traitBb"], "damage_scale", 1.),
         extra: n(bb, "attack@extra_ep_damage_scale", 0.),
@@ -70,7 +69,7 @@ fn install_warning(b: &mut Battle, unit: usize) {
     let h = b.hooks_mut();
     // Registered so that it runs before terrain stealth is refreshed.
     h.on_tick
-        .on_owned(unit, 0, false, |b, _| warn(b, b.hook_owner().unwrap()));
+        .watch(unit, Watch::ANYONE, |b, _| warn(b, b.hook_owner().unwrap()));
     h.on_battle_start.on_owned(unit, 0, false, |b| warn(b, b.hook_owner().unwrap()));
     h.on_deploy.on_owned(unit, 0, false, |b, i, _| {
         if b.hook_owner() == Some(i) {

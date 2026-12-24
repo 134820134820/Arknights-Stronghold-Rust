@@ -6,7 +6,7 @@ use simcore_engine::engine::{
     hooks::{Hooks, Subscription},
 };
 use simcore_model::{grid::rotate_offset, math::hypot};
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 
 const S1: &str = "skchr_narant_1";
 const S2: &str = "skchr_narant_2";
@@ -126,7 +126,7 @@ pub(super) fn configure(
         .and_then(|(count, _)| count.parse::<usize>().ok())
         .unwrap_or(1)
         .max(1);
-    unit.kit_config = Some(Rc::new(Narantuya {
+    unit.kit_config = Some(std::sync::Arc::new(Narantuya {
         steal: [n(t0, "attack@steal_atk", 0.), n(t0, "attack@steal_def", 0.)],
         cap: [
             n(t0, "attack@steal_atk_max", f64::INFINITY),

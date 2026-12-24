@@ -3,7 +3,6 @@ use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, Flag, PushDirection, SkillActivation};
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use simcore_model::math::hypot;
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_ray_1", "skchr_ray_2", "skchr_ray_3"];
 const BEAST: &str = "token_10034_ray_sndbst";
@@ -94,7 +93,7 @@ pub(super) fn configure(
             k.range = grid(&s["rangeGrid"]);
         }
     }
-    u.kit_config = Some(Rc::new(c));
+    u.kit_config = Some(std::sync::Arc::new(c));
     u.board_token = Some(sandbeast_kit);
     u.after_reload = Some(|state| state.get::<Magazine>().is_some_and(|m| m.just_reloaded));
     Ok(())
@@ -117,7 +116,7 @@ fn sandbeast_kit(host: &UnitContent, u: &mut UnitContent, d: &Value) -> Result<b
     u.initial_token_flags
         .after
         .push(("ray:sandbeast", json!({"invulnerable":true,"noHeal":true})));
-    u.kit_config = Some(Rc::new(Beast {
+    u.kit_config = Some(std::sync::Arc::new(Beast {
         life,
         collect: n(&d["traitBb"], "value", max as f64).max(1.) as usize,
         respawn: u.stats.respawn_time,

@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, SpGainOptions, SpSource};
-use std::rc::Rc;
 
 const S1: &str = "skchr_chen_1";
 const S2: &str = "skchr_chen_2";
@@ -105,7 +104,7 @@ pub(super) fn configure(
             mods: vec![("defIgnoreFlat".into(), pierce)],
         });
     }
-    unit.kit_config = Some(Rc::new(Chen {
+    unit.kit_config = Some(std::sync::Arc::new(Chen {
         grid: grid(&d["skill"]["rangeGrid"])
             .unwrap_or_else(|| if skill.id == S2 { R3_12 } else { X_1 }.to_vec()),
         slashes: (n(bb, "times", 10.).floor().max(1.) as usize).min(SLASH_AT.len()),
@@ -143,7 +142,11 @@ fn skill_tick(b: &mut Battle, i: usize) {
     if slashes.count == c.slashes {
         return;
     }
-    // A living target is kept even after it leaves the original range.
+    if slashes.elapsed + 1e-9 < SLASH_AT[slashes.count] {
+        b.actor_mut(i).content_mut().insert(Some(slashes));
+        return;
+    }
+    // Each slash looks for its enemy as it lands, and keeps one that left the original grid.
     let target = slashes.target.and_then(|(j, seq)| {
         let a = &b.actors()[j];
         (a.is_alive() && a.deployment() == seq).then_some(j)
@@ -154,18 +157,14 @@ fn skill_tick(b: &mut Battle, i: usize) {
     };
     slashes.target = Some((j, b.actors()[j].deployment()));
     let (scale, stun, count) = (c.scale, c.stun, c.slashes);
-    if slashes.elapsed + 1e-9 >= SLASH_AT[slashes.count] {
-        slashes.count += 1;
-        b.actor_mut(i).content_mut().insert(Some(slashes));
-        let mut dmg = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack() * scale);
-        dmg.is_skill = true;
-        dmg.tags = vec!["skill", "slash"];
-        b.deal_damage(j, dmg);
-        if slashes.count == count && stun > 0. && b.actors()[j].is_alive() {
-            b.status(i, j, Status::Stun, stun);
-        }
-    } else {
-        b.actor_mut(i).content_mut().insert(Some(slashes));
+    slashes.count += 1;
+    b.actor_mut(i).content_mut().insert(Some(slashes));
+    let mut dmg = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack() * scale);
+    dmg.is_skill = true;
+    dmg.tags = vec!["skill", "slash"];
+    b.deal_damage(j, dmg);
+    if slashes.count == count && stun > 0. && b.actors()[j].is_alive() {
+        b.status(i, j, Status::Stun, stun);
     }
 }
 

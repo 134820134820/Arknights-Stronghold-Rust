@@ -5,9 +5,9 @@ pub(super) const SUPPLY_BUFFS: [&str; 2] = [
     "reg:supply:enemy_1224_dsuply",
     "reg:supply:enemy_1224_dsuply_2",
 ];
-const INTERVAL: f64 = 0.25; // seconds between aura refreshes
 
-#[derive(Debug)]
+
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Supply {
     slot: usize,
     attack: f64,
@@ -37,52 +37,43 @@ fn valid_stacks(count: usize, cap: f64) -> f64 {
 #[derive(Debug, Default)]
 pub(super) struct SupplyRiders(pub(super) [f64; 2]);
 
-#[derive(Debug, Default)]
-struct Aura(f64);
+/// Every unsilenced cart strengthens the creations by how many carts of its kind are up.
+fn hold_supply(battle: &mut Battle, source: usize, p: Supply) {
+    let cart = &battle.actors()[source];
+    let up = cart.is_alive() && !cart.flag(Flag::Silence);
+    let count = battle
+        .actors()
+        .iter()
+        .filter(|a| a.is_alive() && a.key() == cart.key() && !a.flag(Flag::Silence))
+        .count();
+    let stacks = valid_stacks(count, p.cap);
+    let attack = p.attack * stacks;
+    if up {
+        // Each active aura stack contributes ep_damage_ratio
+        // to the apoptosis share, alongside its attack bonus.
+        for actor in battle.actors_mut().iter_mut().filter(|a| a.is_alive() && is_creation(a)) {
+            actor.content_mut().get_or_default::<SupplyRiders>().0[p.slot] = p.ratio * stacks;
+        }
+    }
+    let all = 0..battle.actors().len();
+    battle.lease_strongest(
+        all,
+        SUPPLY_BUFFS[p.slot],
+        source,
+        attack,
+        |b, j| up && b.actors()[j].is_alive() && is_creation(&b.actors()[j]),
+        |_, _| json!({"atkPct": attack}),
+    );
+}
 
 pub(super) const HOOKS: Hooks = Hooks {
     attack_profile: Some(|_, _| EnemyAttackProfile {
         no_air_targets: true,
         ..Default::default()
     }),
-    tick_hidden: true,
-    // The aura scales with the number of unsilenced carts of the same variant. Each refresh replaces the buff that
-    // variant already gave a creation.
-    tick: Some(|battle, source, ability| {
-        let Some(p) = ability.config::<Supply>() else {
-            return;
-        };
-        let actor = battle.actor_mut(source);
-        if actor.flag(Flag::Silence) {
-            return;
-        }
-        let elapsed = &mut actor.content_mut().get_or_default::<Aura>().0;
-        *elapsed += DT;
-        if *elapsed < INTERVAL - 1e-9 {
-            return;
-        }
-        *elapsed -= INTERVAL;
-        let key = battle.actors()[source].key();
-        let count = battle
-            .actors()
-            .iter()
-            .filter(|a| a.is_alive() && a.key() == key && !a.flag(Flag::Silence))
-            .count();
-        let stacks = valid_stacks(count, p.cap);
-        let attack = p.attack * stacks;
-        // Each active aura stack contributes ep_damage_ratio
-        // to the apoptosis share, alongside its attack bonus.
-        let rider = p.ratio * stacks;
-        let buff_key = SUPPLY_BUFFS[p.slot];
-        for actor in battle
-            .actors_mut()
-            .iter_mut()
-            .filter(|a| a.is_alive() && is_creation(a))
-        {
-            let mut buff = Buff::new(buff_key, json!({"atkPct": attack}));
-            buff.left = 0.35; // outlasts the 0.25 s refresh interval
-            actor.content_mut().get_or_default::<SupplyRiders>().0[p.slot] = rider;
-            actor.put(buff);
+    spawn: Some(|battle, i, ability| {
+        if let Some(&supply) = ability.config::<Supply>() {
+            battle.hold_aura_on(i, Watch::ANYONE, move |b| hold_supply(b, i, supply));
         }
     }),
     ..Hooks::EMPTY

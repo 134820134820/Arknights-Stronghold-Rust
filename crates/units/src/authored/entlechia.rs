@@ -5,7 +5,6 @@ use simcore_engine::engine::{
     StaticEnemy,
 };
 use simcore_model::math::hypot;
-use std::rc::Rc;
 
 const S1: &str = "skchr_etlchi_1";
 const S2: &str = "skchr_etlchi_2";
@@ -108,7 +107,7 @@ pub(super) fn configure(
             ignore_buff_damage: true,
         });
     }
-    unit.kit_config = Some(Rc::new(Entlechia {
+    unit.kit_config = Some(std::sync::Arc::new(Entlechia {
         steal: n(first, "attack@steal_hp", 0.),
         steal_cap: n(first, "attack@steal_hp_max", 0.),
         dot: n(first, "magic_value", 0.),

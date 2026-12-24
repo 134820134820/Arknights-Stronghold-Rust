@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
 use simcore_engine::engine::{
     Actor, AttackPath, Battle, Buff, DT, DamageEvent, DeathReason, EnemyAttackProfile, Flag,
-    WaveChildSpawn, WaveRegistry, WaveSchedule, WaveTimer, cast_turns,
+    Grant, WaveChildSpawn, WaveRegistry, WaveSchedule, WaveTimer, cast_turns,
+    hooks::{ON_CHANGE, Watch},
 };
 use simcore_model::{
     json::num,
@@ -28,6 +29,9 @@ struct Hooks {
     blocked: Option<DamageHook>,
     status_applied: Option<fn(&mut Battle, usize, &EnemyAbility, Status)>,
     before_attack: Option<BattleHook>,
+    /// The attack's own selector, run as the attack begins.
+    lock_targets: Option<fn(&mut Battle, usize, &EnemyAbility, &mut Vec<usize>)>,
+    /// At the strike, on the locked targets that remain.
     prepare_strike: Option<
         fn(
             &mut Battle,
@@ -62,6 +66,7 @@ impl Hooks {
         blocked: None,
         status_applied: None,
         before_attack: None,
+        lock_targets: None,
         prepare_strike: None,
         attack_turn: None,
         dealt: None,
@@ -179,15 +184,21 @@ struct Registration {
     kind: &'static str,
     read: fn(AbilityInput<'_>, usize) -> EnemyAbility,
     hooks: Hooks,
+    traits: traits::Read,
 }
 
 macro_rules! register_abilities {
-    ($($module:ident => $kind:literal;)+) => {
+    ($($module:ident => $kind:literal $traits:expr;)+) => {
         const ABILITIES: &[Registration] = &[
             $(Registration {
                 kind: $kind,
                 read: |input, slot| EnemyAbility::new(slot, $module::read(input)),
                 hooks: $module::HOOKS,
+                traits: {
+                    #[allow(unused_imports)]
+                    use traits::words::*;
+                    $traits
+                },
             },)+
         ];
     };
@@ -198,6 +209,7 @@ mod helpers;
 mod skill_slots;
 mod skill_sp;
 mod skill_turn;
+pub mod traits;
 use skill_slots::{
     any_cast_running, begin_skill, begin_skill_cast, cast_live, cast_running, cast_serial,
     detach_skill, finish_skill_cast, hold_during_cast, interrupt_casts, on_skill_event,
@@ -207,12 +219,8 @@ use skill_slots::{
 
 include!(concat!(env!("OUT_DIR"), "/abilities.rs"));
 
-fn read_ability(
-    key: &str,
-    record: &Value,
-    overrides: &Value,
-    _spawn: &Value,
-) -> Option<EnemyAbility> {
+/// The registration, with its slot, of enemy `key`'s ability.
+fn registration(key: &str, record: &Value) -> Option<(usize, &'static Registration)> {
     let kind = if record.is_null() {
         // Native key registrations share a registry with pack ability kinds.
         // An empty hook list must not select an archetype by accident.
@@ -221,7 +229,15 @@ fn read_ability(
     } else {
         record["kind"].as_str()?
     };
-    let (slot, registration) = ABILITIES.iter().enumerate().find(|(_, a)| a.kind == kind)?;
+    ABILITIES.iter().enumerate().find(|(_, a)| a.kind == kind)
+}
+
+fn read_ability(
+    key: &str,
+    record: &Value,
+    overrides: &Value,
+) -> Option<EnemyAbility> {
+    let (slot, registration) = registration(key, record)?;
     let missing = std::cell::Cell::new(false);
     let ability = (registration.read)(
         AbilityInput {
@@ -286,6 +302,11 @@ pub const REGISTRY: WaveRegistry = WaveRegistry {
     blocked: |b, i, blocker, a| {
         if let Some(run) = hooks(a).blocked {
             run(b, i, blocker, a)
+        }
+    },
+    lock_targets: |b, i, ability, targets| {
+        if let Some(run) = hooks(ability).lock_targets {
+            run(b, i, ability, targets);
         }
     },
     before_attack: |b, i, ability, targets, profile| {

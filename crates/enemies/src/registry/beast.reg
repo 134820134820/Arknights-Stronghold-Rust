@@ -1,1 +1,12 @@
-abilities 3016 "beast"
+abilities 3016 "beast" |e| vec![
+    status_resist(-e.t("Huge.one_minus_status_resistance")),
+    damage_reduction(e.t("Huge.enemy_dyjsfg_low_damage_resistance.damage_resistance")),
+    unblocked_reduction(e.t("Huge.enemy_dyjsfg_high_damage_resistance.damage_resistance")),
+    no_attack(),
+    damage_aura(e.t("Trample.atk_scale") / e.t("Trample.interval"), e.t("Trample.range_radius")),
+    skill_attack(e.s("CombatAoe", "combat_atk_scale"), 0., 0., e.s("CombatAoe", "range_radius"), e.cd("CombatAoe")),
+    block_up(0.5, e.t("Overload.block_volume")),
+    enrage_low_hp(0.5, e.t("Overload.atk"), 0.),
+    speed_burst(e.t("Overload.move_speed")),
+    death_blast(e.t("OutOfControll.atk_scale"), 99.),
+]

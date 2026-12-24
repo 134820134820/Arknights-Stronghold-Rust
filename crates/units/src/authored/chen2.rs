@@ -3,12 +3,9 @@ use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, stage::COLS};
 use simcore_engine::math::powi;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 pub(super) const SKILLS: &[&str] = &["skchr_chen2_1", "skchr_chen2_2", "skchr_chen2_3"];
 const HOLIDAY: &str = "talent:chen2:holiday";
 // Slime left by S2 and S3: pulse interval and effect duration, in seconds.
-const SLIME_INTERVAL: f64 = 0.2;
-const SLIME_DURATION: f64 = 0.25;
 
 #[derive(Debug, Clone, Copy)]
 enum Shot {
@@ -91,7 +88,7 @@ pub(super) fn configure(
             mods: holiday.clone(),
         });
     }
-    u.kit_config = Some(Rc::new(Chen {
+    u.kit_config = Some(std::sync::Arc::new(Chen {
         self_spare: n(t, "e_spareshot_chen.prob", base),
         sniper_spare: n(t, "chen2_t_002[spareshot][sniper].prob", base),
         other_spare: n(t, "chen2_t_002[spareshot][other].prob", 0.),
@@ -234,59 +231,48 @@ fn def_factor(actor: &simcore_engine::engine::Actor, key: &str) -> f64 {
     (1. + pct).max(0.) * mul
 }
 
-fn pulse_slime(b: &mut Battle) -> bool {
+/// The ground enemies on slime are slowed and lose DEF while they stand on it; the slime outlives its source.
+fn hold_slime(b: &mut Battle) {
     let mut fields = std::mem::take(b.content_mut().get_or_default::<SlimeFields>());
     let now = b.time();
     for (i, tiles) in &mut fields.0 {
         tiles.retain(|_, until| *until > now + 1e-9);
-        if tiles.is_empty() {
-            continue;
-        }
         let Some(slime) = b.actors()[*i].unit_config::<Chen>().and_then(|c| c.slime) else {
             continue;
         };
         let key = format!("chen2:slime#{}", *i + 1);
-        for j in 0..b.actors().len() {
-            let enemy = &b.actors()[j];
-            if !enemy.is_enemy()
-                || !enemy.alive
-                || enemy.hidden
-                || enemy.is_flying()
-                || !enemy
-                    .body_tiles()
-                    .any(|(r, c)| tiles.contains_key(&((r * COLS + c) as u16)))
-            {
-                continue;
-            }
-            let factor = def_factor(enemy, &key);
-            let defense = if factor > 1e-6 {
-                slime.defense / factor
-            } else {
-                slime.defense
-            };
-            let mut buff = Buff::new(
-                &key,
-                json!({
-                    "moveMul": (1. + slime.movement).max(0.),
-                    "defFlat": defense,
-                }),
-            );
-            buff.source = Some(*i);
-            buff.left = SLIME_DURATION;
-            b.actor_mut(j).put(buff);
-        }
+        let all = 0..b.actors().len();
+        b.lease_strongest_by(
+            all,
+            &key,
+            *i,
+            |b, j| {
+                let enemy = &b.actors()[j];
+                let on = enemy.is_enemy()
+                    && enemy.alive
+                    && !enemy.hidden
+                    && !enemy.is_flying()
+                    && enemy
+                        .body_tiles()
+                        .any(|(r, c)| tiles.contains_key(&((r * COLS + c) as u16)));
+                on.then(|| {
+                    let factor = def_factor(enemy, &key);
+                    if factor > 1e-6 { slime.defense / factor } else { slime.defense }
+                })
+            },
+            |_, _, defense| json!({"moveMul": (1. + slime.movement).max(0.), "defFlat": defense}),
+        );
     }
     b.content_mut().insert(fields);
-    true
 }
 
 fn leave_slime(b: &mut Battle, i: usize, slime: Slime) {
     if slime.life <= 0. || (slime.movement == 0. && slime.defense == 0.) {
         return;
     }
-    // A single ownerless timer starts at the first shot, and keeps pulsing after the source leaves.
+    // One ownerless hook for every source's slime, from the first shot on.
     if b.content().get::<SlimeFields>().is_none() {
-        b.every_effect(SLIME_INTERVAL, false, pulse_slime);
+        b.hooks_mut().on_tick.on(0, false, |b, _| hold_slime(b));
     }
     let until = b.time() + slime.life;
     let keys = b.actors()[i].range_keys().to_vec();
@@ -337,20 +323,17 @@ pub(super) fn install(h: &mut Hooks) {
             a.content_mut().insert(Spared { tick, attack });
         }
     });
-    h.on_skill_open.on(0, false, |b, i, k| {
+    h.on_skill_open.on(0, false, |b, i, _| {
         let actor = &b.actors()[i];
         let Some(Shot::Charge { ammo }) = actor.unit_config::<Chen>().map(|c| c.shot) else {
             return;
         };
-        // Check for maximum charges before the skill spends SP.
-        let extra = if k.charges > 1 && actor.charges() >= k.charges {
+        let extra = if actor.charged_cast() {
             ammo.saturating_sub(actor.skill_rounds())
         } else {
             0
         };
-        let actor = b.actor_mut(i);
-        actor.add_ammo(extra);
-        actor.clear_skill_points();
+        b.actor_mut(i).add_ammo(extra);
     });
     h.on_skill_attack_performed.on(0, false, |b, i, _| {
         let actor = &b.actors()[i];

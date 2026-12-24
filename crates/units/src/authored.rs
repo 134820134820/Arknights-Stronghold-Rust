@@ -1,5 +1,8 @@
 use super::*;
-use simcore_engine::engine::{Actor, Battle, hooks::Hooks};
+use simcore_engine::engine::{
+    Actor, Battle, HeldClock,
+    hooks::{Hooks, ON_CHANGE, Watch},
+};
 
 // While the owner cannot attack, its idle funnels can still pick a target once the attack timer is ready.
 // Otherwise the owner's own shots assign the target.
@@ -29,9 +32,9 @@ fn withdraw_tokens_on_exit(b: &mut Battle, owner: usize) {
 }
 
 // Removes only the grants that came from this owner.
-fn detach_ally_aura(b: &mut Battle, owner: usize, key: &'static str) {
+fn detach_ally_aura(b: &mut Battle, owner: usize, key: &str) {
     if b.hook_owner() == Some(owner) {
-        for j in 0..b.operator_count() {
+        for j in b.ally_indices().collect::<Vec<_>>() {
             b.withdraw_strongest(j, key, owner);
         }
     }

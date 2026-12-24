@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, SpGainOptions, SpSource};
-use std::rc::Rc;
 
 const S1: &str = "skchr_cerber_1";
 const S2: &str = "skchr_cerber_2";
@@ -95,7 +94,7 @@ pub(super) fn configure(
             mods: vec![("resIgnoreFlat".into(), pen)],
         });
     }
-    unit.kit_config = Some(Rc::new(Cerber {
+    unit.kit_config = Some(std::sync::Arc::new(Cerber {
         s1,
         shell_base,
         shell_delta: n(shell, "delta_atk_scale", 0.),

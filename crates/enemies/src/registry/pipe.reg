@@ -1,1 +1,16 @@
-abilities 3000 "pipe"
+abilities 3000 "pipe" |e| {
+    let string = e.record["string"] == true;
+    let mut tags = vec![
+        summon(1., num(e.record, "high", 0.)),
+        synergy(),
+        skill_attack(if string { 1. } else { 3. }, 0., 0., if string { 1.6 } else { 1.8 }, e.cd("1")),
+        splash(if string { 1.6 } else { 1.8 }),
+        apoptosis(e.s("1", "ep_damage_ratio")),
+    ];
+    if string {
+        tags.push(invulnerable());
+    } else {
+        tags.extend([unblockable(), stationary(), immovable(), multi_hit(3.), dodge(e.t("1.hp_ratio"), e.t("1.prob")), phase_change(2.)]);
+    }
+    tags
+}

@@ -1,7 +1,7 @@
 use super::helpers::expose;
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Exposure {
     radius: f64,
     duration: f64,

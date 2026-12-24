@@ -11,7 +11,7 @@ const SLIME: &str = "enemy_1007_slime";
 const HEYAK: &str = "chess_char_4_18_a";
 
 /// The crate stage with `units` and `count` slimes (1e7 HP, no attack) at 0 s; units get 1e9 HP.
-fn field(pack: &Pack, units: &[(&str, i64, i64)], count: u32) -> Battle {
+pub(super) fn field(pack: &Pack, units: &[(&str, i64, i64)], count: u32) -> Battle {
     let spec = &mut crate::base_spec();
     spec["players"][0]["units"] = units
         .iter()
@@ -35,7 +35,7 @@ fn field(pack: &Pack, units: &[(&str, i64, i64)], count: u32) -> Battle {
 }
 
 /// Step until `n` slimes are out; pin each at `at` (x, y) for good. Their indices.
-fn pinned(b: &mut Battle, n: usize, at: (f64, f64)) -> Vec<usize> {
+pub(super) fn pinned(b: &mut Battle, n: usize, at: (f64, f64)) -> Vec<usize> {
     for _ in 0..30 * 10 {
         support::step(b).unwrap();
         let out: Vec<usize> = (0..b.actors().len())
@@ -412,4 +412,53 @@ fn a_timed_status_lease_ends_on_the_frame_unless_outlasted() {
     b.status(0, e, Status::Sluggish, 5.);
     b.lease_timed_status(0, [e], Status::Sluggish, |_, _| false);
     assert!(held(&b));
+}
+
+// A buff that lasts as long as its aura has no lifetime, so resistance has nothing to shorten: the target holds the one
+// instance from entering to leaving.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_target_that_resists_keeps_the_status_of_an_aura_it_stands_in() {
+    use simcore_model::combat::Status;
+    #[derive(Debug, Default)]
+    struct Given(u32);
+    let pack = support::pack();
+    let mut b = field(pack, &[(HEYAK, 11, 0)], 1);
+    let e = pinned(&mut b, 1, (10., 9.))[0];
+    b.actor_mut(e).put(Buff::new("test:resist", json!({"statusResistance": 0.8})));
+    b.hooks_mut().on_before_status.on(0, false, |b, _, _, event| {
+        b.content_mut().get_or_default::<Given>().0 += u32::from(event.status == Status::Stun);
+    });
+    b.hold_aura(0, move |b| b.lease_timed_status(0, [e], Status::Stun, |_, _| true));
+    for _ in 0..10 {
+        support::step(&mut b).unwrap();
+        assert!(b.actors()[e].buffs().iter().any(|x| x.key == Status::Stun.key()));
+    }
+    assert_eq!(b.content().get::<Given>().unwrap().0, 1);
+}
+
+// Additions rank with their sign (the smaller cut holds), some effects by a value of their own, and a scaler of
+// the final value not at all (the first one holds). Whoever holds, the other waits.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn grants_take_turns_in_order() {
+    use simcore_engine::engine::Grant;
+    let pack = support::pack();
+    let mut b = field(pack, &[(HEYAK, 11, 0)], 1);
+    let e = pinned(&mut b, 1, (10., 9.))[0];
+    let mut holder = |first: Grant, second: Grant| {
+        for (source, grant) in [(0, first), (1, second)] {
+            b.lease_strongest([e], "s", source, grant, |_, _| true, |_, _| json!({"aspd": grant.value}));
+        }
+        let held = keyed(&b, e, "s");
+        let first_out = held[0].unwrap();
+        b.lease_strongest([e], "s", first_out, 0., |_, _| false, |_, _| Value::Null);
+        assert_eq!(keyed(&b, e, "s"), [Some(1 - first_out)]);
+        b.actor_mut(e).remove("s");
+        held
+    };
+    assert_eq!(holder((-20.).into(), (-10.).into()), [Some(1)]);
+    assert_eq!(holder((-10.).into(), (-20.).into()), [Some(0)]);
+    assert_eq!(holder(Grant::ranked(-10., 10.), Grant::ranked(-20., 20.)), [Some(1)]);
+    assert_eq!(holder(Grant::unranked(0.2), Grant::unranked(0.5)), [Some(0)]);
 }

@@ -28,7 +28,7 @@ impl Battle {
         {
             return 0.;
         }
-        event.credit = credit;
+        event.attribute_to(credit);
         event.attack_type = AttackType::None;
         event.no_sp = true;
         event.tags.push("hpLoss");
@@ -118,7 +118,7 @@ impl Battle {
         if origin.is_some() {
             self.hit_taken(j, Some(event));
         }
-        self.finish_hp_decrease(j, event.credit);
+        self.finish_hp_decrease(j, event.killer);
         if origin.is_some()
             && damage > 0.
             && let Some(callback) = &event.on_applied
@@ -178,7 +178,7 @@ impl Battle {
             return 0.;
         }
         let dealt = self.deduct_hp(j, event, hp_damage, damage);
-        self.finish_hp_decrease(j, event.credit);
+        self.finish_hp_decrease(j, event.killer);
         dealt
     }
 
@@ -202,7 +202,7 @@ impl Battle {
     fn deduct_hp(&mut self, j: usize, event: &DamageEvent, hp_damage: f64, damage: f64) -> f64 {
         let before = self.actors[j].hp.get();
         let hp_damage = self.after_energy_shield(j, hp_damage);
-        let dealt = if let Some(dealt) = self.apply_boss_hp_decrease(j, hp_damage, event.credit) {
+        let dealt = if let Some(dealt) = self.apply_boss_hp_decrease(j, hp_damage, event.killer) {
             dealt
         } else {
             // Ordinary damage and HP loss leave an
@@ -212,12 +212,12 @@ impl Battle {
             } else {
                 0.
             };
-            self.actors[j].hp.set((before - hp_damage).max(floor));
+            self.actors[j].put_hp((before - hp_damage).max(floor));
             if self.actors[j].hp.get() <= 0.0 {
                 let mut prevented = false;
                 self.on_fatal(j, event, damage, &mut prevented);
                 if prevented && self.actors[j].alive && self.actors[j].hp.get() < 1. {
-                    self.actors[j].hp.set(self.actors[j].s.hp.min(1.));
+                    self.actors[j].put_hp(self.actors[j].s.hp.min(1.));
                 }
             }
             (before - self.actors[j].hp.get()).max(0.)
@@ -226,9 +226,9 @@ impl Battle {
         if dealt > 0. {
             self.on_hp_removed(j, dealt);
         }
-        let credit = event.credit;
+        let killer = event.killer;
         if let Some(i) =
-            credit.filter(|&i| self.actors[i].enemy.is_some() != self.actors[j].enemy.is_some())
+            killer.filter(|&i| self.actors[i].enemy.is_some() != self.actors[j].enemy.is_some())
         {
             self.actors[i].dealt += dealt;
             // Both damage and direct HP loss count toward the owner's results.
@@ -246,10 +246,10 @@ impl Battle {
         dealt
     }
 
-    fn finish_hp_decrease(&mut self, j: usize, credit: Option<usize>) {
+    fn finish_hp_decrease(&mut self, j: usize, killer: Option<usize>) {
         if self.boss_target_hp(j).unwrap_or(self.actors[j].hp.get()) <= 0.0 && self.actors[j].alive
         {
-            self.kill(j, credit);
+            self.kill(j, killer);
         }
     }
 
@@ -301,7 +301,7 @@ impl Battle {
         &mut self,
         target: usize,
         hp_damage: f64,
-        credit: Option<usize>,
+        killer: Option<usize>,
     ) -> Option<f64> {
         if !self.actors[target].is_boss() {
             return None;
@@ -312,7 +312,7 @@ impl Battle {
         let hp_damage = Self::boss_hit_amount(hp_damage);
         let dealt = pool.damage(hp_damage);
         pool.sync_actor(&mut self.actors[target]);
-        if let Some(i) = credit.filter(|&i| !self.actors[i].is_enemy()) {
+        if let Some(i) = killer.filter(|&i| !self.actors[i].is_enemy()) {
             if self.field.players.len() > 1 {
                 if let Some(slot) = self.actors[i].field_owner {
                     let settlement = &mut self.field.players[slot].settlement;
@@ -323,7 +323,7 @@ impl Battle {
             }
         }
         if self.match_events.is_some() && before > 0. && hp_damage.is_finite() && hp_damage > 0. {
-            let credit = credit
+            let credit = killer
                 .filter(|&i| !self.actors[i].is_enemy())
                 .map(|i| self.match_credit(i, 0));
             if let Some(events) = &mut self.match_events {

@@ -1,6 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, hooks::Hooks};
-use std::rc::Rc;
+use simcore_engine::engine::{Battle, DamageEvent, HealFilter, hooks::Hooks, Grant};
 
 const S1: &str = "skchr_ghost2_1";
 const S2: &str = "skchr_ghost2_2";
@@ -25,7 +24,6 @@ struct Doll {
     pressure: Option<Pressure>,
     slow: f64,
     damage: f64,
-    team_hp: f64,
     module_hp: f64,
     module_atk: f64,
 }
@@ -70,12 +68,20 @@ pub(super) fn configure(
     } else {
         None
     };
-    unit.kit_config = Some(Rc::new(Doll {
+    let team_hp = n(&t[1]["bb"], "max_hp", 0.);
+    if team_hp != 0. {
+        unit.talents.push(Talent::RosterPermanent {
+            key: "ghost2:abyss".into(),
+            mods: vec![("hpPct".into(), team_hp)],
+            covers: |id, _| super::char_263_skadi::ABYSSAL.contains(&id),
+            sourced: false,
+        });
+    }
+    unit.kit_config = Some(std::sync::Arc::new(Doll {
         rage,
         pressure,
         slow: n(&t[0]["bb"], "move_speed", 0.),
         damage: n(&t[0]["bb"], "atk_scale", 0.),
-        team_hp: n(&t[1]["bb"], "max_hp", 0.),
         module_hp: n(tb, "max_hp", 0.),
         module_atk: n(tb, "atk", 0.),
     }));
@@ -108,18 +114,14 @@ pub(super) fn install(h: &mut Hooks) {
         if skill.id != S1 || b.actors()[i].unit_config::<Doll>().is_none() {
             return;
         }
-        let target = (0..b.operator_count())
+        let target = b.ally_indices()
             .filter(|&j| {
                 j != i
                     && b.actors()[j].alive
                     && !b.actors()[j].hidden
                     && b.inside_range(i, j, AROUND)
             })
-            .min_by(|&a, &z| {
-                b.actors()[a]
-                    .hp_ratio()
-                    .total_cmp(&b.actors()[z].hp_ratio())
-            });
+            .min_by(|&a, &z| b.heal_order(HealFilter::HpRatio, a, z));
         if let Some(j) = target {
             let mine = b.actor_mut(i).effective_hp_ratio();
             let theirs = b.actor_mut(j).effective_hp_ratio();
@@ -161,22 +163,20 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         let (slow, scale, hp, atk) = (c.slow, c.damage, c.module_hp, c.module_atk);
-        b.every_owned_effect(i, 0.25, false, move |b| {
-            if slow != 0. && fighting(b, i) {
-                for j in b.side_units_in_grid(i, Some(AROUND), Some(true), 0, false) {
-                    if b.actors()[j].is_flying() {
-                        continue;
-                    }
-                    let mut f = Buff::new(
-                        "ghost2:embrace",
-                        serde_json::json!({"moveMul":(1.+slow).max(0.)}),
-                    );
-                    f.left = 0.5;
-                    b.actor_mut(j).put(f);
+        if slow != 0. {
+            // one for each source
+            let key = format!("ghost2:embrace:{}", i + 1);
+            b.hold_aura_on(i, Watch::ANYONE, move |b| {
+                let mut foes = Vec::new();
+                if fighting(b, i) {
+                    foes = b.side_units_in_grid(i, Some(AROUND), Some(true), 0, false);
+                    foes.retain(|&j| !b.actors()[j].is_flying());
                 }
-            }
-            true
-        });
+                b.lease_on(&foes, &key, i, Grant::unranked(slow), || {
+                    serde_json::json!({"moveMul":(1.+slow).max(0.)})
+                });
+            });
+        }
         b.every_owned_effect(i, 1., false, move |b| {
             if scale > 0. && fighting(b, i) {
                 for j in b.side_units_in_grid(i, Some(AROUND), Some(true), 0, false) {
@@ -199,13 +199,9 @@ pub(super) fn install(h: &mut Hooks) {
             ("ghost2:module", "atkPct", atk),
         ] {
             if amount != 0. {
-                b.every_owned_effect(i, 0.2, false, move |b| {
-                    if b.actors()[i].alive && !b.actors()[i].hidden && substitute(b, i) {
-                        let mut f = Buff::new(name, serde_json::json!({(stat):amount}));
-                        f.left = 0.3;
-                        b.actor_mut(i).put(f);
-                    }
-                    true
+                b.hold_aura_on(i, Watch::ANYONE, move |b| {
+                    let on = b.actors()[i].alive && !b.actors()[i].hidden && substitute(b, i);
+                    b.hold_own(i, name, on.then(|| serde_json::json!({(stat):amount})));
                 });
             }
         }
@@ -214,36 +210,8 @@ pub(super) fn install(h: &mut Hooks) {
 
 fn install_specter(b: &mut Battle, owner: usize) {
     let c = b.actors()[owner].unit_config::<Doll>().unwrap();
-    let (hp, rage, pressure) = (c.team_hp, c.rage, c.pressure.is_some());
+    let (rage, pressure) = (c.rage, c.pressure.is_some());
     let h = b.hooks_mut();
-    if hp != 0. {
-        h.on_battle_start.on_owned(owner, 0, false, |b| {
-            let i = b.hook_owner().unwrap();
-            let hp = b.actors()[i].unit_config::<Doll>().unwrap().team_hp;
-            let seat = b.actors()[i].field_seat();
-            for j in 0..b.operator_count() {
-                if b.actors()[j].field_seat() != seat {
-                    continue;
-                }
-                let a = b.actor_mut(j);
-                if matches!(
-                    a.character_id(),
-                    Some(
-                        "char_263_skadi"
-                            | "char_143_ghost"
-                            | "char_1023_ghost2"
-                            | "char_474_glady"
-                            | "char_218_cuttle"
-                            | "char_4145_ulpia"
-                    )
-                ) {
-                    let mut f = Buff::new("ghost2:abyss", serde_json::json!({"hpPct":hp}));
-                    f.persist = true;
-                    a.put(f);
-                }
-            }
-        });
-    }
     if rage {
         h.on_fatal
             .on_owned(owner, 10, false, |b, i, _, _, prevented| {

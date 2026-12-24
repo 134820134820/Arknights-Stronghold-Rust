@@ -137,9 +137,10 @@ fn manifold_remembers_a_card_only_at_the_same_tile() {
         for unit in spec["players"][0]["units"].as_array_mut().unwrap() {
             unit["col"] = json!(unit["col"].as_i64().unwrap() + 2);
         }
-        // Bring a second Estelle in front of the original copy source.
+        spec["players"][0]["units"][2]["row"] = json!(10);
+        // Bring an Estelle in place of the original copy source.
         spec["players"][0]["bench"] = json!([
-            {"uid":90,"kind":"chess","chessId":"chess_char_1_02_b","items":[],"idx":0,"bonds":[]}
+            {"uid":90,"kind":"chess","chessId":"chess_char_1_02_b","items":[],"idx":0,"bonds":["test"]}
         ]);
         let pack = support::pack();
         let mut data = pack.resolve(&spec).unwrap();
@@ -148,8 +149,9 @@ fn manifold_remembers_a_card_only_at_the_same_tile() {
         step(&mut b, 50);
         assert_eq!(b.actors()[1].max_hp(), 3404.);
         exit(&mut b, 1, true);
-        exit(&mut b, 3, true);
-        b.spawn_bench_operator(3, 0, (10, 5)).unwrap();
+        b.mark_bench_switch(2, &["test".into()]);
+        exit(&mut b, 2, true);
+        assert!(b.actors().iter().any(|a| a.alive && *a.uid() == json!(90)));
         assert!(b.redeploy_token_at(1, if same { (9, 5) } else { (12, 5) }));
         b.gain_skill_points(1, 1000., SpSource::Init, SpGainOptions::IGNORE_LOCK);
         step(&mut b, 50);

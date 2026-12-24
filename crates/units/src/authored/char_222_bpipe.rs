@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, SpGainOptions, SpSource};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_bpipe_2", "skchr_bpipe_3"];
 
@@ -47,7 +46,7 @@ pub(super) fn configure(
     }
     let talents = &d["talents"];
     let trait_bb = &d["traitBb"];
-    u.kit_config = Some(Rc::new(Bagpipe {
+    u.kit_config = Some(std::sync::Arc::new(Bagpipe {
         chance: n(&talents[0]["bb"], "prob", 0.25),
         talent_scale: n(&talents[0]["bb"], "atk_scale", 1.3),
         initial_sp: n(&talents[1]["bb"], "sp", 6.),

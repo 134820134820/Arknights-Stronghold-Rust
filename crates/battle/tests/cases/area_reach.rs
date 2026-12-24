@@ -31,7 +31,7 @@ fn meteorite_burst_reaches_115_but_not_135() {
         step(&mut b, 40);
         let debuffed = ids
             .iter()
-            .filter(|&&j| b.actors()[j].buffs().iter().any(|v| v.key == "meteo:def"))
+            .filter(|&&j| b.actors()[j].buffs().iter().any(|v| v.key.starts_with("meteo:def")))
             .count();
         assert_eq!(debuffed, expected, "{gap}");
     }
@@ -47,7 +47,7 @@ fn brigid_bounce_reaches_16_but_not_19() {
         let (x, y) = b.actors()[ids[0]].position();
         b.actor_mut(ids[1]).set_position((x, y + gap));
         cast(&mut b);
-        step(&mut b, 42);
+        step(&mut b, 60);
         let hit = ids
             .iter()
             .filter(|&&j| b.actors()[j].hp_ratio() < 1.)
@@ -96,5 +96,24 @@ fn six_motes_do_not_bind_a_cluster_at_the_center() {
         }
         assert_eq!(hits(&b).mote > 0, col == 8, "{col} {:?}", hits(&b));
         assert!(peak <= 1, "{peak} simultaneous hits at column {col}");
+    }
+}
+
+// Ulpian's net takes enemies within a 0.8 circle on its target; a slime's trigger adds 0.1.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn ulpia_net_reaches_08_around_its_target() {
+    for (gap, expected) in [(0.85, 2), (0.95, 1), (1.4, 1)] {
+        let mut b = field(vec![op("chess_char_5_10_a", 0, 3)], 6, 2);
+        let ids = enemies(&b);
+        let (x, y) = b.actors()[ids[0]].position();
+        b.actor_mut(ids[1]).set_position((x, y + gap));
+        cast(&mut b);
+        step(&mut b, 60);
+        let hit = ids
+            .iter()
+            .filter(|&&j| b.actors()[j].hp_ratio() < 1.)
+            .count();
+        assert_eq!(hit, expected, "{gap}");
     }
 }

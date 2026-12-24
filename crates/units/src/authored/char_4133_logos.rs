@@ -4,10 +4,7 @@ use simcore_engine::engine::{
     Actor, Battle, Buff, Calculation, DT, DamageCancellation, DamageEvent, Flag, StatusEvent,
 };
 use simcore_engine::engine::{SpGainOptions, SpSource};
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use std::collections::{HashMap, HashSet};
 
 const S1: &str = "skchr_logos_1";
 const S2: &str = "skchr_logos_2";
@@ -119,7 +116,7 @@ pub(super) fn configure(
             }
         }
     };
-    unit.kit_config = Some(Rc::new(Logos {
+    unit.kit_config = Some(std::sync::Arc::new(Logos {
         mechanic,
         lex_chance: n(t0, "prob", 0.),
         lex_scale: n(t0, "atk_scale", 0.),
@@ -234,8 +231,7 @@ fn lexicon_hit(battle: &mut Battle, unit: usize, target: usize, attack: f64, cfg
 
 fn execute(battle: &mut Battle, unit: usize, target: usize, damage: f64, cfg: Logos) {
     let remaining = battle.actors()[target].hp();
-    let mut hit = DamageEvent::new(None, DamageType::True, damage);
-    hit.credit = Some(unit);
+    let mut hit = DamageEvent::sourceless(DamageType::True, damage, Some(unit), Some(unit));
     hit.is_skill = true;
     hit.ignored_cancellations = &[
         DamageCancellation::Dodge,

@@ -7,12 +7,9 @@ use simcore_engine::engine::{
     SpSource,
 };
 use simcore_model::grid::Tile;
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_skadi2_1", "skchr_skadi2_2", "skchr_skadi2_3"];
 const SEABORN: &str = "token_10017_skadi2_dedant";
-const PULSE: f64 = 0.5;
-const HOLD: f64 = 0.75;
 // S3. `BLEEDING` is her own HP loss: every 1 s from the cast, first at 0.95 s.
 // `TIDE` is the damage aura around her and each seaborn: every 1 s, first 0.9 s after an enemy enters
 // (0.85 s for a seaborn's). Each enemy has its own clock per aura, which ends when it leaves.
@@ -79,7 +76,7 @@ pub(super) fn configure(
     let aura = n(&d["traitBb"], ratio_key, 0.1);
     let atk = n(t, "skadi2_t_2[atk][1].atk", 0.);
     let abyssal = n(t, "skadi2_t_2[atk][2].atk", atk);
-    u.kit_config = Some(Rc::new(Bard {
+    u.kit_config = Some(std::sync::Arc::new(Bard {
         mode,
         normal_regen: aura,
         skill_regen: n(bb, ratio_key, aura),
@@ -104,7 +101,7 @@ pub(super) fn configure(
 fn seaborn(u: &mut UnitContent, d: &Value) {
     // 远古血亲 fallback when the token has no lifetime blackboard.
     let lifetime = n(&d["talents"][0]["bb"], "duration", 25.);
-    u.kit_config = Some(Rc::new(Seaborn(lifetime)));
+    u.kit_config = Some(std::sync::Arc::new(Seaborn(lifetime)));
     u.profile.no_attack = true;
     u.skill = None;
 }
@@ -233,6 +230,10 @@ fn cast_clock(key: &str, first: f64, tick: fn(&mut Battle, usize, &Buff)) -> Buf
 }
 
 fn predator(b: &mut Battle, i: usize, c: Bard) {
+    if !up(b, i) {
+        b.hold_own(i, "skadi2:predator", None);
+        return;
+    }
     let tokens = seaborns(b, i);
     let allies = covered(b, i, &tokens);
     // Count operators in her range or any seaborn's range.
@@ -264,11 +265,8 @@ fn predator(b: &mut Battle, i: usize, c: Bard) {
             0.
         };
     let def = if has { c.predator_def } else { 0. };
-    if atk > 0. || def > 0. {
-        let mut f = Buff::new("skadi2:predator", json!({"atkPct":atk,"defPct":def}));
-        f.left = HOLD;
-        b.actor_mut(i).put(f);
-    }
+    let mods = (atk > 0. || def > 0.).then(|| json!({"atkPct":atk,"defPct":def}));
+    b.hold_own(i, "skadi2:predator", mods);
 }
 
 fn return_seaborn(b: &mut Battle, i: usize, tile: Tile, cost: f64, tries: usize) {
@@ -328,12 +326,7 @@ fn install_bard(b: &mut Battle, i: usize) {
         encourage(b, i, c);
         heal_aura(b, i, c);
     });
-    b.every_owned_effect(i, PULSE, false, move |b| {
-        if up(b, i) {
-            predator(b, i, c);
-        }
-        true
-    });
+    b.hold_aura_on(i, Watch::ANYONE, move |b| predator(b, i, c));
 
     let h = b.hooks_mut();
     h.on_deploy.on_owned(i, 0, false, |b, j, _| {
@@ -395,7 +388,7 @@ fn install_bard(b: &mut Battle, i: usize) {
         h.on_death.on_owned(i, 0, false, |b, _| {
             sync_reduction(b, b.hook_owner().unwrap(), None);
         });
-        h.on_tick.on_owned(i, 0, false, |b, _| {
+        h.on_tick.watch(i, Watch::ALLIES, |b, _| {
             sync_reduction(b, b.hook_owner().unwrap(), None);
         });
         h.on_skill_start.on_owned(i, 0, false, |b, i, _| {
@@ -429,9 +422,9 @@ fn install_bard(b: &mut Battle, i: usize) {
                 a.remove(TIDE);
             }
         });
-        b.hooks_mut().on_tick.on_owned(i, 0, false, |b, now| {
-            let i = b.hook_owner().unwrap();
+        b.hooks_mut().on_tick.when(i, 0, Watch::ANYONE, move |b, now| {
             tide(b, i, now);
+            b.next_pulse(i, TIDE_AURA)
         });
     }
     if c.mode == 0 {

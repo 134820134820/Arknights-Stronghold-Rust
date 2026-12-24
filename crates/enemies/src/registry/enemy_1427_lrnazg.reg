@@ -1,1 +1,1 @@
-abilities 3690 "nazgArea"
+abilities 3690 "nazgArea" |e| vec![splash(num(e.record, "radius", 1.3)), terrain()]

@@ -75,12 +75,11 @@ struct PendingCut(Vec<RespawnCut>);
 
 #[derive(Debug, Default)]
 struct BenchCuts {
-    roster: Vec<Value>,
     pending: Vec<(Value, Vec<RespawnCut>)>,
 }
 
 impl RespawnCut {
-    pub(super) fn read(p: &Value, player: &Value, effects: &mut PlayerEffects) -> Option<Self> {
+    pub(super) fn read(p: &Value) -> Option<Self> {
         if p.is_null() {
             return None;
         }
@@ -94,16 +93,6 @@ impl RespawnCut {
             in_range: n(&p["use_to_attackrange"]) == 1.,
             in_hand: n(&p["use_to_hand"]) == 1.,
         };
-        if cut.in_hand && effects.seat_state.get::<BenchCuts>().is_none() {
-            effects.seat_state.insert(BenchCuts {
-                roster: list(&player["bench"])
-                    .iter()
-                    .map(|u| u["uid"].clone())
-                    .filter(|uid| !uid.is_null())
-                    .collect(),
-                pending: Vec::new(),
-            });
-        }
         Some(cut)
     }
 
@@ -129,6 +118,7 @@ impl RespawnCut {
                 if target != host
                     && actor.is_operator()
                     && actor.field_seat() == seat
+                    && (actor.alive || actor.is_waiting_operator())
                     && b.in_current_range(host, target)
                 {
                     apply_cut(b, target, self);
@@ -137,15 +127,7 @@ impl RespawnCut {
         }
         if self.in_hand {
             let seat = b.field_slot(host);
-            let Some(roster) = b
-                .field_effects(seat)
-                .seat_state
-                .get::<BenchCuts>()
-                .map(|cuts| cuts.roster.clone())
-            else {
-                return;
-            };
-            for uid in roster {
+            for uid in b.bench_uids(seat) {
                 if let Some(target) = b
                     .actors()
                     .iter()

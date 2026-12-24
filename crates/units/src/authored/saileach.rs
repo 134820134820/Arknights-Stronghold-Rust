@@ -1,18 +1,15 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, HealFilter, StatusEvent};
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_model::{grid::Tile, unit_content::DeploymentPosition};
-use std::rc::Rc;
 
 const S1: &str = "skcom_assist_cost[3]";
 const S2: &str = "skchr_sleach_2";
 const S3: &str = "skchr_sleach_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const CAMOUFLAGE: &str = "sleach:camou";
-// Aura refresh period, aura buff life and the flag's flight time, in seconds.
-const INTERVAL: f64 = 0.2;
-const AURA_DURATION: f64 = 0.35;
+// Seconds of the flag's flight, and its grid.
 const FLAG_FLIGHT: f64 = 1.;
 const STEP_PER_TICK: usize = 8;
 const AREA: [[i32; 2]; 9] = [
@@ -56,9 +53,6 @@ struct State {
     next_dp: f64,
     next_regen: f64,
     regen: f64,
-    aura_time: f64,
-    covered: Vec<usize>,
-    front: Vec<usize>,
     cuts: Vec<(usize, f64)>,
     pending: bool,
     cast: u32,
@@ -121,7 +115,7 @@ pub(super) fn configure(
     if skill.id == S1 && skill.rule != SkillTrigger::Official {
         skill.rule = SkillTrigger::SpFull;
     }
-    unit.kit_config = Some(Rc::new(Saileach {
+    unit.kit_config = Some(std::sync::Arc::new(Saileach {
         total: if skill.id == S3 {
             0.
         } else {
@@ -172,64 +166,43 @@ fn flag_foes(b: &Battle, i: usize, tile: Tile) -> Vec<usize> {
         true,
     )
 }
+/// Around the flag, else around her: allies gain ASPD and enemies lose it.
 fn aura(b: &mut Battle, i: usize, ally: f64, enemy: f64) {
     let a = &b.actors()[i];
-    let Some(s) = a.content().get::<State>() else {
-        return;
-    };
-    let pos = s.flag.unwrap_or_else(|| a.tile());
-    let (friendly, hostile) = if a.alive {
-        (
-            if ally != 0. {
-                b.actors()
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(j, a)| {
-                        (a.is_operator() && a.alive && !a.hidden && area_contains(pos, a.tile()))
-                            .then_some(j)
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
+    let up = a.alive;
+    let pos = a.content().get::<State>().and_then(|s| s.flag).unwrap_or_else(|| a.tile());
+    if ally != 0. {
+        let all = 0..b.actors().len();
+        b.lease_strongest(
+            all,
+            &format!("sleach:flag:ally:{}", i + 1),
+            i,
+            ally,
+            |b, j| {
+                let a = &b.actors()[j];
+                up && a.is_operator() && a.alive && !a.hidden && area_contains(pos, a.tile())
             },
-            if enemy != 0. {
-                flag_foes(b, i, pos)
-            } else {
-                Vec::new()
-            },
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let ally_key = format!("sleach:flag:ally:{}", i + 1);
-    let enemy_key = format!("sleach:flag:enemy:{}", i + 1);
-    let previous = s.covered.clone();
-    for (&j, key, value) in friendly
-        .iter()
-        .map(|j| (j, &ally_key, ally))
-        .chain(hostile.iter().map(|j| (j, &enemy_key, enemy)))
-    {
-        let a = b.actor_mut(j);
-        let mut buff = Buff::new(key, json!({"aspd":value}));
-        buff.source = Some(i);
-        buff.left = AURA_DURATION.max(
-            a.buffs()
-                .iter()
-                .find(|f| f.key == *key)
-                .map_or(0., |f| f.left),
+            |_, _| json!({"aspd":ally}),
         );
-        a.put(buff);
     }
-    for j in previous {
-        if !friendly.contains(&j) && !hostile.contains(&j) {
-            b.actor_mut(j).remove(&ally_key);
-            b.actor_mut(j).remove(&enemy_key);
-        }
+    if enemy != 0. {
+        let foes = if up { flag_foes(b, i, pos) } else { Vec::new() };
+        b.lease_on(&foes, &format!("sleach:flag:enemy:{}", i + 1), i, enemy, || json!({"aspd":enemy}));
     }
-    b.actor_mut(i)
-        .content_mut()
-        .get_or_default::<State>()
-        .covered = friendly.into_iter().chain(hostile).collect();
+}
+
+/// S3: the enemies around the flag are Sluggish and Fragile.
+fn hold_banner(b: &mut Battle, i: usize, fragile: f64) {
+    let a = &b.actors()[i];
+    let tile = a.content().get::<State>().and_then(|s| s.flag).filter(|_| a.alive && a.active);
+    let foes = tile.map_or_else(Vec::new, |tile| flag_foes(b, i, tile));
+    let mut sluggish = StatusEvent::new(Status::Sluggish, 0.);
+    sluggish.resist_applied = true;
+    let all = 0..b.actors().len();
+    b.lease_timed_event(i, all, sluggish, |_, j| foes.contains(&j));
+    if fragile > 0. {
+        b.lease_status_on(&foes, Status::Fragile, i, fragile);
+    }
 }
 
 fn s2_effect(b: &mut Battle, i: usize, defense: f64, ratio: f64) {
@@ -280,21 +253,17 @@ fn skill_tile(b: &Battle, i: usize, kind: &str, range: &[[i32; 2]]) -> Tile {
             .iter()
             .enumerate()
             .filter(|&(j, a)| {
-                j != i
-                    && a.is_operator()
+                a.is_operator()
                     && a.alive
                     && !a.hidden
                     // An ally under 孤立 cannot be selected.
                     && !a.is_isolated()
                     && b.inside_range(i, j, range)
             })
-            .min_by(|&(j, a), &(k, z)| {
-                a.hp_ratio()
-                    .total_cmp(&z.hp_ratio())
-                    .then(a.deployment().cmp(&z.deployment()))
-                    .then(j.cmp(&k))
-            })
-            .map_or_else(|| owner.tile(), |(_, a)| a.tile());
+            .map(|(j, _)| j)
+            // S2 plants the flag at the ally of the lowest HP ratio, herself included.
+            .min_by(|&j, &k| b.heal_order(HealFilter::HpRatioNewestFirst, j, k))
+            .map_or_else(|| owner.tile(), |j| b.actors()[j].tile());
     }
     let Some(enemy) = b.grid_targets(i, range, true).first().copied() else {
         return owner.tile();
@@ -329,40 +298,17 @@ fn skill_tile(b: &Battle, i: usize, kind: &str, range: &[[i32; 2]]) -> Tile {
         .unwrap_or(origin)
 }
 
-fn front(b: &mut Battle, i: usize, amount: f64) {
-    let tile = b.actors()[i].front_tile();
-    // The operator in front must be able to act (not stunned, frozen or asleep).
-    let Some(j) = b.ally_occupying_tile(tile).filter(|&j| {
-        let a = &b.actors()[j];
-        a.is_operator() && a.can_act()
-    }) else {
-        return;
-    };
+/// Module X: while her skill is on, the operator in front of her blocks more.
+fn hold_front(b: &mut Battle, i: usize, amount: f64) {
+    let a = &b.actors()[i];
+    let on = a.alive && a.active;
     let key = format!("sleach:front:{}", i + 1);
-    if !b.actors()[j].buffs().iter().any(|f| f.key == key) {
-        let mut buff = Buff::new(&key, json!({"blockCnt":amount}));
-        buff.source = Some(i);
-        b.actor_mut(j).put(buff);
-        b.actor_mut(i)
-            .content_mut()
-            .get_or_default::<State>()
-            .front
-            .push(j);
-    }
-}
-
-// BEA-X: gives once when the skill starts, then every 0.2 s until it ends.
-fn give_front(b: &mut Battle, i: usize, amount: f64) {
-    let cast = b.actors()[i].content().get::<State>().map_or(0, |s| s.cast);
-    front(b, i, amount);
-    b.every_owned_effect(i, INTERVAL, false, move |b| {
-        let a = &b.actors()[i];
-        if !a.alive || !a.active || a.content().get::<State>().is_none_or(|s| s.cast != cast) {
-            return false;
-        }
-        front(b, i, amount);
-        true
+    let ahead = b.ally_occupying_tile(a.front_tile()).filter(|&j| {
+        let a = &b.actors()[j];
+        // it takes a free operator to receive it, not to keep it
+        on && a.is_operator() && (a.can_act() || a.buffs().iter().any(|f| f.key == key))
     });
+    b.lease_on(ahead.as_slice(), &key, i, amount, || json!({"blockCnt":amount}));
 }
 
 fn restore(b: &mut Battle, i: usize) {
@@ -463,37 +409,20 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let (ally, enemy, discount, bonus) = (cfg.ally, cfg.enemy, cfg.discount, cfg.bonus);
         let (front_amount, camou) = (cfg.front, cfg.camou);
+        let fragile = cfg.fragile;
         if ally != 0. || enemy != 0. {
-            b.every_owned_effect(i, INTERVAL, true, move |b| {
-                aura(b, i, ally, enemy);
-                true
-            });
+            b.hold_aura(i, move |b| aura(b, i, ally, enemy));
+        }
+        if b.actors()[i].skill_definition().is_some_and(|s| s.id == S3) {
+            b.hold_aura(i, move |b| hold_banner(b, i, fragile));
+        }
+        if front_amount > 0. {
+            b.hold_aura_on(i, Watch::ANYONE, move |b| hold_front(b, i, front_amount));
         }
         setup_discount(b, i, discount, bonus);
         // Apply the bearer trait before the kit's
         // own skill-start and skill-end effects.
         let h = b.hooks_mut();
-        if front_amount > 0. {
-            h.on_skill_start.on_owned(i, 0, false, |b, i, _| {
-                if b.hook_owner() == Some(i)
-                    && let Some(amount) = b.actors()[i].unit_config::<Saileach>().map(|c| c.front)
-                {
-                    give_front(b, i, amount);
-                }
-            });
-            h.on_skill_end.on_owned(i, 0, false, |b, i, emits| {
-                if !emits || b.hook_owner() != Some(i) {
-                    return;
-                }
-                let previous = std::mem::take(
-                    &mut b.actor_mut(i).content_mut().get_or_default::<State>().front,
-                );
-                let key = format!("sleach:front:{}", i + 1);
-                for j in previous {
-                    b.actor_mut(j).remove(&key);
-                }
-            });
-        }
         if camou {
             h.on_skill_start.on_owned(i, 0, false, |b, i, _| {
                 if b.hook_owner() == Some(i) {
@@ -533,7 +462,6 @@ pub(super) fn install(h: &mut Hooks) {
         s.elapsed = 0.;
         s.next_dp = interval;
         s.next_regen = 0.;
-        s.aura_time = INTERVAL;
         s.cast += 1;
         if skill.id == S2 {
             s2_effect(b, i, defense, regen);
@@ -544,7 +472,7 @@ pub(super) fn install(h: &mut Hooks) {
             if upfront > 0. {
                 b.add_dp(i, upfront);
             }
-            b.after_effect(FLAG_FLIGHT, false, move |b| {
+            b.after_projectile("projectile_chr_sleach_s3", i, FLAG_FLIGHT, false, move |b| {
                 for target in flag_foes(b, i, tile) {
                     let mut hit = DamageEvent::new(Some(i), DamageType::Phys, damage);
                     hit.is_skill = true;
@@ -561,11 +489,10 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(cfg) = b.actors()[i].unit_config::<Saileach>() else {
             return;
         };
-        let (step, interval, total, fragile, defense, regen) = (
+        let (step, interval, total, defense, regen) = (
             cfg.step,
             cfg.interval,
             cfg.total,
-            cfg.fragile,
             cfg.defense,
             cfg.regen,
         );
@@ -582,32 +509,11 @@ pub(super) fn install(h: &mut Hooks) {
                 pay += step;
             }
         }
-        s.aura_time += DT;
-        let zone = if skill.id == S3 && s.aura_time + 1e-9 >= INTERVAL {
-            s.aura_time = 0.;
-            s.flag
-        } else {
-            None
-        };
         if pay > 0. {
             b.add_dp(i, pay);
         }
         if skill.id == S2 {
             s2_effect(b, i, defense, regen);
-        }
-        if let Some(tile) = zone {
-            for j in flag_foes(b, i, tile) {
-                for (status, value) in [(Status::Sluggish, None), (Status::Fragile, Some(fragile))]
-                {
-                    if value.is_some_and(|v| v <= 0.) {
-                        continue;
-                    }
-                    let mut event = StatusEvent::new(status, AURA_DURATION);
-                    event.resist_applied = true;
-                    event.value = value;
-                    b.apply_status(Some(i), j, event);
-                }
-            }
         }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {

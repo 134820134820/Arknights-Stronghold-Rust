@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, StatusEvent};
-use std::rc::Rc;
 
 const S1: &str = "skchr_shwaz_1";
 const S2: &str = "skchr_shwaz_2";
@@ -9,7 +8,7 @@ const S3: &str = "skchr_shwaz_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 const CROSSFIRE: &str = "talent:shwaz:crossfire";
-const AURA_EVERY: f64 = 0.5; // seconds between aura refreshes
+
 
 #[derive(Debug)]
 struct Schwarz {
@@ -72,12 +71,12 @@ pub(super) fn configure(
         unit.talents.push(Talent::RosterPermanent {
             key: CROSSFIRE.into(),
             mods: Vec::new(),
-            characters: &[],
+            covers: |_, _| true,
             sourced: true,
         });
     }
     let normal_chance = n(t0, "prob", 0.);
-    unit.kit_config = Some(Rc::new(Schwarz {
+    unit.kit_config = Some(std::sync::Arc::new(Schwarz {
         scale,
         cut: -n(t0, "def", 0.),
         duration: n(t0, "defdown_duration", 5.),
@@ -145,27 +144,16 @@ fn is_sniper(ally: &simcore_engine::engine::Actor) -> bool {
 }
 
 /// A stronger 交叉火力 from another source stays while it is still running.
-fn blocked_by_stronger(battle: &Battle, ally: usize, source: usize, amount: f64) -> bool {
-    battle.actors()[ally].buffs().iter().any(|buff| {
-        buff.key == CROSSFIRE
-            && buff.source != Some(source)
-            && buff.left > 0.05
-            && n(buff.mods(), "atkPct", 0.) > amount
-    })
-}
-
 // Field aura: 交叉火力 for the deployed 【狙击】 allies, except isolated ones.
 fn crossfire(battle: &mut Battle, source: usize, amount: f64) {
     let actor = &battle.actors()[source];
-    if !actor.alive || actor.hidden {
-        return;
-    }
-    let snipers: Vec<_> = battle
+    let on = actor.alive && !actor.hidden;
+    let mut snipers: Vec<_> = battle
         .actors()
         .iter()
         .enumerate()
         .filter(|&(i, ally)| {
-            !ally.is_enemy()
+            on && !ally.is_enemy()
                 && ally.alive
                 && !ally.hidden
                 && !ally.device
@@ -175,17 +163,13 @@ fn crossfire(battle: &mut Battle, source: usize, amount: f64) {
         .map(|(i, _)| i)
         .collect();
     if !snipers.iter().any(|&ally| ally != source) {
-        return;
+        snipers.clear();
     }
-    for ally in snipers {
-        if blocked_by_stronger(battle, ally, source, amount) {
-            continue;
-        }
-        let mut buff = Buff::new(CROSSFIRE, json!({"atkPct":amount}));
-        buff.source = Some(source);
-        buff.left = AURA_EVERY + 0.1; // outlasts the refresh interval
-        battle.actor_mut(ally).put(buff);
-    }
+    // the squad-wide crossfire a 黑 with ARC-X brings is stronger, and stays off the field too
+    snipers.retain(|&j| {
+        !battle.actors()[j].buffs().iter().any(|buff| buff.key == CROSSFIRE && buff.persist)
+    });
+    battle.lease_on(&snipers, CROSSFIRE, source, amount, || json!({"atkPct":amount}));
 }
 
 // Every 【狙击】 operator of her squad gets the lasting buff when there is another one in the squad.
@@ -210,8 +194,12 @@ fn squad_crossfire(battle: &mut Battle, source: usize, amount: f64) {
         .iter()
         .any(|&(j, _, _)| j != source && is_sniper(&battle.actors()[j]));
     for (j, seq, placeholder) in held {
-        if give && is_sniper(&battle.actors()[j]) && !blocked_by_stronger(battle, j, source, amount)
-        {
+        let stronger = battle.actors()[j].buffs().iter().any(|buff| {
+            buff.key == CROSSFIRE
+                && buff.source != Some(source)
+                && n(buff.mods(), "atkPct", 0.) > amount
+        });
+        if give && is_sniper(&battle.actors()[j]) && !stronger {
             let mut buff = Buff::new(CROSSFIRE, json!({"atkPct":amount}));
             buff.seq = seq; // the instance configure placed
             buff.source = Some(source);
@@ -237,6 +225,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             if config.cut > 0. && battle.actors()[target].hp() > 0. {
                 let mut event = StatusEvent::new(Status::DefDown, config.duration);
                 event.value = Some(config.cut);
+                event.group = Some("shwaz:defDown"); // ranked by its DEF cut
                 battle.apply_status(Some(source), target, event);
             }
         });
@@ -272,10 +261,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                 squad_crossfire(battle, source, amount);
             }
         } else {
-            battle.every_owned_effect(source, AURA_EVERY, true, move |battle| {
-                crossfire(battle, source, amount);
-                true
-            });
+            battle.hold_aura_on(source, Watch::ANYONE, move |battle| crossfire(battle, source, amount));
         }
     });
 }

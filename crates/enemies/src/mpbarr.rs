@@ -8,7 +8,7 @@
 // simulation excludes summoned carts from wave totals.
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     cooldown: f64,
     initial: f64,

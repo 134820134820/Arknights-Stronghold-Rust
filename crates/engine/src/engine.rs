@@ -3,7 +3,7 @@ mod attacks;
 pub use attacks::{ReturnProgress, ReturningAttack};
 mod attract;
 mod aura;
-pub use aura::{AuraClock, LEASE_HOLD, MASS_LOSS};
+pub use aura::{AuraClock, Grant, HeldClock, LEASE_HOLD, MASS_LOSS};
 mod deployment_poll;
 use deployment_poll::{DeployTerms, SeatDeployments, SummonCard};
 mod displacement;
@@ -25,6 +25,9 @@ pub use simcore_model::combat::DeathReason;
 mod lifecycle;
 pub(crate) mod map_units;
 mod movement;
+mod presence;
+pub use presence::Revision;
+use presence::Shared;
 mod skills;
 pub use skills::{SkillActivation, SpGainOptions, SpSource};
 pub mod stage;
@@ -42,12 +45,14 @@ use crate::{
 };
 use serde_json::{Value, json};
 use simcore_model::{
-    battle_spec::{CarryState, DeviceOwners, resolved_unit_bonds},
+    battle_spec::{CarryState, DeviceOwners},
+    route::{RouteRow, Step, whole_tile},
     state::ContentState,
 };
+use simcore_season::field::{FieldRows, kit_id};
 use stage::StageRules;
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 use std::{any::Any, cell::Cell};
 use team_field::TeamField;
 #[path = "timers.rs"]
@@ -280,10 +285,25 @@ pub struct Buff {
     pub independent_limit: Option<usize>,
     /// The state this buff is on its bearer whoever gives it (aura.rs override groups, e.g. MASS_LOSS).
     pub override_group: Option<&'static str>,
-    // Strength of a strongest-wins effect and the weaker grants waiting behind it.
+    // Strength of an effect of which one source counts, its `Grant` priority and number in line, and the grants waiting behind it.
     value: Option<f64>,
+    priority: i32,
+    order: u32,
     tail: Option<Box<Held>>,
+    /// How many `lease_timed_event`s hold it: until the last lets go, its time does not run below `aura::LEASE_HOLD`.
+    leases: u32,
 }
+impl Buff {
+    /// What is left of it after `step` more seconds.
+    fn after(&self, step: f64) -> f64 {
+        if self.leases > 0 {
+            (self.left - step).max(aura::LEASE_HOLD)
+        } else {
+            self.left - step
+        }
+    }
+}
+
 /// Accumulate elapsed time and run at most eight buff pulses per frame.
 #[derive(Clone, Copy, Debug)]
 pub struct BuffTicker {
@@ -341,7 +361,7 @@ impl BuffWork {
                 return at;
             }
             if b.left.is_finite() {
-                let left = b.left - DT;
+                let left = b.after(DT);
                 if left <= 1e-9 {
                     return at;
                 }
@@ -369,7 +389,9 @@ impl EnemyBleed {
 }
 #[derive(Clone, Debug)]
 struct Held {
-    value: f64,
+    grant: Grant,
+    /// Number in line: of two equal priorities the lower one holds.
+    order: u32,
     until: f64,
     mods: Value,
     /// Who granted this waiting entry (withdraw_strongest; the entry's source once it is promoted).
@@ -385,13 +407,15 @@ fn held_push(tail: Option<Box<Held>>, mut incoming: Box<Held>, now: f64) -> Opti
     let mut next = tail;
     while let Some(mut held) = next {
         next = held.tail.take();
+        let same = (held.grant.value - incoming.grant.value).abs() <= 1e-12;
         let replaced = match (held.source, incoming.source) {
             (Some(a), Some(b)) => a == b,
-            (None, None) => {
-                (held.value - incoming.value).abs() <= 1e-12 && held.until <= incoming.until
-            }
+            (None, None) => same && held.until <= incoming.until,
             _ => false,
         };
+        if replaced && same {
+            incoming.order = held.order; // refreshed, it keeps its place
+        }
         if held.until > now && !replaced {
             held.tail = kept;
             kept = Some(held);
@@ -400,8 +424,7 @@ fn held_push(tail: Option<Box<Held>>, mut incoming: Box<Held>, now: f64) -> Opti
     incoming.tail = kept;
     Some(incoming)
 }
-/// The strongest grant still running at `now` (ties: the later end, then the earlier in the list) and the other running
-/// grants as its waiting list.
+/// The first grant in the queue still running at `now` (`Grant`) and the other running ones as its waiting list.
 fn held_take_best(tail: Option<Box<Held>>, now: f64) -> Option<Box<Held>> {
     let mut live = Vec::new();
     let mut next = tail;
@@ -413,8 +436,8 @@ fn held_take_best(tail: Option<Box<Held>>, now: f64) -> Option<Box<Held>> {
     }
     let mut best = 0;
     for (k, h) in live.iter().enumerate().skip(1) {
-        let (b, d) = (&live[best], h.value.abs() - live[best].value.abs());
-        if d > 1e-12 || (d.abs() <= 1e-12 && h.until > b.until + 1e-12) {
+        let b = &live[best];
+        if (h.grant.priority, b.order) > (b.grant.priority, h.order) {
             best = k;
         }
     }
@@ -449,7 +472,7 @@ const BUFF_LOCAL_MODS: &[&str] = &["buffDamageMul", "statusResistance", "shield"
 
 mod attributes;
 pub use attributes::{Attr, Flag};
-use attributes::{Attributes, MOD_KEYS};
+use attributes::{Attributes, MOD_KEYS, flag_mask};
 impl Buff {
     fn state_mods(&self) -> std::borrow::Cow<'_, Value> {
         use std::borrow::Cow;
@@ -471,20 +494,52 @@ impl Buff {
         })
     }
 
-    /// Whether `source` holds this strongest-wins effect or waits behind it (`apply_strongest`).
+    /// Whether `source` holds this effect or waits behind it (`apply_strongest`).
     #[inline]
     pub fn grants_from(&self, source: usize) -> bool {
+        self.grant_from(source).is_some()
+    }
+
+    /// `source`'s grant of this effect, holding it or waiting behind the holder
+    /// (`apply_strongest`).
+    pub(in crate::engine) fn grant_from(&self, source: usize) -> Option<Grant> {
         if self.source == Some(source) {
-            return true;
+            return Some(Grant { value: self.value.unwrap_or(0.), priority: self.priority });
         }
         let mut held = self.tail.as_deref();
         while let Some(h) = held {
             if h.source == Some(source) {
-                return true;
+                return Some(h.grant);
             }
             held = h.tail.as_deref();
         }
-        false
+        None
+    }
+
+    /// The number a new grant of this effect gets in line.
+    fn next_in_line(&self) -> u32 {
+        let mut last = self.order;
+        let mut held = self.tail.as_deref();
+        while let Some(h) = held {
+            last = last.max(h.order);
+            held = h.tail.as_deref();
+        }
+        last + 1
+    }
+
+    /// The buff that takes over when this one ends with `next` first in line.
+    fn succeeded_by(&self, next: Held, now: f64) -> Self {
+        let mut b = Buff::new(&self.key, next.mods);
+        b.left = next.until - now;
+        b.source = next.source;
+        b.catalogue_status = self.catalogue_status;
+        b.status_alias = self.status_alias;
+        b.abnormal = self.abnormal;
+        b.value = Some(next.grant.value);
+        b.priority = next.grant.priority;
+        b.order = next.order;
+        b.tail = next.tail;
+        b
     }
 
     pub fn absorption(&self) -> f64 {
@@ -561,7 +616,10 @@ impl Buff {
             independent_limit: None,
             override_group: None,
             value: None,
+            priority: 0,
+            order: 0,
             tail: None,
+            leases: 0,
         }
     }
     fn state_absorption(&self) -> f64 {
@@ -611,15 +669,12 @@ impl MoveCheckpoint {
         }
     }
 
-    fn new(tile: Tile, offset: &Value, reach_distance: &Value) -> Self {
-        let target = (
-            f64::from(tile.1) + offset["x"].as_f64().unwrap_or(0.),
-            f64::from(tile.0) + offset["y"].as_f64().unwrap_or(0.),
-        );
+    fn new(tile: Tile, offset: (f64, f64), reach_distance: f64) -> Self {
+        let target = (f64::from(tile.1) + offset.0, f64::from(tile.0) + offset.1);
         Self {
             tile,
             target,
-            reach_distance: reach_distance.as_f64().unwrap_or(0.),
+            reach_distance,
             always_check: false,
         }
     }
@@ -640,6 +695,16 @@ fn cost_rises(now: f64, lead_in: f64) -> bool {
 /// The buff that holds an enemy during its entrance (`EnemyDef::born_delay`).
 pub const BORN_STATE: &str = "born";
 
+#[derive(Clone, Copy, Debug)]
+struct ToExit {
+    from: (f64, f64),
+    leg: usize,
+    legs: usize,
+    version: u32,
+    flying: bool,
+    distance: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 struct Route {
     legs: Vec<Leg>,
@@ -658,6 +723,8 @@ struct Route {
     stationary_end: Option<(f64, f64)>,
     cursor_offset: (f64, f64),
     visit_every_checkpoint: bool,
+    /// The last way to the exit worked out, and from where.
+    to_exit: Cell<Option<ToExit>>,
     // Children and passengers may only carry the remaining legs.
     has_checkpoints: bool,
 }
@@ -695,17 +762,69 @@ impl FramePass {
     }
 }
 
+/// What every frame reads of every actor comes first, laid out in this order: a pass over all the actors of a battle
+/// then touches one or two cache lines of each instead of a dozen.
 #[derive(Debug, Default)]
-struct BuffSequence {
-    last: Cell<u64>,
-    invalid: Cell<bool>,
-    blockers_valid: Cell<bool>,
-}
-
-#[derive(Debug, Default)]
+#[repr(C, align(64))]
 pub struct Actor {
     fields: ActorFields,
-    buff_seq: Rc<BuffSequence>,
+    hp: Cell<f64>,
+    seq: u32,
+    /// Listed in `Battle::acting_allies`.
+    acting: bool,
+    enemy: Option<Rc<EnemyDef>>,
+    op: Option<Rc<UnitContent>>,
+    cd: f64,
+    held: Vec<usize>,
+    removed: bool,
+    /// An operator's wind-up under way; the wind-up itself is in Battle::windups (kept out of every actor).
+    windup_on: bool,
+    swinging: bool,
+    /// A skill is opening and its SP has yet to be spent.
+    casting: bool,
+    range_dirty: bool,
+    /// A replacement skill registered on the tick: its SP is spent and its ability takes
+    /// the next attack.
+    replacing: bool,
+    /// The skill's cast is running, from its start to finish_cast.
+    cast_live: bool,
+    had_target: Option<bool>,
+    pursuit: Option<pursuit::Pursuit>,
+    field_owner: Option<usize>,
+    attrs: Attributes,
+    sp: f64,
+    charges: usize,
+    /// Seconds the cast still holds the SKILL state after its begin animation.
+    skill_hold: f64,
+    skill_cost_flat: f64,
+    skill_cost_override: Option<f64>,
+    /// The whole SP one cast costs now (`sp_cost`).
+    skill_price: f64,
+    /// The current deployment still has an unfinished attack with an attack-end event pending.
+    pub(crate) cast_open: Option<u32>,
+    /// The tick an attack under way strikes on (enemies with attack timing, operators with a
+    /// wind-up). An operator's wind-up keeps its locked targets in `swing` and `swinging` set, as an enemy's does.
+    strike_tick: u32,
+    block_ticker: movement::BlockTicker,
+    /// > 0 in the begin animation of a triggered cast (seconds left; Battle::begin_pass).
+    begin_left: f64,
+    /// Time in seconds when this cast leaves its attack state.
+    attack_state_until: f64,
+    regen_acc: f64,
+    enemy_carrier: Option<usize>,
+    gauges: attack::element::Gauges,
+    pub(crate) block_slide: Option<movement::BlockSlide>,
+    range_mask: targeting::RangeMask,
+    range_keys: Vec<u16>,
+    indexed: Option<(f64, f64)>,
+    indexed_body: targeting::IndexedBody,
+    commit: Vec<usize>,
+    swing: Vec<usize>,
+    stand: f64,
+    /// Movement turns still to stand through for an enemy skill cast (Actor::hold_turns).
+    held_turns: u32,
+    route: Route,
+    // From here on: what a frame seldom reads.
     boomerangs_out: (u32, usize),
     token: Option<Token>,
     summon_card: Option<usize>,
@@ -717,46 +836,32 @@ pub struct Actor {
     summon_allows_walk_enemy_in_range: bool,
     return_payment: RedeployCost,
     auto_deploy_condition: Option<fn(&Battle, usize, Tile) -> bool>,
-    field_owner: Option<usize>,
     carry: CarryState,
-    enemy_carrier: Option<usize>,
     move_speed_floor: f64,
     unite_runtime: bool,
     key: String,
     name: Value,
     uid: Value,
-    op: Option<Rc<UnitContent>>,
-    enemy: Option<Rc<EnemyDef>>,
     wave: WaveSchedule,
     device_obstacle: bool,
     input: Option<Rc<Value>>,
     boss: bool,
-    hp: Cell<f64>,
     base: Stats,
     defer_deploy: bool,
     removing: bool,
-    removed: bool,
-    pursuit: Option<pursuit::Pursuit>,
+    /// Switched out into its player's hand: its card is no longer on the board (TeamField's bench holds it).
+    benched: bool,
     home: Tile,
     first_granted_bond: Option<usize>,
-    seq: u32,
     aggro: i64,
     /// A map unit placed at the opening is created before any piece: its rank among them (negative).
     opening_rank: Option<i64>,
-    cd: f64,
-    held: Vec<usize>,
-    commit: Vec<usize>,
-    swinging: bool,
-    swing: Vec<usize>,
-    /// The tick an attack under way strikes on (enemies with attack timing, operators with a
-    /// wind-up). An operator's wind-up keeps its locked targets in `swing` and `swinging` set, as an enemy's does.
-    strike_tick: u32,
-    /// An operator's wind-up under way; the wind-up itself is in Battle::windups (kept out of every actor).
-    windup_on: bool,
+    /// The timing of the enemy's attack last begun; the enemy may be blocked or freed before it strikes.
+    swing_timing: Option<simcore_model::wave_content::AttackTiming>,
+    /// The index of the enemy's attack mode; 0 is the default one.
+    enemy_mode: usize,
     /// The attack interval the cooldown was set to as the last attack began (0: none), for reperiod_cooldown.
     cd_period: f64,
-    /// The current deployment still has an unfinished attack with an attack-end event pending.
-    pub(crate) cast_open: Option<u32>,
     /// Currently attached character mode, starting in the skill-defined default.
     attack_mode: usize,
     mode_blocks_attack: bool,
@@ -765,38 +870,25 @@ pub struct Actor {
     /// Track the deployment that began this attack sequence
     /// so only the first three-part attack plays its opening.
     pub(crate) attack_streak: Option<u32>,
-    /// Time in seconds when this cast leaves its attack state.
-    attack_state_until: f64,
-    had_target: Option<bool>,
-    attrs: Attributes,
-    sp: f64,
-    skill_cost_override: Option<f64>,
-    skill_cost_flat: f64,
-    charges: usize,
     skill_casts: u32,
+    /// The tick the current or last skill was cast on.
+    skill_tick: u32,
+    /// The attack under way, or the last one, is the double one a talent's chance replaced it by.
+    pub double_attack: bool,
     op_ready: f64,
     /// Automatic skill checks still to skip after an automatic cast.
     poll_block: Option<u32>,
     /// Automatic skills are checked in battle-start deployment order.
     poll_seq: Option<i64>,
-    /// A skill is opening and its SP has yet to be spent.
-    casting: bool,
-    /// > 0 in the begin animation of a triggered cast (seconds left; Battle::begin_pass).
-    begin_left: f64,
     /// The tick the begin animation was entered on: it first runs down on the next one.
     begin_tick: u32,
     /// The skill's ability is ready again at this time.
     skill_ready_at: f64,
     /// The root ability is in its pre-delay: its spell comes on `spell_serial`'s event unless interrupted first.
     spell_pending: bool,
-    /// A replacement skill registered on the tick (Register::OnTick): its SP is spent and its ability takes
-    /// the next attack.
-    replacing: bool,
     /// The tick at which the replacement skill's trigger may search again.
     trigger_ready_tick: u32,
     spell_serial: u32,
-    /// The skill's cast is running, from its start to finish_cast.
-    cast_live: bool,
     last_spell_end: Option<u32>,
     /// Counts root-ability casts: a scheduled finish belongs to the cast it was scheduled for.
     cast_serial: u32,
@@ -806,14 +898,14 @@ pub struct Actor {
     spell_targets: Vec<usize>,
     /// The root attack spell's selection at cast start, including an empty selection.
     locked_strike: Option<(Vec<LaunchTarget>, bool)>,
-    /// Seconds the cast still holds the SKILL state after its begin animation.
-    skill_hold: f64,
     /// The tick the hold was set on: it first runs down on the next one.
     hold_tick: u32,
     /// Defer an immediate skill end until after spending SP. A true value marks an interruption.
     cast_end: Option<bool>,
     /// Apply charges refunded during activation after spending SP.
     cast_refund: usize,
+    /// The last cast started at full charges of a skill that stores more than one.
+    charged_cast: bool,
     ammo: usize,
     next_cast: f64,
     respawn: f64,
@@ -822,15 +914,10 @@ pub struct Actor {
     healed: f64,
     kills: u32,
     attacks: u32,
-    regen_acc: f64,
-    route: Route,
     fear_move: Option<fear::Movement>,
     steering: (f64, f64),
-    stand: f64,
     /// When the 0.5 s stop that follows an attack taken by palsy ends.
     palsying_until: f64,
-    /// Movement turns still to stand through for an enemy skill cast (Actor::hold_turns).
-    held_turns: u32,
     /// The hold belongs to a cast that a stun does not interrupt: it outlasts a stun.
     held_through_stun: bool,
     /// When palsy strikes an attack begun under it (enemy_turn).
@@ -847,16 +934,13 @@ pub struct Actor {
     /// and does not hold the battle open.
     fixed_device: bool,
     children: wave_runtime::Children,
-    indexed: Option<(f64, f64)>,
     enemy_list_exit: Option<u32>,
-    indexed_body: targeting::IndexedBody,
-    range_keys: Vec<u16>,
-    range_mask: targeting::RangeMask,
     base_keys: Vec<u16>,
     seen_extend: Option<(i32, i32)>,
-    range_dirty: bool,
-    burn: f64,
     deployed_at: f64,
+    /// Frames left of the entrance. Zero once it is over.
+    entrance: u32,
+    entered_initially: bool,
     last_attack_at: f64,
     exit_reason: Option<DeathReason>,
     last_hit_at: f64,
@@ -864,22 +948,27 @@ pub struct Actor {
 }
 /// Fields exposed through the actor's shared dereference.
 #[derive(Debug, Default)]
+#[repr(C)]
 pub struct ActorFields {
+    /// Place, life, casting and blocker: read as fields, written through the setters that move the revision on.
+    presence: presence::Tracked,
+    pub buffs: Vec<Buff>,
     pub content: ContentState,
+    pub s: Stats,
     pub device: bool,
     /// Allied motion may be FLY (a flying summon), independently of the liftoff status.
     pub flying_ally: bool,
-    pub x: f64,
-    pub y: f64,
-    pub dir: String,
-    pub s: Stats,
-    pub alive: bool,
-    pub bonds: Vec<String>,
-    pub hidden: bool,
-    pub blocker: Option<usize>,
-    pub buffs: Vec<Buff>,
-    pub active: bool,
     pub time_left: f64,
+    pub dir: String,
+    pub bonds: Vec<String>,
+}
+impl std::ops::Deref for ActorFields {
+    type Target = presence::Presence;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.presence
+    }
 }
 impl std::ops::Deref for Actor {
     type Target = ActorFields;
@@ -971,9 +1060,9 @@ impl Actor {
     pub fn palsying_until(&self) -> f64 {
         self.palsying_until
     }
-    fn from_unit(c: Rc<UnitContent>, p: Tile, name: Value, buff_seq: &Rc<BuffSequence>) -> Self {
+    fn from_unit(c: Rc<UnitContent>, p: Tile, name: Value, buff_seq: &Rc<Shared>) -> Self {
         let mut u = Self::from_unit_base(c.clone(), p, name);
-        u.buff_seq = Rc::clone(buff_seq);
+        u.fields.presence.join(buff_seq, false);
         u.install_initial_trait(&c);
         for t in &c.talents {
             if let Talent::Permanent { key, mods } = t {
@@ -1004,6 +1093,7 @@ impl Actor {
         );
         u.name = name;
         u.op = Some(c);
+        u.price_skill();
         u
     }
 
@@ -1028,17 +1118,13 @@ impl Actor {
         let Talent::RosterPermanent {
             key,
             mods,
-            characters,
+            covers,
             sourced,
         } = talent
         else {
             return;
         };
-        if characters.is_empty()
-            || self
-                .character_id()
-                .is_some_and(|id| characters.contains(&id))
-        {
+        if covers(self.character_id().unwrap_or(""), self.nation()) {
             self.put_permanent(key, mods, sourced.then_some(holder));
         }
     }
@@ -1048,8 +1134,7 @@ impl Actor {
             key,
             home: p,
             fields: ActorFields {
-                x: p.1 as f64,
-                y: p.0 as f64,
+                presence: presence::Tracked::at(p.1 as f64, p.0 as f64),
                 dir: "RIGHT".into(),
                 s: base.clone(),
                 ..ActorFields::default()
@@ -1077,6 +1162,7 @@ impl Actor {
             hold_tick: 0,
             cast_end: None,
             cast_refund: 0,
+            charged_cast: false,
             next_cast: f64::NEG_INFINITY,
             respawn: f64::INFINITY,
             stand: f64::NEG_INFINITY,
@@ -1085,6 +1171,8 @@ impl Actor {
             held_through_stun: false,
             palsy_deadline: f64::INFINITY,
             palsy_cast_deadline: f64::INFINITY,
+            swing_timing: None,
+            enemy_mode: 0,
             strike_tick: 0,
             windup_on: false,
             cd_period: 0.,
@@ -1097,6 +1185,8 @@ impl Actor {
             pause_until: f64::NEG_INFINITY,
             unbalance_until: f64::NEG_INFINITY,
             deployed_at: f64::NEG_INFINITY,
+            entrance: 0,
+            entered_initially: false,
             last_attack_at: f64::NEG_INFINITY,
             last_hit_at: f64::NEG_INFINITY,
             ..Self::default()
@@ -1109,6 +1199,14 @@ impl Actor {
     /// Stored skill charges.
     pub fn charges(&self) -> usize {
         self.charges
+    }
+    /// The last cast started at full charges of a skill that stores more than one.
+    pub fn charged_cast(&self) -> bool {
+        self.charged_cast
+    }
+    /// The opening cast uses a full-charge mark its unit has held since before.
+    pub fn use_charge_mark(&mut self) {
+        self.charged_cast = true;
     }
     /// Tile keys (row × 21 + column) of the current attack range.
     pub fn range_keys(&self) -> &[u16] {
@@ -1141,12 +1239,44 @@ impl Actor {
             || (self.enemy.is_some() && self.swinging && self.attack_cycle())
             || now < self.attack_state_until - 1e-9
     }
+    /// From now on the enemy attacks with the basic attacks of its `mode`.
+    pub fn set_enemy_mode(&mut self, mode: usize) {
+        self.enemy_mode = mode;
+    }
+    /// `set_enemy_mode` for a change of form that starts over: another mode ends the attack under way, and its
+    /// own is ready at once.
+    pub fn restart_in_enemy_mode(&mut self, mode: usize) {
+        if self.enemy_mode != mode {
+            self.enemy_mode = mode;
+            self.interrupt_swing();
+            self.attack_state_until = f64::NEG_INFINITY;
+            self.attack_streak = None;
+            self.reset_attack_cooldown();
+        }
+    }
+    /// The enemy's basic attack as it stands, free or blocked. A later attack of the same stay plays no opening.
+    pub(crate) fn enemy_attack_timing(&self) -> Option<simcore_model::wave_content::AttackTiming> {
+        let (free, blocked) = self.enemy.as_ref()?.basic_attacks(self.enemy_mode);
+        let timing = if self.blocker.is_some() { blocked } else { free }?;
+        Some(if self.attack_streak == Some(self.seq) {
+            timing.continued()
+        } else {
+            *timing
+        })
+    }
+    /// The enemy's basic attack at its present interval: seconds to the strike and from there to the end.
+    pub fn attack_swing(&self) -> Option<(f64, f64)> {
+        self.enemy.as_ref()?.attack_swing(
+            self.enemy_attack_timing(),
+            self.interval(),
+            self.slow_down(),
+        )
+    }
     /// The enemy uses the timed normal attack cycle specified by its record.
     pub fn attack_cycle(&self) -> bool {
         self.enemy
             .as_ref()
-            .and_then(|d| d.attack_timing)
-            .is_some_and(|t| t.cycle)
+            .is_some_and(|d| d.basic_attacks(self.enemy_mode).0.is_some_and(|t| t.cycle))
     }
     /// Count ordinary enemies separately from
     /// enemy-side devices. The salt cannon still
@@ -1172,10 +1302,7 @@ impl Actor {
     }
     #[inline]
     pub fn tile(&self) -> Tile {
-        (
-            crate::math::round_to_i32(self.y),
-            crate::math::round_to_i32(self.x),
-        )
+        self.fields.presence.tile
     }
     pub fn block_capacity(&self) -> f64 {
         self.s.block
@@ -1229,7 +1356,7 @@ impl Actor {
     /// Whole-frame attack period for cooldowns. Stats and animation scaling use interval().
     pub fn attack_period(&self) -> f64 {
         // Decimal BAT and speed can put an exact half frame just below the tie.
-        (self.interval() / DT + 1e-7).round().max(1.) * DT
+        crate::math::round(self.interval() / DT + 1e-7).max(1.) * DT
     }
 
     pub fn interval(&self) -> f64 {
@@ -1253,13 +1380,27 @@ impl Actor {
         if matches!(k, Flag::Stun) {
             mask |= 1 << Flag::Sleep as u8;
         }
-        self.attrs.flags & mask != 0
+        self.any_flag(mask)
+    }
+    /// On its tile but still in its entrance: it blocks and gains SP, but neither attacks nor casts, and the
+    /// enemy can neither select nor hurt it.
+    #[inline]
+    pub fn is_entering(&self) -> bool {
+        self.entrance > 0
+    }
+    /// Any of a `flag_mask`.
+    #[inline]
+    fn any_flag(&self, mask: u64) -> bool {
+        const ENTERING: u64 = flag_mask([Flag::Disarm, Flag::Untargetable, Flag::Invulnerable]);
+        self.attrs.flags & mask != 0 || mask & ENTERING != 0 && self.is_entering()
     }
     fn recalc(&mut self) {
         let previous_max_hp = self.fields.s.hp;
+        self.buff_seq.bump(self.is_enemy());
         self.attrs.rebuild(&self.fields.buffs);
         self.range_dirty = true;
         self.skill_cost_flat = self.attrs.sum(Attr::SpCostFlat);
+        self.price_skill();
         let cm = self.op.as_ref();
         let b = &self.base;
         // Add flat bonuses, apply the nonnegative sum of percentage
@@ -1358,10 +1499,6 @@ impl Actor {
                 + if self.flag(Flag::Taunt) { 1. } else { 0. })
             .clamp(-2., 2.),
         };
-        // A buff can grant block or air contact between two enemy turns.
-        if !self.is_enemy() {
-            self.buff_seq.blockers_valid.set(false);
-        }
         self.rescale_hp(previous_max_hp);
         self.reperiod_cooldown();
     }
@@ -1388,12 +1525,11 @@ impl Actor {
     fn rescale_hp(&self, previous_max_hp: f64) {
         let max = self.s.hp;
         if self.alive && previous_max_hp > 0. && (previous_max_hp - max).abs() > 1e-9 {
-            self.hp
-                .set((self.hp.get() / previous_max_hp * max).clamp(0., max));
+            self.put_hp((self.hp.get() / previous_max_hp * max).clamp(0., max));
         }
     }
     pub fn set_current_hp(&mut self, hp: f64) {
-        self.hp.set(hp.clamp(0., self.s.hp));
+        self.put_hp(hp.clamp(0., self.s.hp));
     }
     pub fn set_full(&mut self) {
         self.set_current_hp(self.s.hp);
@@ -1428,9 +1564,10 @@ impl Actor {
     /// Extend a held buff to the longer remaining time. Its modifiers stay in place, so attack speed
     /// and base attack time need no refresh.
     fn refresh_duration(&mut self, key: &str, duration: f64) -> bool {
-        let Some(held) = self.fields.buffs.iter_mut().find(|held| held.key == key) else {
+        let Some(at) = self.buff_index(key) else {
             return false;
         };
+        let held = &mut self.fields.buffs[at];
         let left = held.left.max(duration);
         let permanent = held.left.is_finite() && !left.is_finite();
         held.left = left;
@@ -1440,6 +1577,13 @@ impl Actor {
             self.range_dirty = true;
         }
         true
+    }
+
+    /// A held `key` keeps its source, values and clock whoever reapplies it, and only its time is filled up.
+    pub fn put_or_extend(&mut self, buff: Buff) {
+        if !self.refresh_duration(&buff.key, buff.left) {
+            self.put(buff);
+        }
     }
 
     /// Renew a keyed periodic effect without moving its next pulse. The new payload can refresh its snapshot.
@@ -1463,8 +1607,8 @@ impl Actor {
             self.buffs.iter().position(|held| held.seq == buff.seq)
         };
         if index.is_none() {
-            let mut matching = self
-                .buffs
+            let held = if self.may_hold(&buff.key) { &self.buffs[..] } else { &[] };
+            let mut matching = held
                 .iter()
                 .enumerate()
                 .filter(|(_, held)| held.key == buff.key);
@@ -1480,6 +1624,33 @@ impl Actor {
         self.store_buff(buff, index);
     }
 
+    /// `put` of a lasting buff of one or two numbers that its aura gives again and again: held unchanged, it only
+    /// takes a new place in the order of buffs.
+    pub fn renew_stats<const N: usize>(
+        &mut self,
+        key: &str,
+        source: Option<usize>,
+        persist: bool,
+        stats: [(Attr, f64); N],
+    ) {
+        if let Some(at) = self.buff_index(key)
+            && self.attrs.buff_count as usize == self.buffs.len()
+        {
+            let seq = self.buff_seq.last.get() + 1;
+            let held = &mut self.fields.buffs[at];
+            if held.source == source && held.persist == persist && held.compiled.is(stats) {
+                held.seq = seq;
+                self.buff_seq.last.set(seq);
+                self.reperiod_cooldown();
+                return;
+            }
+        }
+        let mut buff = Buff::stats(key, stats);
+        buff.source = source;
+        buff.persist = persist;
+        self.put(buff);
+    }
+
     fn store_buff(&mut self, mut buff: Buff, index: Option<usize>) {
         buff.compiled = attributes::Compiled::read(&buff, &mut self.fault);
         let hp = buff.keep_current_hp.then(|| self.hp.get());
@@ -1490,6 +1661,7 @@ impl Actor {
         // old instance. Reuse only the result of folding the same inputs.
         let unchanged = if let Some(index) = index {
             let same = self.attrs.buff_count as usize == self.fields.buffs.len()
+                && self.fields.buffs[index].stacks == buff.stacks
                 && Attributes::same_contribution(&self.fields.buffs[index], &buff);
             self.fields.buffs[index] = buff;
             same
@@ -1507,9 +1679,40 @@ impl Actor {
         }
     }
 
+    /// Left the battle for good: its end-of-frame handlers run one last time, then go.
+    pub fn is_removed(&self) -> bool {
+        self.removed
+    }
+
     pub fn remove(&mut self, key: &str) {
-        let index = self.buffs.iter().position(|buff| buff.key == key);
+        let index = self.buff_index(key);
         self.remove_buff_at(index);
+    }
+
+    /// False when no buff held has this key: most lookups ask about a unit without the effect.
+    #[inline]
+    fn may_hold(&self, key: &str) -> bool {
+        self.holds_any(attributes::key_bit(key))
+    }
+
+    /// `may_hold` for a `key_bit` worked out before.
+    #[inline]
+    fn holds_any(&self, bits: u64) -> bool {
+        self.attrs.keys & bits != 0
+    }
+
+    #[inline]
+    fn buff_index(&self, key: &str) -> Option<usize> {
+        if !self.may_hold(key) {
+            return None;
+        }
+        self.buffs.iter().position(|buff| buff.key == key)
+    }
+
+    /// The first buff held under `key`.
+    #[inline]
+    pub fn buff(&self, key: &str) -> Option<&Buff> {
+        self.buff_index(key).map(|at| &self.buffs[at])
     }
 
     /// Remove only this instance, not others with the same key.
@@ -1536,68 +1739,48 @@ impl Actor {
     }
 }
 
-fn compile_spawn_route(grid: &Grid, route: &Value, start: Tile) -> SimResult<Route> {
+fn compile_spawn_route(grid: &Grid, route: &RouteRow, start: Tile) -> SimResult<Route> {
     let clamp = |p: Tile| {
         (
             p.0.clamp(grid.rect[0], grid.rect[1]),
             p.1.clamp(grid.rect[2], grid.rect[3]),
         )
     };
-    let mut legs = vec![];
-    let checkpoints = list(&route["checkpoints"]);
-    for cp in checkpoints {
-        let (k, p, t) = if cp.is_array() {
-            (&cp[0], &cp[1], &cp[1])
-        } else {
-            (&cp["type"], &cp["pos"], &cp["time"])
-        };
-        match k.as_str() {
-            Some("MOVE") => {
+    let mut legs = Vec::with_capacity(route.checkpoints.len() + 1);
+    for cp in &route.checkpoints {
+        legs.push(match cp.step {
+            Step::Move => {
                 let mut point =
-                    MoveCheckpoint::new(tile(p)?, &cp["reachOffset"], &cp["reachDistance"]);
-                point.always_check = cp["alwaysCheckCurrentPoint"] == true
-                    || route["alwaysCheckCurrentPoint"] == true;
-                legs.push(Leg::Move(point, false));
+                    MoveCheckpoint::new(whole_tile(cp.place)?, cp.reach_offset, cp.reach_distance);
+                point.always_check = cp.always_check || route.always_check;
+                Leg::Move(point, false)
             }
-            Some("WAIT") => legs.push(Leg::Wait(t.as_f64().unwrap_or(0.))),
-            Some("DISAPPEAR") => legs.push(Leg::Hide),
-            Some("APPEAR") => legs.push(Leg::Appear(clamp(tile(p)?))),
-            _ => return Err(format!("route checkpoint {cp}")),
-        }
+            Step::Wait => Leg::Wait(cp.time),
+            Step::Disappear => Leg::Hide,
+            Step::Appear => Leg::Appear(clamp(whole_tile(cp.place)?)),
+        });
     }
-    let mut stationary_end = None;
-    let end = &route["end"];
-    let end_tile = match tile(end) {
-        Ok(end) => clamp(end),
-        Err(reason) => match (legs.as_slice(), list(end)) {
-            ([Leg::Wait(seconds)], [row, col]) if *seconds >= MAX_BATTLE_SECONDS => {
-                // The fractional endpoint is only used to estimate the remaining distance; it is never reached.
-                let row = row
-                    .as_f64()
-                    .ok_or("bad row")?
-                    .clamp(f64::from(grid.rect[0]), f64::from(grid.rect[1]));
-                let col = col
-                    .as_f64()
-                    .ok_or("bad column")?
-                    .clamp(f64::from(grid.rect[2]), f64::from(grid.rect[3]));
-                stationary_end = Some((row, col));
-                (row as i32, col as i32)
-            }
-            _ => return Err(reason),
-        },
+    // One that only waits where it starts, for longer than any battle, may stand between tiles; the distance left is
+    // measured to that very point.
+    let stationary_end = match (legs.as_slice(), route.end) {
+        ([Leg::Wait(seconds)], Some((row, col))) if *seconds >= MAX_BATTLE_SECONDS && route.start == route.end => Some((
+            row.clamp(f64::from(grid.rect[0]), f64::from(grid.rect[1])),
+            col.clamp(f64::from(grid.rect[2]), f64::from(grid.rect[3])),
+        )),
+        _ => None,
     };
-    legs.push(Leg::Move(
-        MoveCheckpoint::new(end_tile, &route["endOffset"], &Value::Null),
-        true,
-    ));
-    let offset = &route["cursorOffset"];
+    let end_tile = match stationary_end {
+        Some((row, col)) => (row as i32, col as i32),
+        None => clamp(whole_tile(route.end)?),
+    };
+    legs.push(Leg::Move(MoveCheckpoint::new(end_tile, route.end_offset, 0.), true));
     Ok(Route {
         legs,
         start,
-        cursor_offset: (num(offset, "x", 0.), num(offset, "y", 0.)),
-        visit_every_checkpoint: route["visitEveryCheckPoint"] == true,
-        has_checkpoints: !checkpoints.is_empty(),
-        patrol: route["patrol"] == true,
+        cursor_offset: route.cursor_offset,
+        visit_every_checkpoint: route.visit_every_checkpoint,
+        has_checkpoints: !route.checkpoints.is_empty(),
+        patrol: route.patrol,
         stationary_end,
         ..Default::default()
     })
@@ -1640,6 +1823,8 @@ struct Shot {
     age: f64,
     max_age: f64,
     impact: ShotImpact,
+    /// The deployment that fired it, without which the projectile vanishes.
+    bound: Option<u32>,
     return_progress: Option<ReturnProgress>,
     /// A straight projectile that hits what it meets on the way (Battle::enemy_line_projectile).
     sweep: Option<Sweep>,
@@ -1687,7 +1872,7 @@ struct FinalPhase {
 pub struct Battle {
     /// While an attack's heal lands (land_heal): whether the skill sent it, as it was when it left.
     heal_shot_skill: Option<bool>,
-    buff_seq: Rc<BuffSequence>,
+    buff_seq: Rc<Shared>,
     buff_snapshot: Vec<u64>,
     /// The automatic-cast poll's unit list, kept between polls so that it is not allocated five times a second.
     poll_units: Vec<usize>,
@@ -1716,7 +1901,10 @@ pub struct Battle {
     // Only deployed units take turns. A departing unit stays through its next
     // commitment check, which clears its last selection.
     acting_allies: Vec<usize>,
-    blockers: movement::Blockers,
+    /// The living allies as `ally_turns` last found them, and the same in the order they act.
+    ally_order: Vec<(u32, usize)>,
+    /// The revision `ally_order` was sorted at.
+    ally_order_at: u64,
     // Opening allies keep their prefix slots. Later actors leave this list
     // when down and re-enter at their original encounter index on redeploy.
     frame_order: Vec<usize>,
@@ -1724,7 +1912,8 @@ pub struct Battle {
     stacking_speed_units: Vec<usize>,
     wave_tick_actors: Vec<usize>,
     boss_actors: Vec<usize>,
-    bench_effects: Option<Rc<Value>>,
+    /// Effect records for characters that land after the opening roster.
+    landing_data: Option<Arc<Value>>,
     devices: Vec<Actor>,
     seq: u32,
     grid: Grid,
@@ -1770,10 +1959,12 @@ pub struct Battle {
     registered_ally_targets: Vec<usize>,
     before_attack: bool,
 }
-pub type LoadUnit = fn(&Value, &str) -> Result<UnitContent, String>;
-pub type LoadEffects = fn(&Value, &Value, &[&Value], bool) -> Result<PlayerEffects, String>;
-pub type InstallLateGarrisons =
+pub type LoadEffects =
+    fn(&Value, &Value, &[Arc<UnitRow>], bool) -> Result<PlayerEffects, String>;
+/// Effects for one character that lands after the opening roster: battle, unit, player, input, data, layer gains.
+pub type Land =
     fn(&mut Battle, usize, &Value, &Value, &Value, bool) -> SimResult<()>;
+
 pub type LoadStage = fn(DeviceOwners, &Value, &Grid) -> Result<Box<dyn StageRules>, String>;
 
 #[derive(Clone, Copy)]
@@ -1782,7 +1973,7 @@ pub struct Registry {
     pub unit_hooks: fn(&mut hooks::Hooks),
     pub effects: LoadEffects,
     pub effect_hooks: fn(&mut hooks::Hooks),
-    pub late_garrisons: Option<InstallLateGarrisons>,
+    pub land: Option<Land>,
     pub waves: wave_runtime::WaveRegistry,
     pub stage: LoadStage,
 }
@@ -1843,16 +2034,16 @@ impl Battle {
         Self::from_input(
             registry,
             &crate::spec_check::decode(spec)?,
-            crate::spec_check::FieldData::shared(data),
-            effect,
+            &FieldRows::from_value(data)?,
+            &Arc::new(effect.clone()),
         )
     }
 
     pub fn from_input(
         registry: Registry,
         spec: &BattleInput,
-        data: crate::spec_check::FieldData,
-        effect: &Value,
+        data: &FieldRows,
+        effect: &Arc<Value>,
     ) -> SimResult<Self> {
         // Callers of the extension API can inject arbitrary kits from callbacks.
         Self::build_field(registry, spec, data, effect, None)
@@ -1863,25 +2054,25 @@ impl Battle {
     pub fn from_closed_roster(
         registry: Registry,
         spec: &BattleInput,
-        data: crate::spec_check::FieldData,
-        effect: &Value,
+        data: &FieldRows,
+        effect: &Arc<Value>,
     ) -> SimResult<Self> {
-        let kits = hooks::field_kits(&data.roster["unit"], effect);
+        let kits = hooks::field_kits(data);
         Self::build_field(registry, spec, data, effect, Some(kits))
     }
 
     fn build_field(
         registry: Registry,
         spec: &BattleInput,
-        data: crate::spec_check::FieldData,
-        effect: &Value,
-        kits: Option<std::collections::HashSet<String>>,
+        data: &FieldRows,
+        effect: &Arc<Value>,
+        kits: Option<Vec<u64>>,
     ) -> SimResult<Self> {
         if !list(&data.stage["terrain"]).is_empty() && list(&data.stage["tileTerrain"]).len() != 399
         {
             return Err("missing tile terrain".into());
         }
-        let mut grid = Grid::for_stage(spec.rect, data.stage)?;
+        let mut grid = Grid::for_stage(spec.rect, &data.stage)?;
         grid.load_enemy_starts(list(&data.stage["tileSpecialByCell"]));
         let final_field = spec.kind.is_final();
         let owners = DeviceOwners {
@@ -1890,7 +2081,7 @@ impl Battle {
             // Input validation rejects a top-level deviceOverrides.
             global: &Value::Null,
         };
-        let stage_rules = (registry.stage)(owners, data.stage, &grid)?;
+        let stage_rules = (registry.stage)(owners, &data.stage, &grid)?;
         let boss_portal_pickup = final_field
             && match &data.stage["bossPortalPickup"] {
                 Value::Bool(enabled) => *enabled,
@@ -1976,34 +2167,13 @@ impl Battle {
         let shared = field.players.len() > 1;
         let mut actors = vec![];
         let mut cards = token_content::BoardCards::default();
-        let buff_seq = Rc::new(BuffSequence::default());
+        let buff_seq = Rc::new(Shared::default());
+        buff_seq.audited.set(cfg!(debug_assertions));
         let mut primary_effects = PlayerEffects::default();
         let mut effects_use_ground_paths = false;
-        let bench_effects = spec
-            .players
-            .iter()
-            .any(|p| !list(&p["bench"]).is_empty())
-            .then(|| {
-                // Bond effect records are only read through the players' strategy replacements.
-                let replacements: serde_json::Map<_, _> = spec
-                    .players
-                    .iter()
-                    .filter_map(|p| p["bondEffectOverrides"].as_object())
-                    .flat_map(|overrides| overrides.values())
-                    .filter_map(|id| {
-                        let id = id.as_str()?;
-                        Some((id.to_owned(), effect["effects"].get(id)?.clone()))
-                    })
-                    .collect();
-                Rc::new(json!({
-                    "season": effect["season"], "family": effect["family"], "effects": replacements,
-                    "traits": effect["traits"], "units": effect["units"],
-                    "equipment": effect["equipment"], "synergies": effect["synergies"],
-                }))
-            });
 
         for (slot, (player, pl)) in field.players.iter_mut().zip(spec.players).enumerate() {
-            player.load_bench(pl, &data.roster["unit"]["bench"][slot], effect)?;
+            player.load_bench(pl, data.bench.get(slot).map_or(&[], Vec::as_slice), effect)?;
             let first_actor = actors.len();
             player.roster_start = first_actor;
             let reserves = list(&pl["commandReserves"]);
@@ -2021,9 +2191,8 @@ impl Battle {
                 combined = player;
                 &combined
             };
-            let rows = list(&data.roster["unit"]["units"][slot]);
-            let defs = rows.iter().map(|r| &r["definition"]).collect::<Vec<_>>();
-            let mut static_buffs = (registry.effects)(pl, effect, &defs, spec.layer_gains)?;
+            let rows = data.units.get(slot).map_or(&[][..], Vec::as_slice);
+            let mut static_buffs = (registry.effects)(pl, effect, rows, spec.layer_gains)?;
             effects_use_ground_paths |= static_buffs.uses_ground_path_tiles;
             if shared && !static_buffs.supports_shared_field() {
                 return Err(format!(
@@ -2041,7 +2210,7 @@ impl Battle {
                 } else {
                     "full"
                 };
-                let c = Rc::new((registry.unit)(r, content)?);
+                let c = Rc::new(unit_content(registry.unit, r, content)?);
                 let p = (num(input, "row", 0.) as i32, num(input, "col", 0.) as i32);
                 let (p, dir) = player.map_unit(
                     p,
@@ -2051,20 +2220,17 @@ impl Battle {
                 if grid.inside(p) && !grid.combat_tile(p) {
                     return Err(format!("unit on prep slot {p:?}"));
                 }
-                let mut u = Actor::from_unit_base(c, p, r["definition"]["name"].clone());
-                u.buff_seq = Rc::clone(&buff_seq);
+                let mut u = Actor::from_unit_base(c, p, r.name.clone());
+                u.fields.presence.join(&buff_seq, false);
                 if input["kind"] != "token" {
-                    let def = &r["definition"];
-                    let own = resolved_unit_bonds(def).or_else(|| {
-                        effect["units"][input["chessId"].as_str().unwrap_or("")]["synergies"]
-                            .as_array()
-                    });
-                    u.fields.bonds.extend(
-                        own.into_iter()
-                            .flatten()
+                    u.fields.bonds = r.bonds.clone().unwrap_or_else(|| {
+                        let id = input["chessId"].as_str().unwrap_or("");
+                        list(&effect["units"][id]["synergies"])
+                            .iter()
                             .filter_map(Value::as_str)
-                            .map(str::to_owned),
-                    );
+                            .map(str::to_owned)
+                            .collect()
+                    });
                     u.apply_equipment_bonds(input, effect);
                 }
                 u.uid = input["uid"].clone();
@@ -2112,7 +2278,6 @@ impl Battle {
                 roster,
                 list(&pl["units"]),
                 rows,
-                list(&data.roster["token"][slot]),
             )?;
             for actor in roster.iter_mut() {
                 if let Some(owner) = actor.token.as_mut().and_then(|token| token.owner.as_mut()) {
@@ -2135,31 +2300,65 @@ impl Battle {
             wave_runtime::prepare_boss_spawns(&mut content, spec, data, boss_portal_pickup);
         }
         if effects_use_ground_paths || actors.iter().any(Actor::uses_ground_path_tiles) {
-            token_content::prepare_routes(&mut content, spec.spawns, data.stage)?;
+            token_content::prepare_routes(&mut content, spec.spawns, &data.routes)?;
         }
 
         let mut queue = vec![];
         let mut total = 0;
+        /// The spawns of a wave repeat a few enemies.
+        struct KnownEnemy<'a> {
+            input: &'a Value,
+            boss: bool,
+            def: Rc<EnemyDef>,
+            children: wave_runtime::Children,
+        }
+        let mut known = Vec::<KnownEnemy>::new();
         for (row, input) in spec.spawns.iter().enumerate() {
-            let d = Rc::new(enemy_for_spawn(
-                &data.wave["wave"],
-                spec.enemy_overrides,
-                input,
-                true,
-                registry.waves.read_ability,
-            )?);
-            let route = if input["route"].is_object() {
-                &data.wave["explicitRoutes"][row]
-            } else {
-                data.stage["routes"]
-                    .get(num(input, "routeIndex", 0.) as usize)
-                    .unwrap_or(&data.stage["routes"][0])
+            let mods = wave_runtime::child_mods(input, &content);
+            let boss = input["tag"] == "boss";
+            let same = known.iter().find(|k: &&KnownEnemy| {
+                k.input["enemyKey"] == input["enemyKey"]
+                    && k.boss == boss
+                    && same_record(&k.input["mods"], &input["mods"])
+            });
+            let (d, children) = match same {
+                Some(k) => (k.def.clone(), k.children.clone()),
+                None => {
+                    let d = Rc::new(data.enemies.enemy(
+                        input["enemyKey"].as_str().ok_or("missing enemy key")?,
+                        spec.enemy_overrides,
+                        &input["mods"],
+                        registry.waves.read_ability,
+                    )?);
+                    let children = wave_runtime::prepare_children(
+                        &d,
+                        &data.enemies,
+                        spec.enemy_overrides,
+                        &mods,
+                        registry.waves,
+                        &mut Vec::new(),
+                    )?;
+                    known.push(KnownEnemy {
+                        input,
+                        boss,
+                        def: d.clone(),
+                        children: children.clone(),
+                    });
+                    (d, children)
+                }
             };
-            let start = tile(if input["pos"].is_array() {
-                &input["pos"]
+            let route = data
+                .explicit_routes
+                .get(row)
+                .and_then(Option::as_ref)
+                .or_else(|| data.routes.get(num(input, "routeIndex", 0.) as usize))
+                .or_else(|| data.routes.first())
+                .ok_or("expected tile")?;
+            let start = if input["pos"].is_array() {
+                tile(&input["pos"])?
             } else {
-                &route["start"]
-            })?;
+                whole_tile(route.start)?
+            };
             let mut route = compile_spawn_route(&grid, route, start)?;
             if d.ability.is_some() {
                 let raw_route = if input["route"].is_object() {
@@ -2174,14 +2373,6 @@ impl Battle {
                     .iter()
                     .any(|step| step["t"] == "patrol");
             }
-            let children = wave_runtime::prepare_children(
-                &d,
-                &data.wave["wave"],
-                spec.enemy_overrides,
-                &wave_runtime::child_mods(input, &content),
-                registry.waves,
-                &mut Vec::new(),
-            )?;
             let counted = wave_runtime::spawn_counts(input, d.not_count_in_total);
             let count = num(input, "count", 1.)
                 .floor()
@@ -2248,6 +2439,13 @@ impl Battle {
             &field,
             &grid,
         )?;
+        let bench = field.has_bench();
+        let mut map_owners = map_units::owners(&content).peekable();
+        let landing_data = (bench || map_owners.peek().is_some())
+            .then(|| effect.clone());
+        for seat in map_owners {
+            field.players[seat].landing_player = Some(Rc::new(spec.players[seat].clone()));
+        }
         let seat_deployments = deployment_poll::board_seats(&field, &actors, spec.players);
         let mut battle = Self {
             buff_seq,
@@ -2268,6 +2466,8 @@ impl Battle {
             hooks: hooks::Hooks::build(registry.unit_hooks, registry.effect_hooks, kits),
             retired_owners: Vec::new(),
             effects: primary_effects,
+            ally_order: Vec::new(),
+            ally_order_at: u64::MAX,
             frame_order: (0..n_ops).collect(),
             ally_strikers: (0..n_ops).filter(|&i| actors[i].attacks_allies()).collect(),
             stacking_speed_units: (0..n_ops)
@@ -2284,10 +2484,9 @@ impl Battle {
             operator_end: n_ops,
             added_allies: Vec::new(),
             acting_allies: Vec::with_capacity(n_ops),
-            blockers: movement::Blockers::default(),
             wave_tick_actors: Vec::new(),
             boss_actors: Vec::new(),
-            bench_effects,
+            landing_data,
             devices,
             stage_has_pulses: stage_rules.has_pulses(),
             stage_rules,
@@ -2386,7 +2585,7 @@ impl Battle {
  "stats":{"dmg":a.dealt,"taken":a.taken,"heal":a.healed,"kills":a.kills,"attacks":a.attacks},
  "computed":{"maxHp":a.s.hp,"atk":a.s.atk,"def":a.s.def,"res":a.s.res,"aspd":a.s.aspd,"bat":a.s.bat,"blockCnt":a.s.block,"moveSpeed":a.s.speed},
  "route":{"legIdx":a.route.leg,"pts":a.route.path,"ptIdx":a.route.point,"waitLeft":a.route.wait},
- "burn":a.burn,"swing":a.swinging,"swingTargets":ids(&a.swing),"runtime":format!("{a:#?}")
+ "burn":a.element_gauge("burn"),"swing":a.swinging,"swingTargets":ids(&a.swing),"runtime":format!("{a:#?}")
  })).collect::<Vec<_>>();
         json!({"actors":actors,"dp":self.dp,"result":self.result,
  "pending":self.queue.iter().map(|s|json!([s.at,s.input.as_ref()])).collect::<Vec<_>>(),
@@ -2399,7 +2598,6 @@ impl Battle {
         let index = self.actors.len();
         if !actor.is_enemy() {
             self.added_allies.push(index);
-            self.buff_seq.blockers_valid.set(false);
         } else if let Some(ability) = actor.enemy_ability() {
             actor.wave = (self.registry.waves.schedule)(actor.key(), ability);
             if actor.route.patrol || actor.wave.tick.is_some() || actor.wave.before_tick.is_some() {
@@ -2461,10 +2659,10 @@ impl Battle {
     }
 
     fn place_device(&mut self, mut actor: Actor, obstacle: bool) -> usize {
-        actor.buff_seq = Rc::clone(&self.buff_seq);
+        actor.fields.presence.join(&self.buff_seq, false);
         actor.fields.device = true;
         actor.device_obstacle = obstacle;
-        actor.fields.alive = true;
+        actor.fields.presence.set_alive(true);
         self.seq += 1;
         actor.seq = self.seq;
         actor.aggro = i64::from(self.seq);
@@ -2504,6 +2702,7 @@ impl Battle {
         actor.deployed_at = self.time();
         let unit = self.place_device(actor, false);
         self.on_deploy(unit, false);
+        self.on_located(unit, false);
         Some(unit)
     }
 
@@ -2636,8 +2835,7 @@ impl Battle {
         let c = self.actors[i].op.clone().unwrap();
         let u = &mut self.actors[i];
         if !mobile {
-            u.fields.x = tile.1.into();
-            u.fields.y = tile.0.into();
+            u.place(tile.1.into(), tile.0.into());
         }
         if let Some(dir) = terms.dir {
             u.fields.dir.clear();
@@ -2645,12 +2843,13 @@ impl Battle {
         }
         let first_deploy = u.seq == 0;
         u.clear_fallen_tile();
-        u.fields.alive = true;
+        u.fields.presence.set_alive(true);
         if i >= self.n_ops
             && let Err(at) = self.frame_order.binary_search(&i)
         {
             self.frame_order.insert(at, i);
         }
+        u.acting = true;
         if let Err(at) = self.acting_allies.binary_search(&i) {
             self.acting_allies.insert(at, i);
         }
@@ -2672,7 +2871,7 @@ impl Battle {
             u.poll_seq = Some(i64::from(self.seq));
         }
         u.sp = 0.;
-        u.fields.active = false;
+        u.fields.presence.set_active(false);
         u.charges = 0;
         u.fields.time_left = 0.;
         u.ammo = 0;
@@ -2693,6 +2892,7 @@ impl Battle {
         u.last_spell_end = None;
         u.cast_serial = u.cast_serial.wrapping_add(1);
         u.replacing = false;
+        u.charged_cast = false;
         u.trigger_ready_tick = 0;
         u.spell_targets.clear();
         u.locked_strike = None;
@@ -2727,8 +2927,8 @@ impl Battle {
                     k.charges
                 };
             }
-            if !carried_down && (k.activate_on_deploy || k.kind == SkillKind::Passive) {
-                self.activate(i, k);
+            if !carried_down {
+                self.open_by_itself(i, k, false);
             }
             // A rebuilt operator starts with its initial SP. The transfer adds a
             // rounded share of the rebuilt skill's total capacity across all charges.
@@ -2750,6 +2950,11 @@ impl Battle {
         }
         self.stage_rules.reset(&mut self.actors[i]);
         self.stage_rules.refresh(&mut self.actors[i], now);
+        self.actors[i].entered_initially = initial;
+        // Without a lead-in the roster starts the fight already standing.
+        if !(initial && self.lead_in == 0.) {
+            self.begin_entrance(i);
+        }
         if !carried_down {
             for t in &c.talents {
                 match t {
@@ -2766,8 +2971,79 @@ impl Battle {
             self.gain_skill_points(i, deployment_sp, SpSource::Init, SpGainOptions::IGNORE_LOCK);
             // Kits register their deploy callbacks before items and bands.
             self.on_deploy(i, initial);
+            if self.actors[i].alive && !self.actors[i].is_entering() {
+                self.locate(i);
+            }
         }
         true
+    }
+
+    /// Every way onto the field but the revival in place plays the entrance.
+    pub(crate) fn begin_entrance(&mut self, i: usize) {
+        let a = &self.actors[i];
+        let key = a
+            .character_id()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(a.key());
+        // An allied enemy waits in the enemy states instead (EnemyDef::born_delay).
+        let seconds = if key.starts_with("enemy_") {
+            0.
+        } else if let Some(seconds) = simcore_model::ally_born::ally_born_time(key) {
+            seconds
+        } else {
+            let reason = format!("no entrance time for {key}");
+            self.fault.get_or_insert(reason);
+            return;
+        };
+        // It ends in the first frame that uses the time up. Clip lengths are rounded to a microsecond.
+        self.actors[i].entrance = (seconds * 30. - 1e-3).ceil().max(0.) as u32;
+    }
+
+    /// Counts the entrance down after the unit's own turn, so it acts from the frame after its last one.
+    /// Being stunned does not hold it up.
+    fn entrance_tick(&mut self, i: usize) {
+        let a = &mut self.actors[i];
+        if !a.alive || a.entrance == 0 {
+            return;
+        }
+        a.entrance -= 1;
+        if a.entrance == 0 {
+            a.buff_seq.bump(a.is_enemy());
+            self.locate(i);
+        }
+    }
+
+    /// Skills and talents that wait for the end of the entrance start here.
+    pub(crate) fn locate(&mut self, i: usize) {
+        let c = self.actors[i].op.clone().unwrap();
+        if let Some(k) = &c.skill {
+            self.open_by_itself(i, k, true);
+        }
+        self.on_located(i, self.actors[i].entered_initially);
+    }
+
+    /// Opens a skill that needs no trigger, at the one moment it is due: as its owner lands, or once its
+    /// entrance is over. An ordinary passive runs from the landing.
+    fn open_by_itself(&mut self, i: usize, k: &SkillContent, located: bool) {
+        let passive = k.kind == SkillKind::Passive;
+        if !passive && !k.activate_on_deploy {
+            return;
+        }
+        match simcore_model::ally_born::appears_on_locate(&k.id) {
+            Some(on_locate) if on_locate == located => {
+                self.activate(i, k);
+            }
+            Some(_) => {}
+            None if passive => {
+                if !located {
+                    self.activate(i, k);
+                }
+            }
+            None => {
+                let reason = format!("skill {} opens on deployment but has no entrance record", k.id);
+                self.fault.get_or_insert(reason);
+            }
+        }
     }
     fn spawn(&mut self, s: Spawn, position: Option<(f64, f64)>) -> usize {
         let d = s.def;
@@ -2787,21 +3063,19 @@ impl Battle {
                 ..Default::default()
             },
         );
-        a.buff_seq = Rc::clone(&self.buff_seq);
-        a.fields.alive = true;
+        a.fields.presence.join(&self.buff_seq, true);
+        a.fields.presence.set_alive(true);
         a.recalc();
         a.set_full();
         if let Some((x, y)) = position {
-            a.fields.x = x;
-            a.fields.y = y;
+            a.place(x, y);
         }
         // The starting point is clamped to the field before the half is assigned.
         // An enemy-side map device stays on its own tile, which can lie on the separator outside the rect.
         a.fixed_device = s.input["fixedDevice"] == true;
         if !a.fixed_device {
-            let [r0, r1, c0, c1] = self.grid.rect.map(f64::from);
-            a.fields.x = a.x.clamp(c0 - 0.5, c1 + 0.5);
-            a.fields.y = a.y.clamp(r0 - 0.5, r1 + 0.5);
+            let [r0, r1, c0, c1] = self.enemy_bounds(d.flying);
+            a.place(a.x.clamp(c0 - 0.5, c1 + 0.5), a.y.clamp(r0 - 0.5, r1 + 0.5));
         }
         a.route = s.route;
         // The route cursor starts at the route's own start, even if a summon is then moved elsewhere.
@@ -2850,10 +3124,27 @@ impl Battle {
         self.schedule_auras();
         // Devices register after the initial unit kits and before effects installed at battle start.
         if self.stage_rules.enabled() {
-            self.hooks.on_tick.on(0, false, |battle, now| {
+            let sustained = Rc::new(std::cell::RefCell::new(Vec::new()));
+            let on = Rc::clone(&sustained);
+            self.hooks.on_tick.when(None, 0, hooks::Watch::ANYONE, move |battle, now| {
+                let mut next = hooks::ON_CHANGE;
+                let mut on = on.borrow_mut();
+                on.clear();
                 for &i in &battle.frame_order {
-                    battle.stage_rules.refresh(&mut battle.actors[i], now);
+                    let actor = &mut battle.actors[i];
+                    next = next.min(battle.stage_rules.refresh(actor, now));
+                    if battle.stage_rules.sustain(actor) {
+                        on.push(i);
+                    }
                 }
+                next
+            });
+            self.hooks.on_tick.when(None, 0, hooks::Watch::ANYONE, move |battle, now| {
+                let on = sustained.borrow();
+                on.iter().for_each(|&i| {
+                    battle.stage_rules.sustain(&mut battle.actors[i]);
+                });
+                if on.is_empty() { hooks::ON_CHANGE } else { now }
             });
         }
         self.on_effect_setup();
@@ -2876,6 +3167,7 @@ impl Battle {
         if self.tick == 0 {
             self.start_battle();
         }
+        self.buff_seq.indexed.set(false);
         self.run_timers();
         while self.queue.front().is_some_and(|s| s.at <= now + 1e-9) {
             let s = self.queue.pop_front().unwrap();
@@ -2998,7 +3290,7 @@ impl Battle {
                 let resistible = u.buffs[at].resistible;
                 let step = DT / self.status_time_scale(i, resistible);
                 let u = &mut self.actors[i];
-                u.fields.buffs[at].left -= step;
+                u.fields.buffs[at].left = u.buffs[at].after(step);
                 if u.buffs[at].left > 1e-9 {
                     continue;
                 }
@@ -3008,13 +3300,7 @@ impl Battle {
                     u.reset_element_gauges();
                 }
                 if let Some(next) = held_take_best(gone.tail.take(), now + 1e-6) {
-                    let mut b = Buff::new(&gone.key, next.mods.clone());
-                    b.left = next.until - now;
-                    b.source = next.source;
-                    b.catalogue_status = gone.catalogue_status;
-                    b.value = Some(next.value);
-                    b.tail = next.tail;
-                    u.put(b);
+                    u.put(gone.succeeded_by(*next, now));
                 }
                 if enemy_callbacks {
                     self.expire_enemy_buff(i, &gone.key);
@@ -3055,6 +3341,7 @@ impl Battle {
             let a = &self.actors[i];
             if !a.alive {
                 self.actors[i].commit.clear();
+                self.actors[i].acting = false;
                 self.acting_allies.remove(slot);
                 continue;
             }
@@ -3083,14 +3370,7 @@ impl Battle {
             }
         }
         self.build_enemy_index();
-        let mut slot = 0;
-        // A summon created during a turn acts later this frame, in encounter order.
-        while let Some(&i) = self.acting_allies.get(slot) {
-            if self.actors[i].alive {
-                self.ally_turn(i);
-            }
-            slot = self.next_ally_slot(slot, i);
-        }
+        self.ally_turns();
         // Advance skill opening animations after the allies have acted.
         self.begin_pass();
         // Check automatic skills after every unit has updated for this frame.
@@ -3103,12 +3383,17 @@ impl Battle {
                 self.unit_end_tick(i);
             }
         }
+        // Keep the owner's event handlers through the frame in which it leaves, and to the end of the next one when it
+        // leaves during this pass: its auras let go of their targets there (`hold_aura`).
+        let retired = std::mem::take(&mut self.retired_owners);
         self.on_tick(now);
-        // Keep the owner's event handlers through the frame in which it leaves.
-        while let Some(owner) = self.retired_owners.pop() {
+        for owner in retired {
             let actor = &self.actors[owner];
             if !actor.alive && (actor.removed || actor.token.is_some_and(|token| token.removed)) {
                 self.remove_actor_handlers(owner);
+            } else if !actor.alive && actor.is_enemy() {
+                // A fallen enemy never stands up again. What it answers to other than its auras may outlive it.
+                self.hooks.remove_auras(owner);
             }
         }
         // Unknown modifiers are flagged at installation. Pick the first actor in
@@ -3362,7 +3647,7 @@ mod max_hp_rescale_tests {
                 ..Default::default()
             },
         );
-        a.fields.alive = true;
+        a.fields.presence.set_alive(true);
         a.recalc();
         a.set_full();
         a
@@ -3600,7 +3885,7 @@ mod max_hp_rescale_tests {
     fn hp_sync_leaves_a_unit_that_is_not_alive() {
         let mut a = unit(1000.);
         a.set_current_hp(500.);
-        a.fields.alive = false;
+        a.fields.presence.set_alive(false);
         a.put(Buff::new("x", json!({"hpPct": 1.0})));
         assert_eq!(a.current_hp(), 500.);
     }
@@ -3721,7 +4006,7 @@ mod attribute_layer_tests {
             ..Default::default()
         };
         let mut a = Actor::new("u".into(), (0, 0), base);
-        a.fields.alive = true;
+        a.fields.presence.set_alive(true);
         a.put(Buff::new(
             "all",
             json!({
@@ -3764,7 +4049,7 @@ mod attribute_layer_tests {
             ..Default::default()
         };
         let mut a = Actor::new("u".into(), (0, 0), base);
-        a.fields.alive = true;
+        a.fields.presence.set_alive(true);
         a.put(Buff::new(
             "x",
             json!({"aspd": 80, "taunt": 5, "moveMul": 0.01}),
@@ -3792,7 +4077,7 @@ mod attribute_layer_tests {
                 ..Default::default()
             },
         );
-        a.fields.alive = true;
+        a.fields.presence.set_alive(true);
         a.put(Buff::new("x", json!({"defPct": -0.8, "defFinal": 40})));
         a.put(Buff::new("y", json!({"defPct": -0.8, "defMul": 0.5})));
         a.put(Buff::new("z", json!({"defMul": 0.5})));
@@ -3808,7 +4093,7 @@ mod cooldown_frames {
     #[test]
     fn half_frames_round_up_without_promoting_values_below_the_tie() {
         let mut a = Actor::default();
-        a.fields.alive = true;
+        a.fields.presence.set_alive(true);
         a.base.aspd = 120.;
         a.replace_base_attack_interval(2.3);
         assert_eq!(a.attack_period(), 58. * DT);
@@ -3819,7 +4104,7 @@ mod cooldown_frames {
     #[test]
     fn speed_change_preserves_elapsed_fraction_without_rounding_remaining_time() {
         let mut a = Actor::default();
-        a.fields.alive = true;
+        a.fields.presence.set_alive(true);
         a.base.bat = 1.;
         a.base.aspd = 100.;
         a.recalc();

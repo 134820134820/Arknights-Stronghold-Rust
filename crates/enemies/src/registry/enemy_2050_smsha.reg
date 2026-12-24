@@ -1,1 +1,5 @@
-abilities 3035 "smsha"
+abilities 3035 "smsha" |e| vec![
+    cold(e.t("Attack.attack@freeze")),
+    chain(e.t("Attack.attack@chain.max_target"), e.t("Attack.attack@chain.atk_scale")),
+    ally_offense(0., e.s("ChainBuff", "attack_speed"), e.s("ChainBuff", "move_speed"), 3.5),
+]

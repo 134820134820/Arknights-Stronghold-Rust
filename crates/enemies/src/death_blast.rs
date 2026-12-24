@@ -2,7 +2,7 @@ use super::*;
 use simcore_model::combat::Status;
 #[derive(Debug)]
 pub(super) struct Ignited;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Params {
     Snow(enemy_1067_snslime_2::Params),
     Blast { vine: bool, scale: f64 },

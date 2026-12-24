@@ -1,1 +1,1 @@
-abilities 1300 "strikeStun"
+abilities 1300 "strikeStun" |e| vec![stun(e.s("stuncombat", "stun"), 0.), power_attack(e.every("stuncombat"), 1.)]

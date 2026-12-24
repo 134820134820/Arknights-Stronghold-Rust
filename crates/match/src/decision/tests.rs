@@ -138,7 +138,7 @@ fn diy_only_enumerates_available_subsets_under_the_season_limit() {
     g.state.phase = Phase::CustomCheck;
     let ps = &mut g.players[0];
     for id in ["a", "b", "c"] {
-        ps.diy
+        Arc::make_mut(&mut ps.diy)
             .insert(id.into(), json!({"charId":id,"skillIndex":0}));
         Arc::make_mut(&mut ps.diy_records).insert(id.into(), json!({"diyFor":id}));
     }
@@ -198,26 +198,42 @@ fn purchases_use_displayed_price_and_original_slot() {
 }
 
 #[test]
-fn a_reward_blocks_unrelated_actions() {
+fn a_reward_closes_the_goods_and_a_personal_choice_everything() {
     let mut g = game();
     g.players[0].shop.slots = vec![json!({"kind":"chess","id":"unit","basePrice":1})];
     g.players[0].offers.push(json!({"source":"merge","slots":[
         {"id":"unit","kind":"chess","price":0},{"id":"unit","kind":"chess","sold":true}]}));
+    g.players[0].funds = 99.;
+    g.players[0].shop.upgrade_price = json!(4);
     assert_eq!(
         preparation(&g)["legal"],
-        json!([["end"], ["pickReward", 0]])
+        json!([["end"], ["pickReward", 0], ["levelUp"]])
     );
     let frame = preparation(&g);
     let shop = &frame["observation"]["self"]["shop"];
     assert_eq!(shop["slots"], json!([]));
-    assert!(shop["refreshPrice"].is_null() && shop["upgradePrice"].is_null());
+    assert!(shop["refreshPrice"].is_null());
+    assert_eq!(shop["upgradePrice"], 4.);
     assert!(shop["frozen"].is_null() && shop["freeRefreshes"].is_null());
     assert_eq!(shop["offer"]["slots"][0]["id"], "unit");
     assert_eq!(g.players[0].shop.slots.len(), 1);
     for slot in &mut g.players[0].hand {
         *slot = Some(g.state.new_piece(PieceKind::Chess, "unit"));
     }
-    assert_eq!(preparation(&g)["legal"], json!([["end"]]));
+    // A full bench: the pick waits until a piece is sold.
+    for closed in [json!(["buy", 0]), json!(["refresh"]), json!(["freeze"])] {
+        let refused = g.step_preparation(0, &closed).unwrap_err();
+        assert_eq!(refused.1, Some("reward pending"));
+    }
+    let v = preparation(&g);
+    assert_eq!(v["observation"]["self"]["canArrange"], true);
+    let legal = array(&v["legal"]);
+    assert!(!legal.iter().any(|a| a[0] == "pickReward"));
+    let mut room = g.clone();
+    let sell = legal.iter().find(|a| a[0] == "sell").unwrap();
+    room.step_preparation(0, sell).unwrap();
+    assert!(array(&preparation(&room)["legal"]).contains(&json!(["pickReward", 0])));
+    room.step_preparation(0, &json!(["pickReward", 0])).unwrap();
 }
 
 #[test]

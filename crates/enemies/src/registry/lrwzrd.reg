@@ -1,1 +1,5 @@
-abilities 3105 "lrwzrd"
+abilities 3105 "lrwzrd" |e| vec![
+    synergy(),
+    line_attack(8. * e.s("Laser", "atk_scale"), e.cd("Laser")),
+    ramp_up(3. * e.s("Laser", "atk_ladder"), 0.),
+]

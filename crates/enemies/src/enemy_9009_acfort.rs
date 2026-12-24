@@ -9,7 +9,7 @@ use simcore_model::math::hypot;
 /// Seconds from the start of the KillOthers cast to the grab.
 const GRAB_AT: f64 = 0.633333;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     grab: Value,
     fire: Value,

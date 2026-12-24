@@ -11,7 +11,7 @@ const SPLIT_CLIP: f64 = 1.833333;
 #[derive(Debug)]
 struct Split;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     threshold: f64,
     bound: f64,

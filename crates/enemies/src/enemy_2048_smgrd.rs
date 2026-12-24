@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Domain {
     aspd: f64,
     scale: f64,
@@ -18,27 +18,28 @@ fn inside_domain(center: (i32, i32), tile: (i32, i32)) -> bool {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    tick: Some(|battle, i, ability| {
-        let source = &mut battle.actors_mut()[i];
-        if !half_second_pulse(source) {
-            return;
-        }
-        let center = source.tile();
-        let mut buff = Buff::new(
-            "ab:blackFog",
-            json!({"aspd": ability.config::<Domain>().unwrap().aspd}),
-        );
-        buff.left = 0.5 + 0.1;
-        for ally in battle.actors_mut() {
-            if !ally.is_enemy()
-                && !ally.is_device()
-                && ally.is_alive()
-                && !ally.is_hidden()
-                && inside_domain(center, ally.tile())
-            {
-                ally.put(buff.clone());
-            }
-        }
+    spawn: Some(|battle, i, ability| {
+        let aspd = ability.config::<Domain>().unwrap().aspd;
+        battle.hold_aura_on(i, Watch::ANYONE, move |b| {
+            let source = &b.actors()[i];
+            let (up, center) = (source.is_alive() && !source.is_hidden(), source.tile());
+            let all = 0..b.actors().len();
+            b.lease_strongest(
+                all,
+                "ab:blackFog",
+                i,
+                aspd,
+                |b, j| {
+                    let ally = &b.actors()[j];
+                    up && !ally.is_enemy()
+                        && !ally.is_device()
+                        && ally.is_alive()
+                        && !ally.is_hidden()
+                        && inside_domain(center, ally.tile())
+                },
+                |_, _| json!({"aspd": aspd}),
+            );
+        });
     }),
     hit_out: Some(|battle, i, j, ability, damage| {
         let actors = battle.actors();

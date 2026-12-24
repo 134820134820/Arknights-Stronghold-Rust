@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, Calculation, DT, DamageCancellation, DamageEvent,
+    AttackType, Battle, Calculation, DT, DamageCancellation, DamageEvent,
 };
 use std::rc::Rc;
 
@@ -59,7 +59,7 @@ pub(super) fn configure(
     skill.kind = instant_kind(skill.charges);
     let interval = n(bb, "interval", 1.);
     unit.install_owned_hooks = Some(install_hbound);
-    unit.kit_config = Some(Rc::new(Hbound {
+    unit.kit_config = Some(std::sync::Arc::new(Hbound {
         duration: n(bb, "projectile_delay_time", 0.),
         interval: if interval == 0. { 1. } else { interval },
         radius: n(bb, "projectile_range", 1.5),
@@ -166,8 +166,7 @@ fn throw_zone(battle: &mut Battle, i: usize, config: Hbound) {
                     return;
                 }
                 *next += config.interval;
-                let mut hit = DamageEvent::new(None, DamageType::Arts, attack * scale);
-                hit.credit = Some(i);
+                let mut hit = DamageEvent::sourceless(DamageType::Arts, attack * scale, Some(i), Some(i));
                 hit.attack_type = AttackType::Buff;
                 hit.calculation = Calculation::Precomputed;
                 hit.is_skill = true;
@@ -181,27 +180,23 @@ fn throw_zone(battle: &mut Battle, i: usize, config: Hbound) {
         }
         true
     });
-    // The slow is checked every three frames and lasts slightly longer than that, so it does not lapse in between.
-    const SLOW_CHECK: f64 = 0.1;
-    if config.slow > 0. {
+    // Everything on the ground in the zone (S2: the heavy enemies) is slowed while it is there.
+    let hold_slow = Rc::new(move |battle: &mut Battle, on: bool| {
+        let mut foes = if on { enemies(battle, zone) } else { Vec::new() };
+        foes.retain(|&j| !config.heavy_skill || battle.actors()[j].mass() >= config.heavy_at);
         let key = format!("hbound:slow:{}:{serial}", i + 1);
-        battle.every_effect(SLOW_CHECK, true, move |battle| {
-            if battle.time() > zone.until + 1e-9 {
-                return false;
-            }
-            for target in enemies(battle, zone) {
-                if config.heavy_skill && battle.actors()[target].mass() < config.heavy_at {
-                    continue;
-                }
-                let mut buff = Buff::new(&key, json!({"moveMul": 1. - config.slow}));
-                buff.left = SLOW_CHECK + 0.05;
-                buff.source = Some(i);
-                battle.actor_mut(target).put(buff);
-            }
-            true
-        });
-    }
+        battle.lease_on(&foes, &key, i, config.slow, || json!({"moveMul": 1. - config.slow}));
+    });
+    let slows = (config.slow > 0.).then(|| {
+        hold_slow(battle, true);
+        let tick = Rc::clone(&hold_slow);
+        battle.hooks_mut().on_tick.watch(None, Watch::ANYONE | Watch::PLACES, move |battle, _| tick(battle, true))
+    });
     battle.after_effect(config.duration, false, move |battle| {
+        if let Some(tick) = &slows {
+            tick.remove();
+            hold_slow(battle, false);
+        }
         battle
             .content_mut()
             .get_or_default::<Zones>()

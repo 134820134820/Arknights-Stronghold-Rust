@@ -1,4 +1,5 @@
 use super::*;
+use simcore_model::skill_cast_state::ChargeUp;
 
 /// Eligibility for a content-triggered cast.
 #[derive(Clone, Copy)]
@@ -52,8 +53,23 @@ pub(super) enum CastFinish {
     NoTarget,
 }
 
-/// Spend the current cost, then clamp the remaining SP.
+/// Whether the cast starts at full charges, judged before any SP is spent.
+fn judge_charge(u: &mut Actor, k: &SkillContent) {
+    u.charged_cast = k.charges > 1 && u.charges >= k.charges;
+}
+
+/// Spends the current cost and clamps the remaining SP. A charge-up skill's cast takes every stored charge and
+/// the unfinished bar.
 fn spend_charge(u: &mut Actor, k: &SkillContent) {
+    let empties = match k.charge_up {
+        Some(ChargeUp::EveryCast) => true,
+        Some(ChargeUp::WhenFull) => u.charged_cast,
+        None => false,
+    };
+    if empties {
+        u.clear_skill_points();
+        return;
+    }
     let full = u.charges >= k.charges;
     u.charges = u.charges.saturating_sub(1);
     if full {
@@ -144,7 +160,7 @@ impl Actor {
 
     /// Keep a stopped cast active for a content-managed continuation.
     pub fn resume_skill_without_events(&mut self) {
-        self.fields.active = true;
+        self.fields.presence.set_active(true);
     }
 
     /// Subtract time from a content-managed clock, retaining the exact remaining duration.
@@ -208,7 +224,7 @@ impl Battle {
         }
     }
 
-    fn has_aura_pulse(t: &Talent) -> bool {
+    fn is_aura(t: &Talent) -> bool {
         matches!(
             t,
             Talent::ProtectAura { .. }
@@ -218,75 +234,65 @@ impl Battle {
     }
 
     /// Talents are fixed at creation, including for late bench arrivals.
-    /// Empty timers would otherwise wake up and be sorted every half second.
-    pub(super) fn schedule_talent_auras(&mut self, i: usize) {
-        if self.actors[i]
-            .op
-            .as_ref()
-            .is_some_and(|c| c.talents.iter().any(Self::has_aura_pulse))
-        {
-            self.schedule(0., Action::UnitPulse(i));
+    pub(super) fn install_talent_auras(&mut self, i: usize) {
+        let Some(content) = &self.actors[i].op else { return };
+        if content.talents.iter().any(|t| matches!(t, Talent::ProtectAura { .. })) {
+            // Its share follows the HP of the unit sheltered.
+            self.hold_aura_on(i, hooks::Watch::ALLIES | hooks::Watch::HEALTH, move |b| b.hold_talent_auras(i));
+        } else if content.talents.iter().any(Self::is_aura) {
+            self.hold_aura_on(i, hooks::Watch::ALLIES, move |b| b.hold_talent_auras(i));
         }
     }
 
-    pub(super) fn pulse_talent_auras(&mut self, i: usize) {
-        let actor = &self.actors[i];
-        if !actor.alive || (i >= self.n_ops && !actor.is_operator()) {
-            return;
-        }
-        let c = actor.op.clone().unwrap();
+    fn hold_talent_auras(&mut self, i: usize) {
+        let up = self.actors[i].alive;
+        let c = self.actors[i].op.clone().unwrap();
+        let allies: Vec<_> =
+            (0..self.n_ops + self.added_allies.len()).map(|slot| self.ally_at(slot)).collect();
         for t in &c.talents {
-            if !Self::has_aura_pulse(t) {
-                continue;
-            }
-            for slot in 0..self.n_ops + self.added_allies.len() {
-                let j = self.ally_at(slot);
-                if !self.actors[j].alive || self.actors[j].op.is_none() {
+            let (key, range, stat, amount, casting) = match t {
+                Talent::ProtectAura { .. } => {
+                    self.lease_strongest_by(
+                        allies.iter().copied(),
+                        "protect",
+                        i,
+                        |b, j| {
+                            let a = &b.actors[j];
+                            // The tile is checked before reading target stats.
+                            let covered = up
+                                && a.alive
+                                && a.op.is_some()
+                                && !a.hidden
+                                && !a.device
+                                && b.body_in_current_range(i, j)
+                                && (j == i || !a.is_isolated());
+                            covered.then(|| t.protect_aura(a.hp_ratio())).flatten().map(|(v, _)| v)
+                        },
+                        |b, j, _| mods(&t.protect_aura(b.actors[j].hp_ratio()).unwrap().1),
+                    );
                     continue;
                 }
-                let a = &self.actors[j];
-                if let Talent::ProtectAura { .. } = t {
-                    // Only allies whose body is in range are considered; other isolated allies are skipped.
-                    if !a.hidden
-                        && !a.device
-                        && self.body_in_current_range(i, j)
-                        && (j == i || !a.is_isolated())
-                        && let Some((value, m)) = t.protect_aura(a.hp_ratio())
-                    {
-                        self.apply_strongest(j, "protect", 0.75, value, mods(&m), Some(i));
-                    }
-                    continue;
-                }
-                let data = match t {
-                    Talent::DefenseAura {
-                        key,
-                        range,
-                        defense,
-                    } if i != j
-                        && matches!(
-                            a.op.as_ref().unwrap().profession.as_str(),
-                            "PIONEER" | "WARRIOR"
-                        )
-                        && self.inside_range(i, j, range) =>
-                    {
-                        Some((key.as_str(), json!({"defFlat":defense}), 0.6))
-                    }
-                    Talent::SkillDefenseAura {
-                        key,
-                        range,
-                        percent,
-                    } if i != j && self.actors[i].active && self.inside_range(i, j, range) => {
-                        Some((key.as_str(), json!({"defPct":percent}), 0.6))
-                    }
-                    _ => None,
-                };
-                if let Some((key, m, duration)) = data {
-                    let mut b = Buff::new(key, m);
-                    b.left = duration;
-                    b.source = Some(i);
-                    self.actors[j].put(b);
-                }
-            }
+                Talent::DefenseAura { key, range, defense } => (key, range, "defFlat", *defense, false),
+                Talent::SkillDefenseAura { key, range, percent } => (key, range, "defPct", *percent, true),
+                _ => continue,
+            };
+            self.lease_strongest(
+                allies.iter().copied(),
+                key,
+                i,
+                amount,
+                |b, j| {
+                    let a = &b.actors[j];
+                    up && i != j
+                        && a.alive
+                        && a.op.as_ref().is_some_and(|op| {
+                            casting || matches!(op.profession.as_str(), "PIONEER" | "WARRIOR")
+                        })
+                        && (!casting || b.actors[i].active)
+                        && b.inside_range(i, j, range)
+                },
+                |_, _| json!({(stat): amount}),
+            );
         }
     }
 
@@ -516,6 +522,18 @@ impl Battle {
                     return false;
                 }
             };
+            // Most skills can open while the owner still plays its entrance
+            if self.actors[i].is_entering() {
+                match cast.during_born {
+                    Some(true) => {}
+                    Some(false) => return false,
+                    None => {
+                        let reason = format!("no record of whether skill {} can open during the entrance", k.id);
+                        self.fault.get_or_insert(reason);
+                        return false;
+                    }
+                }
+            }
             // The skill's ability must be off cooldown.
             if self.time() < self.actors[i].skill_ready_at - 1e-9 {
                 return false;
@@ -523,6 +541,10 @@ impl Battle {
             // Entering the skill state interrupts the normal attack.
             if cast.switch {
                 self.interrupt_attack_for_skill(i);
+                // It ends the entrance at once, but only an entrance that runs out starts what waits for its
+                // end, so that never comes for this deployment.
+                self.actors[i].entrance = 0;
+                self.actors[i].buff_seq.bump(self.actors[i].is_enemy());
             }
             // the chant, then the begin animation (only a SKILL-state cast has one)
             wait = cast.chant + k.begin_anim;
@@ -604,9 +626,11 @@ impl Battle {
                 // Non-switching replacement abilities do not hold SKILL. Their
                 // animated root still casts for the scaled clip, including the
                 // part after the attack event. Registration alone never enters here.
+                let full = self.full_charge_clip(i, &k.id);
                 let swing = k
                     .replacement
                     .and(cast.hit.as_ref())
+                    .map(|hit| full.map_or_else(|| hit.clone(), |clip| hit.clone().with_clip(clip)))
                     .and_then(|hit| hit.swing(after))
                     .unwrap_or(0.);
                 // A fixed pre-delay says nothing about the clip's length.
@@ -616,6 +640,7 @@ impl Battle {
                         .and_then(|c| c.attack_windup.as_ref())
                         .and_then(|w| w.skills.iter().find(|(id, _)| *id == k.id))
                         .and_then(|(_, t)| *t)
+                        .map(|t| full.map_or(t, |clip| t.with_clip(clip)))
                         .map_or(0., |t| t.swing(after, u.slow_down()).1)
                 } else {
                     0.
@@ -629,6 +654,11 @@ impl Battle {
             }
         }
         cast_ok
+    }
+
+    /// The clip the skill's ability plays instead of its own in a cast that began with every charge stored.
+    pub(super) fn full_charge_clip(&self, i: usize, skill: &str) -> Option<(f64, f64)> {
+        simcore_model::skill_cast_state::full_charge_clip(skill).filter(|_| self.actors[i].charged_cast)
     }
 
     /// The live cast of `i` does not finish while `shot` flies.
@@ -782,9 +812,11 @@ impl Battle {
 
     fn cast_skill(&mut self, i: usize, k: &SkillContent) -> bool {
         let time = self.time();
+        let tick = self.tick;
         let u = &mut self.actors[i];
         u.skill_casts += 1;
-        u.fields.active = true;
+        u.skill_tick = tick;
+        u.fields.presence.set_active(true);
         match k.kind {
             SkillKind::Duration => {
                 u.fields.time_left = k.duration.max(0.01);
@@ -822,6 +854,9 @@ impl Battle {
         // initial SP spend and successful activation effects.
         {
             let u = &mut self.actors[i];
+            if !u.replacing {
+                judge_charge(u, k);
+            }
             u.casting = true;
             u.cast_end = None;
             u.cast_refund = 0;
@@ -908,6 +943,7 @@ impl Battle {
     /// ability waits to take the next attack.
     pub(super) fn register_replacement(&mut self, i: usize, k: &SkillContent) {
         let u = &mut self.actors[i];
+        judge_charge(u, k);
         spend_charge(u, k);
         u.replacing = true;
         if !k.no_events {
@@ -1186,7 +1222,7 @@ impl Battle {
             a.cast_end = a.cast_end.or(Some(mode == SkillEndMode::Stopped));
             return;
         }
-        self.actors[i].fields.active = false;
+        self.actors[i].fields.presence.set_active(false);
         self.actors[i].fields.time_left = 0.;
         self.actors[i].ammo = 0;
         if self.actors[i].skill_hold.is_infinite() {
@@ -1224,7 +1260,10 @@ impl Battle {
             effects
                 .seat_state
                 .get::<SkillEndSp>()
-                .filter(|_| emits && self.actors[i].alive && self.actors[i].is_operator())
+                .filter(|_| {
+                    let actor = &self.actors[i];
+                    emits && actor.alive && (actor.is_operator() || actor.is_map_unit())
+                })
                 .map(|hook| hook.on_skill_end(local, effects.layers.live(&hook.bond), &mut rng))
         });
         self.rng = rng;

@@ -1,10 +1,17 @@
+use super::deployment_poll::{DeployTerms, board_dir};
 use super::*;
-use simcore_model::battle_spec::place_on_ranged;
+use std::collections::BTreeMap;
 
 // The deployable board, and the row offset of the boss field.
 const BOARD_ROWS: (i32, i32) = (9, 12);
 const BOARD_COLS: (i32, i32) = (2, 10);
 const BOSS_ROW_OFFSET: i32 = -7;
+/// 调和, whose members pass for any core bond.
+const HARMONY: &str = "maniShip";
+
+/// The bonds a hand chess may hold to take over from this operator when it leaves.
+#[derive(Debug, Default)]
+struct BenchSwitch(Vec<String>);
 
 // Players in this battle, in input order.
 #[derive(Debug)]
@@ -20,8 +27,10 @@ pub(super) struct FieldPlayer {
     pub(super) roster_start: usize,
     pub(super) roster_end: usize,
     pub(super) effects: Option<PlayerEffects>,
-    bench: Vec<BenchPiece>,
-    bench_player: Option<Rc<Value>>,
+    /// The hand's chess pieces, by slot.
+    bench: BTreeMap<u64, BenchPiece>,
+    /// The player's input, kept for characters that land after the opening roster.
+    pub(super) landing_player: Option<Rc<Value>>,
     pub(super) dp: f64,
     pub(super) settlement: FieldSettlement,
     mirror: bool,
@@ -32,9 +41,17 @@ pub(super) struct FieldPlayer {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct BenchPiece {
+enum BenchPiece {
+    /// Not fielded in this battle yet.
+    Fresh(Rc<BenchChess>),
+    /// The operator that was switched out into this slot; its card's redeploy timer runs on here.
+    Switched(usize),
+}
+
+#[derive(Debug)]
+struct BenchChess {
     input: Value,
-    loadout: Value,
+    loadout: Arc<UnitRow>,
     ranged: bool,
     melee: bool,
 }
@@ -47,15 +64,14 @@ impl FieldPlayer {
     pub(super) fn load_bench(
         &mut self,
         player: &Value,
-        resolved: &Value,
+        rows: &[Arc<UnitRow>],
         effects: &Value,
     ) -> SimResult<()> {
         let inputs = list(&player["bench"]);
-        let rows = list(resolved);
         if inputs.len() != rows.len() {
             return Err(format!("missing bench loadouts for {}", self.id));
         }
-        self.bench_player = (!inputs.is_empty()).then(|| Rc::new(player.clone()));
+        self.landing_player = (!inputs.is_empty()).then(|| Rc::new(player.clone()));
         self.bench = inputs
             .iter()
             .zip(rows)
@@ -63,20 +79,26 @@ impl FieldPlayer {
                 let ranged = effects["units"][input["chessId"].as_str().unwrap_or_default()]
                     ["position"]
                     == "RANGED"
-                    || row["definition"]["position"] == "RANGED";
-                BenchPiece {
+                    || row.position.as_deref() == Some("RANGED");
+                let slot = input["idx"].as_u64().ok_or("bench[].idx")?;
+                let chess = BenchChess {
                     melee: !ranged,
-                    ranged: ranged || place_on_ranged(&row["definition"]),
+                    ranged: ranged || row.place_on_ranged,
                     input: input.clone(),
                     loadout: row.clone(),
-                }
+                };
+                Ok((slot, BenchPiece::Fresh(Rc::new(chess))))
             })
-            .collect();
+            .collect::<SimResult<_>>()?;
         Ok(())
     }
 }
 
 impl TeamField {
+    pub(super) fn has_bench(&self) -> bool {
+        self.players.iter().any(|player| !player.bench.is_empty())
+    }
+
     /// The input validator owns the allowed player ids, coordinate modes, and offsets.
     pub(super) fn from_input(spec: &BattleInput) -> SimResult<Self> {
         let final_field = spec.kind.is_final();
@@ -99,8 +121,8 @@ impl TeamField {
                     roster_start: 0,
                     roster_end: 0,
                     effects: None,
-                    bench: Vec::new(),
-                    bench_player: None,
+                    bench: BTreeMap::new(),
+                    landing_player: None,
                     dp: spec.dp_init,
                     settlement: FieldSettlement::default(),
                     mirror: final_field && player["side"] == "R",
@@ -224,100 +246,156 @@ impl FieldPlayer {
 }
 
 impl Battle {
-    /// A bond effect replaces a downed operator with the hand piece at `bench_slot`. The piece keeps its own
-    /// loadout, equipment and identity, and takes the fallen operator's facing.
-    pub fn spawn_bench_operator(
-        &mut self,
-        fallen: usize,
-        bench_slot: usize,
-        tile: Tile,
-    ) -> Option<usize> {
-        let old = self.actors.get(fallen)?;
-        let owner = old.field_owner?;
-        if !old.is_waiting_operator()
-            || !self.grid.inside(tile)
-            || self.reserved(tile, Some(fallen))
-        {
-            return None;
+    /// Once `unit` has left the field, the rightmost hand chess holding one of `bonds` takes its tile. Every
+    /// rule that calls the hand in marks the operator here; several marks on one operator widen the accepted
+    /// bonds and still bring a single chess.
+    pub fn mark_bench_switch(&mut self, unit: usize, bonds: &[String]) {
+        let mark = self.actors[unit]
+            .fields
+            .content
+            .get_or_default::<BenchSwitch>();
+        for bond in bonds {
+            if !mark.0.contains(bond) {
+                mark.0.push(bond.clone());
+            }
         }
-        let bench = &self.field.players[owner].bench;
-        let Some(piece) = bench
-            .iter()
-            .find(|piece| piece.input["idx"].as_u64() == Some(bench_slot as u64))
-        else {
-            self.fault
-                .get_or_insert_with(|| format!("missing hand loadout for slot {bench_slot}"));
-            return None;
-        };
-        if !self.bench_piece_can_join(piece, tile) {
-            return None;
-        }
-        let piece = piece.clone();
-        self.replace_with_bench_piece(fallen, owner, tile, &piece)
     }
 
-    /// A piece joins once (its actor stays in the encounter after it falls), and only on a tile it may stand on.
-    fn bench_piece_can_join(&self, piece: &BenchPiece, tile: Tile) -> bool {
-        !self
-            .actors
-            .iter()
-            .any(|a| !a.is_enemy() && a.uid == piece.input["uid"])
-            && (piece.ranged && self.grid.can_stand_ranged(tile)
-                || piece.melee && self.grid.can_stand(tile))
+    /// A hand chess could take over from `unit` right now.
+    pub fn has_bench_switch(&self, unit: usize, bonds: &[String]) -> bool {
+        self.bench_candidate(unit, bonds).is_some()
     }
 
-    /// Search the bench from the right for
-    /// a piece with a matching bond that
-    /// can deploy on the carrier's tile.
-    /// The replacement inherits the tile
-    /// and facing and retains its own equipment
-    /// and identity. If no piece qualifies,
-    /// the carrier stays. The simulation
-    /// removes a replaced carrier for the
-    /// rest of the battle and omits the
-    /// special Harmony match for core bonds.
-    pub fn summon_from_bench(&mut self, holder: usize, required: &[String]) -> Option<usize> {
-        let seat = self.actors.get(holder)?.field_owner?;
-        let tile = self.actors[holder].home_tile();
-        let player = &self.field.players[seat];
-        if !self.grid.inside(tile) || self.reserved(tile, Some(holder)) {
+    /// The one place that decides who may take over from `unit`: the rightmost hand chess that qualifies.
+    fn bench_candidate(&self, unit: usize, bonds: &[String]) -> Option<u64> {
+        let seat = self.actors.get(unit)?.field_owner?;
+        let tile = self.actors[unit].home_tile();
+        if !self.grid.inside(tile) || self.reserved(tile, Some(unit)) {
             return None;
         }
-        let piece = player
+        // With 调和 active, its members count as members of every core bond.
+        let harmony = self.field_effects(seat).layers.is_active(HARMONY)
+            && self.landing_data.as_ref().is_some_and(|data| {
+                bonds
+                    .iter()
+                    .any(|id| data["synergies"][id]["core"] == true)
+            });
+        let accepts =
+            |held: &str| harmony && held == HARMONY || bonds.iter().any(|bond| bond == held);
+        self.field.players[seat]
             .bench
             .iter()
             .rev()
-            .filter(|piece| {
-                // Any one of the listed bonds qualifies the replacement.
-                required
-                    .iter()
-                    .any(|id| list(&piece.input["bonds"]).iter().any(|b| b == id))
-                    && self.bench_piece_can_join(piece, tile)
+            .find(|(_, piece)| match piece {
+                BenchPiece::Fresh(chess) => {
+                    list(&chess.input["bonds"])
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(accepts)
+                        && (chess.ranged && self.grid.can_stand_ranged(tile)
+                            || chess.melee && self.grid.can_stand(tile))
+                        // A command reserve is already in the roster under the same uid.
+                        && !self
+                            .actors
+                            .iter()
+                            .any(|a| !a.is_enemy() && a.uid == chess.input["uid"])
+                }
+                BenchPiece::Switched(i) => {
+                    let actor = &self.actors[*i];
+                    // The card has to be ready again.
+                    actor.respawn <= self.time() + 1e-9
+                        && actor.bonds.iter().any(|held| accepts(held))
+                        && self.tile_suits(*i, tile)
+                }
             })
-            .max_by_key(|piece| piece.input["idx"].as_i64())?;
-        let piece = piece.clone();
-        self.replace_with_bench_piece(holder, seat, tile, &piece)
+            .map(|(&slot, _)| slot)
     }
 
-    /// Deploy a bench piece on the tile and with the facing of the operator it replaces.
-    fn replace_with_bench_piece(
+    /// The uids of the chess pieces in a player's hand right now.
+    pub fn bench_uids(&self, seat: usize) -> Vec<Value> {
+        self.field.players[seat]
+            .bench
+            .values()
+            .map(|piece| match piece {
+                BenchPiece::Fresh(chess) => chess.input["uid"].clone(),
+                BenchPiece::Switched(i) => self.actors[*i].uid.clone(),
+            })
+            .collect()
+    }
+
+    /// An operator with a revive card keeps its mark and its tile; otherwise the mark is spent and the hand
+    /// chess comes in on the fallen operator's tile and facing.
+    pub(super) fn switch_with_bench(&mut self, unit: usize) {
+        let actor = &self.actors[unit];
+        if !actor.is_waiting_operator() || actor.has_reborn_card() {
+            return;
+        }
+        let Some(BenchSwitch(bonds)) = self.actors[unit]
+            .fields
+            .content
+            .get_mut::<BenchSwitch>()
+            .map(std::mem::take)
+        else {
+            return;
+        };
+        let Some(slot) = self.bench_candidate(unit, &bonds) else {
+            return;
+        };
+        if let Some(arrived) = self.replace_with_bench_piece(unit, slot) {
+            self.on_bench_switch(unit, arrived);
+        }
+    }
+
+    /// The two chess pieces trade places. The bench piece deploys on the tile and with the facing of the
+    /// operator it replaces, whose card takes the freed hand slot.
+    fn replace_with_bench_piece(&mut self, replaced: usize, slot: u64) -> Option<usize> {
+        let seat = self.field_slot(replaced);
+        let tile = self.actors[replaced].home_tile();
+        let dir = board_dir(&self.actors[replaced]);
+        let piece = self.field.players[seat]
+            .bench
+            .insert(slot, BenchPiece::Switched(replaced))?;
+        self.actors[replaced].benched = true;
+        let arrived = match &piece {
+            BenchPiece::Fresh(chess) => self.field_bench_chess(seat, tile, dir, chess),
+            BenchPiece::Switched(i) => self.return_from_bench(*i, tile, dir).then_some(*i),
+        };
+        if arrived.is_some() {
+            self.remove_board_piece(replaced);
+        } else {
+            self.actors[replaced].benched = false;
+            self.field.players[seat].bench.insert(slot, piece);
+        }
+        arrived
+    }
+
+    fn field_bench_chess(
         &mut self,
-        replaced: usize,
         seat: usize,
         tile: Tile,
-        piece: &BenchPiece,
+        dir: &str,
+        chess: &BenchChess,
     ) -> Option<usize> {
-        let dir = self.actors[replaced].dir.clone();
-        let mut actor =
-            self.prepare_hand_actor(seat, tile, dir.as_str(), &piece.loadout, &piece.input)?;
-        let effects = self.bench_effects.clone()?;
-        actor.apply_equipment_bonds(&piece.input, &effects);
-        self.actors[replaced].removed = true;
-        let unit = self.deploy_hand_actor(actor, &piece.input);
-        if unit.is_none() {
-            self.actors[replaced].removed = false;
+        let mut actor = self.prepare_hand_actor(seat, tile, dir, &chess.loadout, &chess.input)?;
+        actor.apply_equipment_bonds(&chess.input, self.landing_data.as_ref()?);
+        self.deploy_hand_actor(actor, &chess.input)
+    }
+
+    /// A switched-out card comes back as an ordinary free redeployment on its new tile.
+    fn return_from_bench(&mut self, i: usize, tile: Tile, dir: &'static str) -> bool {
+        let home = std::mem::replace(&mut self.actors[i].home, tile);
+        self.actors[i].benched = false;
+        let terms = DeployTerms {
+            dir: Some(dir),
+            ..DeployTerms::default()
+        };
+        if !self.deploy_at(i, false, Some(tile), None, terms) {
+            self.actors[i].home = home;
+            self.actors[i].benched = true;
+            return false;
         }
-        unit
+        self.add_board_piece(i);
+        true
     }
 
     fn prepare_hand_actor(
@@ -325,36 +403,24 @@ impl Battle {
         seat: usize,
         tile: Tile,
         dir: &str,
-        row: &Value,
+        row: &Arc<UnitRow>,
         input: &Value,
     ) -> Option<Actor> {
-        if !row.is_object() {
-            return None;
-        }
-        let content = match (self.registry.unit)(row, "full") {
+        let content = match unit_content(self.registry.unit, row, "full") {
             Ok(content) => content,
             Err(reason) => {
                 self.fault.get_or_insert(reason);
                 return None;
             }
         };
-        let definition = &row["definition"];
-        let mut actor = Actor::from_unit(
-            Rc::new(content),
-            tile,
-            definition["name"].clone(),
-            &self.buff_seq,
-        );
+        let mut actor = Actor::from_unit(Rc::new(content), tile, row.name.clone(), &self.buff_seq);
         actor.fields.dir = dir.into();
         actor.uid = input["uid"].clone();
         actor.field_owner = Some(seat);
-        actor.fields.bonds.extend(
-            resolved_unit_bonds(definition)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned),
-        );
+        actor
+            .fields
+            .bonds
+            .extend(row.bonds.iter().flatten().cloned());
         if let Some(init) = actor.op.as_ref().and_then(|c| c.init_actor_state) {
             init(&mut actor.fields.content);
         }
@@ -362,7 +428,6 @@ impl Battle {
             std::slice::from_mut(&mut actor),
             &[],
             std::slice::from_ref(row),
-            &[],
         ) {
             self.fault.get_or_insert(reason);
             return None;
@@ -410,10 +475,10 @@ impl Battle {
                 self.actors[unit].put_roster_talent(talent, holder);
             }
         }
-        self.schedule_talent_auras(unit);
+        self.install_talent_auras(unit);
         self.install_unit(unit);
         self.install_actor_hooks(unit);
-        if !self.install_late_garrisons(unit, input) {
+        if !self.land(unit, input) {
             self.actors[unit].removed = true;
             self.remove_actor_handlers(unit);
             return None;
@@ -437,16 +502,17 @@ impl Battle {
 
     /// Whether bench arrivals can introduce new seat effects after setup.
     pub fn can_install_late_garrisons(&self) -> bool {
-        self.bench_effects.is_some() && self.registry.late_garrisons.is_some()
+        self.field.has_bench() && self.registry.land.is_some()
     }
 
-    /// Run the content installer after the kit is installed and before the first deployment.
-    fn install_late_garrisons(&mut self, unit: usize, input: &Value) -> bool {
+    /// Give a character that lands after the opening roster every effect that covers it: run the content installer after
+    /// the kit is installed and before the first deployment.
+    pub(super) fn land(&mut self, unit: usize, input: &Value) -> bool {
         let seat = self.field_slot(unit);
         let (Some(install), Some(player), Some(data)) = (
-            self.registry.late_garrisons,
-            self.field.players[seat].bench_player.clone(),
-            self.bench_effects.clone(),
+            self.registry.land,
+            self.field.players[seat].landing_player.clone(),
+            self.landing_data.clone(),
         ) else {
             return true;
         };

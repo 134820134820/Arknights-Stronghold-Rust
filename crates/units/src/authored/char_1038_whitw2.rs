@@ -1,8 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, Attr, Battle, Buff, DT, DamageEvent, Flag, SpGainOptions, SpSource, TileCoverage,
-};
+    Actor, Attr, Battle, Buff, DT, DamageEvent, Flag, SpGainOptions, SpSource, TileCoverage, Grant};
 use simcore_model::math::{atan2, cos, hypot, sin};
 use std::{cell::RefCell, rc::Rc};
 
@@ -27,7 +26,6 @@ const ORBIT_RADIUS: f64 = 0.9;
 const ORBIT_SPEED: f64 = 1.;
 // Pulse, slow and wolf timings, in seconds.
 const PULSE_INTERVAL: f64 = 1.;
-const SLOW_DURATION: f64 = 0.2;
 const WOLF_INTERVAL: f64 = 1.;
 
 #[derive(Clone, Copy, Debug)]
@@ -114,7 +112,7 @@ pub(super) fn configure(
         }
         _ => skill.attack.no_attack = true,
     }
-    unit.kit_config = Some(Rc::new(Lappland {
+    unit.kit_config = Some(std::sync::Arc::new(Lappland {
         extra_drones: n(bb, "attack@cnt", 0.).floor().max(0.) as usize,
         spread_time: n(bb, "attack@times", 1.3).max(0.),
         radius: n(bb, "attack@range_radius", 0.9),
@@ -294,6 +292,28 @@ fn fly(b: &mut Battle, i: usize, c: Lappland, d: &mut Drone) {
     b.deal_damage(target, damage);
 }
 
+fn near_drones(b: &Battle, drones: &[Drone], radius: f64) -> Vec<usize> {
+    let mut nearby = Vec::new();
+    for d in drones {
+        for j in b.foes_overlapping_circle(d.position, radius) {
+            if selectable(&b.actors()[j]) && !nearby.contains(&j) {
+                nearby.push(j);
+            }
+        }
+    }
+    nearby
+}
+
+/// The enemies the wolf drones hover over are slowed while they do.
+fn hold_slow(b: &mut Battle, i: usize, c: Lappland) {
+    let a = &b.actors()[i];
+    let formation =
+        a.content().get::<State>().filter(|_| a.is_alive()).and_then(|s| s.formation.clone());
+    let foes = formation.map_or_else(Vec::new, |f| near_drones(b, &f.borrow().drones, c.radius));
+    // the first one stays
+    b.lease_on(&foes, "whitw2:slow", i, Grant::unranked(c.slow), || json!({"moveMul":(1. + c.slow).max(0.)}));
+}
+
 fn formation_tick(b: &mut Battle, i: usize, c: Lappland) {
     let Some(formation) = b.actors()[i]
         .content()
@@ -322,22 +342,7 @@ fn formation_tick(b: &mut Battle, i: usize, c: Lappland) {
     if !on_field(b) {
         return;
     }
-    let mut nearby = Vec::new();
-    for d in &f.drones {
-        for j in b.foes_overlapping_circle(d.position, c.radius) {
-            if selectable(&b.actors()[j]) && !nearby.contains(&j) {
-                nearby.push(j);
-            }
-        }
-    }
-    if c.slow != 0. {
-        for &j in &nearby {
-            let mut slow = Buff::new("whitw2:slow", json!({"moveMul":(1. + c.slow).max(0.)}));
-            slow.left = SLOW_DURATION;
-            slow.source = Some(i);
-            b.actor_mut(j).put(slow);
-        }
-    }
+    let nearby = near_drones(b, &f.drones, c.radius);
     f.pulse += DT;
     if f.pulse + 1e-9 < PULSE_INTERVAL {
         return;
@@ -446,7 +451,7 @@ fn honor(b: &Battle, i: usize, value: impl Fn(&Lappland) -> f64) -> f64 {
     let Some((owner, _)) = b.owner_effects(i) else {
         return 0.;
     };
-    (0..b.operator_count())
+    (0..b.actors().len())
         .filter(|&j| {
             b.owner_effects(j)
                 .is_some_and(|(seat, _)| std::ptr::eq(owner, seat))
@@ -493,6 +498,9 @@ fn install_lappland(b: &mut Battle, owner: usize) {
             }
         });
     let i = owner;
+    if c.slow != 0. {
+        b.hold_aura(i, move |b| hold_slow(b, i, c));
+    }
     b.every_owned_effect(owner, WOLF_INTERVAL, false, move |b| {
         let now = b.time();
         let a = b.actor_mut(i);

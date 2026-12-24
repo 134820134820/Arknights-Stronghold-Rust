@@ -16,7 +16,7 @@ const SHIELD_GEN_EVENT: f64 = 0.866667;
 /// Seconds between checks for being blocked, the first after one interval.
 const SHIELD_LISTENER: f64 = 0.1;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     ratio: f64,
     chained: f64,
@@ -224,7 +224,7 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
     let now = b.time();
     let (can_continue, can_start, rate, cooldown, wind, blocked, shield_gen) = {
         let a = &b.actors()[i];
-        let swing = a.enemy_definition().and_then(|d| d.attack_swing(a.interval(), a.slow_down()));
+        let swing = a.attack_swing();
         let wind = if a.attack_cycle() { 0. } else { swing.map_or(0., |(wind, _)| wind) };
         // ShieldGen's trigger interrupts the current ability; no Discharge starts under its cast.
         let shield_gen = skill_casting(a, SHIELD_GEN);
@@ -410,8 +410,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     hit_out: Some(|b, i, j, ability, event| {
         let rest = {
             let a = &b.actors()[i];
-            a.enemy_definition()
-                .and_then(|d| d.attack_swing(a.interval(), a.slow_down()))
+            a.attack_swing()
                 .map_or(0., |(_, rest)| rest)
         };
         if event.is_attack

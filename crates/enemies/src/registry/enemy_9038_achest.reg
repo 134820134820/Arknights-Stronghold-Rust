@@ -1,1 +1,1 @@
-abilities 3052 "hostage"
+abilities 3052 "hostage" |_| vec![no_attack(), stationary()]

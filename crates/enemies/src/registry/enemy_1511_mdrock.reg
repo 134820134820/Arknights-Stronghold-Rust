@@ -1,1 +1,4 @@
-abilities 3035 "mdrock"
+abilities 3035 "mdrock" |e| vec![
+    barrier(e.s("RefreshShield", "dynamic"), 0., e.cd("RefreshShield")),
+    ramp_up(6. * e.t("charge.attack@enemy_mdrock_s_1[charge].atk"), e.s("RefreshShield", "attack_speed")),
+]

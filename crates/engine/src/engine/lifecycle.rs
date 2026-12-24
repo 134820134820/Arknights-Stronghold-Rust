@@ -44,44 +44,51 @@ impl Actor {
 }
 
 impl Battle {
-    /// Strongest-wins effect under one key: the larger value holds, a weaker grant that outlasts it waits
-    /// behind it and resumes when it lapses; an equal grant only extends the holder.
+    /// An effect under one key of which one grant counts: the first in the queue (`Grant`). The others wait
+    /// behind it, each with its own end, and take over when it lapses; the holder's own source extends it.
     pub fn apply_strongest(
         &mut self,
         j: usize,
         key: &str,
         duration: f64,
-        value: f64,
+        grant: impl Into<Grant>,
         m: Value,
         source: Option<usize>,
     ) {
+        let grant = grant.into();
+        let value = grant.value;
         if !self.actors[j].alive || !(duration > 0.) || !value.is_finite() {
             return;
         }
         let now = self.time();
-        let make = |tail: Option<Box<Held>>| {
+        let make = |order: u32, tail: Option<Box<Held>>| {
             let mut b = Buff::new(key, m.clone());
             b.left = duration;
             b.source = source;
             b.value = Some(value);
+            b.priority = grant.priority;
+            b.order = order;
             b.tail = tail;
             b
         };
         let u = &mut self.actors[j];
-        let Some(old) = u.fields.buffs.iter_mut().find(|b| b.key == key) else {
-            u.put(make(None));
+        let Some(at) = u.buff_index(key) else {
+            u.put(make(0, None));
             return;
         };
-        let old_value = old.value.unwrap_or(value);
+        let old = &mut u.fields.buffs[at];
+        let order = old.next_in_line();
+        let held = Grant { value: old.value.unwrap_or(value), priority: old.priority };
         let (old_end, new_end) = (now + old.left, now + duration);
-        if value.abs() > old_value.abs() + 1e-12 {
+        if grant.priority > held.priority {
             // the holder waits with its own end (a grant of the new holder's source is replaced by it)
             let rest = match source {
                 Some(s) => held_strip(old.tail.take(), s),
                 None => old.tail.take(),
             };
             let waiting = Box::new(Held {
-                value: old_value,
+                grant: held,
+                order: old.order,
                 until: old_end,
                 mods: old.mods().clone(),
                 source: old.source,
@@ -92,41 +99,30 @@ impl Battle {
             } else {
                 held_push(rest, waiting, now)
             };
-            u.put(make(tail));
-        } else if value.abs() < old_value.abs() - 1e-12 {
-            // A shorter grant can still take over if the holder leaves early.
+            u.put(make(order, tail));
+        } else if old.source != source || (value - held.value).abs() > 1e-12 {
+            // Another grant keeps its own end; a shorter one can still take over if the holder leaves early.
             let incoming = Box::new(Held {
-                value,
+                grant,
+                order,
                 until: new_end,
                 mods: m,
                 source,
                 tail: None,
             });
             old.tail = held_push(old.tail.take(), incoming, now);
-        } else {
-            if old.source != source {
-                // the same strength from another source keeps its own end, as a waiting grant
-                let incoming = Box::new(Held {
-                    value,
-                    until: new_end,
-                    mods: m,
-                    source,
-                    tail: None,
-                });
-                old.tail = held_push(old.tail.take(), incoming, now);
-            } else if duration > old.left {
-                // the holder's own source refreshes it; another source never lends it its end
-                u.refresh_duration(key, duration);
-            }
+        } else if duration > old.left {
+            // the holder's own source refreshes it; another source never lends it its end
+            u.refresh_duration(key, duration);
         }
     }
     /// Withdraw this source's grants when its aura no longer applies.
-    /// If it held the active effect, the strongest remaining grant takes
+    /// If it held the active effect, the first remaining grant in line takes
     /// over for its remaining duration. With no grants left, the effect ends.
     pub fn withdraw_strongest(&mut self, j: usize, key: &str, source: usize) {
         let now = self.time();
         let u = &mut self.actors[j];
-        let Some(at) = u.fields.buffs.iter().position(|b| b.key == key) else {
+        let Some(at) = u.buff_index(key) else {
             return;
         };
         let tail = held_strip(u.fields.buffs[at].tail.take(), source);
@@ -138,13 +134,7 @@ impl Battle {
         // A dead unit takes no new holder.
         let alive = u.alive;
         if let Some(next) = held_take_best(tail, now + 1e-6).filter(|_| alive) {
-            let mut b = Buff::new(&gone.key, next.mods.clone());
-            b.left = next.until - now;
-            b.source = next.source;
-            b.catalogue_status = gone.catalogue_status;
-            b.value = Some(next.value);
-            b.tail = next.tail;
-            u.put(b);
+            u.put(gone.succeeded_by(*next, now));
         } else {
             u.recalc();
         }
@@ -325,21 +315,12 @@ impl Battle {
                     Status::Weaken => json!({"atkMul": 1.0 - value.clamp(0.0, 1.0)}),
                     _ => Value::Null,
                 };
-                self.apply_strongest(
-                    j,
-                    key,
-                    event.duration,
-                    event.stack_as.unwrap_or(value),
-                    mods,
-                    source,
-                );
-                if let Some(buff) = self.actors[j]
-                    .fields
-                    .buffs
-                    .iter_mut()
-                    .find(|b| b.key == key)
-                {
+                let group = event.group_key();
+                self.apply_strongest(j, group, event.duration, event.grant(value), mods, source);
+                if let Some(buff) = self.actors[j].fields.buffs.iter_mut().find(|b| b.key == group) {
                     buff.catalogue_status = true;
+                    buff.status_alias = event.group.map(|_| key);
+                    buff.abnormal = Status::abnormal_buff_key(key);
                 }
                 self.on_status_applied(source, j, &event, entered);
                 return true;
@@ -518,9 +499,15 @@ impl Battle {
         self.actors[unit].exit_reason = Some(reason);
         self.card_cost_deployment_event(unit, false);
         self.on_death_context(unit, reason, killer, dying);
+        // A jump leaves and lands as the same piece.
+        if reason != DeathReason::Raid {
+            self.switch_with_bench(unit);
+        }
         self.on_death(unit);
         let actor = &self.actors[unit];
-        if !actor.alive && (actor.removed || actor.token.is_some_and(|token| token.removed)) {
+        if !actor.alive
+            && (actor.is_enemy() || actor.removed || actor.token.is_some_and(|token| token.removed))
+        {
             self.retired_owners.push(unit);
         }
     }
@@ -586,7 +573,7 @@ impl Battle {
             return;
         }
         let actor = &mut self.actors[unit];
-        actor.fields.alive = false;
+        actor.fields.presence.set_alive(false);
         actor.stand = f64::NEG_INFINITY;
         actor.swinging = false;
         actor.swing.clear();
@@ -628,15 +615,15 @@ impl Battle {
         if self.actors[unit].op.is_some() && self.actors[unit].active {
             self.actors[unit].removing = true;
             self.end_skill(unit);
-            self.actors[unit].fields.active = false;
+            self.actors[unit].fields.presence.set_active(false);
             self.actors[unit].removing = false;
         }
     }
 
     // Force out an operator that ended its previous field down.
     pub(super) fn force_carried_exit(&mut self, j: usize) {
-        self.actors[j].hp.set(0.);
-        self.actors[j].fields.alive = false;
+        self.actors[j].put_hp(0.);
+        self.actors[j].fields.presence.set_alive(false);
         self.end_departing_skill(j);
         self.release(j);
         self.settle_operator_exit(j, OperatorExit::CarriedDown);
@@ -646,7 +633,7 @@ impl Battle {
     fn settle_operator_exit(&mut self, j: usize, reason: OperatorExit) {
         let now = self.time();
         let a = &mut self.actors[j];
-        a.fields.active = false;
+        a.fields.presence.set_active(false);
         a.fields.buffs.retain(|b| b.persist);
         a.recalc();
         match reason {
@@ -703,20 +690,20 @@ impl Battle {
         if !self.actors[j].alive {
             return;
         }
-        self.actors[j].hp.set(0.);
+        // A killer that has left the field gets nothing for it: its buffs are gone.
+        let killer = killer.filter(|&i| self.actors[i].alive);
+        self.actors[j].put_hp(0.);
         self.on_kill_victim(killer, j);
         if !self.actors[j].alive {
-            self.actors[j].hp.set(0.);
+            self.actors[j].put_hp(0.);
             return;
         }
         if self.actors[j].hp.get() > 0. {
-            self.actors[j]
-                .hp
-                .set(self.actors[j].hp.get().min(self.actors[j].s.hp));
+            self.actors[j].put_hp(self.actors[j].hp.get().min(self.actors[j].s.hp));
             return;
         }
-        self.actors[j].hp.set(0.);
-        self.actors[j].fields.alive = false;
+        self.actors[j].put_hp(0.);
+        self.actors[j].fields.presence.set_alive(false);
         if self.actors[j].is_enemy() {
             self.actors[j].enemy_list_exit = Some(self.tick);
         }

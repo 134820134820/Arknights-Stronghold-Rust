@@ -1,17 +1,15 @@
 use super::*;
 use serde_json::{Map, json};
-use simcore_engine::engine::{AttackType, Battle, Buff, DT, DamageEvent, Flag, hooks::Hooks};
+use simcore_engine::engine::{AttackType, Attr, Battle, Buff, DT, DamageEvent, Flag, HealFilter, hooks::Hooks, Grant};
 use simcore_model::{
     grid::{Grid, Tile},
     math::hypot,
 };
-use std::{collections::BTreeSet, rc::Rc};
+use std::collections::BTreeSet;
 
 const S1: &str = "skchr_thorn2_1";
 const S2: &str = "skchr_thorn2_2";
 const S3: &str = "skchr_thorn2_3";
-const IV: f64 = 0.25;
-const HOLD: f64 = 0.5;
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 #[derive(Clone, Debug)]
@@ -44,7 +42,7 @@ struct Thorn {
 enum Kind {
     Guard(Tile, u32),
     Tide(f64, f64, u32),
-    Sea(usize),
+    Sea(Vec<(f64, f64)>),
 }
 
 #[derive(Debug)]
@@ -104,7 +102,7 @@ pub(super) fn configure(
     } else {
         1. + v("hp_recovery_per_sec", 0.)
     };
-    unit.kit_config = Some(Rc::new(Thorn {
+    unit.kit_config = Some(std::sync::Arc::new(Thorn {
         extend: n(t0, "projectile_extend", 0.).min(n(t0, "projectile_extend_max", f64::INFINITY)),
         road: n(t1, "cnt", 6.) as usize,
         ally_speed: n(t1, "attack_speed_ally", 0.),
@@ -190,17 +188,16 @@ fn roads(grid: &Grid, (r, c): Tile) -> usize {
     1 + (run(0, 1) + run(0, -1)).max(run(1, 0) + run(-1, 0))
 }
 
-fn vision(b: &mut Battle, i: usize) -> bool {
+fn vision(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
-    if !a.alive {
-        return true;
-    }
+    let on = a.alive;
     let c = a.unit_config::<Thorn>().unwrap();
     let eligible: BTreeSet<_> = allies(b, i).collect();
     let buffs: Vec<_> = b
         .actors()
         .iter()
         .enumerate()
+        .filter(|_| on)
         .filter_map(|(j, a)| {
             let (base, extra) = if eligible.contains(&j) {
                 (c.ally_speed, c.ally_road)
@@ -209,19 +206,27 @@ fn vision(b: &mut Battle, i: usize) -> bool {
             } else {
                 return None;
             };
-            let amount = base
-                + if roads(b.battlefield(), a.tile()) >= c.road {
-                    extra
-                } else {
-                    0.
-                };
-            (amount != 0.).then_some((j, amount))
+            let road = if roads(b.battlefield(), a.tile()) >= c.road { extra } else { 0. };
+            Some((j, base, road))
         })
         .collect();
-    for (j, amount) in buffs {
-        apply(b, j, "thorn2:vision", HOLD, json!({"aspd":amount}), None);
-    }
-    true
+    let all = 0..b.actors().len();
+    let given = |j: usize| buffs.iter().find(|&&(k, ..)| k == j);
+    b.lease_strongest_by(
+        all.clone(),
+        "thorn2:vision",
+        i,
+        |_, j| given(j).map(|&(_, base, _)| base).filter(|&v| v != 0.),
+        |_, _, amount| json!({"aspd":amount}),
+    );
+    // the roadside share is a buff of its own, ranked by its attack speed
+    b.lease_strongest_by(
+        all,
+        "thorn2:roadside",
+        i,
+        |_, j| given(j).map(|&(.., road)| road).filter(|&v| v != 0.).map(|v| Grant::ranked(v, v.abs())),
+        |_, _, amount| json!({"aspd":amount}),
+    );
 }
 
 fn start(b: &mut Battle, i: usize, skill: &str) {
@@ -244,12 +249,7 @@ fn start(b: &mut Battle, i: usize, skill: &str) {
         if let Some(j) = nearby
             .into_iter()
             .filter(|&j| b.actors()[j].hp() > 0.)
-            .min_by(|&j, &k| {
-                let (j, k) = (&b.actors()[j], &b.actors()[k]);
-                j.hp_ratio()
-                    .total_cmp(&k.hp_ratio())
-                    .then(k.deployment().cmp(&j.deployment()))
-            })
+            .min_by(|&j, &k| b.heal_order(HealFilter::HpRatioNewestFirst, j, k))
         {
             let t = &b.actors()[j];
             pending.push((Kind::Guard(t.tile(), 0), t.x, t.y, 0.));
@@ -291,21 +291,19 @@ fn start(b: &mut Battle, i: usize, skill: &str) {
             ));
         }
     } else if skill == S3 {
-        let seat = a.field_seat();
-        let mut anchors: Vec<_> = b
-            .deployment_members(false)
-            .filter(|(_, a)| a.field_seat() == seat && a.hp() > 0.)
-            .map(|(j, _)| j)
+        let mut anchors: Vec<_> = allies(b, i)
+            .filter(|&j| b.actors()[j].is_operator() && b.in_current_range(i, j))
             .collect();
         anchors.sort_by(|&j, &k| {
-            let (j, k) = (&b.actors()[j], &b.actors()[k]);
-            j.block_capacity()
-                .total_cmp(&k.block_capacity())
-                .then_with(|| hypot(j.x - a.x, j.y - a.y).total_cmp(&hypot(k.x - a.x, k.y - a.y)))
+            b.actors()[j]
+                .block_capacity()
+                .total_cmp(&b.actors()[k].block_capacity())
+                .then_with(|| b.newest_order(j, k))
         });
-        for j in anchors.into_iter().take(c.anchors) {
-            let t = &b.actors()[j];
-            pending.push((Kind::Sea(j), t.x, t.y, c.interval - IV));
+        anchors.truncate(c.anchors);
+        if !anchors.is_empty() {
+            let tiles = anchors.iter().map(|&j| b.actors()[j].tile()).collect();
+            pending.push((Kind::Sea(sea_area(tiles)), a.x, a.y, c.interval - DT));
         }
     }
     let state = b.actor_mut(i).content_mut().get_or_default::<Zones>();
@@ -329,9 +327,49 @@ fn start(b: &mut Battle, i: usize, skill: &str) {
     }
 }
 
+/// The sea spans the anchors' tiles as they stood on the cast and keeps that shape until it ends: a strip
+/// between two anchors, a hull with every edge pushed outward for more, and nothing for a single one.
+fn sea_area(mut tiles: Vec<Tile>) -> Vec<(f64, f64)> {
+    // The strip's full width.
+    const STRIP: f64 = 0.325 / 2.;
+    const OFFSET: f64 = 0.325;
+    tiles.sort_unstable();
+    tiles.dedup();
+    let mut hull: Vec<Tile> = Vec::new();
+    for pass in 0..2 {
+        let start = hull.len();
+        for &p in &tiles {
+            while let [.., a, b] = hull[start..]
+                && (b.1 - a.1) * (p.0 - a.0) - (b.0 - a.0) * (p.1 - a.1) >= 0
+            {
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        // Each pass ends on the corner the other one starts from.
+        hull.pop();
+        if pass == 0 {
+            tiles.reverse();
+        }
+    }
+    let width = if hull.len() == 2 { STRIP } else { OFFSET };
+    let corner = |n: usize| {
+        let (r, c) = hull[n % hull.len()];
+        (f64::from(c), f64::from(r))
+    };
+    (0..hull.len())
+        .flat_map(|n| {
+            let ((ax, ay), (bx, by)) = (corner(n), corner(n + 1));
+            let len = hypot(bx - ax, by - ay);
+            // The hull runs clockwise in (x, y), so its outside is on the left.
+            let (nx, ny) = ((ay - by) / len * width, (bx - ax) / len * width);
+            [(ax + nx, ay + ny), (bx + nx, by + ny)]
+        })
+        .collect()
+}
+
 // S2 creates a separate damage effect, which others do not replace, per
 // enemy and alchemy unit. In this mode each entry draws its own delay.
-// Movement and the friendly aura retain their coarser update interval.
 fn tide_damage(b: &mut Battle, i: usize, seq: u32) {
     let mut timers: Vec<(usize, f64)> = Vec::new();
     b.every_owned_effect(i, DT, false, move |b| {
@@ -367,10 +405,11 @@ fn tide_damage(b: &mut Battle, i: usize, seq: u32) {
     });
 }
 
+// Damage without a source, which still names her as its original source.
 fn damage(b: &mut Battle, i: usize, j: usize, scale: f64, tag: &'static str) {
-    let mut d = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].s.atk * scale);
+    let mut d = DamageEvent::sourceless(DamageType::Arts, b.actors()[i].s.atk * scale, Some(i), Some(i));
     d.is_skill = true;
-    d.attack_type = AttackType::None;
+    d.attack_type = AttackType::Buff;
     d.tags = vec!["skill", tag];
     b.deal_damage(j, d);
 }
@@ -384,11 +423,10 @@ fn ramp([base, step, cap]: [f64; 3], n: f64) -> f64 {
     }
 }
 
-fn tick(b: &mut Battle, i: usize) -> bool {
+fn tick(b: &mut Battle, i: usize) {
     let mut state = std::mem::take(b.actor_mut(i).content_mut().get_or_default::<Zones>());
     zone_pulse(b, i, &mut state);
     b.actor_mut(i).content_mut().insert(state);
-    true
 }
 
 fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
@@ -399,27 +437,24 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
     let [r0, r1, c0, c1] = b.battlefield().rect.map(f64::from);
     let mut debuffs: Vec<(usize, f64)> = vec![];
     let mut burns = vec![];
+    let mut standing = false;
     for z in &mut state.zones {
-        z.elapsed += IV;
-        z.acc += IV;
-        match z.kind {
-            Kind::Guard((r, col), seq) => {
+        z.elapsed += DT;
+        z.acc += DT;
+        // an ending zone, or one whose caster is gone for good, holds nobody
+        let holds = z.elapsed < z.duration - 1e-9 && !b.actors()[i].is_removed();
+        standing |= holds;
+        let held = |targets: &[usize]| if holds { targets.to_vec() } else { Vec::new() };
+        match &z.kind {
+            &Kind::Guard((r, col), seq) => {
                 let targets: Vec<_> = allies(b, i)
                     .filter(|&j| {
                         let (tr, tc) = b.actors()[j].tile();
                         (tr - r).abs() <= 1 && (tc - col).abs() <= 1
                     })
                     .collect();
-                for &j in &targets {
-                    apply(
-                        b,
-                        j,
-                        &format!("thorn2:bastion:{}:{}", i + 1, seq),
-                        HOLD,
-                        json!({"defFlat":c.def}),
-                        None,
-                    );
-                }
+                let key = format!("thorn2:bastion:{}:{}", i + 1, seq);
+                b.lease_on(&held(&targets), &key, i, c.def, || json!({"defFlat":c.def}));
                 if z.acc >= 1. - 1e-9 {
                     z.acc -= 1.;
                     let regen = b.actors()[i].s.atk * c.regen;
@@ -437,24 +472,18 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
                     }
                 }
             }
-            Kind::Tide(dx, dy, seq) => {
-                z.x = (z.x + dx * IV).clamp(c0, c1);
-                z.y = (z.y + dy * IV).clamp(r0, r1);
+            &Kind::Tide(dx, dy, seq) => {
+                z.x = (z.x + dx * DT).clamp(c0, c1);
+                z.y = (z.y + dy * DT).clamp(r0, r1);
                 let r = c.radius + c.growth * z.elapsed;
                 let targets: Vec<_> = tide_foes(b, z.x, z.y, r)
                     .filter(|&j| !b.actors()[j].is_flying())
                     .collect();
                 // Every alchemy unit holds its own instance on an enemy, so overlapping units multiply.
-                for &j in &targets {
-                    apply(
-                        b,
-                        j,
-                        &format!("thorn2:rot:{}:{}", i + 1, seq),
-                        HOLD,
-                        json!({"healingTakenMul":c.heal_taken,"hpRegenMul":c.regen_taken}),
-                        None,
-                    );
-                }
+                let key = format!("thorn2:rot:{}:{}", i + 1, seq);
+                b.lease_on(&held(&targets), &key, i, 1., || {
+                    json!({"healingTakenMul":c.heal_taken,"hpRegenMul":c.regen_taken})
+                });
                 if z.acc >= 1. - 1e-9 {
                     z.acc -= 1.;
                     for j in b.ally_targets_in_radius(i, (z.x, z.y), r) {
@@ -482,18 +511,13 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
                     }
                 }
             }
-            Kind::Sea(anchor) => {
-                let a = &b.actors()[anchor];
-                if a.alive {
-                    (z.x, z.y) = a.position();
-                }
-                let n = c.steps.min(((z.elapsed - IV + 1e-9) / c.interval).floor());
-                // S3 uses its own polygon range, not the growing circle of S2.
+            Kind::Sea(area) => {
+                let n = c.steps.min(((z.elapsed - DT + 1e-9) / c.interval).floor());
                 let targets: Vec<_> = b.actors().iter().enumerate()
-                    .filter(|(_, a)| a.is_area_target() && !a.stealthed() && a.body_near(z.x, z.y, 1.5))
+                    .filter(|(_, a)| a.is_area_target() && !a.stealthed() && a.overlaps_polygon(area))
                     .map(|(j, _)| j)
                     .collect();
-                for &j in &targets {
+                for j in held(&targets) {
                     if let Some((_, old)) = debuffs.iter_mut().find(|(id, _)| *id == j) {
                         *old = old.max(n);
                     } else {
@@ -507,20 +531,31 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
             }
         }
     }
-    for (j, n) in debuffs {
-        if b.actors()[j].alive {
-            let mods: Map<_, _> = [
-                ("atkPct", ramp(c.sea_atk, n)),
-                ("defPct", ramp(c.sea_def, n)),
-                ("resMul", 1. + ramp(c.sea_res, n)),
-            ]
-            .into_iter()
-            .filter(|(_, v)| *v != 0.)
-            .map(|(k, v)| (k.into(), json!(v)))
-            .collect();
-            apply(b, j, "thorn2:sea", HOLD, Value::Object(mods), None);
-        }
-    }
+    // all of them share one effect: of two seas on an enemy the one with the deeper ATK cut counts
+    let ramps = [("atkMul", c.sea_atk), ("defMul", c.sea_def), ("resMul", c.sea_res)];
+    let step = |j: usize| debuffs.iter().find(|&&(k, _)| k == j).map(|&(_, n)| n);
+    let all = 0..b.actors().len();
+    b.lease_strongest_by(
+        all,
+        "thorn2:sea",
+        i,
+        |_, j| step(j).map(|n| {
+            // Ranked by its ATK.
+            let depth = ramps.iter().map(|&(_, r)| ramp(r, n).abs()).sum();
+            Grant::ranked(depth, ramp(c.sea_atk, n).abs())
+        }),
+        |_, j, _| {
+            let n = step(j).unwrap();
+            // All three scale the final value.
+            ramps
+                .into_iter()
+                .map(|(k, r)| (k, ramp(r, n)))
+                .filter(|(_, v)| *v != 0.)
+                .map(|(k, v)| (k.to_owned(), json!(1. + v)))
+                .collect::<Map<_, _>>()
+                .into()
+        },
+    );
     for (targets, scale) in burns {
         for j in targets {
             if b.actors()[j].alive {
@@ -529,16 +564,8 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
         }
     }
     state.zones.retain(|z| z.elapsed < z.duration - 1e-9);
-    if b.actors()[i].alive && !state.zones.is_empty() && c.sp > 0. {
-        apply(
-            b,
-            i,
-            "thorn2:module",
-            HOLD,
-            json!({"spRecoveryFlat":c.sp}),
-            None,
-        );
-    }
+    let sp = b.actors()[i].alive && standing && c.sp > 0.;
+    b.hold_stats(i, "thorn2:module", sp.then(|| [(Attr::SpRecoveryFlat, c.sp)]));
 }
 
 pub(super) fn install(h: &mut Hooks) {
@@ -548,6 +575,6 @@ pub(super) fn install(h: &mut Hooks) {
 }
 
 fn install_timers(b: &mut Battle, i: usize) {
-    b.every_owned_effect(i, IV, false, move |b| vision(b, i));
-    b.every_owned_effect(i, IV, false, move |b| tick(b, i));
+    b.hold_aura_on(i, Watch::ANYONE, move |b| vision(b, i));
+    b.hold_aura(i, move |b| tick(b, i));
 }

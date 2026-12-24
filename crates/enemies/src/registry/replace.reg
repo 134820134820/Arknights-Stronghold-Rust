@@ -1,1 +1,7 @@
-abilities 100 "replace"
+abilities 100 "replace" |e| {
+    let mut tags = vec![death_spawn(1.)];
+    if e.key.starts_with("enemy_1226_dklord") {
+        tags.extend([synergy(), ramp_up(e.t("aura.atk") * e.t("aura.max_valid_stack_cnt"), 0.)]);
+    }
+    tags
+}

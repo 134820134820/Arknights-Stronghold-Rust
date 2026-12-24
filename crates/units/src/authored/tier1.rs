@@ -1,5 +1,5 @@
 // Shared helpers: conditional SP recovery, enemy-in-range checks and reveal.
-use simcore_engine::engine::{Battle, DT, Flag, SpSource};
+use simcore_engine::engine::{Battle, DT, Flag, SpSource, hooks::Watch};
 use simcore_model::combat::Status;
 
 #[derive(Debug)]
@@ -39,66 +39,20 @@ pub(super) fn enemy_in_range(b: &Battle, i: usize) -> bool {
     b.range_has(i, false, 1)
 }
 
-/// Reveal suppresses invisibility while the enemy is
-/// inside the aura. Refresh the short duration each
-/// frame so exposure ends as soon as coverage lapses.
-pub(super) const AURA_REVEAL: f64 = 2. * DT + 0.05;
-
-/// Check reveal after movement and
-/// buff updates on every frame. An
-/// enemy entering the aura is visible
-/// that frame. Leaving the area or losing
-/// the source immediately removes this
-/// source's reveal from the enemy.
+/// Every hidden enemy in the source's current attack range is revealed from the frame it is there
+/// to the frame it, or the source, is gone.
 pub(super) fn reveal_aura(b: &mut Battle, i: usize) {
-    b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
-        let Some(i) = b.hook_owner() else { return };
-        let a = &b.actors()[i];
-        let now = if a.alive && !a.hidden {
-            reveal_in_range(b, i)
-        } else {
-            Vec::new()
-        };
-        let held = std::mem::replace(
-            &mut b
-                .actor_mut(i)
-                .content_mut()
-                .get_or_default::<RevealHeld>()
-                .0,
-            now.clone(),
-        );
-        for j in held.into_iter().filter(|j| !now.contains(j)) {
-            let key = Status::Reveal.key();
-            let foe = b.actor_mut(j);
-            if foe
-                .buffs()
-                .iter()
-                .any(|f| f.key == key && f.source == Some(i))
-            {
-                foe.remove(key);
-            }
-        }
+    b.hold_aura_on(i, Watch::ANYONE, move |b| {
+        let up = b.actors()[i].alive && !b.actors()[i].hidden;
+        let foes = b.operator_count()..b.actors().len();
+        b.lease_timed_status(i, foes, Status::Reveal, |b, j| {
+            let foe = &b.actors()[j];
+            up && foe.is_enemy()
+                && foe.alive
+                && !foe.hidden
+                && foe.flag(Flag::Stealth)
+                && b.body_in_current_range(i, j)
+        });
     });
 }
 
-/// The enemies a reveal aura holds its reveal on (reveal_aura).
-#[derive(Debug, Default)]
-struct RevealHeld(Vec<usize>);
-
-/// A reveal aura over the source's current attack range, run every tick (see AURA_REVEAL): the enemies it holds.
-pub(super) fn reveal_in_range(b: &mut Battle, i: usize) -> Vec<usize> {
-    let mut held = Vec::new();
-    for j in b.operator_count()..b.actors().len() {
-        let foe = &b.actors()[j];
-        if foe.is_enemy()
-            && foe.alive
-            && !foe.hidden
-            && foe.flag(Flag::Stealth)
-            && b.body_in_current_range(i, j)
-        {
-            b.status(i, j, Status::Reveal, AURA_REVEAL);
-            held.push(j);
-        }
-    }
-    held
-}

@@ -1,11 +1,9 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, Battle, Buff, DT, DamageCancellation, DamageEvent, DeathReason, Flag, TileCoverage,
-};
+    Actor, Battle, Buff, DamageCancellation, DamageEvent, DeathReason, Flag, TileCoverage, Grant};
 use simcore_model::grid::Tile;
 use simcore_model::math::round_half_even;
-use std::rc::Rc;
 
 const S1: &str = "skchr_dminon_1";
 const S2: &str = "skchr_dminon_2";
@@ -17,8 +15,6 @@ const COLLAPSE: &str = "dminon:collapse";
 const SPREAD_TAG: &str = "dminon:spread";
 const BOUNDARY_TAG: &str = "dminon:boundary";
 const X5: [Tile; 5] = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)];
-const GUARD_PERIOD: f64 = 0.15; // S3 aura refresh, s
-const MODULE_PERIOD: f64 = 0.25; // module aura refresh, s
 
 #[derive(Clone, Copy, Debug)]
 struct Kingdom {
@@ -84,7 +80,7 @@ pub(super) fn configure(
             mods.retain(|(attr, _)| attr != "taunt");
         }
     }
-    unit.kit_config = Some(Rc::new(Kingdom {
+    unit.kit_config = Some(std::sync::Arc::new(Kingdom {
         skill: id,
         sluggish: n(bb, "sluggish", 0.),
         second_aspd: n(bb, "attack_speed", 0.),
@@ -244,32 +240,34 @@ fn guard_key(unit: usize) -> String {
     format!("dminon:s3#{}", unit + 1)
 }
 
+/// S3: the allies on his domain are guarded while it stands.
 fn guard(b: &mut Battle, unit: usize) {
-    let domain = tiles(b);
+    let a = &b.actors()[unit];
+    let on = up(a) && a.active;
+    let domain = if on { tiles(b) } else { Default::default() };
     let key = guard_key(unit);
-    for target in 0..b.actors().len() {
-        let a = &b.actors()[target];
-        if !up(a) || a.is_enemy() || a.is_device() {
-            continue;
-        }
-        // Other isolated allies are excluded from the domain.
-        if target != unit && a.is_isolated() {
-            continue;
-        }
-        if !a.body_tiles().any(|p| domain.contains(&p)) {
-            continue;
-        }
-        let a = b.actor_mut(target);
-        let held = a.buffs().iter().find(|f| f.key == key);
-        let duration = held.map_or(0., |f| f.left).max(GUARD_PERIOD + 2. * DT);
-        let mut buff = held
-            .cloned()
-            .unwrap_or_else(|| Buff::new(&key, Value::Null));
-        buff.left = duration;
-        buff.source = Some(unit);
-        buff.injury.observe = Some(spread);
-        a.put(buff);
-    }
+    let all = 0..b.actors().len();
+    b.lease_aura(
+        all,
+        &key,
+        None,
+        Some(unit),
+        |b, j| {
+            let a = &b.actors()[j];
+            // Reading another ally's isolation syncs its HP, so it comes before the field check.
+            on && up(a)
+                && !a.is_enemy()
+                && !a.is_device()
+                && (j == unit || !a.is_isolated())
+                && a.body_tiles().any(|p| domain.contains(&p))
+        },
+        || {
+            let mut buff = Buff::new(&key, Value::Null);
+            buff.source = Some(unit);
+            buff.injury.observe = Some(spread);
+            buff
+        },
+    );
 }
 
 pub(super) fn install(h: &mut Hooks) {
@@ -279,42 +277,38 @@ pub(super) fn install(h: &mut Hooks) {
         };
         // 实质坍缩, every tick: his cache, and the cut held by the first 国度 on the field with the strongest
         // value of those on the field.
-        b.hooks_mut().on_tick.on_owned(unit, 0, false, |b, _| {
+        b.hooks_mut().on_tick.watch(unit, Watch::ANYONE, |b, _| {
             let Some(unit) = b.hook_owner() else { return };
-            if !up(&b.actors()[unit]) {
-                return;
+            let on = up(&b.actors()[unit]);
+            if on {
+                cache_leave(b, unit);
             }
-            cache_leave(b, unit);
             let providers: Vec<_> = providers(b).map(|(i, c)| (i, c.aspd_cut)).collect();
             let cut = providers.iter().map(|(_, c)| *c).fold(0., f64::max);
-            if providers.first().map(|p| p.0) != Some(unit) || cut <= 0. {
-                return;
-            }
-            for target in b.enemies_on_tiles(&tiles(b), TileCoverage::Occupied, false) {
-                b.apply_strongest(
-                    target,
-                    COLLAPSE,
-                    1.5 * DT,
-                    cut,
-                    json!({"aspd":-cut}),
-                    Some(unit),
-                );
-            }
+            let holds = on && cut > 0. && providers.first().is_some_and(|p| p.0 == unit);
+            let foes = if holds {
+                b.enemies_on_tiles(&tiles(b), TileCoverage::Occupied, false)
+            } else {
+                Vec::new()
+            };
+            b.lease_on(&foes, COLLAPSE, unit, cut, || json!({"aspd":-cut}));
         });
         if c.slow < 0. {
-            let key = format!("dminon:ambx#{}", unit + 1);
-            b.every_owned_effect(unit, MODULE_PERIOD, true, move |b| {
-                if up(&b.actors()[unit]) {
+            // a scaler of the final value all of them share
+            b.hold_aura_on(unit, Watch::ANYONE, move |b| {
+                let foes = if up(&b.actors()[unit]) {
                     let range: Vec<_> = b.range_tiles_of(unit).collect();
-                    for target in b.enemies_on_tiles(&range, TileCoverage::Collider, true) {
-                        let mut buff = Buff::new(&key, json!({"moveMul": (1. + c.slow).max(0.)}));
-                        buff.source = Some(unit);
-                        buff.left = 0.4; // outlasts the refresh period
-                        b.actor_mut(target).put(buff);
-                    }
-                }
-                true
+                    b.enemies_on_tiles(&range, TileCoverage::Collider, true)
+                } else {
+                    Vec::new()
+                };
+                b.lease_on(&foes, "dminon:ambx", unit, Grant::unranked(c.slow), || {
+                    json!({"moveMul": (1. + c.slow).max(0.)})
+                });
             });
+        }
+        if c.skill == S3 {
+            b.hold_aura_on(unit, Watch::ANYONE, move |b| guard(b, unit));
         }
     });
     h.on_deploy.on(0, false, |b, unit, _| {
@@ -366,17 +360,9 @@ pub(super) fn install(h: &mut Hooks) {
         }
         let state = b.actor_mut(unit).content_mut().get_or_default::<Field>();
         state.cast += 1;
-        let cast = state.cast;
         state.extra.clear();
         state.next_spread = f64::NEG_INFINITY;
-        b.every_owned_effect(unit, GUARD_PERIOD, true, move |b| {
-            let a = &b.actors()[unit];
-            if !up(a) || !a.active || !a.content().get::<Field>().is_some_and(|s| s.cast == cast) {
-                return false;
-            }
-            guard(b, unit);
-            true
-        });
+        guard(b, unit);
     });
     h.on_skill_tick.on_kit::<Kingdom>(|b, unit, _| {
         if let Some(c) = b.actors()[unit]

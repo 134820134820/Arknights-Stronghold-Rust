@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, PushDirection, StatusEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_phatom_1", "skchr_phatom_2", "skchr_phatom_3"];
 const TWIN: &str = "token_10007_phatom_twin";
@@ -72,7 +71,7 @@ pub(super) fn configure(
     s: &mut SkillContent,
 ) -> Result<(), String> {
     s.kind = SkillKind::Passive;
-    u.kit_config = Some(Rc::new(Phantom {
+    u.kit_config = Some(std::sync::Arc::new(Phantom {
         effect: effect(d)?,
         twin: false,
         both: 0.,
@@ -97,7 +96,7 @@ pub(super) fn configure(
                 .find_map(|t| num(&t["bb"][key]))
                 .unwrap_or(0.)
         };
-        u.kit_config = Some(Rc::new(Phantom {
+        u.kit_config = Some(std::sync::Arc::new(Phantom {
             effect: effect(d)?,
             twin: true,
             both: bonus("atk"),
@@ -323,7 +322,7 @@ fn install_owned(b: &mut Battle, i: usize) {
             b.keep_token_tile(i);
         });
     } else if lonely != 0. {
-        b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
+        b.hooks_mut().on_tick.watch(i, Watch::ALLIES, |b, _| {
             lonely_buff(b, b.hook_owner().unwrap());
         });
         b.hooks_mut().on_battle_start.on_owned(i, 0, false, |b| {
@@ -338,7 +337,7 @@ fn install_owned(b: &mut Battle, i: usize) {
 }
 
 fn install_both(b: &mut Battle, i: usize) {
-    b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
+    b.hooks_mut().on_tick.watch(i, Watch::ALLIES, |b, _| {
         both_buff(b, b.hook_owner().unwrap());
     });
     b.hooks_mut().on_battle_start.on_owned(i, 0, false, |b| {

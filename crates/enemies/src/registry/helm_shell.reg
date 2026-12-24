@@ -1,1 +1,8 @@
-abilities 3002 "helm_shell"
+abilities 3002 "helm_shell" |e| vec![
+    no_attack(),
+    hit_counted(0.),
+    immovable(),
+    self_destruct(0., e.t("killed.value"), 1.5),
+    stun(e.t("killed.stun"), 1.5),
+    ground_zone(e.t("killed.value"), 1.5, e.t("killed.duration")),
+]

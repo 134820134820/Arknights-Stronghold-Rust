@@ -1,10 +1,9 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DT, DeathReason, HealOptions, SpGainOptions, SpSource, StatusEvent,
+    Attr, Battle, Buff, DT, DeathReason, HealOptions, SpGainOptions, SpSource,
     hooks::Hooks,
 };
-use std::rc::Rc;
 
 const S1: &str = "skchr_surtr_1";
 const S2: &str = "skchr_surtr_2";
@@ -74,7 +73,7 @@ pub(super) fn configure(
             );
         }
     }
-    unit.kit_config = Some(Rc::new(Surtr {
+    unit.kit_config = Some(std::sync::Arc::new(Surtr {
         ember_wait: n(&talents[1]["bb"], "surtr_t_2[withdraw].interval", 8.),
         // uniequip_003_surtr level 3 talent 1: "期间攻击速度+30". Absent without the module.
         ember_aspd: n(&talents[1]["bb"], "surtr_t_2[withdraw].attack_speed", 0.),
@@ -121,32 +120,13 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let (aspd, fragile) = (c.module_aspd, c.module_fragile);
         if aspd != 0. {
-            // Module: ASPD while she is not blocking, refreshed every 0.2 s.
-            b.every_owned_effect(i, 0.2, false, move |b| {
-                let a = b.actor_mut(i);
-                if a.is_alive() {
-                    if a.is_blocking() {
-                        a.remove("surtr:module");
-                    } else {
-                        let mut buff = Buff::new("surtr:module", json!({"aspd": aspd}));
-                        buff.left = 0.3;
-                        a.put(buff);
-                    }
-                }
-                true
+            b.hold_block_aura_on(i, Watch::ANYONE, move |b| {
+                let on = b.actors()[i].is_alive() && !b.actors()[i].is_blocking();
+                b.hold_stats(i, "surtr:module", on.then(|| [(Attr::Aspd, aspd)]));
             });
         }
         if fragile > 0. {
-            b.every_owned_effect(i, 0.2, false, move |b| {
-                if b.actors()[i].is_alive() {
-                    for j in b.actors()[i].blocked_enemies().to_vec() {
-                        let mut status = StatusEvent::new(Status::ArtsFragile, 0.3);
-                        status.value = Some(fragile);
-                        b.apply_status(Some(i), j, status);
-                    }
-                }
-                true
-            });
+            b.hold_blockee_status(i, Status::ArtsFragile, fragile);
         }
     });
     h.on_before_skill_activate

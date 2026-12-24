@@ -54,7 +54,7 @@ fn add_stack(actor: &mut Actor, mut buff: Buff) {
 
 pub(super) fn install(hooks: &mut Hooks) {
     hooks.on_effect_setup.on(0, true, |b| {
-        b.hooks_mut().on_deploy.on(0, false, stack_on_deploy);
+        b.hooks_mut().on_located.on(0, false, stack_on_deploy);
     });
 }
 

@@ -2,7 +2,6 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, TileCoverage};
 use simcore_model::{combat::Status, grid::Tile};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_aphris_1", "skchr_aphris_2", "skchr_aphris_3"];
 const RELAY: &str = "token_10070_aphris_pc";
@@ -11,8 +10,6 @@ const SAMPLING: &str = "aphris:sampling";
 const CHARGE: &str = "aphris:charge";
 // The relay's extra reach in tiles, then the aura's refresh interval and buff duration in seconds.
 const RELAY_REACH: usize = 2;
-const AURA_INTERVAL: f64 = 0.25;
-const AURA_LIFE: f64 = 0.4;
 const STEP_BUDGET: usize = 8; // most steps run in one tick
 const ROWS: i32 = 19; // map grid size
 const COLS: i32 = 21;
@@ -116,7 +113,7 @@ pub(super) fn configure(
         .filter_map(|&[r, c]| (r == 0 && c > 0).then_some(c as usize))
         .max()
         .unwrap_or(0);
-    u.kit_config = Some(Rc::new(Kit {
+    u.kit_config = Some(std::sync::Arc::new(Kit {
         mode,
         reach,
         link: n(t0, "atk", 0.),
@@ -133,7 +130,7 @@ pub(super) fn configure(
             .filter_map(|t| t["bb"]["duration"].as_f64())
             .last()
             .unwrap_or(0.);
-        token.kit_config = Some(Rc::new(Relay(life)));
+        token.kit_config = Some(std::sync::Arc::new(Relay(life)));
         token.profile.no_attack = true;
         Ok(true)
     });
@@ -278,28 +275,16 @@ fn toggle_link(b: &mut Battle, unit: usize, link: f64) {
     }
 }
 
-fn sample(b: &mut Battle, unit: usize, v: f64) -> bool {
+fn sample(b: &mut Battle, unit: usize, v: f64) {
+    let mut targets = Vec::new();
     if live(b, unit) {
-        for i in allies_for(b, unit) {
+        targets = allies_for(b, unit);
+        targets.retain(|&i| {
             let a = &b.actors()[i];
-            if !a.is_operator()
-                || !b.range_tiles_of(unit).any(|p| p == a.tile())
-                || a.buffs.iter().any(|buff| {
-                    buff.key == SAMPLING
-                        && buff.source != Some(unit)
-                        && n(buff.mods(), "resIgnoreFlat", 0.) > v
-                        && buff.left > 0.05
-                })
-            {
-                continue;
-            }
-            let mut buff = Buff::new(SAMPLING, json!({"resIgnoreFlat":v}));
-            buff.source = Some(unit);
-            buff.left = AURA_LIFE;
-            b.actor_mut(i).put(buff);
-        }
+            a.is_operator() && b.range_tiles_of(unit).any(|p| p == a.tile())
+        });
     }
-    true
+    b.lease_on(&targets, SAMPLING, unit, v, || json!({"resIgnoreFlat":v}));
 }
 
 fn skill_damage(b: &mut Battle, unit: usize, enemy: usize, scale: f64, tag: &'static str) {
@@ -341,9 +326,7 @@ pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, unit| {
         let Some(c) = cfg(b, unit) else { return };
         if c.penetration > 0. {
-            b.every_owned_effect(unit, AURA_INTERVAL, true, move |b| {
-                sample(b, unit, c.penetration)
-            });
+            b.hold_aura_on(unit, Watch::ANYONE, move |b| sample(b, unit, c.penetration));
         }
         if matches!(c.mode, Mode::Beam { .. }) {
             b.set_dynamic_skill_grid(unit, beam_grid);
@@ -406,12 +389,10 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.install_unit.on(0, false, |b, unit| {
         if cfg(b, unit).is_some() {
-            b.hooks_mut().on_tick.on_owned(unit, 0, false, |b, _| {
-                if let Some(i) = b.hook_owner()
-                    && let Some(c) = cfg(b, i)
-                {
-                    toggle_link(b, i, c.link);
-                    refresh_path(b, i, c);
+            b.hold_aura_on(unit, Watch::ANYONE, move |b| {
+                if let Some(c) = cfg(b, unit) {
+                    toggle_link(b, unit, c.link);
+                    refresh_path(b, unit, c);
                 }
             });
         }

@@ -1,1 +1,5 @@
-abilities 3050 "jazz"
+abilities 3050 "jazz" |e| vec![
+    stealth(),
+    skill_attack(e.s("fire", "atk_scale") * 20., 0., 1., 0., e.cd("fire")),
+    burn(e.s("fire", "ep_damage_ratio")),
+]

@@ -1,1 +1,9 @@
-abilities 2883 "dugago"
+abilities 2883 "dugago" |e| vec![
+    refraction(e.t("refracting.magic_resistance"), 0.),
+    unblockable_phase(),
+    armor_up(e.t("stone.def"), 0., e.t("stone.magic_resistance")),
+    phase_change(2.),
+    rebirth(e.t("stone.duration"), 1.),
+    takes_off(),
+    ground_only(),
+]

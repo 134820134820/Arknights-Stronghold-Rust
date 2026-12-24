@@ -36,14 +36,62 @@ pub(super) fn install(
     definitions: &[&Value],
     effects: &mut PlayerEffects,
 ) -> Result<(), String> {
+    for buff in preset_rows(player, data)? {
+        map_grant(buff, data).map_err(|error| {
+            format!(
+                "unsupported preset map effect (bandId={}, commandEffectId={}): {error}",
+                s(&player["bandId"]),
+                s(&player["commandEffectId"])
+            )
+        })?;
+    }
+    grant(player, data, elite, definitions, effects)?;
+    super::marks::install(player, data, effects)
+}
+
+/// A landing character takes the strategy's effects on characters. The seat's own rules (redeploy stacks, revives,
+/// layers on a fall) are already running and cover it.
+pub(super) fn land(
+    battle: &mut Battle,
+    unit: usize,
+    player: &Value,
+    data: &Value,
+    character: &Character,
+) -> Result<(), String> {
+    let mut arrival = PlayerEffects {
+        buffs: vec![Vec::new()],
+        ..PlayerEffects::default()
+    };
+    grant(
+        player,
+        data,
+        &[character.elite],
+        &[&character.definition],
+        &mut arrival,
+    )?;
+    let (live, local) = battle.owner_effects_mut(unit).expect("a landing character has a seat");
+    if arrival.hit_modifiers(0).weak_enemy_hit {
+        live.hit_modifiers_mut(local).weak_enemy_hit = true;
+    }
+    put_all(battle, unit, arrival.buffs.remove(0));
+    if character.elite {
+        elite_dependency::land(battle, unit);
+    }
+    Ok(())
+}
+
+/// The strategy's battle effects on a roster of characters.
+fn grant(
+    player: &Value,
+    data: &Value,
+    elite: &[bool],
+    definitions: &[&Value],
+    effects: &mut PlayerEffects,
+) -> Result<(), String> {
     let id = s(&player["bandId"]);
     let command = s(&player["commandEffectId"]);
-    let buffs = preset_rows(player, data)?;
-
-    for buff in buffs {
-        if map_grant(buff, data).map_err(|error| format!(
-            "unsupported preset map effect (bandId={id}, commandEffectId={command}): {error}"
-        ))?.is_some() {
+    for buff in preset_rows(player, data)? {
+        if is_map_grant(buff) {
             continue;
         }
         let key = s(&buff["bbKey"]);
@@ -70,7 +118,7 @@ pub(super) fn install(
             ));
         }
     }
-    super::marks::install(player, data, effects)
+    Ok(())
 }
 
 #[cfg(test)]

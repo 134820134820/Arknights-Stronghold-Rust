@@ -24,7 +24,7 @@ const REHIT: f64 = 1.; // Minimum time between hits on the same target.
 const BOOST_STEP: f64 = 1.; // Interval between attack bonus updates.
 const BOOST: &str = "lrwzrd:boost";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     cooldown: f64,
     initial: f64,

@@ -1,1 +1,7 @@
-abilities 2300 "smgia"
+abilities 2300 "smgia" |e| vec![
+    status_resist(0.5),
+    stun(e.s("StunAttack", "stun"), 0.),
+    power_attack(e.every("StunAttack"), 1.),
+    terrain(),
+    vulnerable(e.t("Weak.damage_scale")),
+]

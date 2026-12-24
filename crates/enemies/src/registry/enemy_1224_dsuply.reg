@@ -1,1 +1,6 @@
-abilities 3046 "supplyCart"
+abilities 3046 "supplyCart" |e| vec![
+    ground_only(),
+    synergy(),
+    ally_offense(e.t(e.record["supplyAttackKey"].as_str().unwrap_or_default()), 0., 0., 99.),
+    apoptosis(e.t("aura.ep_damage_ratio")),
+]

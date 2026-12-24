@@ -1,1 +1,6 @@
-abilities 2907 "skulsr"
+abilities 2907 "skulsr" |e| vec![
+    ground_only(),
+    splash(1.5),
+    def_down(-e.t("defdown.def"), 5.),
+    enrage_low_hp(e.t("atkup.hp_ratio"), e.t("atkup.atk"), 0.),
+]

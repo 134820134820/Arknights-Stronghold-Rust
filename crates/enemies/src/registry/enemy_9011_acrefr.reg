@@ -1,1 +1,1 @@
-abilities 2200 "acrefr"
+abilities 2200 "acrefr" |e| vec![refraction(e.t("Refracting.magic_resistance"), e.t("Refracting.max_hp"))]

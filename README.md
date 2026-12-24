@@ -5,11 +5,11 @@
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B_(Edition_2024)-b7410e?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Season](https://img.shields.io/badge/Season-act3autochess%40V3__1__1_(2.8.01)-0f766e?style=flat-square)](#数据与运行)
-[![Release](https://img.shields.io/badge/Release-v0.3.1-4f46e5?style=flat-square)](../../releases/tag/v0.3.1)
+[![Release](https://img.shields.io/badge/Release-v0.3.2-4f46e5?style=flat-square)](../../releases/tag/v0.3.2)
 
 <p>
   <a href="#背景">背景</a> ·
-  <a href="#v031-更新">v0.3.1 更新</a> ·
+  <a href="#v032-更新">v0.3.2 更新</a> ·
   <a href="#性能">性能</a> ·
   <a href="#数据与运行">数据与运行</a> ·
   <a href="#整局接口json-lines">接口</a> ·
@@ -30,46 +30,37 @@
 
 项目最初期从 [sganggs/Stronghold-Protocol](https://github.com/sganggs/Stronghold-Protocol) 获得了很大启发与起步参考——上游能把如此庞杂的卫戍协议玩法完整复刻出来本身非常厉害。不过在后续面向 AI 训练与实机对齐的过程中，我们结合实机对局表现对机制与边界做了大量独立核对和修正，整体口径更偏向实机，因此在部分细节和结算上会与原版 JS 模拟器存在刻意差异，属于正常现象。
 
-## v0.3.1 更新
+## v0.3.2 更新
 
-引擎和对局层整体重写，并新增外部对局接口。需配 [`v0.3.1` 附带的新数据包](../../releases/tag/v0.3.1)。
+在 v0.3.1 上集中修正战斗细节，战斗更快，并跟进 2026-12-23 的游戏更新。需配 [`v0.3.2` 附带的新数据包](../../releases/tag/v0.3.2)。
 
-- **新特性**
-  - 外部对局接口：对局由外部进行时，传入一席可见的局面，返回合法动作、动作后的预期局面和步数最少的摆位步骤。见[外部对局接口](#外部对局接口)。
-  - 整阵摆位：摆位支持一次提交整个阵型，按最少步数拆解，满手牌、带召唤物的阵型也能完成。
-- **性能**　单场战斗速度是 v0.2.2 的 1.7 倍，四席整局 2.2 倍。
-- **修复**（贴近真机）
-  - 战斗：出手时机、自动技能、寻路与阻挡、突袭、首领战、补位和召唤物、单人 20 难的敌人倍率。
-  - 「奇迹」盟约：新回合商店补货时，也可触发下一次刷新免费。
-  - 特殊刷新：干员特质给的特殊刷新不再被新回合的补货消耗。
-  - 未选中的盟约：“无需激活”的加层（如锏的获得时 +8）照常计入。
-  - 首领战：击倒首领的那一击不再加层。
-  - 矩兽：最终攻势中占 2 个阻挡数，过载后占 3 个。
-  - 悬赏决策：第 3、9、11 回合按实际牌面重新分组，腐败骑士也会出现。
-  - 人事部记录：给的特殊刷新算作本回合首次主动刷新，可触发复奏的加层。
+- **性能**　战斗速度是 v0.3.1 的 1.5 倍、原版 JS 模拟器的 15 倍，见[性能](#性能)。
+- **新特性**　敌人特征表、航线与部件表，见[外部对局接口](#外部对局接口)。
+- **修复**（贴近真机）　登场动作、阻挡、光环、补位干员、敌人攻击动作、蓄力技能、投掷物、领奖时的操作，以及一批干员的单项修正；联机终极模拟的敌人强度跟进 2026-12-23 更新。
 
-更早的更新见 [Releases](../../releases)。
+逐条说明见 [v0.3.2 发布说明](../../releases/tag/v0.3.2)，更早的更新见 [Releases](../../releases)。
 
 ## 性能
 
-单线程，两个版本跑同样的战斗：
+以原版 JS 模拟器的速度为 1。打同样的 600 场战斗（单人 20 级，第 1–15 回合各 40 场，含首领战），只计战斗模拟本身：
 
-| 场景 | v0.2.2 | v0.3.1 | 倍数 |
-| --- | ---: | ---: | ---: |
-| 单场战斗（单人 20 难的完整阵容） | 12.6 ms | 7.6 ms | **1.7×** |
-| 单席整局（随机策略） | 15.7 ms | 10.3 ms | **1.5×** |
-| 四席整局（随机策略） | 85 ms | 39 ms | **2.2×** |
+| | [原版 JS 模拟器](https://github.com/sganggs/Stronghold-Protocol) | **本项目 v0.3.2** | 本项目 v0.3.1 | [AlphaArk](https://github.com/Archettto/alpha-ark) |
+| --- | ---: | ---: | ---: | ---: |
+| 单线程 | 1×（66.4 ms/场） | **14.9×** | 10.0× | 6.7× |
+| 12 线程 | 1×（83 场/秒） | **16.4×** | 10.8× | 7.9× |
 
 ## 数据与运行
 
-需要 **Rust 1.88+**。源码不含游戏数据，请下载 [`v0.3.1`](../../releases/tag/v0.3.1) 附带的 `act3autochess-v3_1_1-data-r4.tar.gz`，在仓库根目录解压得到 `./data/`：
+需要 **Rust 1.88+** 和 C 编译器。源码不含游戏数据，请下载 [`v0.3.2`](../../releases/tag/v0.3.2) 附带的 `act3autochess-v3_1_1-data-r5.tar.gz`，在仓库根目录解压得到 `./data/`：
 
 ```bash
-tar -xzf act3autochess-v3_1_1-data-r4.tar.gz
+tar -xzf act3autochess-v3_1_1-data-r5.tar.gz
 cargo build --release --locked
 ```
 
-`data/battle.json` 是战斗定义，`data/season/` 是 16 张赛季表，缺一张都会报错并指出文件名。`battle.json` 里有三类时序记录缺了或整类不可用也能跑（技能起手动画、属性叠加层级、敌人攻击节奏），这时启动会逐条提示缺了什么、哪些行为因此不准。用旧数据包也会提示：矩兽的阻挡数和悬赏分组仍不准。
+`data/battle.json` 是战斗定义，`data/season/` 是 16 张赛季表，须用本版的数据包。
+
+已知差异：联机绝境第 11–15 回合的敌人生命未跟进 2026-12-23 更新；单人 9–19 级的敌人强度为估计值。
 
 ```bash
 # 随机策略跑一局，参数为数据目录、模式、席位数
@@ -167,6 +158,11 @@ SIMCORE_DATA="$PWD/data" cargo test --release --workspace -- --include-ignored
 5. 提交 `["end"]` 后，用 `"view":{"round":1,"battle":true}` 确认开战；战斗结束用 `live_battle` 上报漏怪数，未读到时传 `null`。
 6. `live_export` 导出快照，`live_import` 导入后继续。
 
+另有两张只和模式有关的表，`open` 之后随时可查，不需要局号：
+
+- `{"op":"enemy_traits","mode":"mode_single_20"}`　每个敌人的面板数值、攻击方式、免疫、召唤物和机制标签，另附标签释义、逐回合倍率和首领名单。
+- `{"op":"wave_sites","mode":"mode_single_20"}`　`flights` 是各回合飞行敌人依次经过的格，`parts` 和 `summons` 是首领的部件和召唤物出现的格与时刻。格子与 `deployMap` 同一坐标；首领场按左席给出，右席的列换成 `20 - 列`。
+
 出错、`waiting` 和 `conflict` 不修改已记录的状态。无法观察到的字段为 `null`，并列入 `unknown`，不以 0 或推测值填充。联机轮选中途接入时，`choice.order` 里已选完的位置可以传 `null`。
 
 命令行和动态库收发同样的 JSON。命令行每行一条：
@@ -195,7 +191,7 @@ SIMCORE_DATA="$PWD/data" cargo test --release --workspace -- --include-ignored
 cargo build --release --locked -p simcore-ffi
 ```
 
-产物是 `target/release/` 下的 `simcore_ffi.dll`、`libsimcore_ffi.so` 或 `libsimcore_ffi.dylib`。在 Python 里调用：
+产物是 `target/release/` 下的 `simcore_ffi.dll`、`libsimcore_ffi.so` 或 `libsimcore_ffi.dylib`。把 `simcore-ffi` 当作 Rust 依赖、又要用自己的内存分配器时，加 `default-features = false`。在 Python 里调用：
 
 ```python
 import ctypes, json
@@ -217,7 +213,7 @@ def ask(request):
 print(ask({"op": "open", "directory": "/path/to/data", "clock": "device"}))
 ```
 
-选盟约、选策略、选卡这些页面和联机的写法，以及局面里每个字段的含义，见 [`crates/live/src/lib.rs`](crates/live/src/lib.rs) 开头的说明。
+选盟约、选策略、选卡这些页面和联机的写法，以及局面和两张表里每个字段的含义，见 [`crates/live/src/lib.rs`](crates/live/src/lib.rs) 开头的说明。
 
 ## 作为 Rust 库使用
 

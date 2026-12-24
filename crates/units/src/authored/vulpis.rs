@@ -3,7 +3,6 @@ use serde_json::json;
 use simcore_engine::engine::{AttackType, Battle, Buff, DT, DamageEvent};
 use simcore_model::json::num as numeric;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
 const S1: &str = "skchr_vulpis_1";
 const S2: &str = "skchr_vulpis_2";
@@ -44,7 +43,7 @@ pub(super) fn configure(
         _ => unreachable!(),
     }
     unit.install_owned_hooks = Some(install_owned);
-    unit.kit_config = Some(Rc::new(content));
+    unit.kit_config = Some(std::sync::Arc::new(content));
     unit.init_actor_state = Some(|state| state.insert(MarkedState::default()));
     Ok(())
 }

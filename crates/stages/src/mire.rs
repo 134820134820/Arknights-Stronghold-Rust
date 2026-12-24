@@ -59,19 +59,20 @@ impl Rule for Mire {
         }
     }
 
-    fn refresh(&self, actor: &mut Actor, _tile: Option<usize>, now: f64) {
+    fn refresh(&self, actor: &mut Actor, _tile: Option<usize>, now: f64) -> f64 {
         let enemy = actor.is_enemy();
         let heavy = enemy && actor.mass() >= self.heavy_weight;
         let state = actor.content_mut().get_or_default::<MireState>();
         let due = 1. + ((now - state.entered_at + 1e-9) / self.interval).floor();
+        let next = state.entered_at + due.max(state.triggers) * self.interval;
         if due <= state.triggers {
-            return;
+            return next;
         }
         let weight = if heavy { 2. } else { 1. };
         let stacks = (state.stacks + weight * (due - state.triggers)).min(self.max);
         state.triggers = due;
         if stacks == state.stacks {
-            return;
+            return next;
         }
         state.stacks = stacks;
         let aspd = self.aspd * stacks;
@@ -81,5 +82,6 @@ impl Rule for Mire {
         } else {
             Buff::stats(KEY, [speed])
         });
+        next
     }
 }

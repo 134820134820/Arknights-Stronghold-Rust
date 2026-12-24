@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 const WEB: &str = "enemy_9036_acweb";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Params {
     Leader {
         attack_targets: usize,
@@ -455,9 +455,7 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
         // The attack locks its targets as the cast starts and strikes at the attack event
         // (frame 17 of 57 at base speed).
         let a = b.actor_mut(i);
-        let Some((event, recovery)) = a
-            .enemy_definition()
-            .and_then(|d| d.attack_swing(a.interval(), a.slow_down()))
+        let Some((event, recovery)) = a.attack_swing()
         else {
             b.record_missing_field(i, "acspider.attackTiming");
             return;

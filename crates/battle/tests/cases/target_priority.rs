@@ -5,6 +5,21 @@ use simcore_engine::engine::{Battle, DamageEvent, StatusEvent};
 use simcore_engine::unit_content::DamageType;
 use simcore_model::combat::{Status, TargetPriority};
 
+#[derive(Debug, Default)]
+struct Countered(Vec<usize>);
+
+/// The enemies Jackie's counter hits after she dodges a blow of `attacker`: it lands on her clip's event.
+fn countered(b: &mut Battle, attacker: usize) -> Vec<usize> {
+    b.hooks_mut().on_damage_landing.on(0, false, |b, j, d, _| {
+        if d.tags.contains(&"jaksel:counter") {
+            b.content_mut().get_or_default::<Countered>().0.push(j);
+        }
+    });
+    b.deal_damage(0, DamageEvent::new(Some(attacker), DamageType::Phys, 500.));
+    step(b, 30);
+    std::mem::take(&mut b.content_mut().get_or_default::<Countered>().0)
+}
+
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn jack_counters_the_blocked_enemy_before_an_in_range_attacker() {
@@ -20,17 +35,15 @@ fn jack_counters_the_blocked_enemy_before_an_in_range_attacker() {
             (10., 9.)
         };
         b.actor_mut(other).set_position(pos);
-        b.refresh_block_contacts(0);
+        b.search_blockees(0);
         assert_eq!(b.actors()[other].blocker() == Some(0), blocked);
         assert!(b.unsorted_range_targets(0).contains(&attacker));
         b.actor_mut(0).put(simcore_engine::engine::Buff::new(
             "test:dodge",
             json!({"dodgePhys":1.}),
         ));
-        let hp = [attacker, other].map(|j| b.actors()[j].hp());
-        b.deal_damage(0, DamageEvent::new(Some(attacker), DamageType::Phys, 500.));
-        assert_eq!(b.actors()[attacker].hp() < hp[0], !blocked);
-        assert_eq!(b.actors()[other].hp() < hp[1], blocked);
+        let target = if blocked { other } else { attacker };
+        assert_eq!(countered(&mut b, attacker), [target]);
     }
 }
 
@@ -47,11 +60,10 @@ fn jack_evades_but_cannot_counter_beyond_ground_reach() {
             "test:dodge",
             json!({"dodgePhys":1.}),
         ));
-        let hp = b.actors()[j].hp();
         let before = b.actors()[0].hp();
-        b.deal_damage(0, DamageEvent::new(Some(j), DamageType::Phys, 500.));
+        let hits = countered(&mut b, j).len();
         assert_eq!(b.actors()[0].hp(), before);
-        assert_eq!(b.actors()[j].hp() < hp, col == 7 && !air);
+        assert_eq!(hits, usize::from(col == 7 && !air));
     }
 }
 
@@ -85,11 +97,14 @@ fn overlapping_blocked_enemies_use_hatred_buckets_then_creation_order() {
     let (first, second) = (ids[0], ids[1]);
     b.reposition_enemy(first, (6.695, 10.913));
     b.reposition_enemy(second, (6.689, 10.920));
-    b.refresh_block_contacts(0);
+    b.search_blockees(0);
     step(&mut b, 1);
     for i in [first, second] {
         assert_eq!(b.actors()[i].blocker(), Some(0));
     }
+    // Held, they glide apart; put them back to compare the first positions.
+    b.reposition_enemy(first, (6.695, 10.913));
+    b.reposition_enemy(second, (6.689, 10.920));
     // Both enemies are in (11,7), heading left. The older one is slightly farther.
     assert_eq!(b.attack_candidates(0, None), [first, second]);
     assert!((b.remaining(first) - 6.695).abs() < 1e-5);
@@ -104,7 +119,7 @@ fn overlapping_blocked_enemies_use_hatred_buckets_then_creation_order() {
     );
     // Crossing a tenth changes priority even if the separation is under 0.1.
     b.reposition_enemy(second, (6.599, 10.920));
-    b.refresh_block_contacts(0);
+    b.search_blockees(0);
     assert_eq!(b.actors()[second].blocker(), Some(0));
     assert_eq!(b.attack_candidates(0, None), [second, first]);
 }
@@ -142,9 +157,9 @@ fn reverse_contacts(unit: serde_json::Value) -> (Battle, [usize; 3]) {
     let (older, newer, free) = (ids[0], ids[1], ids[2]);
     // Reverse spawn order. The unblocked enemy is closest to the exit.
     b.reposition_enemy(newer, (6.68, 9.));
-    b.refresh_block_contacts(0);
+    b.search_blockees(0);
     b.reposition_enemy(older, (6.15, 9.));
-    b.refresh_block_contacts(0);
+    b.search_blockees(0);
     b.reposition_enemy(free, (4., 9.));
     step(&mut b, 1);
     for j in [older, newer] {
@@ -203,7 +218,7 @@ fn blemishine_s3_strikes_a_blocked_enemy_outside_her_range() {
         "skchr_blemsh_3"
     );
     b.reposition_enemy(enemy, (5.30, 9.));
-    b.refresh_block_contacts(0);
+    b.search_blockees(0);
     step(&mut b, 1);
     assert_eq!(b.actors()[enemy].blocker(), Some(0));
     assert!(!b.body_in_current_range(0, enemy));

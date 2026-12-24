@@ -1,1 +1,9 @@
-abilities 2961 "rush"
+abilities 2961 "rush" |e| {
+    let (trigger, hit) = if e.key.starts_with("enemy_1413_mmstck") {
+        ("Rush.enemy_mmstck_t[trigger]", "FirstAttack.atk_scale")
+    } else {
+        ("rush.dlancer_t[trigger]", "firstattack.atk_scale")
+    };
+    let most = e.t(&format!("{trigger}.trig_cnt")) * e.t(&format!("{trigger}.move_speed"));
+    vec![accelerates(1. + most), charge(0., e.t(hit))]
+}

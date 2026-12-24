@@ -463,25 +463,9 @@ fn solo_20_leader_field_inserts_bounties_into_the_host_action() {
     }
 }
 
-/// Effects each round adds in the co-op ultimate mode (mode_multi_abyss). Round 7 adds 11, not the
-/// supply line 2_3: the health factor is the same, but 11 has the generic exclusion list, so the
-/// devices take it.
-const ABYSS_SCHEDULE: [&[&str]; 15] = [
-    &["7"],
-    &["7"],
-    &["2"],
-    &["7"],
-    &["2_3"],
-    &["7"],
-    &["11"],
-    &["2"],
-    &["16"],
-    &["38"],
-    &["7"],
-    &["2_3"],
-    &["27"],
-    &["27"],
-    &["2"],
+/// Co-op ultimate (mode_multi_abyss): the effect each round adds. None of them gives the devices health.
+const ABYSS_SCHEDULE: [&str; 15] = [
+    "47", "43", "48", "43", "40", "43", "41", "49", "44", "42", "47", "40", "50", "51", "44",
 ];
 
 #[test]
@@ -493,22 +477,20 @@ fn coop_ultimate_rows_follow_the_schedule() {
         .into_iter()
         .collect();
     let (mut hp, mut atk, mut supply) = (1., 1., 1.);
-    for (i, added) in ABYSS_SCHEDULE.iter().enumerate() {
-        for id in *added {
-            for buff in raw["effects"][format!("aceffect_enemy_{id}")]["buffs"]
-                .as_array()
-                .unwrap()
-            {
-                let devices = excludes(buff) != round_list;
-                if let Some(f) = buff["bb"]["atk"].as_f64() {
-                    assert!(!devices, "{id}");
-                    atk *= f;
-                }
-                if let Some(f) = buff["bb"]["max_hp"].as_f64() {
-                    hp *= f;
-                    if devices {
-                        supply *= f;
-                    }
+    for (i, id) in ABYSS_SCHEDULE.iter().enumerate() {
+        for buff in raw["effects"][format!("aceffect_enemy_{id}")]["buffs"]
+            .as_array()
+            .unwrap()
+        {
+            let devices = excludes(buff) != round_list;
+            if let Some(f) = buff["bb"]["atk"].as_f64() {
+                assert!(!devices, "{id}");
+                atk *= f;
+            }
+            if let Some(f) = buff["bb"]["max_hp"].as_f64() {
+                hp *= f;
+                if devices {
+                    supply *= f;
                 }
             }
         }

@@ -1,1 +1,1 @@
-abilities 3000 "saltCannon"
+abilities 3000 "saltCannon" |e| vec![stationary(), unblockable(), transport(1.), skill_attack(1., 0., 0., 1.5, num(e.record, "spCost", 6.))]

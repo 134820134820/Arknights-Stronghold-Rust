@@ -1,5 +1,7 @@
 use super::*;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, SummonPlacement};
+use simcore_engine::unit_content::UnitRow;
+use std::sync::Arc;
 use simcore_model::combat::DamageType;
 
 // The power tier draws one of these with equal probability; the draw indexes this order.
@@ -81,7 +83,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
                         .filter(|(_, d)| ctx.own_member(d))
                         .map(|(i, _)| i)
                         .collect(),
-                    def: definition.clone(),
+                    def: Arc::new(UnitRow::new(definition.clone())),
                     count: limit.min(if ex { 2 } else { 1 }),
                     share: yanyou_share(ctx.def["description"].as_str().unwrap_or("")),
                     atk_mul: if ex {
@@ -136,7 +138,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
 #[derive(Debug)]
 struct Summon {
     members: Vec<usize>,
-    def: Value,
+    def: Arc<UnitRow>,
     count: usize,
     share: f64,
     atk_mul: f64,

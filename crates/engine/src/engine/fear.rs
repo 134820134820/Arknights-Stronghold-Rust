@@ -197,13 +197,11 @@ impl Battle {
             let d = hypot(dx, dy);
             a.moving |= d > 1e-9;
             if d <= dist {
-                a.fields.x = x;
-                a.fields.y = y;
+                a.place(x, y);
                 dist -= d;
                 m.next += 1;
             } else {
-                a.fields.x += (dx / d) * dist;
-                a.fields.y += (dy / d) * dist;
+                a.place(a.x + (dx / d) * dist, a.y + (dy / d) * dist);
                 dist = 0.;
             }
         }

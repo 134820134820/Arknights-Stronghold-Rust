@@ -16,7 +16,7 @@ pub(super) fn prepare(
     state: &mut ContentState,
     load_unit: LoadUnit,
     players: &[Value],
-    data: crate::spec_check::FieldData,
+    data: &FieldRows,
     effects: &Value,
     field: &TeamField,
     grid: &Grid,
@@ -55,12 +55,13 @@ pub(super) fn prepare(
         let seat = player["seat"].as_u64().unwrap_or(index as u64);
         let golden = list(&player["units"])
             .iter()
-            .zip(list(&data.roster["unit"]["units"][index]))
+            .zip(data.units.get(index).into_iter().flatten())
             .filter(|(piece, row)| {
-                let def = &row["definition"];
                 piece["kind"] == "chess"
-                    && (def["golden"] == true
-                        || def["id"].as_str().is_some_and(|id| id.ends_with("_b")))
+                    && (row.golden
+                        || row.definition["id"]
+                            .as_str()
+                            .is_some_and(|id| id.ends_with("_b")))
             })
             .count() as u64;
         participants.insert(seat, golden);
@@ -179,7 +180,7 @@ fn prepare_map_unit(id: &str, load_unit: LoadUnit, effects: &Value) -> SimResult
     if !raw.is_object() {
         return Err(format!("unsupported map character {id}"));
     }
-    let mut content = load_unit(&json!({"definition":raw}), "map")?;
+    let mut content = load_unit(&UnitRow::new(raw.clone()).record(), "map")?;
     for (i, t) in list(&raw["talents"]).iter().enumerate() {
         if let Some(m) = raw["statTalents"][i].as_object() {
             content.talents.push(Talent::Permanent {
@@ -192,6 +193,11 @@ fn prepare_map_unit(id: &str, load_unit: LoadUnit, effects: &Value) -> SimResult
         }
     }
     Ok(Rc::new(content))
+}
+
+/// The seats that will take the map's units, one entry per unit.
+pub(super) fn owners(state: &ContentState) -> impl Iterator<Item = usize> + '_ {
+    state.get::<Vec<MapUnit>>().into_iter().flatten().map(|map| map.owner)
 }
 
 impl hooks::Hooks {
@@ -223,7 +229,7 @@ impl Battle {
             });
             self.push_actor(actor);
             self.install_actor_hooks(index);
-            if self.deploy(index, false) {
+            if self.land(index, &json!({})) && self.deploy(index, false) {
                 self.actors[index].aggro = order as i64 - count;
                 self.actors[index].opening_rank = Some(order as i64 - count);
             } else {

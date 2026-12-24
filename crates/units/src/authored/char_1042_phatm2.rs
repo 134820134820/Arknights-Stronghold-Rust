@@ -2,10 +2,8 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DT, DamageEvent, Flag, StatusEvent,
-};
+    Battle, Buff, BuffTicker, DT, DamageEvent, Flag, StatusEvent, Grant};
 use simcore_model::math::hypot;
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const S1: &str = "skchr_phatm2_1";
@@ -111,7 +109,7 @@ pub(super) fn configure(
     let t1 = &d["namedTalents"][0]["bb"];
     let t2 = &d["namedTalents"][1]["bb"];
     let radius = n(t1, "range_radius", 1.3);
-    unit.kit_config = Some(Rc::new(Bacchus {
+    unit.kit_config = Some(std::sync::Arc::new(Bacchus {
         main: n(t1, "attack@ep_damage_ratio", 0.),
         splash: n(t1, "ep_damage_ratio", 0.),
         radius,
@@ -144,7 +142,7 @@ fn call_kit(owner: &UnitContent, unit: &mut UnitContent, def: &Value) -> Result<
         .as_deref()
         .and_then(|v| v.downcast_ref::<Bacchus>())
         .ok_or("call token missing owner kit")?;
-    unit.kit_config = Some(Rc::new(Call::read(def, &kit.call_bb)));
+    unit.kit_config = Some(std::sync::Arc::new(Call::read(def, &kit.call_bb)));
     unit.install_owned_hooks = Some(install_call_tick);
     unit.profile.no_attack = true;
     unit.skill = None;
@@ -171,7 +169,7 @@ fn neural(
 ) {
     if amount > 0. {
         let mut hit = DamageEvent::new((!gone).then_some(source), DamageType::Element, amount);
-        hit.credit = Some(source);
+        hit.attribute_to(Some(source));
         hit.element = Some("neural");
         hit.tags.extend_from_slice(tags);
         b.deal_damage(target, hit);
@@ -190,14 +188,34 @@ fn splash(b: &mut Battle, i: usize, target: usize, ratio: f64, radius: f64) {
     }
 }
 
+/// While 梦魇 lasts on an enemy she slows its attacks; `hold_dreams` ends it with either.
 fn dream(b: &mut Battle, i: usize, target: usize, speed: f64) {
     b.apply_strongest(
         target,
         DREAM,
-        PULSE + 0.05,
+        f64::INFINITY,
         speed,
         json!({"aspd":-speed}),
         Some(i),
+    );
+}
+
+fn hold_dreams(b: &mut Battle, i: usize, speed: f64) {
+    let on = live(b, i);
+    let all = 0..b.actors().len();
+    b.lease_strongest(
+        all,
+        DREAM,
+        i,
+        speed,
+        |b, j| {
+            let a = &b.actors()[j];
+            on && a.alive
+                && a.is_enemy()
+                && !a.hidden
+                && a.buffs().iter().any(|f| f.key == "neuralBurst")
+        },
+        |_, _| json!({"aspd":-speed}),
     );
 }
 
@@ -305,7 +323,7 @@ fn delirium_tick(b: &mut Battle, target: usize, buff: &Buff) {
             atk * cfg.arts,
             vec!["skill", "dot", "phatm2:delirium"],
         );
-        hit.credit = Some(i);
+        hit.attribute_to(Some(i));
         hit.can_dodge = false;
         hit.is_skill = true;
         b.deal_damage(target, hit);
@@ -496,21 +514,7 @@ pub(super) fn install(h: &mut Hooks) {
         if let Some(c) = b.actors()[i].unit_config::<Bacchus>() {
             let speed = c.dream_speed;
             if speed > 0. {
-                b.every_owned_effect(i, PULSE, true, move |b| {
-                    if live(b, i) {
-                        for j in 0..b.actors().len() {
-                            let a = &b.actors()[j];
-                            if a.alive
-                                && a.is_enemy()
-                                && !a.hidden
-                                && a.buffs().iter().any(|f| f.key == "neuralBurst")
-                            {
-                                dream(b, i, j, speed);
-                            }
-                        }
-                    }
-                    true
-                });
+                b.hold_aura_on(i, Watch::ANYONE, move |b| hold_dreams(b, i, speed));
             }
         }
         if let Some(cfg) = b.actors()[i].unit_config::<Call>().copied() {
@@ -586,7 +590,7 @@ pub(super) fn install(h: &mut Hooks) {
         splash(b, i, j, splash_ratio, radius);
     });
     h.on_enemy_attack_start.on(0, false, |b, j, _| {
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             let Some(c) = b.actors()[i].unit_config::<Bacchus>() else {
                 continue;
             };
@@ -616,7 +620,7 @@ pub(super) fn install(h: &mut Hooks) {
         if element != "neural" || !b.actors()[j].is_enemy() {
             return;
         }
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             let Some(c) = b.actors()[i].unit_config::<Bacchus>() else {
                 continue;
             };
@@ -624,7 +628,7 @@ pub(super) fn install(h: &mut Hooks) {
                 dream(b, i, j, c.dream_speed);
             }
         }
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             let Some(c) = b.actors()[i].unit_config::<Bacchus>() else {
                 continue;
             };
@@ -651,7 +655,7 @@ pub(super) fn install(h: &mut Hooks) {
                 .iter()
                 .find(|f| f.key == "bind")
                 .map_or(span, |f| f.left);
-            b.apply_strongest(j, UNMOVE, dur, scale, json!({}), Some(i));
+            b.apply_strongest(j, UNMOVE, dur, Grant::unranked(scale), json!({}), Some(i));
         }
     });
     h.on_skill_open.on(0, false, |b, i, skill| {

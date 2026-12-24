@@ -1,7 +1,7 @@
 use super::helpers::child_row;
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct BloodAmber {
     count: usize,
     aspd: f64,

@@ -126,6 +126,26 @@ impl Match {
         Ok(())
     }
 
+    /// Layers a seat gained in an ordinary or leader battle, with the rewards their steps pay.
+    pub(crate) fn apply_battle_layers(&mut self, seat: usize, result: &Value) {
+        for (bond, n) in entries(&result["layerGains"]) {
+            if self.gd.bond(bond).is_none() || self.gd.no_stack(bond) {
+                continue;
+            }
+            let before = self.players[seat].layers.get(bond).copied().unwrap_or(0.);
+            let add = layer_gain_room(before, number(n).floor());
+            if add <= 0. {
+                continue;
+            }
+            self.players[seat].layers.insert(bond.into(), before + add);
+            self.emit_effect(
+                seat,
+                "onLayers",
+                json!({"bondId":bond,"from":before,"to":before+add,"reason":"battle"}),
+            );
+        }
+    }
+
     pub fn settle(
         &mut self,
         plan: Option<&UnitePlan>,
@@ -204,22 +224,7 @@ impl Match {
             ps.credited_kills += credited_kills_of(up);
             settle_bounties(ps, round_coins(&r, up), perfect);
 
-            for (bond, n) in entries(&r["layerGains"]) {
-                if self.gd.bond(bond).is_none() || self.gd.no_stack(bond) {
-                    continue;
-                }
-                let before = self.players[seat].layers.get(bond).copied().unwrap_or(0.);
-                let add = layer_gain_room(before, number(n).floor());
-                if add <= 0. {
-                    continue;
-                }
-                self.players[seat].layers.insert(bond.into(), before + add);
-                self.emit_effect(
-                    seat,
-                    "onLayers",
-                    json!({"bondId":bond,"from":before,"to":before+add,"reason":"battle"}),
-                );
-            }
+            self.apply_battle_layers(seat, &r);
             let temp: serde_json::Map<_, _> = entries(&r["tempLayerGains"])
                 .filter_map(|(bond, n)| {
                     self.gd.bond(bond).filter(|_| !self.gd.no_stack(bond))?;

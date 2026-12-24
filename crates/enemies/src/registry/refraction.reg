@@ -1,1 +1,12 @@
-abilities 1200 "refraction"
+abilities 1200 "refraction" |e| {
+    let mut tags = vec![refraction(e.t("refracting.magic_resistance"), 0.)];
+    if e.record["artsSlow"] == true {
+        let slow = -e.t("refracting.attack_speed");
+        tags.extend([retaliate(), aspd_down(slow, 0., 0., e.t("refracting.duration"))]);
+    }
+    if e.record["deathShot"] == true {
+        let res = e.t("refracting.acrefd[magic-resistance].magic_resistance");
+        tags.push(ally_defense(0., res, 0., e.t("refracting.range_radius")));
+    }
+    tags
+}

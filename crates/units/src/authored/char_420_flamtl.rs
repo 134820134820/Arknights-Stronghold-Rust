@@ -3,7 +3,6 @@ use serde_json::json;
 use simcore_engine::engine::{
     Attr, Battle, Buff, DT, DamageEvent, Flag, InjuryDodge,
 };
-use std::rc::Rc;
 
 const S1: &str = "skchr_flamtl_1";
 const S2: &str = "skchr_flamtl_2";
@@ -71,7 +70,7 @@ pub(super) fn configure(
         push_mod(&mut s.mods, "dodgeArts", chance);
         None
     };
-    u.kit_config = Some(Rc::new(Flametail {
+    u.kit_config = Some(std::sync::Arc::new(Flametail {
         aura: n(&d["namedTalents"][1]["bb"], "prob", 0.22),
         module_atk: n(&d["traitBb"], "atk", 0.),
         module_def: n(&d["traitBb"], "def", 0.),
@@ -143,39 +142,29 @@ fn install_flametail(b: &mut Battle, i: usize) {
     let c = b.actors()[i].unit_config::<Flametail>().unwrap();
     let (atk, def, aura) = (c.module_atk, c.module_def, c.aura);
     if atk != 0. || def != 0. {
-        b.every_owned_effect(i, 0.1, false, move |b| {
-            let a = b.actor_mut(i);
-            if a.is_alive() {
-                let held = a.buffs().iter().any(|buff| buff.key == "flamtl:module");
-                if a.is_blocking() && !held {
-                    a.put(Buff::new(
-                        "flamtl:module",
-                        json!({"atkPct": atk, "defPct": def}),
-                    ));
-                } else if !a.is_blocking() && held {
-                    a.remove("flamtl:module");
-                }
-            }
-            true
+        b.hold_block_aura_on(i, Watch::ANYONE, move |b| {
+            let on = b.actors()[i].is_alive() && b.actors()[i].is_blocking();
+            b.hold_stats(i, "flamtl:module", on.then(|| [(Attr::AtkPct, atk), (Attr::DefPct, def)]));
         });
     }
-    b.every_owned_effect(i, 0.2, false, move |b| {
-        if b.actors()[i].is_alive() {
-            let seat = b.actors()[i].field_seat();
-            for a in b.actors_mut() {
-                if a.field_seat() == seat
+    b.hold_aura_on(i, Watch::ANYONE, move |b| {
+        let (on, seat) = (b.actors()[i].is_alive(), b.actors()[i].field_seat());
+        let all = 0..b.actors().len();
+        b.lease_strongest(
+            all,
+            "flamtl:dodge",
+            i,
+            aura,
+            |b, j| {
+                let a = &b.actors()[j];
+                on && a.field_seat() == seat
                     && a.is_alive()
                     && !a.is_enemy()
                     && !a.is_device()
                     && super::group_tag::has_group_tag(a, "kazimierz")
-                {
-                    let mut buff = Buff::new("flamtl:dodge", json!({"dodgePhys": aura}));
-                    buff.left = 0.25;
-                    a.put(buff);
-                }
-            }
-        }
-        true
+            },
+            |_, _| json!({"dodgePhys": aura}),
+        );
     });
 
     let h = b.hooks_mut();

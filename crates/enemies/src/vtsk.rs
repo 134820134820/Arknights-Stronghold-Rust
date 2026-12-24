@@ -7,7 +7,7 @@ const APPEAR_CLIP: f64 = 6.033333;
 const APPEAR_REACH: f64 = 0.8;
 const APPEAR_INTERVAL: f64 = 0.5333;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     appear: Value,
     times: u32,

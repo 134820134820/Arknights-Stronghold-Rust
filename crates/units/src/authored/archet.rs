@@ -1,8 +1,7 @@
 use super::*;
-use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, RadiusOrder};
+use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, RadiusOrder};
 use simcore_engine::engine::{SpGainOptions, SpSource};
-use std::rc::Rc;
+use simcore_model::projectile_flight::flight;
 
 pub(super) const SKILLS: &[&str] = &["skchr_archet_1", "skchr_archet_2", "skchr_archet_3"];
 
@@ -51,7 +50,7 @@ pub(super) fn configure(
     }
     let talents = &d["namedTalents"];
     unit.install_owned_hooks = Some(install_archet);
-    unit.kit_config = Some(Rc::new(Archet {
+    unit.kit_config = Some(std::sync::Arc::new(Archet {
         pursuit_hits: n(bb, "times", 5.).max(1.) as usize,
         pursuit_scale: n(bb, "atk_scale", 1.),
         scatter_count: if skill.id == "skchr_archet_1" {
@@ -91,6 +90,22 @@ fn tactics(b: &mut Battle, i: usize, sp: f64) {
     }
 }
 
+// On arrival the target takes one hit and the rest at a fixed interval, while the arrow at once goes on to the
+// next with one hit fewer.
+const HIT_INTERVAL: f64 = 0.15;
+
+fn pursuit_hit(b: &mut Battle, source: usize, j: usize, cfg: Archet) {
+    let mul = if b.actors()[j].is_flying() { cfg.fly_scale } else { 1. };
+    let mut damage = DamageEvent::new(
+        Some(source),
+        DamageType::Phys,
+        b.actors()[source].attack() * cfg.pursuit_scale * mul,
+    );
+    damage.is_skill = true;
+    damage.tags = vec!["skill", "archetPursuit"];
+    b.deal_damage(j, damage);
+}
+
 fn pursuit(
     b: &mut Battle,
     source: usize,
@@ -100,27 +115,19 @@ fn pursuit(
     mut seen: Vec<usize>,
     cfg: Archet,
 ) {
+    let arrow = flight("projectile_chr_archet_s2");
+    let speed = if seen.is_empty() { arrow.speed } else { arrow.rebound };
     seen.push(target);
-    b.projectile_from(source, from, target, 16., true, move |b, target, x, y| {
+    b.projectile_from(source, from, target, speed, true, move |b, target, x, y| {
         if let Some(j) = target {
-            for _ in 0..hits {
-                if !b.actors()[j].alive {
-                    break;
-                }
-                let mul = if b.actors()[j].is_flying() {
-                    cfg.fly_scale
-                } else {
-                    1.
-                };
-                let mut damage = DamageEvent::new(
-                    Some(source),
-                    DamageType::Phys,
-                    b.actors()[source].attack() * cfg.pursuit_scale * mul,
-                );
-                damage.is_skill = true;
-                damage.tags = vec!["skill", "archetPursuit"];
-                b.deal_damage(j, damage);
+            for k in 1..hits {
+                b.after_effect(HIT_INTERVAL * k as f64, false, move |b| {
+                    if b.actors()[j].alive {
+                        pursuit_hit(b, source, j, cfg);
+                    }
+                });
             }
+            pursuit_hit(b, source, j, cfg);
         }
         if hits > 1
             && let Some(&next) = b
@@ -142,18 +149,10 @@ fn install_archet(b: &mut Battle, i: usize) {
     // bonus once, after the talent effects,
     // so the updates run in deployment order.
     if cfg.ground_aspd > 0. {
-        b.every_owned_effect(i, 0.1, false, move |b| {
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
             let a = &b.actors()[i];
             let want = a.alive && !a.hidden && b.range_has(i, true, 1);
-            let key = GROUND;
-            let present = a.buffs.iter().any(|buff| buff.key == key);
-            if want && !present {
-                b.actor_mut(i)
-                    .put(Buff::new(key, json!({"aspd": cfg.ground_aspd})));
-            } else if !want && present {
-                b.actor_mut(i).remove(key);
-            }
-            true
+            b.hold_stats(i, GROUND, want.then(|| [(Attr::Aspd, cfg.ground_aspd)]));
         });
     }
     let hooks = b.hooks_mut();

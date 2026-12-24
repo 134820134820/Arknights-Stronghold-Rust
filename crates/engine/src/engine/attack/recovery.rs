@@ -78,7 +78,7 @@ impl Battle {
         amount: f64,
     ) {
         let mut dmg = DamageEvent::new(origin.source(), kind, amount);
-        dmg.credit = origin.credit();
+        dmg.attribute_to(origin.credit());
         match origin {
             DamageOrigin::Direct(_, path) => {
                 dmg.path = Some(path);

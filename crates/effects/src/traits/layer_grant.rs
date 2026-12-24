@@ -142,7 +142,6 @@ impl Grant {
             p,
             id,
             data,
-            player,
             ..
         } = *ctx;
         let key = s(&p["key"]);
@@ -162,7 +161,7 @@ impl Grant {
                     == "act3autochess_gar_effect_minus_respawn" =>
             {
                 let child = &data["traits"][s(&p["garrison_trigger_buff_garrison_key"])]["params"];
-                let cut = gain_buff::RespawnCut::read(child, player, effects)?;
+                let cut = gain_buff::RespawnCut::read(child)?;
                 Grant::Respawn(cut)
             }
             "garrison_trigger_buff"
@@ -189,7 +188,11 @@ impl Grant {
             Grant::Child(id) => add_sp::fire(b, unit, &id),
             Grant::Respawn(cut) => cut.apply(b, unit),
             Grant::Bench(required) => {
-                b.summon_from_bench(unit, &required);
+                // Check, mark, then knock out.
+                if b.has_bench_switch(unit, &required) {
+                    b.mark_bench_switch(unit, &required);
+                    b.knock_out(unit);
+                }
             }
         }
     }

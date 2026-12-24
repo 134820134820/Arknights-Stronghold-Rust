@@ -1,1 +1,7 @@
-abilities 2847 "death_blast"
+abilities 2847 "death_blast" |e| {
+    let mut tags = vec![death_blast(e.t("boom.atk_scale"), 1.25)];
+    if e.is("enemy_10065_ftzlc") {
+        tags.push(synergy());
+    }
+    tags
+}

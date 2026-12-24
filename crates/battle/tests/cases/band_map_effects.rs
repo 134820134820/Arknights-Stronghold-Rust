@@ -2,15 +2,15 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore::pack::Pack;
-use simcore_engine::engine::Battle;
+use simcore_engine::engine::{Battle, SkillActivation, SpGainOptions, SpSource};
 use simcore_model::effect_content::{map_grant, preset_rows};
 
-const MEDIC: &str = "char_605_cmedic";
-const TOUCH: &str = "char_613_acmedc";
-const MEDICAL: &str = "aceffect_band_61";
+pub(crate) const MEDIC: &str = "char_605_cmedic";
+pub(crate) const TOUCH: &str = "char_613_acmedc";
+pub(crate) const MEDICAL: &str = "aceffect_band_61";
 const EQUIPMENT: &str = "aceffect_band_78";
 
-fn player(seat: usize, band: &str, command: &str, golden: usize) -> Value {
+pub(crate) fn player(seat: usize, band: &str, command: &str, golden: usize) -> Value {
     let units: Vec<_> = (0..golden.max(1)).map(|i| json!({
         "kind":"chess", "chessId":if golden > 0 {"chess_char_1_04_b"} else {"chess_char_1_04_a"},
         "uid":1+seat*10+i,"row":9,"col":4+i,"dir":"RIGHT","items":[],"skillIndex":1,"potential":6
@@ -19,7 +19,7 @@ fn player(seat: usize, band: &str, command: &str, golden: usize) -> Value {
            "bandId":band,"commandEffectId":command,"units":units})
 }
 
-fn field(players: Vec<Value>) -> Value {
+pub(crate) fn field(players: Vec<Value>) -> Value {
     let mut spec = crate::base_spec();
     spec["stageId"] = json!("act3autochess_m01");
     spec["modeId"] = json!("mode_multi_normal");
@@ -35,7 +35,7 @@ fn field(players: Vec<Value>) -> Value {
     spec
 }
 
-fn built(pack: &Pack, spec: Value) -> Result<Battle, String> {
+pub(crate) fn built(pack: &Pack, spec: Value) -> Result<Battle, String> {
     let mut data = pack.resolve(&spec)?;
     data["effect"] = pack.effects().clone();
     support::build(&spec, &data)
@@ -460,4 +460,50 @@ fn heal_hp_ratios_within_a_thousandth_bucket_tie() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn heal_hp_ratios_across_a_bucket_boundary_keep_their_order() {
     assert!(!warfarin_heals_the_reserve_medic(0.4999, 0.5001));
+}
+
+#[derive(Debug, Default)]
+struct TouchHeals(Vec<(f64, usize)>);
+
+// 触痕 S3's extra heal looks for the lowest ally around the patient, the patient included, and never comes back to
+// herself, however low she is.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn touch_never_gives_herself_the_extra_heal() {
+    let mut side = player(0, "band_equipment", MEDICAL, 2);
+    side["units"][0]["row"] = json!(10);
+    side["units"][0]["col"] = json!(3);
+    let mut b = built(support::pack(), field(vec![side])).unwrap();
+    support::step(&mut b).unwrap();
+    let touch = b.actors().iter().position(|a| a.key() == TOUCH).unwrap();
+    assert_eq!((b.actors()[0].tile(), b.actors()[touch].tile()), ((10, 3), (10, 2)));
+    b.hooks_mut()
+        .on_heal
+        .on(-1000, false, |b, source, target, _, _| {
+            if source.is_some_and(|i| b.actors()[i].key() == TOUCH) {
+                let t = b.time();
+                b.content_mut().get_or_default::<TouchHeals>().0.push((t, target));
+                // The patient is above her when the extra heal looks for the lowest.
+                let max = b.actors()[0].max_hp();
+                b.actor_mut(0).set_current_hp(max * 0.9);
+            }
+        });
+    for _ in 0..40 * 30 {
+        for (j, ratio) in [(0, 0.5), (touch, 0.6)] {
+            let max = b.actors()[j].max_hp();
+            b.actor_mut(j).set_current_hp(max * ratio);
+        }
+        b.gain_skill_points(touch, 1000., SpSource::Init, SpGainOptions::IGNORE_LOCK);
+        if !b.actors()[touch].active {
+            b.activate_ready_skill(touch, SkillActivation::Explicit);
+        }
+        support::step(&mut b).unwrap();
+        let heals = b.content().get::<TouchHeals>().map_or(&[][..], |h| &h.0);
+        // The heal and its extra one share a frame.
+        if let Some(pair) = heals.windows(2).find(|w| w[0].0 == w[1].0) {
+            assert_eq!((pair[0].1, pair[1].1), (0, 0));
+            return;
+        }
+    }
+    panic!("no extra heal");
 }

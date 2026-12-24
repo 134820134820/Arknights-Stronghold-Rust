@@ -1,1 +1,4 @@
-abilities 3102 "lrrook"
+abilities 3102 "lrrook" |e| {
+    let taken = 1. - e.t("takeDmg.damage_scale");
+    vec![ally_defense(0., 0., taken, e.t("takeDmg.range_radius")), damage_link(taken)]
+}

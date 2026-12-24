@@ -5,7 +5,7 @@ use simcore_engine::engine::{
     hooks::Hooks,
 };
 use simcore_model::{combat::StatusImmunity, grid::rotate_offset, math::hypot};
-use std::{collections::HashMap, rc::Rc};
+use std::collections::HashMap;
 
 const S1: &str = "skchr_clemnt_1";
 const S2: &str = "skchr_clemnt_2";
@@ -132,7 +132,7 @@ pub(super) fn configure(
     });
     let t1 = &d["namedTalents"][0]["bb"];
     let t2 = &d["namedTalents"][1]["bb"];
-    unit.kit_config = Some(Rc::new(Clemnt {
+    unit.kit_config = Some(std::sync::Arc::new(Clemnt {
         rider: val(
             if third {
                 "attack@ep_damage_ratio"
@@ -402,16 +402,9 @@ fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
             finish_cabin(b, i, &mut cabin);
         }
     } else {
-        let key = format!("clemnt:vortex:{}", i + 1);
         let mut foes =
             b.ordered_overlapping_foes(cabin.position(), VORTEX_RADIUS, &[], RadiusOrder::Body);
         foes.sort_unstable();
-        for &enemy in &foes {
-            let mut buff = Buff::new(&key, json!({"moveMul":storm.move_scale}));
-            buff.left = 0.1;
-            buff.source = Some(i);
-            b.actor_mut(enemy).put(buff);
-        }
         cabin.pulse += DT;
         if cabin.pulse >= 1. - 1e-9 {
             cabin.pulse -= 1.;
@@ -445,6 +438,22 @@ fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
     }
 }
 
+/// The stopped cabin's vortex slows the enemies on it.
+fn hold_vortex(b: &mut Battle, i: usize, scale: f64) {
+    let a = &b.actors()[i];
+    let at = a
+        .content()
+        .get::<CabinState>()
+        .and_then(|s| s.0.as_ref())
+        .filter(|cabin| a.alive && a.active && cabin.stopped)
+        .map(|cabin| cabin.position());
+    let foes = at.map_or_else(Vec::new, |at| {
+        b.ordered_overlapping_foes(at, VORTEX_RADIUS, &[], RadiusOrder::Body)
+    });
+    let key = format!("clemnt:vortex:{}", i + 1);
+    b.lease_on(&foes, &key, i, scale, || json!({"moveMul":scale}));
+}
+
 fn bombard(b: &mut Battle, i: usize, (r, c): (i32, i32), cfg: Bomb) {
     // The tiles and ATK are fixed at launch. The battle cannot end before all three shots have landed.
     let keys =
@@ -452,7 +461,7 @@ fn bombard(b: &mut Battle, i: usize, (r, c): (i32, i32), cfg: Bomb) {
     let atk = b.actors()[i].attack();
     // Every shot, the first included, waits a full period of 31 frames.
     for shot in 1..=3 {
-        b.after_effect(f64::from(shot) * 31. * DT, true, move |b| {
+        b.after_projectile("projectile_chr_clemnt_s3", i, f64::from(shot) * 31. * DT, true, move |b| {
             for j in 0.. {
                 if j >= b.actors().len() {
                     break;
@@ -528,6 +537,11 @@ fn tick_bombs(b: &mut Battle, i: usize, skill: &SkillContent) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    h.install_unit.on(0, false, |b, i| {
+        if let Some(storm) = b.actors()[i].unit_config::<Clemnt>().and_then(|c| c.storm) {
+            b.hold_aura(i, move |b| hold_vortex(b, i, storm.move_scale));
+        }
+    });
     h.on_damage_hit.on(0, false, damage_talents);
     h.on_main_attack_hit.on(0, false, rider);
     h.on_main_attack_hit.on(0, false, storm_splash);
@@ -572,7 +586,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let now = b.time();
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             let actor = &b.actors()[i];
             let Some(cfg) = actor.unit_config::<Clemnt>().and_then(|c| c.bomb) else {
                 continue;

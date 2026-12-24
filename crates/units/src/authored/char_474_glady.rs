@@ -1,9 +1,8 @@
 use super::*;
 use simcore_engine::{
-    engine::{Attr, Battle, Buff, DT},
+    engine::{Battle, DT},
     math::hypot,
 };
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_glady_1", "skchr_glady_2", "skchr_glady_3"];
 
@@ -73,7 +72,7 @@ pub(super) fn configure(
         _ => {}
     }
     let interval = n(bb, "interval", 1.5).max(0.1);
-    unit.kit_config = Some(Rc::new(Gladiia {
+    unit.kit_config = Some(std::sync::Arc::new(Gladiia {
         regen: n(t0, "hp_recovery_per_sec_by_max_hp_ratio", 0.025),
         protection: 1.0 - n(t0, "damage_resistance", 0.25),
         mass: n(t1, "value", 3.0),
@@ -119,6 +118,7 @@ fn pull_self(battle: &mut Battle, unit: usize, target: usize, config: Gladiia) {
         && hypot(t.x - a.x, t.y - a.y) > config.far + 1e-9;
     let force = config.force + if far { config.bonus_force } else { 0.0 };
     let moved = battle.pull_to_front(unit, target, force);
+    battle.release_hook(unit, target);
     drag_damage(battle, unit, target, moved, config);
 }
 
@@ -131,14 +131,6 @@ fn tornado_tick(battle: &mut Battle, unit: usize, config: Gladiia) {
         return;
     };
     let targets = battle.foes_overlapping_circle(tornado.position, 1.5);
-    for &target in &targets {
-        let mut slow = Buff::stats(
-            &format!("glady:slow:{}", unit + 1),
-            [(Attr::MoveMul, config.slow)],
-        );
-        slow.left = 0.25;
-        battle.actor_mut(target).put(slow);
-    }
     tornado.elapsed += DT;
     if tornado.elapsed + 1e-9 >= config.interval {
         tornado.elapsed -= config.interval;
@@ -155,6 +147,7 @@ fn tornado_tick(battle: &mut Battle, unit: usize, config: Gladiia) {
                 tornado.position,
                 0.05,
             );
+            battle.release_hook(unit, target);
             drag_damage(battle, unit, target, moved, config);
         }
     }
@@ -165,12 +158,26 @@ fn tornado_tick(battle: &mut Battle, unit: usize, config: Gladiia) {
         .0 = (tornado.pulls < config.pulls).then_some(tornado);
 }
 
+/// The tornado slows the enemies on it.
+fn hold_tornado(battle: &mut Battle, unit: usize, slow: f64) {
+    let a = &battle.actors()[unit];
+    let tornado = a.content.get::<Cast>().and_then(|cast| cast.0).filter(|_| a.alive);
+    let foes =
+        tornado.map_or_else(Vec::new, |t| battle.foes_overlapping_circle(t.position, 1.5));
+    let key = format!("glady:slow:{}", unit + 1);
+    battle.lease_on(&foes, &key, unit, slow, || serde_json::json!({"moveMul":slow}));
+}
+
 fn install_gladiia(battle: &mut Battle, unit: usize) {
     let config = *battle.actors()[unit].unit_config::<Gladiia>().unwrap();
-    battle.every_owned_effect(unit, 0.2, false, move |battle| {
+    if config.tornado {
+        battle.hold_aura(unit, move |battle| hold_tornado(battle, unit, config.slow));
+    }
+    battle.hold_aura_on(unit, Watch::ANYONE, move |battle| {
+        let mut hunters = Vec::new();
         if battle.actors()[unit].alive {
             let seat = battle.actors()[unit].field_seat();
-            let hunters = battle
+            hunters = battle
                 .deployment_members(false)
                 .filter(|(_, a)| {
                     a.field_seat() == seat
@@ -187,14 +194,11 @@ fn install_gladiia(battle: &mut Battle, unit: usize) {
                         )
                 })
                 .map(|(i, _)| i)
-                .collect::<Vec<_>>();
-            for target in hunters {
-                let mut buff = Buff::stats("glady:tide", [(Attr::HpRegenRatio, config.regen)]);
-                buff.left = 0.25;
-                battle.actor_mut(target).put(buff);
-            }
+                .collect();
         }
-        true
+        battle.lease_on(&hunters, "glady:tide", unit, config.regen, || {
+            serde_json::json!({"hpRegenRatio":config.regen})
+        });
     });
     let hooks = battle.hooks_mut();
     hooks

@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff};
-use std::rc::Rc;
+use simcore_engine::engine::{Attr, Battle, Buff};
 
 const S1: &str = "skchr_angel_1";
 const S2: &str = "skchr_angel_2";
@@ -68,7 +67,7 @@ pub(super) fn configure(
         mods: vec![("atkPct".into(), cfg.atk), ("hpPct".into(), cfg.hp)],
     });
     unit.install_owned_hooks = Some(install_angel);
-    unit.kit_config = Some(Rc::new(cfg));
+    unit.kit_config = Some(std::sync::Arc::new(cfg));
     Ok(())
 }
 
@@ -98,13 +97,7 @@ fn bless_ally(b: &mut Battle, i: usize, cfg: Angel) {
 fn ground_aspd(b: &mut Battle, i: usize, cfg: Angel) {
     let a = &b.actors()[i];
     let want = a.alive && !a.hidden && b.range_has(i, true, cfg.ground_count);
-    let present = a.buffs().iter().any(|buff| buff.key == GROUND);
-    if want && !present {
-        b.actor_mut(i)
-            .put(Buff::new(GROUND, json!({"aspd": cfg.ground_aspd})));
-    } else if !want && present {
-        b.actor_mut(i).remove(GROUND);
-    }
+    b.hold_stats(i, GROUND, want.then(|| [(Attr::Aspd, cfg.ground_aspd)]));
 }
 
 fn install_angel(b: &mut Battle, owner: usize) {
@@ -140,10 +133,6 @@ fn install_angel(b: &mut Battle, owner: usize) {
         });
     }
     if cfg.ground_aspd > 0. {
-        // The first check comes after 0.1 s, not at once.
-        b.every_owned_effect(owner, 0.1, false, move |b| {
-            ground_aspd(b, owner, cfg);
-            true
-        });
+        b.hold_aura_on(owner, Watch::ANYONE, move |b| ground_aspd(b, owner, cfg));
     }
 }

@@ -1,8 +1,7 @@
 // 凯尔希 and her Mon3tr.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, DeathReason, StatusEvent};
-use std::rc::Rc;
+use simcore_engine::engine::{AttackType, Attr, Battle, Buff, DamageEvent, DeathReason, HealFilter, StatusEvent};
 
 const MON: &str = "token_10002_kalts_mon3tr";
 const BIND: &str = "kalts:binding";
@@ -77,7 +76,7 @@ pub(super) fn configure(
             loss: n(bb, "attack@hp_ratio", 0.5),
         }
     };
-    u.kit_config = Some(Rc::new(Medic {
+    u.kit_config = Some(std::sync::Arc::new(Medic {
         order,
         module,
         heal: n(tb, "heal_scale", 1.),
@@ -110,7 +109,7 @@ fn mon3tr_kit(u: &mut UnitContent, d: &Value) {
         .after
         .push(("kalts:mon3tr:abnormal", json!({"noHeal":true})));
     u.install_owned_hooks = Some(install_mon3tr);
-    u.kit_config = Some(Rc::new(Mon {
+    u.kit_config = Some(std::sync::Arc::new(Mon {
         value: n(bb, "value", 1200.),
         stun: n(bb, "stun", 3.),
         half: n(bb, "hp_ratio", 0.),
@@ -163,16 +162,6 @@ fn pieces(b: &Battle, o: usize) -> Vec<usize> {
         .collect()
 }
 // Hold the buff `key` while `want`, replacing it only when its mods change.
-fn hold_buff(b: &mut Battle, i: usize, key: &str, want: bool, mods: Value) {
-    let old = b.actors()[i].buffs.iter().find(|v| v.key == key);
-    if !want {
-        if old.is_some() {
-            b.actor_mut(i).remove(key)
-        }
-    } else if !old.is_some_and(|v| v.mods() == &mods) {
-        b.actor_mut(i).put(Buff::new(key, mods))
-    }
-}
 // Enemies are hit in tile order, without a priority sort.
 fn rattle(b: &mut Battle, m: usize) {
     let Some(c) = b.actors()[m].unit_config::<Mon>() else {
@@ -199,28 +188,10 @@ fn rattle(b: &mut Battle, m: usize) {
 fn token_tick(b: &mut Battle, m: usize, o: usize, c: Medic) {
     let near = b.actors()[o].alive && b.in_current_range(o, m);
     let on = b.actors()[o].active;
-    hold_buff(b, m, "kalts:mon3tr:defZero", !near, json!({"defMul":0}));
-    hold_buff(
-        b,
-        m,
-        "kalts:mon3tr:near",
-        near && (c.near_def > 0. || c.near_speed > 0.),
-        json!({"aspd":c.near_speed,"defPct":c.near_def}),
-    );
-    hold_buff(
-        b,
-        m,
-        "kalts:s1:mon3tr",
-        on && matches!(c.order, Orders::Reinforce { .. }),
-        json!({"defPct":c.token_def}),
-    );
-    hold_buff(
-        b,
-        m,
-        "kalts:s2:mon3tr",
-        on && matches!(c.order, Orders::Cooperate),
-        json!({"atkPct":c.token_atk}),
-    );
+    b.hold_stats(m, "kalts:mon3tr:defZero", (!near).then(|| [(Attr::DefMul, 0.)]));
+    b.hold_stats(m, "kalts:mon3tr:near", (near && (c.near_def > 0. || c.near_speed > 0.)).then(|| [(Attr::Aspd, c.near_speed), (Attr::DefPct, c.near_def)]));
+    b.hold_stats(m, "kalts:s1:mon3tr", (on && matches!(c.order, Orders::Reinforce { .. })).then(|| [(Attr::DefPct, c.token_def)]));
+    b.hold_stats(m, "kalts:s2:mon3tr", (on && matches!(c.order, Orders::Cooperate)).then(|| [(Attr::AtkPct, c.token_atk)]));
     let s3 = on && matches!(c.order, Orders::Meltdown { .. });
     let elapsed = b.time() - b.actors()[o].content().get::<Started>().map_or(0., |s| s.0);
     let atk = if s3 {
@@ -230,15 +201,9 @@ fn token_tick(b: &mut Battle, m: usize, o: usize, c: Medic) {
     } else {
         0.
     };
-    hold_buff(
-        b,
-        m,
-        "kalts:s3:mon3tr",
-        s3,
-        json!({"atkPct":atk,"defPct":c.token_def}),
-    );
+    b.hold_stats(m, "kalts:s3:mon3tr", (s3).then(|| [(Attr::AtkPct, atk), (Attr::DefPct, c.token_def)]));
 }
-// Checked before regular SP regeneration; the binding is lifted while a Mon3tr is alive.
+// No SP while no Mon3tr stands.
 fn binding(b: &mut Battle, o: usize) {
     if !b.actors()[o].alive {
         return;
@@ -258,7 +223,7 @@ fn binding(b: &mut Battle, o: usize) {
         a.put(v)
     }
 }
-// Reorder her heal targets before the attack.
+// Herself and her Mon3tr come before the rest, then the HP ratio in thousandths.
 fn heal_order(b: &Battle, o: usize, targets: &mut Vec<usize>, c: Medic) {
     let best = (0..b.actors().len())
         .filter(|&j| {
@@ -269,13 +234,7 @@ fn heal_order(b: &Battle, o: usize, targets: &mut Vec<usize>, c: Medic) {
                     || matches!(c.module, Module::None)
                         && b.actors()[j].character_id() == Some("char_4179_monstr"))
         })
-        .min_by(|&a, &z| {
-            b.actors()[a]
-                .hp_ratio()
-                .total_cmp(&b.actors()[z].hp_ratio())
-                .then_with(|| (a != o).cmp(&(z != o)))
-                .then_with(|| b.actors()[a].deployment().cmp(&b.actors()[z].deployment()))
-        });
+        .min_by(|&a, &z| b.heal_order(HealFilter::HpRatio, a, z));
     if let Some(j) = best {
         targets.clear();
         targets.push(j)
@@ -288,10 +247,7 @@ pub(super) fn install(h: &mut Hooks) {
             .unit_config::<Medic>()
             .is_some_and(|c| !matches!(c.order, Orders::Reinforce { .. }))
         {
-            b.every_owned_effect(o, 0.1, true, move |b| {
-                binding(b, o);
-                true
-            });
+            b.hold_aura_on(o, Watch::ANYONE, move |b| binding(b, o));
         }
     });
     h.on_deploy.on(0, false, |b, i, _| {

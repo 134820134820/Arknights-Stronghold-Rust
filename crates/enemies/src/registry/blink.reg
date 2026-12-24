@@ -1,1 +1,1 @@
-abilities 2823 "blink"
+abilities 2823 "blink" |e| vec![blink(e.cd("blink"))]

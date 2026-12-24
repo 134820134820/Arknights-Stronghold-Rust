@@ -1,1 +1,4 @@
-abilities 2850 "deepsea"
+abilities 2850 "deepsea" |e| match e.key {
+    "enemy_1158_divman" => vec![terrain(), ground_only()],
+    _ => vec![terrain(), stun(e.s("stuncombat", "stun"), 0.), power_attack(e.every("stuncombat"), 1.)],
+}

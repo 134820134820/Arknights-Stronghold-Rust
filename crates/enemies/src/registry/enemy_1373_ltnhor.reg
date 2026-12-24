@@ -1,1 +1,1 @@
-abilities 1400 "ltnhor"
+abilities 1400 "ltnhor" |e| vec![power_attack(e.every("attackTwoTarget"), 1.), multi_target(2.)]

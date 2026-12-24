@@ -56,7 +56,7 @@ const ALL_TILES: [u16; (ROWS * COLS) as usize] = {
 };
 
 /// Membership only. Target selection still walks the original ordered keys.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct RangeMask([u64; ALL_TILES.len().div_ceil(64)]);
 
 impl RangeMask {
@@ -92,17 +92,28 @@ impl RangeMask {
 
 /// Reuse the exact cells inserted into the collider buckets. Enemies with larger
 /// footprints take the geometric path, as do enemies moved since that snapshot.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct IndexedBody {
     keys: [u16; 4],
     len: usize,
+    /// Tells apart the footprints of more tiles than `keys` holds.
+    digest: u64,
+    root: Option<u16>,
+    hidden: bool,
+    circle: bool,
 }
 
 impl IndexedBody {
+    /// A circle wholly inside its root cell.
+    fn only(&self, root: Option<u16>) -> bool {
+        self.circle && !self.hidden && self.len == 1 && self.root == root && root == Some(self.keys[0])
+    }
+
     fn record(&mut self, key: u16) {
         if let Some(slot) = self.keys.get_mut(self.len) {
             *slot = key;
         }
+        self.digest = self.digest.wrapping_mul(1021).wrapping_add(u64::from(key) + 1);
         self.len += 1;
     }
 }
@@ -179,13 +190,17 @@ pub enum RadiusOrder {
 /// gap), then creation order. Taunt plays no part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HealFilter {
-    /// Lowest HP ratio, in steps of 0.001.
+    /// The lowest HP ratio, in steps of 0.001.
     HpRatio,
     /// Lowest HP ratio, compared exactly; an equal ratio goes to the ally with the heaviest
     /// single-element injury.
     HpRatioThenElement,
+    /// The heaviest single-element injury first, then the lowest HP ratio in steps of 0.001.
+    ElementThenHpRatio,
     /// Lowest HP ratio, compared exactly, then the most recently deployed.
     HpRatioNewestFirst,
+    /// The exact HP ratio, then the most hated.
+    HpRatioThenHated,
     /// Flying allies first, then the lowest HP ratio in steps of 0.1.
     FlyFirst,
 }
@@ -490,6 +505,38 @@ impl Actor {
         dx * dx + dy * dy <= r * r + 1e-9
     }
 
+    /// A convex polygon range, its corners given in order. A box trigger is tested against
+    /// the polygon's bounds.
+    pub fn overlaps_polygon(&self, corners: &[(f64, f64)]) -> bool {
+        let Some(&(mut x0, mut y0)) = corners.first() else {
+            return false;
+        };
+        if self.trigger_box().is_some() {
+            let (mut x1, mut y1) = (x0, y0);
+            for &(x, y) in corners {
+                (x0, y0) = (x0.min(x), y0.min(y));
+                (x1, y1) = (x1.max(x), y1.max(y));
+            }
+            return self.overlaps_box((x0 + x1) / 2., (y0 + y1) / 2., (x1 - x0) / 2., (y1 - y0) / 2.);
+        }
+        let r = self.trigger_radius();
+        let (mut left, mut right) = (false, false);
+        for (n, &(ax, ay)) in corners.iter().enumerate() {
+            let (bx, by) = corners[(n + 1) % corners.len()];
+            let (ex, ey) = (bx - ax, by - ay);
+            let (px, py) = (self.x - ax, self.y - ay);
+            let along = ((px * ex + py * ey) / (ex * ex + ey * ey).max(1e-12)).clamp(0., 1.);
+            let (dx, dy) = (px - ex * along, py - ey * along);
+            if dx * dx + dy * dy <= r * r + 1e-9 {
+                return true;
+            }
+            let side = ex * py - ey * px;
+            left |= side > 0.;
+            right |= side < 0.;
+        }
+        left != right
+    }
+
     /// Measures the unit's centre, even for one with a rectangular body.
     pub fn centre_in_circle(&self, x: f64, y: f64, radius: f64) -> bool {
         let (dx, dy) = (self.x - x, self.y - y);
@@ -553,14 +600,14 @@ impl Actor {
                 .min()
                 .unwrap_or(i32::MAX)
         } else {
-            reach(y.round_ties_even() as i32, x.round_ties_even() as i32)
+            reach(crate::math::round_even_to_i32(y), crate::math::round_even_to_i32(x))
         }
     }
 
     pub(super) fn grid_root(&self) -> Tile {
         (
-            self.y.round_ties_even() as i32,
-            self.x.round_ties_even() as i32,
+            crate::math::round_even_to_i32(self.y),
+            crate::math::round_even_to_i32(self.x),
         )
     }
 
@@ -631,10 +678,10 @@ impl Battle {
         a.range_keys.clear();
         a.range_mask = RangeMask::default();
         for r in
-            ((a.y - radius).floor() as i32).max(0)..=((a.y + radius).ceil() as i32).min(ROWS - 1)
+            (crate::math::floor_to_i32(a.y - radius)).max(0)..=(crate::math::ceil_to_i32(a.y + radius)).min(ROWS - 1)
         {
-            for c in ((a.x - radius).floor() as i32).max(0)
-                ..=((a.x + radius).ceil() as i32).min(COLS - 1)
+            for c in (crate::math::floor_to_i32(a.x - radius)).max(0)
+                ..=(crate::math::ceil_to_i32(a.x + radius)).min(COLS - 1)
             {
                 if hypot(f64::from(c) - a.x, f64::from(r) - a.y) <= radius + 1e-9 {
                     let key = (r * COLS + c) as u16;
@@ -644,6 +691,7 @@ impl Battle {
             }
         }
         a.base_keys.clone_from(&a.range_keys);
+        a.buff_seq.bump(false);
     }
 
     // A trigger area uses the ally's attack range or its own tile pattern.
@@ -800,8 +848,8 @@ impl Battle {
                 (summon.alive && !summon.hidden && summon.summon_owner() == Some(owner)).then(
                     || {
                         (
-                            (enemy.y + 0.5).floor() as i32,
-                            (enemy.x + 0.5).floor() as i32,
+                            crate::math::floor_to_i32(enemy.y + 0.5),
+                            crate::math::floor_to_i32(enemy.x + 0.5),
                         )
                     },
                 )
@@ -916,7 +964,7 @@ impl Battle {
                 .range_tiles(x, y)
                 .any(|k| contains((i32::from(k) / COLS, i32::from(k) % COLS)));
         }
-        contains(((y + 0.5).floor() as i32, (x + 0.5).floor() as i32))
+        contains((crate::math::floor_to_i32(y + 0.5), crate::math::floor_to_i32(x + 0.5)))
     }
     pub fn unit_range(&self, i: usize) -> std::borrow::Cow<'_, [[i32; 2]]> {
         let a = &self.actors[i];
@@ -981,6 +1029,9 @@ impl Battle {
         }
         let base_keys = range_keys(base_grid, r, col, &a.dir, base);
         let a = &mut self.actors[i];
+        if a.range_mask != mask {
+            a.buff_seq.bump(false);
+        }
         a.range_keys = keys;
         a.range_mask = mask;
         a.base_keys = base_keys;
@@ -994,8 +1045,8 @@ impl Battle {
             let enemy = &self.actors[j];
             let area = enemy.hit_area();
             let (r, c) = (
-                enemy.y.round_ties_even() as i32,
-                enemy.x.round_ties_even() as i32,
+                crate::math::round_even_to_i32(enemy.y),
+                crate::math::round_even_to_i32(enemy.x),
             );
             let center = (0..ROWS).contains(&r) && (0..COLS).contains(&c);
             let tiles = area
@@ -1049,8 +1100,8 @@ impl Battle {
     ) -> Vec<usize> {
         let actor = &self.actors[source];
         let (r, c) = (
-            (actor.y + 0.5).floor() as i32,
-            (actor.x + 0.5).floor() as i32,
+            crate::math::floor_to_i32(actor.y + 0.5),
+            crate::math::floor_to_i32(actor.x + 0.5),
         );
         let grid = grid
             .or_else(|| actor.op.as_ref().map(|op| op.range.as_slice()))
@@ -1068,8 +1119,8 @@ impl Battle {
                     return unit.range_tiles(unit.x, unit.y).any(|k| keys.contains(&k));
                 }
                 let (r, c) = (
-                    unit.y.round_ties_even() as i32,
-                    unit.x.round_ties_even() as i32,
+                    crate::math::round_even_to_i32(unit.y),
+                    crate::math::round_even_to_i32(unit.x),
                 );
                 (0..ROWS).contains(&r)
                     && (0..COLS).contains(&c)
@@ -1094,61 +1145,79 @@ impl Battle {
 
     // ---- enemy index: built once per tick after the enemy phase ----
 
+    /// Compare every enemy's footprint with the one the index holds and rebuild the index only when one differs.
     pub(super) fn build_enemy_index(&mut self) {
-        self.buckets.clear();
-        self.enemy_grid.clear();
+        let mut changed = false;
         // Drop dead late arrivals from the per-frame list only. Their actor slots stay valid
         // for shots, callbacks and results.
         let mut keep = self.n_ops;
         for at in self.n_ops..self.frame_order.len() {
             let j = self.frame_order[at];
             let actor = &mut self.actors[j];
-            if actor.is_enemy() {
-                actor.enemy_list_exit = None;
-                actor.indexed = (actor.alive && !actor.hidden).then_some((actor.x, actor.y));
+            if !actor.is_enemy() {
+                if actor.alive {
+                    self.frame_order[keep] = j;
+                    keep += 1;
+                }
+                continue;
             }
+            actor.enemy_list_exit = None;
+            actor.indexed = (actor.alive && !actor.hidden).then_some((actor.x, actor.y));
             if !actor.alive {
+                changed = true;
                 continue;
             }
             self.frame_order[keep] = j;
             keep += 1;
+            let (r, c) = actor.grid_root();
+            let root = ((0..ROWS).contains(&r) && (0..COLS).contains(&c)).then(|| (r * COLS + c) as u16);
+            // A circular trigger wholly inside its root cell has identical
+            // physics and grid footprints. Near a boundary use exact overlap.
+            let margin = 0.5 - actor.trigger_radius();
+            let circle = actor.trigger_box().is_none();
+            let inside = circle
+                && (actor.x - f64::from(c)).abs() < margin
+                && (actor.y - f64::from(r)).abs() < margin;
+            let last = &actor.indexed_body;
+            if inside && !actor.hidden && root.is_some() && last.only(root) && self.buff_seq.may_skip() {
+                continue;
+            }
+            let mut body = IndexedBody { root, hidden: actor.hidden, circle, ..IndexedBody::default() };
+            if !actor.hidden {
+                match root.filter(|_| inside) {
+                    Some(root) => body.record(root),
+                    None => actor.range_tiles(actor.x, actor.y).for_each(|k| body.record(k)),
+                }
+            }
+            if body != actor.indexed_body {
+                actor.indexed_body = body;
+                changed = true;
+            }
+        }
+        self.frame_order.truncate(keep);
+        self.buff_seq.indexed.set(true);
+        if changed {
+            self.buff_seq.bump(true);
+        } else if self.buff_seq.may_skip() {
+            return;
+        }
+        self.buckets.clear();
+        self.enemy_grid.clear();
+        for &j in &self.frame_order[self.n_ops..] {
+            let actor = &self.actors[j];
             if !actor.is_enemy() {
                 continue;
             }
-            let (r, c) = actor.grid_root();
-            // A circular trigger wholly inside its root cell has identical
-            // physics and grid footprints. Near a boundary use exact overlap.
-            if (0..ROWS).contains(&r) && (0..COLS).contains(&c) && actor.trigger_box().is_none() {
-                let margin = 0.5 - actor.trigger_radius();
-                let root = (r * COLS + c) as u16;
-                self.enemy_grid.insert(root, j);
-                if actor.hidden {
-                    continue;
-                }
-                if (actor.x - f64::from(c)).abs() < margin
-                    && (actor.y - f64::from(r)).abs() < margin
-                {
-                    self.buckets.insert(root, j);
-                    actor.indexed_body.keys[0] = root;
-                    actor.indexed_body.len = 1;
-                    continue;
-                }
-            } else {
-                for k in actor.grid_tiles() {
-                    self.enemy_grid.insert(k, j);
-                }
-                if actor.hidden {
-                    continue;
-                }
+            let body = &actor.indexed_body;
+            match body.root.filter(|_| body.circle) {
+                Some(root) => self.enemy_grid.insert(root, j),
+                None => actor.grid_tiles().for_each(|k| self.enemy_grid.insert(k, j)),
             }
-            let mut body = IndexedBody::default();
-            for k in actor.range_tiles(actor.x, actor.y) {
-                body.record(k);
-                self.buckets.insert(k, j);
+            match body.keys.get(..body.len) {
+                Some(keys) => keys.iter().for_each(|&k| self.buckets.insert(k, j)),
+                None => actor.range_tiles(actor.x, actor.y).for_each(|k| self.buckets.insert(k, j)),
             }
-            actor.indexed_body = body;
         }
-        self.frame_order.truncate(keep);
     }
     pub(super) fn index_enemy_grid(&mut self, j: usize) {
         for k in self.actors[j].grid_tiles() {
@@ -1723,25 +1792,38 @@ impl Battle {
     pub fn heal_order(&self, filter: HealFilter, j: usize, k: usize) -> Ordering {
         let (a, b) = (&self.actors[j], &self.actors[k]);
         let bucket = |x: &Actor, per_unit: f64| (x.hp_ratio() * per_unit + 1e-9).floor();
+        let thousandths = || bucket(a, 1000.).total_cmp(&bucket(b, 1000.));
+        let element = || {
+            b.healable_element_injury()
+                .total_cmp(&a.healable_element_injury())
+        };
         match filter {
-            HealFilter::HpRatio => bucket(a, 1000.).total_cmp(&bucket(b, 1000.)),
-            HealFilter::HpRatioThenElement => {
-                a.hp_ratio().total_cmp(&b.hp_ratio()).then_with(|| {
-                    b.healable_element_injury()
-                        .total_cmp(&a.healable_element_injury())
-                })
-            }
+            HealFilter::HpRatio => thousandths(),
+            HealFilter::HpRatioThenElement => a.hp_ratio().total_cmp(&b.hp_ratio()).then_with(element),
+            HealFilter::ElementThenHpRatio => element().then_with(thousandths),
             HealFilter::HpRatioNewestFirst => a
                 .hp_ratio()
                 .clamp(0., 1.)
                 .total_cmp(&b.hp_ratio().clamp(0., 1.))
-                .then_with(|| b.deployed_at().total_cmp(&a.deployed_at())),
+                .then_with(|| self.newest_order(j, k)),
+            HealFilter::HpRatioThenHated => a
+                .hp_ratio()
+                .total_cmp(&b.hp_ratio())
+                .then_with(|| b.aggro_order().cmp(&a.aggro_order())),
             HealFilter::FlyFirst => b
                 .flag(Flag::BlockFly)
                 .cmp(&a.flag(Flag::BlockFly))
                 .then_with(|| bucket(a, 10.).total_cmp(&bucket(b, 10.))),
         }
         .then(a.birth_order().cmp(&b.birth_order()))
+    }
+
+    /// The latest created first, units created in the same frame in the order they were created.
+    pub fn newest_order(&self, j: usize, k: usize) -> Ordering {
+        let (a, b) = (&self.actors[j], &self.actors[k]);
+        b.deployed_at()
+            .total_cmp(&a.deployed_at())
+            .then(a.birth_order().cmp(&b.birth_order()))
     }
 
     // ---- profiles ----
@@ -1788,6 +1870,7 @@ impl Battle {
             || c.profile.no_attack
             || (c.profile.no_attack_unless_skill && sk.is_none())
             || sk.is_some_and(|k| k.attack.no_attack)
+            || self.state_has_no_attack(i)
     }
     pub(super) fn attack_allowed(&self, i: usize, check: AttackCheck) -> bool {
         self.actors[i]
@@ -2284,8 +2367,7 @@ impl Battle {
     /// The skill's own trigger, checked before an auto cast: it must find a minimum number of targets
     /// over its range.
     pub(super) fn cast_trigger_found(&self, i: usize, k: &SkillContent) -> Result<bool, String> {
-        use simcore_model::skill_cast_trigger::cast_trigger;
-        let Some(trigger) = cast_trigger(&k.id) else {
+        let Some(trigger) = k.cast_trigger else {
             return Err(format!("skill {} is not one of this season's skills", k.id));
         };
         let Some(trigger) = trigger else {
@@ -2536,7 +2618,7 @@ mod hit_area_tests {
             &Value::Null,
             &json!({"enemyKey": "test"}),
             false,
-            |_, _, _, _| None,
+            |_, _, _| None,
         )
         .unwrap();
         enemy.trigger_radius = 0.25;
@@ -2552,8 +2634,7 @@ mod hit_area_tests {
         ] {
             enemy.hit_area = shape;
             a.enemy = Some(Rc::new(enemy.clone()));
-            a.fields.x = 10.5;
-            a.fields.y = 9.5;
+            a.place(10.5, 9.5);
             a.indexed = Some(a.position());
             let mut body = IndexedBody::default();
             for key in a.range_tiles(a.x, a.y) {
@@ -2563,7 +2644,8 @@ mod hit_area_tests {
             a.indexed_body = body;
             // Moving within one root tile may still change a collider's overlap.
             for x in [10.5, 10.1, -0.75, 10.5] {
-                a.fields.x = x;
+                let y = a.y;
+                a.place(x, y);
                 let live: Vec<_> = a.range_tiles(a.x, a.y).collect();
                 for key in ALL_TILES {
                     assert_eq!(a.body_touches(|k| k == key), live.contains(&key));
@@ -2594,7 +2676,7 @@ mod hit_area_tests {
     #[test]
     fn release_suppresses_stealth_sources_in_buff_order() {
         let mut actor = Actor::default();
-        actor.fields.alive = true;
+        actor.fields.presence.set_alive(true);
         for (key, delay) in [("terrain", 0.), ("kit", 1.), ("item", 3.)] {
             let mut buff = Buff::new(key, Value::Null);
             buff.flags = json!({"stealth":true});

@@ -1,1 +1,1 @@
-abilities 2871 "parrot"
+abilities 2871 "parrot" |e| vec![no_attack(), hovering(), unblockable(), speed_burst(e.t("M0SpeedUp.move_speed"))]

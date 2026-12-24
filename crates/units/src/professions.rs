@@ -2,11 +2,12 @@
 use super::{authored, n, num, status, string, yes};
 use serde_json::{Value, json};
 use simcore_engine::engine::{
-    AttackType, AuraClock, Battle, Buff, DamageEvent, DeathReason, HealOptions, SummonPlacement,
-    hooks::Hooks,
+    AttackType, AuraClock, Battle, Buff, DamageEvent, DeathReason, HealOptions,
+    hooks::{Hooks, Watch},
 };
+use simcore_model::projectile_flight;
 use simcore_model::unit_content::{
-    AttackProfile, Chain, DamageType, DollProfile, Funnel, Projectile, Status, Talent,
+    Aftershocks, AttackProfile, Chain, DamageType, DollProfile, Funnel, Projectile, Status, Talent,
     TargetPriority, TraitBehavior,
 };
 use std::collections::BTreeMap;
@@ -87,10 +88,13 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
         "loopshooter" => {}
         "bombarder" => {
             let times = n(tb, "attack@times", 2.);
-            p.aftershocks = Some((
-                (times - 1.).max(1.) as usize,
-                n(tb, "attack@append_atk_scale", 0.5),
-            ));
+            let ch = string(d, "charId", "");
+            p.aftershocks = Some(Aftershocks {
+                count: (times - 1.).max(1.) as usize,
+                scale: n(tb, "attack@append_atk_scale", 0.5),
+                timing: projectile_flight::aftershocks(ch)
+                    .ok_or_else(|| format!("no aftershock timing for {ch}"))?,
+            });
             p.splash_radius = 0.9;
             p.projectile = Projectile::Bomb;
             p.ground_only = true;
@@ -196,10 +200,7 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
         "bearer" => p.trait_behavior = Some(TraitBehavior::Bearer),
         "charger" => p.dp_on_kill = n(tb, "cost", 1.0),
         "reaperrange" if matches!(config, ProfessionConfig::AllInRange) => p.all_in_range = true,
-        "tactician" => {
-            p.trait_behavior = Some(TraitBehavior::Tactician);
-            p.reinforcement_scale = Some(n(tb, "atk_scale", 1.5));
-        }
+        "tactician" => p.reinforcement_scale = Some(n(tb, "atk_scale", 1.5)),
         "agent" | "hookmaster" => p.can_hit_fly = true,
         // The dodge and taunt of this branch are added in `add_initial_talents`.
         "stalker" => p.all_in_range = true,
@@ -578,6 +579,7 @@ fn librator_ramp(b: &mut Battle, i: usize) {
 fn librator_block(b: &mut Battle, i: usize) {
     if b.actors()[i].active {
         b.actor_mut(i).remove(LIBRATOR_BLOCK);
+        b.search_blockees(i);
     } else {
         b.actor_mut(i)
             .put(Buff::new(LIBRATOR_BLOCK, json!({"blockCnt": -99})));
@@ -611,22 +613,22 @@ struct BardHeld(BTreeMap<usize, f64>);
 
 /// One frame of a bard's trait heal on the allies in `inside` (None while it is off). `first` s after an ally
 /// comes in, and every 1 s from then on, its HP recovery per second is set to the bard's ATK x ratio; it ends
-/// the frame the ally leaves. 魔王 and 浊心斯卡蒂 each count separately.
+/// the frame the ally leaves. 魔王 and 浊心斯卡蒂 each count separately. Returns when it next has something to do if
+/// nothing `Watch::ANYONE` covers changes.
 pub(super) fn bard_aura(
     b: &mut Battle,
     bard: usize,
     first: f64,
     ratio: f64,
     inside: Option<Vec<usize>>,
-) {
+) -> f64 {
     let pairs: Option<Vec<(usize, usize)>> = inside
         .as_ref()
         .map(|v| v.iter().map(|&j| (bard, j)).collect());
     let now = b.time();
-    let due = b.pulse_aura(bard, "trait:bard", now, pairs.as_deref(), |_| AuraClock {
-        first,
-        interval: 1.,
-    });
+    let state = b.revision();
+    let clock = |_| AuraClock { first, interval: 1. };
+    let (due, next) = b.sample_aura(bard, "trait:bard", now, pairs.as_deref(), clock, state);
     let key = format!("trait:bard:{}", bard + 1);
     let mut held = std::mem::take(
         &mut b
@@ -666,31 +668,7 @@ pub(super) fn bard_aura(
         .content_mut()
         .get_or_default::<BardHeld>()
         .0 = held;
-}
-
-// The generic tactician reinforcement uses the owner's base stats.
-pub(super) const GENERIC_REINFORCEMENT: &str = "token_tactician_reinforce";
-fn deploy_reinforcement(b: &mut Battle, owner: usize, _: bool) {
-    let actor = &b.actors()[owner];
-    if b.hook_owner() != Some(owner) {
-        return;
-    }
-    let Some(unit) = actor.unit_content() else {
-        return;
-    };
-    if b.reinforcement(owner).is_some() {
-        return;
-    }
-    let Some(tile) = b.tactical_point(owner) else {
-        return;
-    };
-    let def = json!({"type":"token","id":GENERIC_REINFORCEMENT,"name":"援军","profession":"TOKEN",
-        "rangeGrid":[[0,0]],"attackKind":"melee","dmgType":"phys",
-        "stats":{"maxHp":actor.base_hp()*0.7,"atk":unit.stats.atk*0.5,"def":actor.base_defenses().0,
-        "res":0,"aspd":100,"bat":1.2,"blockCnt":1,"cost":0,"respawnTime":999,
-        "spRecovery":0,"tauntLevel":0,"massLevel":0,"hpRecoveryPerSec":0}});
-    let token = b.spawn_defined_token(Some(owner), &def, tile, SummonPlacement::Tile, |_, _| {});
-    b.set_reinforcement(owner, token);
+    next
 }
 
 /// A bard's trait heal on the allies in her range, its first trigger `first` s after an ally comes in.
@@ -700,11 +678,11 @@ pub(super) fn install_bard(
     first: f64,
     ratio: impl Fn(&simcore_engine::engine::Actor) -> f64 + 'static,
 ) {
-    b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
+    b.hooks_mut().on_tick.when(i, 0, Watch::ANYONE, move |b, _| {
         let a = &b.actors()[i];
         let r = ratio(a);
         let inside = (a.alive && !a.hidden).then(|| allies_in_grid(b, i));
-        bard_aura(b, i, first, r, inside);
+        bard_aura(b, i, first, r, inside)
     });
 }
 
@@ -749,11 +727,6 @@ fn install_profession_hooks(b: &mut Battle, unit: usize) {
                     }
                 });
         }
-        Some(TraitBehavior::Tactician) => {
-            b.hooks_mut()
-                .on_deploy
-                .on_owned(unit, 0, false, deploy_reinforcement);
-        }
         Some(TraitBehavior::Phalanx { .. }) => {
             b.hooks_mut().on_deploy.on_owned(unit, 0, false, |b, i, _| {
                 if b.hook_owner() == Some(i) {
@@ -777,11 +750,18 @@ fn install_profession_hooks(b: &mut Battle, unit: usize) {
         }
         Some(TraitBehavior::Librator { max, time, .. }) => {
             b.hooks_mut().on_deploy.on_owned(unit, 0, false, |b, i, _| {
+                if b.hook_owner() == Some(i) {
+                    set_librator_charge(b, i, 0.);
+                    librator_block(b, i);
+                }
+            });
+            // The module's opening stacks come at the end of the entrance.
+            b.hooks_mut().on_located.on_owned(unit, 0, false, |b, i, _| {
                 if b.hook_owner() == Some(i)
                     && let Some(TraitBehavior::Librator { max, init, .. }) = behavior(b, i)
+                    && init > 0.
                 {
-                    set_librator_charge(b, i, init.min(max));
-                    librator_block(b, i);
+                    set_librator_charge(b, i, max.min(librator_charge(b, i) + init));
                 }
             });
             b.hooks_mut()
@@ -850,7 +830,7 @@ fn install_profession_hooks(b: &mut Battle, unit: usize) {
                         hit.amount *= blocked_scale;
                     }
                 });
-            b.hooks_mut().on_tick.on_owned(unit, 0, false, |b, _| {
+            b.hooks_mut().on_tick.watch(unit, Watch::ANYONE, |b, _| {
                 let i = b.hook_owner().unwrap();
                 if b.actors()[i].is_alive() && !b.actors()[i].is_hidden() {
                     b.set_extra_range(i, b.owned_summon_blocked_tiles(i));
@@ -901,7 +881,7 @@ pub(super) fn install_trait_attack_speed(b: &mut Battle, unit: usize) {
     }
     b.hooks_mut()
         .on_tick
-        .on_owned(unit, 0, false, |b, _| refresh_attack_speed(b));
+        .watch(unit, Watch::ANYONE, |b, _| refresh_attack_speed(b));
     b.hooks_mut()
         .on_battle_start
         .on_owned(unit, 0, false, refresh_attack_speed);

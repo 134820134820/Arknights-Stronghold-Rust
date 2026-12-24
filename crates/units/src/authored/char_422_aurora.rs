@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, Flag, StatusEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_aurora_1", "skchr_aurora_2"];
 
@@ -38,7 +37,7 @@ pub(super) fn configure(
         bat_layered(&d["skill"], &mut skill.mods, n(bb, "base_attack_time", 0.0));
     }
     unit.install_owned_hooks = Some(install_aurora);
-    unit.kit_config = Some(Rc::new(Aurora {
+    unit.kit_config = Some(std::sync::Arc::new(Aurora {
         sp_rate: num(&d["traitBb"]["sp_recover_ratio"]).map(|rate| (1.0 + rate).max(0.0)),
         sp_ratio: n(talent, "sp_ratio", 0.5),
         regen: n(talent, "hp_recovery_per_sec_by_max_hp_ratio", 0.0),

@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, Buff, BuffTicker, DamageEvent, StatusEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_ethan_1", "skchr_ethan_2"];
 const S2: &str = "skchr_ethan_2";
@@ -19,7 +18,7 @@ pub(super) fn configure(
     }
     let t = &d["namedTalents"][0]["bb"];
     unit.install_owned_hooks = Some(install_ethan);
-    unit.kit_config = Some(Rc::new(Ethan {
+    unit.kit_config = Some(std::sync::Arc::new(Ethan {
         poison: if s1 {
             n(bb, "attack@poison_damage", 0.0)
         } else {
@@ -48,12 +47,15 @@ struct Ethan {
     skill_scale: f64,
 }
 
+// the trait's slowdown
+const SLOW: &str = "ethan:slow";
+
 // The poison ticks once per second.
 fn poison_tick(battle: &mut Battle, bearer: usize, buff: &Buff) {
-    // Poison deals periodic Arts damage without an attributed attacker. It grants
-    // no kill credit and cannot trigger bond effects that require an attacker.
+    // Damage without a source on a buff that keeps its operator: it cannot trigger bond effects that require an
+    // attacker, but the kill is the operator's.
     if buff.source.is_some() && battle.actors()[bearer].alive {
-        let mut dmg = DamageEvent::new(None, DamageType::Arts, buff.ticker.unwrap().data);
+        let mut dmg = DamageEvent::sourceless(DamageType::Arts, buff.ticker.unwrap().data, None, buff.source);
         dmg.attack_type = simcore_engine::engine::AttackType::Buff;
         dmg.tags = vec!["talent", "dot", "ethan:poison"];
         battle.deal_damage(bearer, dmg);
@@ -64,15 +66,13 @@ fn install_ethan(battle: &mut Battle, unit: usize) {
     let c = *battle.actors()[unit].unit_config::<Ethan>().unwrap();
     let value = c.range_slow;
     if value > 0. {
-        battle.every_owned_effect(unit, 0.25, true, move |battle| {
-            if battle.actors()[unit].alive && !battle.actors()[unit].hidden {
-                for target in battle.range_targets_in_index_order(unit, false) {
-                    let mut slow = StatusEvent::new(Status::Slow, 0.45);
-                    slow.value = Some(value);
-                    battle.apply_status(Some(unit), target, slow);
-                }
-            }
-            true
+        battle.hold_aura_on(unit, Watch::ANYONE, move |battle| {
+            let on = battle.actors()[unit].alive && !battle.actors()[unit].hidden;
+            let foes =
+                if on { battle.range_targets_in_index_order(unit, false) } else { Vec::new() };
+            let all = 0..battle.actors().len();
+            let slow = StatusEvent::scaler(Status::Slow, SLOW, f64::INFINITY, value);
+            battle.lease_status_by(all, SLOW, unit, |_, j| foes.contains(&j).then_some(slow));
         });
     }
     let hooks = battle.hooks_mut();

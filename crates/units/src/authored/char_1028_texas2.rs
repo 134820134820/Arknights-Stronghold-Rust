@@ -1,9 +1,8 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealOptions, SkillActivation, WaveTimer,
+    Attr, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealOptions, SkillActivation, WaveTimer,
 };
-use std::rc::Rc;
 
 const S1: &str = "skchr_texas2_1";
 const S2: &str = "skchr_texas2_2";
@@ -105,7 +104,7 @@ pub(super) fn configure(
     skill.rule = SkillTrigger::Never;
     let attack = if skill.id == S3 { 0. } else { n(bb, "atk", 0.) };
     push_mod(&mut skill.mods, "atkPct", n(first, "atk", 0.2) + attack);
-    unit.kit_config = Some(Rc::new(Texas {
+    unit.kit_config = Some(std::sync::Arc::new(Texas {
         cast,
         area: grid(&raw["rangeGrid"])
             .filter(|g| !g.is_empty())
@@ -207,7 +206,9 @@ fn cast(b: &mut Battle, i: usize) {
                     } else {
                         json!({"resFlat": res})
                     };
-                    b.apply_strongest(j, "texas2:resDown", duration, res, mods, Some(i));
+                    // one for each source
+                    let key = format!("texas2:resDown:{}", i + 1);
+                    b.apply_strongest(j, &key, duration, res, mods, Some(i));
                 }
             }
         }
@@ -404,11 +405,12 @@ fn install_texas(b: &mut Battle, owner: usize) {
     }
     let i = owner;
     // She is alone when none of the four orthogonal neighbours holds an ally; devices do not count.
-    b.every_owned_effect(owner, 0.2, false, move |b| {
+    b.hold_aura_on(owner, Watch::ANYONE, move |b| {
         let actor = &b.actors()[i];
-        if actor.alive && !actor.is_hidden() {
-            let (r, c) = actor.tile();
-            let lonely = !b.actors().iter().enumerate().any(|(j, a)| {
+        let (r, c) = actor.tile();
+        let lonely = actor.alive
+            && !actor.is_hidden()
+            && !b.actors().iter().enumerate().any(|(j, a)| {
                 let (ar, ac) = a.tile();
                 j != i
                     && a.alive
@@ -417,14 +419,6 @@ fn install_texas(b: &mut Battle, owner: usize) {
                     && !a.is_device()
                     && (ar - r).abs() + (ac - c).abs() == 1
             });
-            let present = actor.buffs.iter().any(|buff| buff.key == MODULE);
-            if lonely && !present {
-                b.actor_mut(i)
-                    .put(Buff::new(MODULE, json!({"atkPct": atk})));
-            } else if !lonely && present {
-                b.actor_mut(i).remove(MODULE);
-            }
-        }
-        true
+        b.hold_stats(i, MODULE, lonely.then(|| [(Attr::AtkPct, atk)]));
     });
 }

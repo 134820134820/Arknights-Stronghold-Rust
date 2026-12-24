@@ -1,1 +1,5 @@
-abilities 200 "secondLife"
+abilities 200 "secondLife" |e| vec![
+    remains(e.t("Revive[Trigger].prop_max_hp"), e.t("Revive[Trigger].interval")),
+    rebirth(e.t("Revive[Trigger].interval"), 1.),
+    ally_shield(e.t("Aura.max_damage_block_cnt"), 1.8),
+]

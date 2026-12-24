@@ -120,6 +120,8 @@ fn skill_definition(d: &Value) -> Result<SkillContent, String> {
     Ok(SkillContent {
         channelled: simcore_model::skill_cast_state::ends_with_cast(id),
         id: id.to_owned(),
+        cast_trigger: simcore_model::skill_cast_trigger::cast_trigger(id),
+        stops_with_source: simcore_model::projectile_source::skill_stops_with_source(id),
         kind: SkillKind::Instant,
         sp_type,
         rule,
@@ -161,6 +163,7 @@ fn skill_definition(d: &Value) -> Result<SkillContent, String> {
         cost: n(d, "spCost", 0.0).max(0.0),
         init_sp: n(d, "initSp", 0.0).max(0.0),
         charges: n(d, "maxCharges", 1.0).max(1.0) as usize,
+        charge_up: simcore_model::skill_cast_state::charge_up(id),
         ammo: 0,
         finish_ammo_cycle: false,
         uses_cartridges: uses_cartridges(string(d, "description", "")),
@@ -243,16 +246,18 @@ fn mode_heal_flight(ch: &str, skill: &str) -> Option<HealFlight> {
     heals.first().map(|&(_, flight)| flight)
 }
 
-/// Definition `attackWindup` { default, skills }; None when absent.
-fn attack_windup(v: &Value, skill: &Value) -> Option<std::rc::Rc<AttackWindup>> {
+/// Definition `attackWindup` { default, skills }; None when absent. A skill's record is "default" when it leaves the
+/// default attack in place, and null when nothing attacks while it is active.
+fn attack_windup(v: &Value, skill: &Value) -> Option<std::sync::Arc<AttackWindup>> {
     use simcore_model::wave_content::attack_timing_record as record;
     if !v.is_object() {
         return None;
     }
-    let skills = v["skills"]
+    let skills: Vec<_> = v["skills"]
         .as_object()
         .into_iter()
         .flatten()
+        .filter(|(_, r)| *r != "default")
         .map(|(id, r)| {
             let mut timing = record(r);
             // The skill's blackboard overrides the default shot count and interval.
@@ -271,15 +276,27 @@ fn attack_windup(v: &Value, skill: &Value) -> Option<std::rc::Rc<AttackWindup>> 
             (id.clone(), timing)
         })
         .collect();
-    Some(std::rc::Rc::new(AttackWindup {
+    let own = &v["skills"][string(skill, "id", "")];
+    let default = record(&v["default"]);
+    Some(std::sync::Arc::new(AttackWindup {
         melee: record(&v["default"]["melee"]),
-        default: record(&v["default"]),
+        some_state_idle: default.is_none() || skills.iter().any(|(_, timing)| timing.is_none()),
+        default,
         skills,
+        skill_heal: record(&own["heal"]),
+        skill_owner: record(&own["owner"]),
+        double: record(&v["default"]["double"]),
+        skill_double: record(&own["double"]),
     }))
 }
 
+/// `load` over a unit's row written as one object: `definition`, `cultivate`, `summons`.
 pub fn from_data(record: &Value, mode: &str) -> Result<UnitContent, String> {
-    let d = &record["definition"];
+    load(&UnitRow::from_value(record).record(), mode)
+}
+
+pub fn load(record: &UnitRecord, mode: &str) -> Result<UnitContent, String> {
+    let d = record.definition;
     let id = d["id"]
         .as_str()
         .ok_or("unit definition missing")?
@@ -287,7 +304,10 @@ pub fn from_data(record: &Value, mode: &str) -> Result<UnitContent, String> {
     if mode == "full"
         && d["charId"] == "char_4152_morphs"
         && (d["kitKey"] != "char_4152_morphs"
-            || !record["summons"]["token_10073_morphs_ghost"].is_object())
+            || !record
+                .summons
+                .iter()
+                .any(|(id, _)| id == "token_10073_morphs_ghost"))
     {
         let skill = string(&d["skill"], "id", "<missing>");
         return Err(format!(
@@ -367,6 +387,7 @@ pub fn from_data(record: &Value, mode: &str) -> Result<UnitContent, String> {
         attack_condition: None,
         kit_trigger: None,
         attack_hit_count: None,
+        double_attack_chance: None,
         store_energy: None,
         initial_token_flags: Default::default(),
         uses_ground_path_tiles: false,
@@ -375,9 +396,9 @@ pub fn from_data(record: &Value, mode: &str) -> Result<UnitContent, String> {
         board_token: None,
         trait_attack_speed,
         sp_recovery_condition: None,
-        cultivate_atk: n(&record["cultivate"], "atk", 1.0),
-        cultivate_def: n(&record["cultivate"], "def", 1.0),
-        cultivate_hp: n(&record["cultivate"], "hp", 1.0),
+        cultivate_atk: n(record.cultivate, "atk", 1.0),
+        cultivate_def: n(record.cultivate, "def", 1.0),
+        cultivate_hp: n(record.cultivate, "hp", 1.0),
         attack_windup: attack_windup(&d["attackWindup"], &d["skill"]),
         immune: d["immune"]
             .as_array()

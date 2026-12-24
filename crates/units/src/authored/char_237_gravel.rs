@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Battle, Buff, BuffTicker};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_gravel_1", "skchr_gravel_2"];
 const SHADOW: &str = "gravel:shadow";
@@ -34,7 +33,7 @@ pub(super) fn configure(
     // 鼠群's shield is timed from deployment.
     skill.timed_at_deployment(duration);
     unit.install_owned_hooks = Some(install_gravel);
-    unit.kit_config = Some(Rc::new(Gravel {
+    unit.kit_config = Some(std::sync::Arc::new(Gravel {
         def: n(bb, "def", 0.),
         shield: n(bb, "hp_ratio", 0.),
         aid: n(t, "def", 0.),
@@ -105,36 +104,28 @@ fn install_gravel(b: &mut Battle, i: usize) {
     else {
         return;
     };
-    b.every_owned_effect(i, 0.5, true, move |b| {
-        if !b.actors()[i].alive || b.actors()[i].hidden {
-            return true;
-        }
-        for j in 0..b.actors().len() {
-            let a = &b.actors()[j];
-            if !a.alive
-                || a.is_enemy()
-                || a.is_device()
-                || j != i && a.is_isolated()
-                || !a.unit_content().is_some_and(|d| {
-                    a.unit_config::<Gravel>()
-                        .map_or(d.stats.cost, |g| g.original_cost)
-                        <= limit
-                })
-                || a.buffs().iter().any(|f| {
-                    f.key == AURA
-                        && f.source != Some(i)
-                        && f.left > 0.05
-                        && n(f.mods(), "defPct", 0.) > aid
-                })
-            {
-                continue;
-            }
-            let mut buff = Buff::new(AURA, json!({"defPct":aid}));
-            buff.left = 0.5 + 0.1;
-            buff.source = Some(i);
-            b.actor_mut(j).put(buff);
-        }
-        true
+    b.hold_aura_on(i, Watch::ANYONE, move |b| {
+        let on = b.actors()[i].alive && !b.actors()[i].hidden;
+        let all = 0..b.actors().len();
+        b.lease_strongest(
+            all,
+            AURA,
+            i,
+            aid,
+            |b, j| {
+                let a = &b.actors()[j];
+                on && a.alive
+                    && !a.is_enemy()
+                    && !a.is_device()
+                    && (j == i || !a.is_isolated())
+                    && a.unit_content().is_some_and(|d| {
+                        a.unit_config::<Gravel>()
+                            .map_or(d.stats.cost, |g| g.original_cost)
+                            <= limit
+                    })
+            },
+            |_, _| json!({"defPct":aid}),
+        );
     });
 }
 

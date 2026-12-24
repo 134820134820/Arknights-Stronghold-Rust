@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, hooks::Hooks};
-use std::rc::Rc;
+use simcore_engine::engine::{Battle, Buff, hooks::Hooks};
 
 pub(super) const SKILLS: &[&str] = &["skchr_utage_1", "skchr_utage_2"];
 const SERIOUS: &str = "utage:serious";
@@ -37,7 +36,7 @@ pub(super) fn configure(
         push_mod(&mut k.mods, "blockCnt", -99.);
         k.attack.no_attack = true;
     }
-    unit.kit_config = Some(Rc::new(Utage {
+    unit.kit_config = Some(std::sync::Arc::new(Utage {
         speed: n(t, "min_attack_speed", 0.),
         floor: n(t, "min_hp_ratio", 0.),
         loss,
@@ -50,27 +49,16 @@ pub(super) fn configure(
 
 fn protect(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
-    if let Some(c) = a.unit_config::<Utage>()
-        && c.resist > 0.
-        && a.alive
-        && !a.hidden
-        && a.hp_ratio() < c.resist_below
-    {
-        let resist = c.resist;
-        b.apply_strongest(
-            i,
-            "protect",
-            1.5 * DT,
-            resist,
-            json!({"physTakenMul":1. - resist,"artsTakenMul":1. - resist}),
-            Some(i),
-        );
-    }
+    let Some(c) = a.unit_config::<Utage>() else { return };
+    let on = c.resist > 0. && a.alive && !a.hidden && a.hp_ratio() < c.resist_below;
+    let resist = c.resist;
+    b.lease_protect([i], i, |_, _| on.then_some(resist));
 }
 
 fn install_tick(b: &mut Battle, i: usize) {
     b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
         let i = b.hook_owner().unwrap();
+        protect(b, i);
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Utage>().filter(|_| a.alive && !a.hidden) else {
             return;
@@ -87,7 +75,6 @@ fn install_tick(b: &mut Battle, i: usize) {
                 }
             }
         }
-        protect(b, i);
     });
 }
 

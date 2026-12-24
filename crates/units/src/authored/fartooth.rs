@@ -1,8 +1,7 @@
 use super::*;
-use simcore_engine::engine::{Battle, Buff, stage::COLS};
+use simcore_engine::engine::{Attr, Battle, stage::COLS};
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use simcore_model::math::hypot;
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_fartth_3", "skchr_fartth_2"];
 
@@ -43,7 +42,7 @@ pub(super) fn configure(
         push_mod(&mut k.mods, "aspd", n(bb, "attack_speed", 0.));
     }
     unit.install_owned_hooks = Some(install_fartooth);
-    unit.kit_config = Some(Rc::new(Focus {
+    unit.kit_config = Some(std::sync::Arc::new(Focus {
         second,
         own_range: unit.range.clone(),
         atk: n(&t[0]["bb"], "atk", 0.15),
@@ -77,22 +76,11 @@ fn install_fartooth(b: &mut Battle, owner: usize) {
             b.actor_mut(i).content_mut().insert(Hurt(f64::NEG_INFINITY));
         }
     });
-    b.every_owned_effect(owner, 0.1, false, move |b| {
+    b.hold_aura(owner, move |b| {
         let a = &b.actors()[owner];
-        if !a.alive || a.hidden {
-            return true;
-        }
-        let want =
-            b.time() - a.content().get::<Hurt>().map_or(f64::NEG_INFINITY, |h| h.0) >= delay - 1e-9;
-        let has = a.buffs.iter().any(|f| f.key == "fartth:focus");
-        if want && !has {
-            b.actor_mut(owner)
-                .put(Buff::new("fartth:focus", serde_json::json!({"atkPct":atk})));
-        }
-        if !want && has {
-            b.actor_mut(owner).remove("fartth:focus");
-        }
-        true
+        let hurt = a.content().get::<Hurt>().map_or(f64::NEG_INFINITY, |h| h.0);
+        let on = a.alive && !a.hidden && b.time() - hurt >= delay - 1e-9;
+        b.hold_stats(owner, "fartth:focus", on.then(|| [(Attr::AtkPct, atk)]));
     });
     let h = b.hooks_mut();
     h.on_damage_hit.on_owned(owner, 0, false, |b, _, hit| {

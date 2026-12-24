@@ -1,1 +1,11 @@
-abilities 3001 "helm"
+abilities 3001 "helm" |e| vec![
+    unblockable(),
+    stationary(),
+    immovable(),
+    targets_high_atk(),
+    // What the shell (enemy_9016_acstmr) does where it lands.
+    stun(2.1, 1.5),
+    ground_zone(400., 1.5, 10.),
+    summon(1., e.cd("2")),
+    low_hp_reduction(e.t("1.hp_ratio"), 1. - e.t("1.damage_scale")),
+]

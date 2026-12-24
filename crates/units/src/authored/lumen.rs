@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, Buff, BuffTicker, Flag, HealFilter, StatusEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_lumen_1", "skchr_lumen_2", "skchr_lumen_3"];
 pub(super) const ABNORMAL: &[&str] = &[
@@ -34,10 +33,6 @@ struct Lumen {
     emergency_scale: f64,
     emergency_cd: f64,
 }
-
-/// Whether the S2 cast started at full charges.
-#[derive(Debug)]
-struct GroupCharged(bool);
 
 #[derive(Debug, Default)]
 struct LumenState {
@@ -98,7 +93,7 @@ pub(super) fn configure(
             mods: vec![("statusResistance".into(), scope_resist)],
         });
     }
-    unit.kit_config = Some(Rc::new(Lumen {
+    unit.kit_config = Some(std::sync::Arc::new(Lumen {
         skill: selected,
         resist: (-n(t0, "one_minus_status_resistance", -0.5)).min(1.0),
         resist_duration,
@@ -134,12 +129,16 @@ fn ordered_allies(b: &Battle, i: usize, select: impl Fn(usize) -> bool) -> Vec<u
     targets
 }
 
-fn abnormal(b: &Battle, i: usize) -> Vec<usize> {
+// An unhurt ally is no patient, whatever its status.
+fn abnormal_patient(b: &Battle, i: usize) -> Option<usize> {
     ordered_allies(b, i, |j| {
-        ABNORMAL
-            .iter()
-            .any(|key| b.actors()[j].has_catalogue_status(key))
+        b.needs_ally_heal(i, j)
+            && ABNORMAL
+                .iter()
+                .any(|key| b.actors()[j].has_catalogue_status(key))
     })
+    .first()
+    .copied()
 }
 
 pub(super) fn cleanse(b: &mut Battle, j: usize) {
@@ -150,9 +149,10 @@ pub(super) fn cleanse(b: &mut Battle, j: usize) {
     }
 }
 
+/// S1's rain stops with Lumen.
 fn rain_tick(b: &mut Battle, target: usize, buff: &Buff) {
-    if b.actors()[target].hp() < b.actors()[target].max_hp() {
-        let source = buff.source.unwrap();
+    let source = buff.source.unwrap();
+    if b.actors()[source].alive && b.actors()[target].hp() < b.actors()[target].max_hp() {
         b.heal(
             source,
             target,
@@ -181,7 +181,7 @@ fn install_owned(b: &mut Battle, i: usize) {
                 if !skill {
                     return;
                 }
-                let target = abnormal(b, i).first().copied();
+                let target = abnormal_patient(b, i);
                 b.actor_mut(i)
                     .content_mut()
                     .get_or_default::<LumenState>()
@@ -193,25 +193,6 @@ fn install_owned(b: &mut Battle, i: usize) {
                     profile.heal_scale = scale;
                 }
             });
-        b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
-            let i = b.hook_owner().unwrap();
-            let a = &b.actors()[i];
-            if !a.active
-                || !a.alive
-                || a.hidden
-                || a.flag(Flag::Stun)
-                || a.flag(Flag::Disarm)
-                || a.attack_cooldown() > 0.0
-                || b.lowest_hp_ally_in_range(i).is_some()
-            {
-                return;
-            }
-            if let Some(&target) = abnormal(b, i).first() {
-                // the normal attack at the target the kit picks is the attack ability's cast (begin_attack: when its
-                // timing is known the cooldown starts with the wind-up; else it strikes at once)
-                b.begin_attack(i, &[target]);
-            }
-        });
     }
     b.hooks_mut()
         .on_heal
@@ -269,7 +250,7 @@ fn install_owned(b: &mut Battle, i: usize) {
     if matches!(c.skill, HealSkill::Group { .. }) {
         b.hooks_mut()
             .on_skill_open
-            .on_owned(i, 0, false, |b, i, skill| {
+            .on_owned(i, 0, false, |b, i, _| {
                 if b.hook_owner() != Some(i) {
                     return;
                 }
@@ -281,19 +262,10 @@ fn install_owned(b: &mut Battle, i: usize) {
                 else {
                     return;
                 };
-                let charged = skill.charges > 1 && a.charges() >= skill.charges; // Check for maximum charges before the skill spends SP.
                 let mut targets = ordered_allies(b, i, |j| b.needs_ally_heal(i, j));
-                if charged {
-                    for target in abnormal(b, i) {
-                        if !targets.contains(&target) {
-                            targets.push(target);
-                        }
-                    }
-                }
                 // S2 takes its patients when the cast starts and heals them when the spell fires.
                 targets.truncate(count);
                 b.set_spell_targets(i, targets);
-                b.actor_mut(i).content_mut().insert(GroupCharged(charged));
             });
         b.hooks_mut()
             .on_skill_spell
@@ -309,7 +281,7 @@ fn install_owned(b: &mut Battle, i: usize) {
                 else {
                     return;
                 };
-                let charged = a.content.get::<GroupCharged>().is_some_and(|c| c.0);
+                let charged = a.charged_cast();
                 for target in b.spell_targets(i) {
                     if !b.actors()[target].alive {
                         continue;

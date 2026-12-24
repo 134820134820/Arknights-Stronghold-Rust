@@ -1,6 +1,7 @@
+use super::enemy_1213_mtrsnp::headshot_mode;
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     ammo: f64,
     scale: f64,
@@ -22,8 +23,10 @@ struct Shells {
 pub(super) const HOOKS: Hooks = Hooks {
     spawn: Some(|battle, i, ability| {
         let actor = battle.actor_mut(i);
+        let ammo = ability.config::<Params>().unwrap().ammo;
+        actor.set_enemy_mode(headshot_mode(ammo));
         actor.content_mut().insert(Shells {
-            ammo: ability.config::<Params>().unwrap().ammo,
+            ammo,
             shot: false,
         });
     }),
@@ -39,12 +42,12 @@ pub(super) const HOOKS: Hooks = Hooks {
         shells.shot = shells.ammo > 0.;
     }),
     after_attack: Some(|battle, i, _, _| {
-        let shells = battle.actors_mut()[i]
-            .content_mut()
-            .get_mut::<Shells>()
-            .unwrap();
+        let actor = battle.actor_mut(i);
+        let shells = actor.content_mut().get_mut::<Shells>().unwrap();
         if shells.shot {
             shells.ammo -= 1.;
+            let mode = headshot_mode(shells.ammo);
+            actor.set_enemy_mode(mode);
         }
     }),
     hit_out: Some(|battle, i, target, ability, damage| {

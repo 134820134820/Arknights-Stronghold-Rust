@@ -4,7 +4,7 @@ use simcore_model::math::hypot;
 
 const REBIRTH_OFFSET: f64 = 0.1;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     ratio: f64,
     jumps: usize,

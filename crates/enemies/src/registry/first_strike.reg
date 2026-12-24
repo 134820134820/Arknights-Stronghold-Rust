@@ -1,1 +1,1 @@
-abilities 1401 "firstStrike"
+abilities 1401 "firstStrike" |e| vec![first_strike(e.t("FirstAttack.attack@first_atk_scale"), 1.), splash(1.)]

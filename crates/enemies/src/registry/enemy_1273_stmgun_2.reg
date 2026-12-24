@@ -1,1 +1,4 @@
-abilities 2889 "stmgun"
+abilities 2889 "stmgun" |e| vec![
+    skill_attack(10. * e.s("Cannon", "atk_scale"), 0., 1., 1.5, e.cd("Cannon")),
+    targets_high_hp(),
+]

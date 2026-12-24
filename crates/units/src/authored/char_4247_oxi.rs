@@ -297,7 +297,7 @@ pub(super) fn configure(
         None
     };
     let rage_step = n(t0, "arcane_step", 0.);
-    unit.kit_config = Some(Rc::new(Tallulah {
+    unit.kit_config = Some(std::sync::Arc::new(Tallulah {
         fear,
         window: n(bb, "skill_duration", 0.),
         shelter: n(bb, "damage_resistance", 0.),
@@ -580,22 +580,31 @@ fn tick_field(b: &mut Battle, i: usize, c: Tallulah) {
     }
 }
 
+fn install_guard(b: &mut Battle, i: usize) {
+    let Some(held) = b.actors()[i].buffs().iter().find(|buff| buff.key == GUARD) else {
+        return;
+    };
+    let mut buff = Buff::new(GUARD, Value::Null);
+    buff.seq = held.seq;
+    buff.persist = true;
+    buff.injury.priority = 1000; // before other reductions
+    buff.injury.reaction = Some(InjuryReaction {
+        ready: guard_ready,
+        apply: guard,
+    });
+    b.actor_mut(i).put(buff);
+}
+
 pub(super) fn install(h: &mut Hooks) {
     // The persistent guard is in place before the first deployment.
     h.on_roster_setup.on(0, false, |b| {
         for i in 0..b.operator_count() {
-            let Some(held) = b.actors()[i].buffs().iter().find(|buff| buff.key == GUARD) else {
-                continue;
-            };
-            let mut buff = Buff::new(GUARD, Value::Null);
-            buff.seq = held.seq;
-            buff.persist = true;
-            buff.injury.priority = 1000; // ahead of other injury effects
-            buff.injury.reaction = Some(InjuryReaction {
-                ready: guard_ready,
-                apply: guard,
-            });
-            b.actor_mut(i).put(buff);
+            install_guard(b, i);
+        }
+    });
+    h.install_unit.on(0, false, |b, i| {
+        if i >= b.operator_count() {
+            install_guard(b, i);
         }
     });
     // Each deployment resets the rage clock and all footprints.

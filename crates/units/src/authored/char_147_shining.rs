@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, Flag};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_shining_1", "skchr_shining_2", "skchr_shining_3"];
 const DEF: &str = "talent:shining:def";
@@ -79,7 +78,7 @@ pub(super) fn configure(
             });
         }
     }
-    u.kit_config = Some(Rc::new(Shining {
+    u.kit_config = Some(std::sync::Arc::new(Shining {
         def: n(&talents[0]["bb"], "def", 0.),
         ground_def: n(&talents[0]["bb"], "def_lowland", 0.),
         field_def: if s.id == SKILLS[2] {
@@ -97,50 +96,31 @@ pub(super) fn configure(
 }
 
 fn range_aura(b: &mut Battle, i: usize, c: Shining, field: bool) {
-    let key = if field { SKILL_DEF } else { DEF };
-    let strength = |c: &Shining| {
-        if field {
-            c.field_def
-        } else {
-            c.def + c.ground_def
-        }
-    };
-    let tiles = b.actors()[i].range_keys().to_vec();
-    for j in 0..b.actors().len() {
-        let ally = &b.actors()[j];
-        let (r, col) = ally.tile();
-        if !ally.alive
-            || ally.hidden
-            || ally.is_enemy()
-            || ally.device
-            || j != i && ally.flag(Flag::Isolated)
-            || !tiles.contains(&((r * 21 + col) as u16))
-        {
-            continue;
-        }
-        if ally.buffs().iter().any(|buff| {
-            buff.key == key
-                && buff.left > 0.05
-                && buff.source.is_some_and(|source| {
-                    source != i
-                        && b.actors()[source].alive
-                        && b.actors()[source]
-                            .unit_config::<Shining>()
-                            .is_some_and(|old| strength(old) > strength(&c))
-                })
-        }) {
-            continue;
-        }
-        let mods = if field {
-            json!({"defPct": c.field_def})
-        } else {
-            json!({"defFlat": c.def + if b.low_ground(j) { c.ground_def } else { 0. }})
-        };
-        let mut buff = Buff::new(key, mods);
-        buff.left = 0.25; // lifetime of each aura refresh, in seconds
-        buff.source = Some(i);
-        b.actor_mut(j).put(buff);
-    }
+    let source = &b.actors()[i];
+    let on = source.alive && !source.hidden && (!field || source.active);
+    let tiles = source.range_keys().to_vec();
+    let all = 0..b.actors().len();
+    b.lease_strongest_by(
+        all,
+        if field { SKILL_DEF } else { DEF },
+        i,
+        |b, j| {
+            let ally = &b.actors()[j];
+            let (r, col) = ally.tile();
+            let covered = on
+                && ally.alive
+                && !ally.hidden
+                && !ally.is_enemy()
+                && !ally.device
+                && (j == i || !ally.flag(Flag::Isolated))
+                && tiles.contains(&((r * 21 + col) as u16));
+            covered.then(|| match field {
+                true => c.field_def,
+                false => c.def + if b.low_ground(j) { c.ground_def } else { 0. },
+            })
+        },
+        |_, _, def| if field { json!({"defPct": def}) } else { json!({"defFlat": def}) },
+    );
 }
 
 fn sync_barrier(b: &mut Battle, j: usize, _: &Buff) {
@@ -179,20 +159,10 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         if c.def > 0. || c.ground_def > 0. {
-            b.every_owned_effect(i, 0.2, true, move |b| {
-                if b.actors()[i].alive && !b.actors()[i].hidden {
-                    range_aura(b, i, c, false);
-                }
-                true
-            });
+            b.hold_aura_on(i, Watch::ALLIES, move |b| range_aura(b, i, c, false));
         }
         if c.field_def > 0. {
-            b.every_owned_effect(i, 0.2, true, move |b| {
-                if b.actors()[i].alive && !b.actors()[i].hidden && b.actors()[i].active {
-                    range_aura(b, i, c, true);
-                }
-                true
-            });
+            b.hold_aura_on(i, Watch::ALLIES, move |b| range_aura(b, i, c, true));
         }
     });
     h.on_attack_heal.on(0, false, |b, i, j, skill, _, _| {

@@ -31,7 +31,7 @@ enum Form {
     Hits,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Spring {
     form: Form,
     scale: f64,
@@ -44,7 +44,7 @@ pub(super) struct Spring {
 }
 
 /// A skill cast by SP, with its own attack.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Special {
     skill: SpSkill,
     times: usize,
@@ -176,7 +176,7 @@ fn observe_shield(battle: &mut Battle, i: usize, buff: &Buff, hit: &DamageEvent,
     };
     let attack = a.attack();
     let mut counter = DamageEvent::new(None, DamageType::Phys, attack * config.counter_scale);
-    counter.credit = Some(i);
+    counter.attribute_to(Some(i));
     counter.attack_type = AttackType::Addition;
     counter.calculation = Calculation::Precomputed;
     counter.ignore_select = true;
@@ -402,7 +402,7 @@ pub(super) const HOOKS: Hooks = Hooks {
                 });
         }
     }),
-    prepare_strike: Some(|b, i, _, targets, _| super::gun::aim(b, i, targets)),
+    lock_targets: Some(|b, i, _, targets| super::gun::aim(b, i, targets)),
     after_attack: Some(|b, i, ability, targets| {
         if ability.config::<Spring>().is_some_and(|config| config.special.is_some()) {
             skill_sp::on_attack(b, i, targets);

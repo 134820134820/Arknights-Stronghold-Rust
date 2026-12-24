@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{AuraClock, Battle};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[2]", "skchr_skgoat_2"];
 
@@ -32,7 +31,7 @@ pub(super) fn configure(
         if !(interval > 0.) || !(sluggish > 0.) {
             return Err(format!("{}: skchr_skgoat_2 needs interval and sluggish", unit.id));
         }
-        unit.kit_config = Some(Rc::new(Quicksand { interval, sluggish }));
+        unit.kit_config = Some(std::sync::Arc::new(Quicksand { interval, sluggish }));
         unit.install_owned_hooks = Some(install);
     } else {
         attack_bonus(skill, bb);
@@ -45,12 +44,12 @@ pub(super) fn configure(
 }
 
 fn install(b: &mut Battle, owner: usize) {
-    b.hooks_mut().on_tick.on_owned(owner, 0, false, |b, now| {
-        let i = b.hook_owner().unwrap();
+    b.hooks_mut().on_tick.when(owner, 0, Watch::ANYONE, move |b, now| {
+        let i = owner;
         let a = &b.actors()[i];
         if !a.alive || a.hidden || !a.active {
             b.pulse_aura(i, AURA, now, None, |_| AuraClock { first: 0., interval: 0. });
-            return;
+            return ON_CHANGE;
         }
         let c = *a.unit_config::<Quicksand>().unwrap();
         // Enemies that cannot be targeted are left out. Leaving the aura ends an enemy's clock, so one that
@@ -60,5 +59,6 @@ fn install(b: &mut Battle, owner: usize) {
         for (_, j) in due {
             b.status(i, j, Status::Sluggish, c.sluggish);
         }
+        b.next_pulse(i, AURA)
     });
 }

@@ -3,7 +3,7 @@ use simcore_engine::engine::StatusEvent;
 
 const GRENADE_SCALE: f64 = 0.26;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     ratio: f64,
     attack: f64,
@@ -22,6 +22,9 @@ fn reduce_defense(battle: &mut Battle, i: usize, j: usize, amount: f64) {
     if amount != 0. && battle.actors()[j].is_alive() {
         let mut event = StatusEvent::new(Status::DefDown, 5.);
         event.value = Some(amount);
+        // a multiplier, ranked by its signed value
+        event.group = Some("skulsr:defDown");
+        event.rank = Some(-amount);
         battle.apply_status(Some(i), j, event);
     }
 }

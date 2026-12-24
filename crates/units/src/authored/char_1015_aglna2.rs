@@ -1,19 +1,21 @@
 // The operator's kit, her glide and her marker summon.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, DeathReason, Flag, MASS_LOSS};
+use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, DeathReason, Flag, MASS_LOSS, Grant};
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
-use std::{collections::BTreeSet, rc::Rc};
+use std::collections::BTreeSet;
 
 pub(super) const SKILLS: &[&str] = &["skchr_aglna2_1", "skchr_aglna2_2", "skchr_aglna2_3"];
 const MARKER: &str = "token_10071_aglna2_agairp";
 const CHANT: &str = "aglna2:chant";
 const MOVE: &str = "aglna2:move";
 const EXTRA: &str = "aglna2:extra";
-const TAKEOFF: &str = "aglna2:takeoff";
+const CLIP: &str = "aglna2:clip";
 /// S1 and S3 open with a take-off that takes the place of an attack: a 1.0 s clip, not scaled by
 /// attack speed. When it ends she switches to the attack mode, whose attack is ready at once.
-const TAKEOFF_TIME: f64 = 1.0;
+/// Every skill ends in a landing clip of 1.0 s, which hands over to the fresh default attack.
+const CLIP_TIME: f64 = 1.0;
+// A default grid and seconds between movement checks.
 const X4: &[[i32; 2]] = &[
     [1, -1],
     [1, 0],
@@ -26,7 +28,6 @@ const X4: &[[i32; 2]] = &[
     [-1, 1],
 ];
 const MOVE_CHECK: f64 = 0.1;
-const DANCE_IV: f64 = 0.2;
 
 #[derive(Debug, Clone)]
 struct Angelina {
@@ -47,9 +48,9 @@ struct Angelina {
     free_aspd: f64,
 }
 
-/// Pending until the take-off attack is allowed to start.
+/// A take-off or landing clip pending until its attack is allowed to start.
 #[derive(Debug, Default)]
-struct Takeoff(bool);
+struct Clip(bool);
 
 #[derive(Debug, Default)]
 struct Flight {
@@ -106,7 +107,7 @@ pub(super) fn configure(
             s.attack.attack_scale = Some(n(bb, "attack@atk_scale", 1.));
         }
     }
-    u.kit_config = Some(Rc::new(Angelina {
+    u.kit_config = Some(std::sync::Arc::new(Angelina {
         mode,
         range,
         max_targets,
@@ -171,22 +172,21 @@ fn glide(b: &mut Battle, unit: usize, levitate: f64, groundbind: f64) {
     }
 }
 
-/// The S1 and S3 take-off needs no target, so it can play on an empty lane. The mode that follows
-/// starts with its attack cooldown cleared.
-fn take_off(b: &mut Battle, unit: usize) {
-    let a = &b.actors()[unit];
-    if !a.alive
-        || !a.active
-        || !a.content().get::<Takeoff>().is_some_and(|t| t.0)
-        || a.flag(Flag::Disarm)
-    {
+/// The take-off and landing clips need no target and can play on an empty lane. The following mode starts with a
+/// fresh attack (cooldown cleared); a stun ends the clip and hands over at once.
+fn play_clip(b: &mut Battle, unit: usize) {
+    let a = b.actor_mut(unit);
+    if a.flag(Flag::Stun) {
+        a.remove(CLIP);
         return;
     }
-    let a = b.actor_mut(unit);
-    a.content_mut().get_or_default::<Takeoff>().0 = false;
+    if !a.alive || !a.content().get::<Clip>().is_some_and(|t| t.0) || a.flag(Flag::Disarm) {
+        return;
+    }
+    a.content_mut().get_or_default::<Clip>().0 = false;
     a.reset_attack_cooldown();
-    let mut f = Buff::new(TAKEOFF, Value::Null);
-    f.left = TAKEOFF_TIME;
+    let mut f = Buff::new(CLIP, Value::Null);
+    f.left = CLIP_TIME;
     f.flags = json!({"disarm":true});
     a.put(f);
 }
@@ -253,32 +253,23 @@ fn tick_weightless(b: &mut Battle, unit: usize) {
 
 fn dance(b: &mut Battle, unit: usize, atk: f64, regen: f64) {
     let source = &b.actors()[unit];
-    if !source.alive || source.hidden {
-        return;
+    let aloft: Vec<_> = if source.alive && !source.hidden {
+        allies_for(b, unit)
+            .into_iter()
+            .filter(|&i| b.actors()[i].is_operator() && b.actors()[i].flag(Flag::Liftoff))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if atk > 0. {
+        b.lease_on(&aloft, "talent:aglna2:dance", unit, atk, || json!({"atkPct":atk}));
     }
-    let key = "talent:aglna2:dance";
-    for i in allies_for(b, unit) {
-        let a = &b.actors()[i];
-        if !a.is_operator() || !a.flag(Flag::Liftoff) {
-            continue;
-        }
-        if a.buffs().iter().any(|f| {
-            f.key == key
-                && f.left > 0.05
-                && f.source != Some(unit)
-                && n(f.mods(), "atkPct", 0.) > atk
-        }) {
-            continue;
-        }
-        let mods = if regen > 0. && a.is_blocking() {
-            json!({"atkPct":atk,"hpRegenRatio":regen})
-        } else {
-            json!({"atkPct":atk})
-        };
-        let mut f = Buff::new(key, mods);
-        f.left = DANCE_IV + 0.1;
-        f.source = Some(unit);
-        b.actor_mut(i).put(f);
+    if regen > 0. {
+        let blocking: Vec<_> =
+            aloft.into_iter().filter(|&i| b.actors()[i].is_blocking()).collect();
+        b.lease_on(&blocking, "talent:aglna2:dance:regen", unit, regen, || {
+            json!({"hpRegenRatio":regen})
+        });
     }
 }
 
@@ -477,7 +468,7 @@ fn tick_s3(b: &mut Battle, unit: usize, c: &Angelina) {
                     j,
                     "aglna2:airSlow",
                     MOVE_CHECK * 2.,
-                    c.air_slow,
+                    Grant::unranked(c.air_slow), // the first one stays
                     // S3 slows movement by a percentage that adds to other movement-speed modifiers.
                     json!({"movePct": -c.air_slow}),
                     Some(unit),
@@ -508,10 +499,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.set_dynamic_skill_grid(unit, anchored_grid);
         }
         if c.dance_atk > 0. || c.dance_heal > 0. {
-            b.every_owned_effect(unit, DANCE_IV, true, move |b| {
-                dance(b, unit, c.dance_atk, c.dance_heal);
-                true
-            });
+            b.hold_aura_on(unit, Watch::ANYONE, move |b| dance(b, unit, c.dance_atk, c.dance_heal));
         }
         if c.mode == 2 {
             b.every_owned_effect(unit, MOVE_CHECK, false, move |b| {
@@ -522,7 +510,7 @@ pub(super) fn install(h: &mut Hooks) {
         b.hooks_mut().on_tick.on_owned(unit, 0, false, |b, _| {
             let Some(unit) = b.hook_owner() else { return };
             tick_weightless(b, unit);
-            take_off(b, unit);
+            play_clip(b, unit);
             // The chant starts before the skill opens; the engine has already reserved this window through
             // begin_left.
             let a = &b.actors()[unit];
@@ -629,12 +617,9 @@ pub(super) fn install(h: &mut Hooks) {
         f.flags = json!({"liftoff":true,"blockFly":true});
         b.actor_mut(unit).put(f);
         b.release(unit);
-        if c.mode != 1 {
-            b.actor_mut(unit)
-                .content_mut()
-                .get_or_default::<Takeoff>()
-                .0 = true;
-        }
+        let a = b.actor_mut(unit);
+        a.remove(CLIP);
+        a.content_mut().get_or_default::<Clip>().0 = c.mode != 1;
         if c.mode == 1 {
             b.actor_mut(unit).remove(CHANT);
         } else if c.mode == 2 {
@@ -653,11 +638,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let mode = c.mode;
         b.actor_mut(unit).remove(CHANT);
-        b.actor_mut(unit).remove(TAKEOFF);
-        b.actor_mut(unit)
-            .content_mut()
-            .get_or_default::<Takeoff>()
-            .0 = false;
+        b.actor_mut(unit).remove(CLIP);
         if mode == 2 {
             b.actor_mut(unit).remove(MOVE);
             drop_marker(b, unit);
@@ -680,6 +661,10 @@ pub(super) fn install(h: &mut Hooks) {
             b.set_extra_range(unit, Vec::new());
         }
         b.release(unit);
+        // The landing starts with the skill's end, before an attack of this very turn.
+        let a = b.actor_mut(unit);
+        a.content_mut().get_or_default::<Clip>().0 = a.alive;
+        play_clip(b, unit);
     });
     h.on_death_context.on(0, false, |b, unit, reason, _, _| {
         if reason != DeathReason::Expired

@@ -1,7 +1,7 @@
 use super::*;
 use simcore_engine::engine::{DamageEvent};
 use std::{cell::Cell, rc::Rc};
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     n: usize,
     interval: f64,

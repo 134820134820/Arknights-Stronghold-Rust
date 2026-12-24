@@ -122,25 +122,6 @@ pub struct FieldValues<'a> {
     pub pool: Option<(f64, f64)>,
 }
 
-/// Borrowed season rows for this field.
-#[derive(Clone, Copy)]
-pub struct FieldData<'a> {
-    pub stage: &'a Value,
-    pub roster: &'a Value,
-    pub wave: &'a Value,
-}
-
-impl<'a> FieldData<'a> {
-    /// One value that holds all three kinds of rows.
-    pub fn shared(data: &'a Value) -> Self {
-        Self {
-            stage: data,
-            roster: data,
-            wave: data,
-        }
-    }
-}
-
 impl BattleInput<'_> {
     pub fn rect(&self) -> FieldRect {
         self.rect

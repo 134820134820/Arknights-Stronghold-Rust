@@ -5,16 +5,14 @@ use simcore_engine::engine::{
 };
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_model::combat::Status;
-use std::rc::Rc;
+use simcore_model::projectile_flight::flight;
 
 pub(super) const SKILLS: &[&str] = &["skchr_wisdel_1", "skchr_wisdel_2", "skchr_wisdel_3"];
 const SHADOW: &str = "token_10035_wisdel_wward";
-// Splash radii in tiles (normal attack, S1, S3), seconds between shocks, the most shadows at once,
-// and a default grid.
+// Splash radii in tiles (normal attack, S1, S3), the most shadows at once, and a default grid.
 const SPLASH: f64 = 0.9;
 const S1_SPLASH: f64 = 1.1;
 const S3_SPLASH: f64 = 2.5;
-const SHOCK_GAP: f64 = 0.3;
 const SHADOW_CAP: usize = 3;
 const X5: &[[i32; 2]] = &[[1, 0], [0, -1], [0, 0], [0, 1], [-1, 0]];
 
@@ -120,7 +118,7 @@ pub(super) fn configure(
         }
         _ => return Err("invalid Wiš'adel skill".into()),
     };
-    u.kit_config = Some(Rc::new(Kit {
+    u.kit_config = Some(std::sync::Arc::new(Kit {
         mode,
         main: n(t0, "attack@main_atk_scale", 1.),
         shocks,
@@ -193,7 +191,7 @@ fn blast(b: &mut Battle, host: usize, target: usize, kit: Kit) {
 fn load_shadow(u: &mut UnitContent, def: &Value) {
     let bb = &def["skill"]["bb"];
     let lo = n(bb, "sp_min", 0.).floor();
-    u.kit_config = Some(Rc::new(Shadow {
+    u.kit_config = Some(std::sync::Arc::new(Shadow {
         sluggish: n(bb, "sluggish", 0.),
         sp_min: lo,
         sp_max: n(bb, "sp_max", lo + 1.).floor(),
@@ -348,7 +346,8 @@ fn overloaded(b: &Battle, unit: usize) -> bool {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_deploy.on(0, false, |b, host, _| {
+    // The talent waits for the end of her entrance.
+    h.on_located.on(0, false, |b, host, _| {
         if cfg(b, host).is_some() {
             summon(b, host, 1, 0.);
         }
@@ -466,17 +465,23 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_attack_landed.on(0, false, |b, host, point, hit| {
         let Some(kit) = cfg(b, host) else { return };
-        let (count, shock, radius, probability, stun) = match (kit.mode, hit.is_skill()) {
-            (Mode::Bind { stun, shock }, true) => {
-                (kit.shocks + 2, shock, S1_SPLASH, kit.probability, stun)
-            }
+        let (extra, shock, radius, probability): (&[&str], _, _, _) = match (kit.mode, hit.is_skill()) {
+            // S1 throws two more shocks with the bolt. The stun comes on arrival only.
+            (Mode::Bind { shock, .. }, true) => (
+                &["projectile_chr_wisdel_s1_shock", "projectile_chr_wisdel_s1_shock2"],
+                shock,
+                S1_SPLASH,
+                kit.probability,
+            ),
             (Mode::Dawn { probability, .. }, true) => {
-                (kit.shocks, kit.shock_scale, S3_SPLASH, probability, 0.)
+                (&[], kit.shock_scale, S3_SPLASH, probability)
             }
-            _ => (kit.shocks, kit.shock_scale, SPLASH, kit.probability, 0.),
+            _ => (&[], kit.shock_scale, SPLASH, kit.probability),
         };
-        for k in 1..=count {
-            b.after_effect(SHOCK_GAP * k as f64, false, move |b| {
+        // Every bolt of hers carries its own shocks and lets them go together as it stops.
+        let own = std::iter::repeat_n("projectile_chr_wisdel_default", kit.shocks);
+        for projectile in own.chain(extra.iter().copied()) {
+            b.after_effect(flight(projectile).stay, false, move |b| {
                 let foes = b.foes_overlapping_circle(point, radius);
                 for target in foes {
                     if b.actors()[target].is_flying() {
@@ -497,9 +502,6 @@ pub(super) fn install(h: &mut Hooks) {
                     b.deal_damage(target, event);
                     if !has_hp(b, target) {
                         continue;
-                    }
-                    if stun > 0. {
-                        b.status(host, target, Status::Stun, stun);
                     }
                     if probability > 0.
                         && marked(b, target, &mark_key(host))

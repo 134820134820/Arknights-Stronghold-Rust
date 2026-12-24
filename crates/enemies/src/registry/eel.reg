@@ -1,1 +1,17 @@
-abilities 3014 "eel"
+abilities 3014 "eel" |e| {
+    let mut tags = vec![
+        unblocked_reduction(e.s("ShieldGen", "damage_resistance")),
+        first_strike(e.s("ShieldGen", "damage_scale"), 1.),
+        skill_attack(e.s("Discharge", "atk_scale"), 0., 0., e.s("Discharge", "range_radius"), e.cd("Discharge")),
+        neural(e.t("Passive.attack@ep_damage_ratio")),
+    ];
+    if e.is("enemy_9037_aceel_2") {
+        let jumps = e.t("Charge.attack@chain.max_target") + e.t("Charge.max_stack_cnt");
+        tags.extend([
+            chain(jumps, e.t("Charge.attack@chain.atk_scale")),
+            ramp_up(e.t("Charge.max_stack_cnt") * e.t("Charge.atk"), 0.),
+            cluster_strike(e.t("Weather.atk_scale"), e.t("Weather.interval")),
+        ]);
+    }
+    tags
+}

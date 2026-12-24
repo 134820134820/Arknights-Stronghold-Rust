@@ -1,1 +1,1 @@
-abilities 2958 "revenge"
+abilities 2958 "revenge" |e| vec![enrage_low_hp(0.5, e.t("atkup.atk"), 0.)]

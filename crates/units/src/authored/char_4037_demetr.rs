@@ -4,7 +4,7 @@ use simcore_engine::{
     engine::{Battle, Buff, DeathReason, Flag, TileCoverage, hooks::Hooks},
     grid::Tile,
 };
-use std::rc::Rc;
+use std::sync::LazyLock;
 
 const S1: &str = "skchr_demetr_1";
 const S2: &str = "skchr_demetr_2";
@@ -16,8 +16,7 @@ const SLUGGISH: &str = "talent:demetr:means:sluggish";
 const STREET: &str = "talent:demetr:street";
 const ASPD: &str = "trait:demetr:aspd";
 const UNDEAD: &str = "skill:demetr:undeadable";
-// Seconds between updates of Means, and seconds of undying after the return.
-const MEANS_TICK: f64 = 0.1;
+// Seconds she cannot fall after she returns.
 const RETURN_UNDYING: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy)]
@@ -124,7 +123,7 @@ pub(super) fn configure(
         }
         _ => return Err(format!("Demetr skill {}", skill.id)),
     }
-    unit.kit_config = Some(Rc::new(Demetr {
+    unit.kit_config = Some(std::sync::Arc::new(Demetr {
         means: Means {
             pct: n(t0, "attack@def", 0.).abs(),
             cap: n(t0, "attack@limited_stack_cnt", 5.).max(1.) as usize,
@@ -253,7 +252,8 @@ fn apply_means(b: &mut Battle, i: usize, j: usize, params: Means) {
     sync_means(b, j);
 }
 
-fn means_tick(b: &mut Battle) -> bool {
+/// Stacks over the usual cap last only while the skill that raised it does.
+fn means_tick(b: &mut Battle) {
     for j in 0..b.actors().len() {
         if !b.actors()[j].alive {
             continue;
@@ -274,7 +274,6 @@ fn means_tick(b: &mut Battle) -> bool {
             sync_means(b, j);
         }
     }
-    true
 }
 
 fn set_street(b: &mut Battle, i: usize, probability: f64) {
@@ -338,17 +337,17 @@ fn move_to(b: &mut Battle, i: usize, dash: &mut Dash, tile: Tile) -> bool {
     }
     if tile != dash.home && !dash.bond.is_some_and(|j| b.actors()[j].alive) {
         // tokens.json: S3 Bond's normalized stats are identical across the season's loadouts.
-        let definition = json!({
+        static BOND_ROW: LazyLock<UnitRow> = LazyLock::new(|| UnitRow::new(json!({
             "type":"token", "id":BOND, "charId":BOND, "name":"牵绊", "profession":"TOKEN",
             "position":"MELEE", "rangeGrid":[[0,0]], "attackKind":"melee", "dmgType":"phys",
             "projectile":"none", "canHitFly":false, "untargetable":false,
             "stats":{"maxHp":1000,"atk":100,"def":100,"res":0,"aspd":100,"bat":1,
                      "blockCnt":0,"cost":0,"respawnTime":70,"spRecovery":1,"tauntLevel":0,
                      "massLevel":0,"hpRecoveryPerSec":0}
-        });
+        })));
         dash.bond = b.spawn_defined_token(
             i,
-            &definition,
+            &BOND_ROW,
             dash.home,
             simcore_engine::engine::SummonPlacement::Tile,
             |u, _| {
@@ -483,7 +482,7 @@ pub(super) fn install(h: &mut Hooks) {
             .iter()
             .any(|a| a.unit_config::<Demetr>().is_some())
         {
-            b.every_effect(MEANS_TICK, false, means_tick);
+            b.hooks_mut().on_tick.on(0, false, |b, _| means_tick(b));
         }
     });
     h.on_deploy.on(1, false, |b, i, _| {
@@ -566,7 +565,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let now = b.time();
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             if let Some(cfg) = b.actors()[i].unit_config::<Demetr>() {
                 let listen = cfg.listen;
                 if let Some(dash) = &mut dash_state(b, i).current

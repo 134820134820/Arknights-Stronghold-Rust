@@ -2,7 +2,6 @@ use super::*;
 use serde_json::Value;
 use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag};
 use simcore_model::{combat::StatusImmunity, grid::Tile, math::hypot};
-use std::rc::Rc;
 
 const S1: &str = "skchr_mantra_1";
 const S2: &str = "skchr_mantra_2";
@@ -10,7 +9,7 @@ const S3: &str = "skchr_mantra_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 // Fixed intervals and projectile parameters that the skill data does not carry.
-const MARK_PERIOD: f64 = 0.5;
+
 const GRANT_DELAY: f64 = 0.1;
 const JUMP_RADIUS: f64 = 2.;
 const JUMP_SPEED: f64 = 3.2;
@@ -84,7 +83,7 @@ pub(super) fn configure(
         }
         skill.attack.attack_scale = Some(n(bb, base, 1.));
     }
-    unit.kit_config = Some(Rc::new(Mantra {
+    unit.kit_config = Some(std::sync::Arc::new(Mantra {
         scale: n(talent, "atk_scale", 0.),
         keep: n(talent, "prob", 0.),
         burst_damage: n(&d["traitBb"], "damage_scale", 1.),
@@ -415,26 +414,30 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let key = format!("mantra:hush:{}", i + 1);
-        b.every_owned_effect(i, MARK_PERIOD, true, move |b| {
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
             let actor = &b.actors()[i];
-            if actor.alive && !actor.hidden {
-                let all = c.field_skill && actor.active;
-                for j in 0..b.actors().len() {
+            let on = actor.alive && !actor.hidden;
+            let everyone = c.field_skill && actor.active;
+            let all = 0..b.actors().len();
+            b.lease_aura(
+                all,
+                &key,
+                None,
+                Some(i),
+                |b, j| {
                     let e = &b.actors()[j];
-                    if e.is_enemy()
+                    on && e.is_enemy()
                         && e.alive
                         && !e.hidden
                         && !e.flag(Flag::Untargetable)
-                        && (all || !(e.flag(Flag::Sleep) || e.stealthed()))
-                    {
-                        let mut buff = Buff::new(&key, Value::Null);
-                        buff.source = Some(i);
-                        buff.left = MARK_PERIOD + 0.1;
-                        b.actor_mut(j).put(buff);
-                    }
-                }
-            }
-            true
+                        && (everyone || !(e.flag(Flag::Sleep) || e.stealthed()))
+                },
+                || {
+                    let mut buff = Buff::new(&key, Value::Null);
+                    buff.source = Some(i);
+                    buff
+                },
+            );
         });
     });
     h.on_palsy_trigger.on(0, false, |b, j, _, keep| {
@@ -503,7 +506,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_enemy_spawn.on(0, false, |b, enemy, (x, y)| {
         let tile = ((y + 0.5).floor() as i32, (x + 0.5).floor() as i32);
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             let a = &b.actors()[i];
             if a.alive && !a.hidden && a.content().get::<Gate>().is_some_and(|g| g.0 == Some(tile))
             {
@@ -579,7 +582,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let tile = b.actors()[user].tile();
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             if i != user && b.actors()[i].active && b.range_tiles_of(i).any(|p| p == tile) {
                 grant(b, i);
             }
@@ -589,7 +592,7 @@ pub(super) fn install(h: &mut Hooks) {
         if event.status != Status::Palsy || !b.actors()[target].is_enemy() {
             return;
         }
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             let actor = &b.actors()[i];
             if let Some(c) = actor
                 .unit_config::<Mantra>()

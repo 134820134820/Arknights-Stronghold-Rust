@@ -27,31 +27,24 @@ pub(super) fn apply(i: usize, tag: &str, _: &str, p: &Value, effects: &mut Playe
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_effect_setup.on(0, true, |battle| {
-        let timers: Vec<_> = battle
-            .player_effect_rosters()
-            .flat_map(|(effects, roster)| {
-                effects
-                    .seat_hooks::<EquipmentTimer>()
-                    .iter()
-                    .cloned()
-                    .map(move |timer| (roster.start, timer))
-            })
-            .collect();
-        let scope = shadow::ItemScope::default();
-        for (start, timer) in timers {
-            match timer {
-                EquipmentTimer::FirstAid(mut kit) => {
-                    kit.unit += start;
-                    kit.start(battle, &scope);
-                }
-                EquipmentTimer::BlockCell(mut cell) => {
-                    cell.unit += start;
-                    cell.start(battle, &scope);
-                }
-            }
-        }
+    hooks.on_effect_setup.on(0, true, |battle| start(battle, Landing::Opening));
+}
+
+pub(super) fn start(battle: &mut Battle, landing: Landing) {
+    let scope = shadow::ItemScope::default();
+    let timers = landing.items::<EquipmentTimer>(battle, |timer| match timer {
+        EquipmentTimer::FirstAid(kit) => kit.unit,
+        EquipmentTimer::BlockCell(cell) => cell.unit,
     });
+    for (unit, timer) in timers {
+        match timer {
+            EquipmentTimer::FirstAid(mut kit) => {
+                kit.unit = unit;
+                kit.start(battle, &scope);
+            }
+            EquipmentTimer::BlockCell(cell) => Cell { unit, ..cell }.start(battle, &scope),
+        }
+    }
 }
 
 pub(super) fn lend(b: &mut Battle, unit: usize, tag: &str, p: &Value, scope: &shadow::ItemScope) {
@@ -75,23 +68,15 @@ pub(super) fn lend(b: &mut Battle, unit: usize, tag: &str, p: &Value, scope: &sh
 
 impl Cell {
     fn start(self, battle: &mut Battle, scope: &shadow::ItemScope) {
-        scope.every(battle, self.unit, 0.5, true, move |battle, scope| {
-            self.refresh(battle, scope)
-        });
+        scope.track(self.unit, &self.key);
+        scope.hold(battle, self.unit, move |battle, _| self.refresh(battle));
     }
 
-    fn refresh(&self, battle: &mut Battle, scope: &shadow::ItemScope) {
-        let actor = battle.actor_mut(self.unit);
+    fn refresh(&self, battle: &mut Battle) {
+        let actor = &battle.actors()[self.unit];
         let count = actor.blocked_count() as f64;
-        if !actor.is_alive() || count == 0. {
-            actor.remove(&self.key);
-            return;
-        }
-        let mut buff = Buff::new(
-            &self.key,
-            Value::Object(modifiers(0., self.def * count, self.hp * count)),
-        );
-        buff.persist = true;
-        scope.buff(battle, self.unit, buff);
+        let mods = (actor.is_alive() && count > 0.)
+            .then(|| Value::Object(modifiers(0., self.def * count, self.hp * count)));
+        battle.hold_own(self.unit, &self.key, mods);
     }
 }

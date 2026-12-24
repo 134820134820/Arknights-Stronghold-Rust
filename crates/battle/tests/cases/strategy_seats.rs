@@ -61,8 +61,7 @@ fn field(pack: &Pack, band: &str, owner: usize) -> Battle {
     }
     let input = spec_check::decode(spec).unwrap();
     let data = pack.resolve_input(&input).unwrap();
-    let mut battle =
-        Battle::from_input(registry::CONTENT, &input, data.rows(), pack.effects()).unwrap();
+    let mut battle = Battle::from_input(registry::CONTENT, &input, &data, pack.shared_effects()).unwrap();
     battle.advance_tick();
     assert_eq!(battle.fault(), None);
     battle
@@ -180,7 +179,7 @@ fn weakness_gear_and_a_bench_arrival_work_from_either_seat() {
         let input = spec_check::decode(spec).unwrap();
         let data = pack.resolve_input(&input).unwrap();
         let mut battle =
-            Battle::from_input(registry::CONTENT, &input, data.rows(), pack.effects()).unwrap();
+            Battle::from_input(registry::CONTENT, &input, &data, pack.shared_effects()).unwrap();
         let slime = |b: &Battle| {
             b.actors()
                 .iter()

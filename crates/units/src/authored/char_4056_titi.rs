@@ -1,13 +1,12 @@
 use super::{
-    tier5::{AURA_DUR, AURA_IV, in_faction},
+    tier5::in_faction,
     *,
 };
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, AttackType, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, StatusEvent, stage::COLS,
+    Actor, AttackType, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealFilter, StatusEvent, stage::COLS,
 };
 use simcore_model::math::hypot;
-use std::rc::Rc;
 
 const S1: &str = "skchr_titi_1";
 const S2: &str = "skchr_titi_2";
@@ -84,7 +83,7 @@ pub(super) fn configure(
         Mode::S3 => s.max_targets = Some(n(bb, "attack@max_target", 2.).max(1.) as usize),
     }
     u.install_owned_hooks = Some(install_titi);
-    u.kit_config = Some(Rc::new(Titi {
+    u.kit_config = Some(std::sync::Arc::new(Titi {
         mode,
         hit_sleep,
         chance: n(bb, "attack@prob", 0.),
@@ -151,20 +150,24 @@ fn dream(b: &mut Battle, i: usize, c: Titi) {
     }
 }
 
-fn vigor(b: &mut Battle, c: Titi) {
-    for j in 0..b.actors().len() {
-        let a = &b.actors()[j];
-        // Every living deployed ally, a hidden one too.
-        if a.is_operator()
-            && a.is_alive()
-            && a.hp_ratio() > c.vigor_threshold
-            && in_faction(a, "sargonShip", &["sargon", "minos"])
-        {
-            let mut buff = Buff::new("titi:vigor", json!({"aspd": c.vigor_aspd}));
-            buff.left = AURA_DUR;
-            b.actor_mut(j).put(buff);
-        }
-    }
+fn vigor(b: &mut Battle, i: usize, c: Titi) {
+    let on = b.actors()[i].is_alive() && !b.actors()[i].is_hidden();
+    let all = 0..b.actors().len();
+    b.lease_strongest(
+        all,
+        "titi:vigor",
+        i,
+        c.vigor_aspd,
+        |b, j| {
+            let a = &b.actors()[j];
+            // alive and deployed, a hidden one too
+            on && a.is_operator()
+                && a.is_alive()
+                && a.hp_ratio() > c.vigor_threshold
+                && in_faction(a, "sargonShip", &["sargon", "minos"])
+        },
+        |_, _| json!({"aspd": c.vigor_aspd}),
+    );
 }
 
 // skchr_titi_2 ward(): 沉睡 until the skill ends; a status-'sleep' buff that other content observes as a sleep entry.
@@ -184,28 +187,25 @@ fn ward(b: &mut Battle, i: usize, a: usize) -> u64 {
     seq
 }
 
-// S2 start: 生命比例最低, then the latest deployed, then creation order; judged once at the cast.
+// S2 picks the ally of the lowest exact HP ratio, then the most hated, herself left out; judged once at the
+// cast.
 fn start_ward(b: &mut Battle, i: usize) {
-    let mut allies: Vec<usize> = b
+    let ally = b
         .allies_in_grid(i)
         .into_iter()
         .filter(|&j| j != i && b.actors()[j].is_operator() && b.actors()[j].current_hp() > 0.)
-        .collect();
-    allies.sort_by(|&j, &k| {
-        let (x, y) = (&b.actors()[j], &b.actors()[k]);
-        x.hp_ratio()
-            .partial_cmp(&y.hp_ratio())
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(y.deployment().cmp(&x.deployment()))
-            .then(j.cmp(&k))
-    });
-    let wards: Vec<usize> = std::iter::once(i).chain(allies.first().copied()).collect();
+        .min_by(|&j, &k| b.heal_order(HealFilter::HpRatioThenHated, j, k));
+    let wards: Vec<usize> = std::iter::once(i).chain(ally).collect();
     let targets = wards.into_iter().map(|a| (a, ward(b, i, a))).collect();
     b.actor_mut(i).content_mut().insert(Ward {
         targets,
         acc: AURA_IV,
     });
 }
+
+/// S2's ward really pulses: a sleep of its own each time (AURA_IV, AURA_DUR).
+const AURA_IV: f64 = 0.25;
+const AURA_DUR: f64 = 0.5;
 
 // S2: every AURA_IV the enemies around a ward sleep AURA_DUR. Each pulse counts as falling asleep
 // anew, once per enemy and pulse, unless a longer sleep from elsewhere holds it.
@@ -394,12 +394,7 @@ fn install_titi(b: &mut Battle, i: usize) {
         }
         true
     });
-    b.every_owned_effect(i, AURA_IV, false, move |b| {
-        if b.actors()[i].is_alive() && !b.actors()[i].is_hidden() {
-            vigor(b, c);
-        }
-        true
-    });
+    b.hold_aura_on(i, Watch::ALLIES | Watch::HEALTH, move |b| vigor(b, i, c));
     match c.mode {
         Mode::S1 => {}
         Mode::S2 => install_ward(b, i),

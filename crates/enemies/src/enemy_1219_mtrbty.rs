@@ -1,9 +1,8 @@
 use super::*;
-use simcore_engine::engine::hooks::StrikeProfile;
 
 const MARK: &str = "reg:noAtkHeal";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     scale: f64,
     duration: f64,
@@ -27,7 +26,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         no_air_targets: true,
         ..Default::default()
     }),
-    prepare_strike: Some(select),
+    // Head shots while the shot's SP is there.
+    spawn: Some(|battle, i, _| battle.actor_mut(i).set_enemy_mode(1)),
+    lock_targets: Some(select),
     hit_out: Some(hit),
     dealt: Some(disarm),
     ..Hooks::EMPTY
@@ -38,7 +39,6 @@ fn select(
     source: usize,
     _: &EnemyAbility,
     locks: &mut Vec<usize>,
-    _: &mut StrikeProfile,
 ) {
     let actor = &battle.actors()[source];
     if actor.blocker().is_some() || actor.content().get::<Headshot>().is_some_and(|s| s.spent) {
@@ -83,6 +83,7 @@ fn hit(
     event.amount *= params.scale;
     if let Some(def) = actor.enemy_definition() {
         actor.set_enemy_attack_form(def.dmg_type, true);
+        actor.set_enemy_mode(0);
     }
 }
 

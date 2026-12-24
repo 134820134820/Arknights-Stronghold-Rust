@@ -1,1 +1,4 @@
-abilities 3037 "axetro"
+abilities 3037 "axetro" |e| {
+    let most = e.t("atkup.max_stack_cnt");
+    vec![ramp_up(most * e.t("atkup.atk"), most * e.t("atkup.attack_speed"))]
+}

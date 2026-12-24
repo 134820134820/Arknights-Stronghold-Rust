@@ -1,1 +1,10 @@
-abilities 2908 "mousek"
+abilities 2908 "mousek" |e| vec![
+    barrier(e.t("shield.dynamic"), 0., 0.),
+    armor_up(e.t("defup.def"), 0., 0.),
+    enrage_low_hp(e.t("enrage.hp_ratio"), e.t("enrage.damage_scale") - 1., 0.),
+    skill_attack(0., e.s("DriftSand", "damage"), 0., 1., e.cd("DriftSand")),
+    damage_over_time(e.s("SandStorm", "damage"), 0., 0., e.s("SandStorm", "duration")),
+    atk_down(-e.s("SandStorm", "atk"), e.s("SandStorm", "duration")),
+    targets_high_hp(),
+    targets_low(),
+]

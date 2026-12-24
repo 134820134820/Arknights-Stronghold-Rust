@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DeathReason, SpGainOptions, SpSource};
-use std::rc::Rc;
+use simcore_engine::engine::{Battle, DeathReason, SpGainOptions, SpSource};
 
 const S1: &str = "skcom_charge_cost[3]";
 const S2: &str = "skchr_siege_2";
@@ -83,7 +82,7 @@ pub(super) fn configure(
     if block_atk != 0. || block_def != 0. {
         unit.install_owned_hooks = Some(install_block);
     }
-    unit.kit_config = Some(Rc::new(Siege {
+    unit.kit_config = Some(std::sync::Arc::new(Siege {
         aura_atk,
         aura_def,
         own_sp: n(&second["bb"], "sp", 0.),
@@ -106,27 +105,9 @@ fn pioneers(b: &Battle, owner: usize) -> impl Iterator<Item = usize> + '_ {
 }
 
 fn aura(b: &mut Battle, i: usize, atk: f64, def: f64) {
-    if !b.actors()[i].alive {
-        return;
-    }
-    for target in pioneers(b, i).collect::<Vec<_>>() {
-        let stronger = b.actors()[target].buffs().iter().any(|buff| {
-            buff.key == AURA
-                && buff.left > 0.05
-                && buff.source.is_some_and(|source| {
-                    source != i
-                        && b.actors()[source]
-                            .unit_config::<Siege>()
-                            .is_some_and(|c| c.aura_atk > atk)
-                })
-        });
-        if !stronger {
-            let mut buff = Buff::new(AURA, json!({"atkPct": atk, "defPct": def}));
-            buff.left = 0.6; // 0.5 s refresh period plus 0.1 s
-            buff.source = Some(i);
-            b.actor_mut(target).put(buff);
-        }
-    }
+    let targets: Vec<_> =
+        if b.actors()[i].alive { pioneers(b, i).collect() } else { Vec::new() };
+    b.lease_on(&targets, AURA, i, atk, || json!({"atkPct": atk, "defPct": def}));
 }
 
 fn toggle_block(b: &mut Battle, i: usize) {
@@ -137,33 +118,15 @@ fn toggle_block(b: &mut Battle, i: usize) {
     if c.block_atk == 0. && c.block_def == 0. {
         return;
     }
-    let has = a.buffs().iter().any(|buff| buff.key == BLOCK);
-    let want = a.alive && a.is_blocking();
-    if want && !has {
-        let buff = Buff::new(BLOCK, json!({"atkPct": c.block_atk, "defPct": c.block_def}));
-        b.actor_mut(i).put(buff);
-    } else if !want && has {
-        b.actor_mut(i).remove(BLOCK);
-    }
+    let mods = (a.alive && a.is_blocking())
+        .then(|| json!({"atkPct": c.block_atk, "defPct": c.block_def}));
+    b.hold_own(i, BLOCK, mods);
 }
 
 // Her own tick, battle start and deploy listeners. They are installed with her kit, so they run after
 // the listeners every kit registers globally.
 fn install_block(b: &mut Battle, owner: usize) {
-    let h = b.hooks_mut();
-    h.on_tick.on_owned(owner, 0, false, |b, _| {
-        let i = b.hook_owner().unwrap();
-        toggle_block(b, i);
-    });
-    h.on_battle_start.on_owned(owner, 0, false, |b| {
-        let i = b.hook_owner().unwrap();
-        toggle_block(b, i);
-    });
-    h.on_deploy.on_owned(owner, 0, false, |b, i, _| {
-        if b.hook_owner() == Some(i) {
-            toggle_block(b, i);
-        }
-    });
+    b.hold_block_aura_on(owner, Watch::ANYONE, move |b| toggle_block(b, owner));
 }
 
 pub(super) fn install(h: &mut Hooks) {
@@ -171,10 +134,7 @@ pub(super) fn install(h: &mut Hooks) {
         if let Some(c) = b.actors()[i].unit_config::<Siege>() {
             let (atk, def) = (c.aura_atk, c.aura_def);
             if atk != 0. || def != 0. {
-                b.every_owned_effect(i, 0.5, true, move |b| {
-                    aura(b, i, atk, def);
-                    true
-                });
+                b.hold_aura_on(i, Watch::ALLIES, move |b| aura(b, i, atk, def));
             }
         }
     });

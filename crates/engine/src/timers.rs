@@ -5,7 +5,6 @@ pub(super) enum Action {
     /// One unit's half-second aura pulse. Registered per carrier
     /// before the battle starts: among timers due at the same instant these run first, in unit order; a
     /// timer due earlier in the same tick runs before them.
-    UnitPulse(usize),
     Break {
         device: usize,
         enemy: usize,
@@ -43,7 +42,7 @@ impl Battle {
     pub(super) fn schedule_auras(&mut self) {
         for i in 0..self.n_ops {
             // Each operator's kit and timers are installed completely before the next operator's.
-            self.schedule_talent_auras(i);
+            self.install_talent_auras(i);
             self.install_unit(i);
             self.install_actor_hooks(i);
         }
@@ -73,7 +72,7 @@ impl Battle {
         self.timers.retain(|timer| {
             !matches!(
                 timer.action,
-                Action::UnitPulse(unit) | Action::Wave { periodic_owner: Some(unit), .. }
+                Action::Wave { periodic_owner: Some(unit), .. }
                     if unit == owner
             )
         });
@@ -119,11 +118,6 @@ impl Battle {
         for mut timer in due.drain(..) {
             for turn in 0..8 {
                 let interval = match &mut timer.action {
-                    Action::UnitPulse(i) => {
-                        let i = *i;
-                        self.pulse_talent_auras(i);
-                        Some(0.5)
-                    }
                     Action::Break { device, enemy } => {
                         if self.actors[*device].alive
                             && self.actors[*enemy].alive

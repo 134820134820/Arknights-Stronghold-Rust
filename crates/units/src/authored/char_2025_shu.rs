@@ -2,16 +2,11 @@ use super::*;
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use serde_json::json;
 use simcore_engine::engine::{Actor, Attr, Battle, Buff, BuffTicker, EnemyRelocation, Flag};
-use simcore_model::grid::Tile;
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use simcore_model::{combat::StatusImmunity, grid::Tile};
+use std::collections::{HashMap, HashSet};
 
 pub(super) const SKILLS: &[&str] = &["skchr_shu_1", "skchr_shu_2", "skchr_shu_3"];
-const SOW: &[[i32; 2]] = &[[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]; // a tile and its four neighbours
-const FARM_HOLD: f64 = 0.35; // lifetime of a sown tile's buffs, in seconds
-const FARM_EVERY: f64 = 0.25; // seconds between refreshes
+const SOW: &[[i32; 2]] = &[[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]; // the tiles she sows
 const FARM: &str = "talent:shu:farm";
 const SUI: &[&str] = &[
     "char_2014_nian",
@@ -47,6 +42,7 @@ struct Shu {
 
 #[derive(Debug, Default)]
 struct Farm {
+    sown: usize,
     tiles: HashSet<Tile>,
     marks: HashMap<usize, (Tile, Tile)>,
     fallback_heal: bool,
@@ -93,7 +89,7 @@ pub(super) fn configure(
             s.max_targets = Some(n(b, "attack@max_target", 2.).floor().max(1.) as usize);
         }
     }
-    u.kit_config = Some(Rc::new(Shu {
+    u.kit_config = Some(std::sync::Arc::new(Shu {
         mode,
         regen: n(farm, "hp_recovery_per_sec", 0.),
         protection: n(farm, "damage_resistance", 0.),
@@ -134,9 +130,7 @@ fn add_buff(b: &mut Battle, source: usize, target: usize, key: &str, mods: Value
 // strongest one counts.
 fn farm(b: &mut Battle, i: usize, c: Shu) {
     let unit = &b.actors()[i];
-    if !up(unit) {
-        return;
-    }
+    let on = up(unit);
     let Some(state) = unit.content().get::<Farm>() else {
         return;
     };
@@ -152,7 +146,7 @@ fn farm(b: &mut Battle, i: usize, c: Shu) {
         .iter()
         .enumerate()
         .filter_map(|(j, a)| {
-            (!a.is_enemy()
+            (on && !a.is_enemy()
                 && up(a)
                 && !a.is_device()
                 && state.tiles.contains(&a.tile())
@@ -160,28 +154,12 @@ fn farm(b: &mut Battle, i: usize, c: Shu) {
             .then_some(j)
         })
         .collect();
-    for j in targets {
-        if hp > 0.
-            && !b.actors()[j].buffs().iter().any(|f| {
-                f.key == FARM
-                    && f.source != Some(i)
-                    && n(f.mods(), "hpRegen", 0.) > hp
-                    && f.left > 0.05
-            })
-        {
-            add_buff(b, i, j, FARM, json!({"hpRegen": hp}), FARM_HOLD);
-        }
-        if protection > 0. {
-            let m = 1. - protection;
-            b.apply_strongest(
-                j,
-                "protect",
-                FARM_HOLD,
-                protection,
-                json!({"physTakenMul":m, "artsTakenMul":m}),
-                Some(i),
-            );
-        }
+    if c.regen > 0. {
+        b.lease_on(&targets, FARM, i, hp, || json!({"hpRegen": hp}));
+    }
+    if c.protection > 0. {
+        let all = 0..b.actors().len();
+        b.lease_protect(all, i, |_, j| targets.contains(&j).then_some(protection));
     }
 }
 
@@ -218,9 +196,7 @@ fn sui_ready(b: &Battle, owner: usize) -> bool {
 
 // 天有四时: depends on the professions on the field, counted again on the farm timer.
 fn seasons(b: &mut Battle, i: usize, c: Shu) {
-    if !up(&b.actors()[i]) {
-        return;
-    }
+    let on = up(&b.actors()[i]);
     let mut by_profession = HashMap::<&str, usize>::new();
     let deployed: Vec<_> = b
         .deployment_members(false)
@@ -245,36 +221,14 @@ fn seasons(b: &mut Battle, i: usize, c: Shu) {
     let same = by_profession.values().any(|&n| n >= 3);
     let atk = c.season_atk > 0.
         && usize::from(many) + usize::from(same) + usize::from(sui_ready(b, i)) >= 2;
-    for j in deployed {
-        if many && c.hp_bonus != 0. {
-            add_buff(
-                b,
-                i,
-                j,
-                "talent:shu:seasons:hp",
-                json!({"hpPct": c.hp_bonus}),
-                FARM_HOLD,
-            );
-        }
-        if same && c.aspd_bonus != 0. {
-            add_buff(
-                b,
-                i,
-                j,
-                "talent:shu:seasons:aspd",
-                json!({"aspd": c.aspd_bonus}),
-                FARM_HOLD,
-            );
-        }
-        if atk {
-            add_buff(
-                b,
-                i,
-                j,
-                "talent:shu:seasons:atk",
-                json!({"atkPct": c.season_atk}),
-                FARM_HOLD,
-            );
+    for (key, stat, bonus, on) in [
+        ("talent:shu:seasons:hp", "hpPct", c.hp_bonus, on && many),
+        ("talent:shu:seasons:aspd", "aspd", c.aspd_bonus, on && same),
+        ("talent:shu:seasons:atk", "atkPct", c.season_atk, on && atk),
+    ] {
+        if bonus != 0. {
+            let targets = if on { deployed.as_slice() } else { &[] };
+            b.lease_on(targets, key, i, bonus, || json!({(stat): bonus}));
         }
     }
 }
@@ -300,27 +254,21 @@ fn sui_deploy(b: &mut Battle, owner: usize, target: usize, c: Shu) {
     b.actor_mut(target).put(f);
 }
 
-#[derive(Debug)]
+/// 矩兽, the one enemy her farm cannot fetch.
+const UNBLINKABLE: &str = "enemy_2124_dyjsfg";
+
+#[derive(Debug, Default)]
 struct SuiMembers(Vec<usize>);
 
 fn install_sui(b: &mut Battle, owner: usize) {
-    if !sui_ready(b, owner) {
-        return;
-    }
-    let c = cfg(b, owner).unwrap();
-    let members: Vec<_> = squad(b, owner).map(|(i, _)| i).collect();
-    for &i in &members {
-        if c.sui_atk != 0. {
-            let mut f = Buff::new("talent:shu:sui", json!({"atkPct": c.sui_atk}));
-            f.persist = true;
-            f.source = Some(owner);
-            b.actor_mut(i).put(f);
+    cover_sui(b, owner);
+    // A piece that joins mid-fight takes the talent, and may be the fourth Sui.
+    b.hooks_mut().install_unit.on_owned(owner, 0, false, |b, target| {
+        let owner = b.hook_owner().unwrap();
+        if b.actors()[target].is_operator() && b.actors()[target].field_seat() == b.actors()[owner].field_seat() {
+            cover_sui(b, owner);
         }
-        if up(&b.actors()[i]) {
-            sui_deploy(b, owner, i, c);
-        }
-    }
-    b.actor_mut(owner).content_mut().insert(SuiMembers(members));
+    });
     b.hooks_mut().on_deploy.on_owned(owner, 0, false, |b, target, _| {
         let owner = b.hook_owner().unwrap();
         if b.actors()[owner]
@@ -331,6 +279,48 @@ fn install_sui(b: &mut Battle, owner: usize) {
             sui_deploy(b, owner, target, cfg(b, owner).unwrap());
         }
     });
+}
+
+/// Give the talent to the squad's operators who do not have it yet, once four Sui are in the squad.
+fn cover_sui(b: &mut Battle, owner: usize) {
+    if !sui_ready(b, owner) {
+        return;
+    }
+    let c = cfg(b, owner).unwrap();
+    let mut members = std::mem::take(b.actor_mut(owner).content_mut().get_or_default::<SuiMembers>()).0;
+    let joining: Vec<_> = squad(b, owner).map(|(i, _)| i).filter(|i| !members.contains(i)).collect();
+    for &i in &joining {
+        if c.sui_atk != 0. {
+            let mut f = Buff::new("talent:shu:sui", json!({"atkPct": c.sui_atk}));
+            f.persist = true;
+            f.source = Some(owner);
+            b.actor_mut(i).put(f);
+        }
+        if up(&b.actors()[i]) {
+            sui_deploy(b, owner, i, c);
+        }
+    }
+    members.extend(joining);
+    b.actor_mut(owner).content_mut().insert(SuiMembers(members));
+}
+
+/// S3: the operators in her range gain ATK and ASPD for every enemy on sown tiles.
+fn hold_harvest(b: &mut Battle, i: usize, c: Shu) {
+    let a = &b.actors()[i];
+    let sown = a.content().get::<Farm>().map_or(0, |s| s.sown);
+    let stacks = if up(a) && a.active { sown as f64 } else { 0. };
+    let all = 0..b.actors().len();
+    b.lease_strongest(
+        all,
+        "skill:shu:harvest",
+        i,
+        stacks,
+        |b, j| {
+            let a = &b.actors()[j];
+            stacks > 0. && a.is_operator() && up(a) && b.body_in_current_range(i, j)
+        },
+        |_, _| json!({"atkPct": c.harvest_atk * stacks, "aspd": c.harvest_aspd * stacks}),
+    );
 }
 
 // S3: marks ground enemies that enter sown tiles, and teleports them back once they have moved far enough.
@@ -357,7 +347,12 @@ fn harvest(b: &mut Battle, i: usize, c: Shu) {
                 continue;
             }
             *last = p;
-            if f64::from((p.0 - origin.0).abs() + (p.1 - origin.1).abs()) >= c.far - 1e-9 {
+            // Immune to being moved by the farm.
+            let a = &b.actors()[j];
+            if f64::from((p.0 - origin.0).abs() + (p.1 - origin.1).abs()) >= c.far - 1e-9
+                && !a.enemy_immune(StatusImmunity::Teleport)
+                && a.key() != UNBLINKABLE
+            {
                 b.relocate_enemy(j, *origin, EnemyRelocation::AnyEnemy);
                 *last = *origin;
             }
@@ -365,23 +360,8 @@ fn harvest(b: &mut Battle, i: usize, c: Shu) {
             state.marks.insert(j, (p, p));
         }
     }
-    let stacks = sown_count.min(c.harvest_limit) as f64;
+    state.sown = sown_count.min(c.harvest_limit);
     b.actor_mut(i).content_mut().insert(state);
-    if stacks > 0. {
-        for j in 0..b.actors().len() {
-            let a = &b.actors()[j];
-            if a.is_operator() && up(a) && b.body_in_current_range(i, j) {
-                add_buff(
-                    b,
-                    i,
-                    j,
-                    "skill:shu:harvest",
-                    json!({"atkPct": c.harvest_atk * stacks, "aspd": c.harvest_aspd * stacks}),
-                    0.1,
-                );
-            }
-        }
-    }
     let a = &b.actors()[i];
     if a.attack_cooldown() <= 0.
         && a.can_act()
@@ -470,11 +450,9 @@ pub(super) fn install(h: &mut Hooks) {
             if c.mode == 1 {
                 farm(b, i, c);
             } else if c.mode == 2 {
-                b.actor_mut(i)
-                    .content_mut()
-                    .get_or_default::<Farm>()
-                    .marks
-                    .clear();
+                let state = b.actor_mut(i).content_mut().get_or_default::<Farm>();
+                state.marks.clear();
+                state.sown = 0;
             }
         }
     });
@@ -510,14 +488,11 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.install_unit.on(0, false, |b, i| {
         if let Some(c) = cfg(b, i) {
-            b.every_owned_effect(i, FARM_EVERY, true, move |b| {
-                farm(b, i, c);
-                true
-            });
-            b.every_owned_effect(i, FARM_EVERY, true, move |b| {
-                seasons(b, i, c);
-                true
-            });
+            b.hold_aura(i, move |b| farm(b, i, c));
+            b.hold_aura_on(i, Watch::ANYONE, move |b| seasons(b, i, c));
+            if c.mode == 2 {
+                b.hold_aura(i, move |b| hold_harvest(b, i, c));
+            }
             if i >= b.operator_count() {
                 install_sui(b, i);
             } else {

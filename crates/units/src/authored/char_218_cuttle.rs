@@ -1,11 +1,18 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, Flag, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, StatusEvent};
 use simcore_model::math::hypot;
-use std::rc::Rc;
 
 const S2: &str = "skchr_cuttle_2";
-const AURA: &str = "cuttle:abyss";
+const ABYSS: &str = "cuttle:abyss";
+const ABYSSAL: &[&str] = &[
+    "char_143_ghost",
+    "char_263_skadi",
+    "char_474_glady",
+    "char_4145_ulpia",
+    "char_1023_ghost2",
+    "char_218_cuttle",
+];
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", S2];
 
 #[derive(Debug, Clone, Copy)]
@@ -33,7 +40,7 @@ pub(super) fn configure(
         )
     });
     skill.attack.enabled = slow.is_some();
-    unit.kit_config = Some(Rc::new(Cuttle {
+    unit.kit_config = Some(std::sync::Arc::new(Cuttle {
         aspd: n(t, "attack_speed", 0.),
         slow,
         distance,
@@ -42,64 +49,35 @@ pub(super) fn configure(
     Ok(())
 }
 
-fn pulse(b: &mut Battle, i: usize) -> bool {
-    let a = &b.actors()[i];
-    if !a.alive || a.hidden {
-        return true;
+/// Her talent on the squad: being in the squad is enough, whether she stands or not, and two of her add up.
+fn quicken(b: &mut Battle, owner: usize, target: usize, aspd: f64) {
+    let a = &b.actors()[target];
+    if !a.is_operator()
+        || a.field_seat() != b.actors()[owner].field_seat()
+        || !a.character_id().is_some_and(|id| ABYSSAL.contains(&id))
+        || a.buffs().iter().any(|f| f.key == ABYSS && f.source == Some(owner))
+    {
+        return;
     }
-    let Some(config) = a.unit_config::<Cuttle>() else {
-        return false;
-    };
-    let aspd = config.aspd;
-    for j in 0..b.actors().len() {
-        let a = &b.actors()[j];
-        if !a.alive || a.hidden || a.is_enemy() || a.is_device() {
-            continue;
-        }
-        if i != j {
-            // Applies a pending max-HP change to the ally before isolation is checked.
-            b.actor_mut(j).effective_max_hp();
-        }
-        let a = &b.actors()[j];
-        if (i != j && a.flag(Flag::Isolated))
-            || !matches!(
-                a.character_id(),
-                Some(
-                    "char_143_ghost"
-                        | "char_263_skadi"
-                        | "char_474_glady"
-                        | "char_4145_ulpia"
-                        | "char_1023_ghost2"
-                        | "char_218_cuttle"
-                )
-            )
-        {
-            continue;
-        }
-        let stronger = a.buffs().iter().any(|buff| {
-            buff.key == AURA
-                && buff.left > 0.05
-                && buff.source.is_some_and(|other| {
-                    other != i
-                        && b.actors()[other]
-                            .unit_config::<Cuttle>()
-                            .is_some_and(|c| c.aspd > aspd)
-                })
-        });
-        if !stronger {
-            let mut buff = Buff::new(AURA, json!({"aspd":aspd}));
-            buff.source = Some(i);
-            buff.left = 0.6;
-            b.actor_mut(j).put(buff);
-        }
-    }
-    true
+    let mut buff = Buff::new(ABYSS, json!({"aspd": aspd}));
+    buff.source = Some(owner);
+    buff.persist = true;
+    buff.independent_limit = Some(usize::MAX);
+    b.actor_mut(target).put(buff);
 }
 
 fn install_cuttle(b: &mut Battle, owner: usize) {
     let c = *b.actors()[owner].unit_config::<Cuttle>().unwrap();
     if c.aspd != 0. {
-        b.every_owned_effect(owner, 0.5, true, move |b| pulse(b, owner));
+        for target in 0..b.actors().len() {
+            quicken(b, owner, target, c.aspd);
+        }
+        // a piece that joins mid-fight
+        b.hooks_mut().install_unit.on_owned(owner, 0, false, |b, target| {
+            let owner = b.hook_owner().unwrap();
+            let aspd = b.actors()[owner].unit_config::<Cuttle>().unwrap().aspd;
+            quicken(b, owner, target, aspd);
+        });
     }
     let h = b.hooks_mut();
     if c.distance.is_some_and(|(scale, _, _)| scale > 0.) {
@@ -141,8 +119,8 @@ fn install_cuttle(b: &mut Battle, owner: usize) {
                     b.actors()[i].unit_config::<Cuttle>().and_then(|c| c.slow)
                 {
                     if value > 0. && duration > 0. {
-                        let mut status = StatusEvent::new(Status::Slow, duration);
-                        status.value = Some(value);
+                        // S2's cut
+                        let status = StatusEvent::scaler(Status::Slow, "cuttle:slow", duration, value);
                         b.apply_status(Some(i), j, status);
                     }
                 }

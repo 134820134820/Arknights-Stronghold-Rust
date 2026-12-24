@@ -1,1 +1,7 @@
-abilities 2995 "passenger_bus"
+abilities 2995 "passenger_bus" |e| {
+    if e.is("enemy_10159_mntrjn") {
+        vec![unblockable(), transport(e.t("bus.max_cnt"))]
+    } else {
+        vec![transport(e.t("Bus.max_cnt"))]
+    }
+}

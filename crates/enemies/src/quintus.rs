@@ -1,12 +1,14 @@
 use super::helpers::{bound_leader, by_defense, elem, hurt};
 use super::*;
-use simcore_engine::engine::StatusEvent;
+use simcore_engine::engine::{AttackPath, DamageEvent, StatusEvent};
 use simcore_model::math::hypot;
 
 type Tile = (i32, i32);
 
 // Skill timings, target counts and radii.
 const ROCKFALL_DELAY: f64 = 1.;
+/// The damage comes once, this long after the attack put it on its target.
+const ATTACK_DELAY: f64 = 0.4;
 // The rockfall clip follows the attack interval.
 const ROCKFALL_CAST: Cast = Cast::AttackSpeed {
     clip: 3.,
@@ -56,7 +58,7 @@ struct Skill {
     name: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     skills: Vec<Skill>,
     thresholds: [f64; 2],
@@ -374,13 +376,30 @@ pub(super) const HOOKS: Hooks = Hooks {
         max_targets: Some(2),
         ..Default::default()
     }),
-    prepare_strike: Some(|b, i, _, targets, _| {
+    // The attack takes its targets as it begins, highest defence first.
+    lock_targets: Some(|b, i, _, targets| {
         let range = b.actors()[i]
             .enemy_definition()
             .map_or(0., |def| def.range_radius);
         let candidates = b.enemy_skill_targets(i, if range > 0. { range } else { 99. });
         if !candidates.is_empty() {
             *targets = by_defense(b, i, candidates).into_iter().take(2).collect();
+        }
+    }),
+    prepare_strike: Some(|_, _, _, _, profile| profile.defer_hit = true),
+    after_attack: Some(|b, i, _, targets| {
+        let volley = b.actors()[i].attack_count();
+        for &(target, deployment) in targets {
+            b.after_effect(ATTACK_DELAY, false, move |b| {
+                let a = &b.actors()[target];
+                if b.actors()[i].is_alive() && a.is_alive() && a.deployment() == deployment {
+                    let mut hit = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack());
+                    hit.is_attack = true;
+                    hit.path = Some(AttackPath::Ranged);
+                    hit.source_attack = Some(volley);
+                    b.deal_damage(target, hit);
+                }
+            });
         }
     }),
     dealt: Some(|b, i, target, ability, _, _| {

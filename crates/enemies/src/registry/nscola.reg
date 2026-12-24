@@ -1,1 +1,4 @@
-abilities 3108 "nscola"
+abilities 3108 "nscola" |e| vec![
+    self_decay(e.t("Passive.fixed_value_damage"), 0.),
+    accelerates(1. + e.t("Passive.enemy_nscola[speed].move_speed") * e.t("Passive.enemy_nscola[speed].max_time")),
+]

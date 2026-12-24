@@ -18,7 +18,7 @@ const PIERCE_DELTA: f64 = 0.2;
 /// The piercing strike hits at most two targets.
 const PIERCE_TARGETS: usize = 2;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     /// The sandstorm, then the piercing strike.
     skills: [SpSkill; 2],
@@ -54,6 +54,7 @@ fn finish(actor: &mut Actor, p: &Params) {
     // Rebirth empties SP and switches to the second form.
     skill_sp::clear(actor);
     actor.set_enemy_attack_form(DamageType::Phys, true);
+    actor.set_enemy_mode(1);
     actor.remove("ab:warden");
     let mut mods = p.killer.clone();
     let bat = actor.enemy_definition().unwrap().bat;

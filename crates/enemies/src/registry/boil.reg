@@ -1,1 +1,5 @@
-abilities 2826 "boil"
+abilities 2826 "boil" |e| vec![
+    no_attack(),
+    damage_aura(e.t("aoe.atk_scale"), num(e.record, "rawRange", 0.)),
+    burn(e.t("aoe.ep_damage_ratio")),
+]

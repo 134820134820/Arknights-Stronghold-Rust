@@ -3,7 +3,6 @@ use serde_json::json;
 use simcore_engine::engine::{
     Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealOptions, SpGainOptions, SpSource,
 };
-use std::rc::Rc;
 
 const S1: &str = "skchr_zuole_1";
 const S2: &str = "skchr_zuole_2";
@@ -73,7 +72,7 @@ pub(super) fn configure(
         }
         _ => skill.kind = SkillKind::Instant,
     }
-    unit.kit_config = Some(Rc::new(Zuole {
+    unit.kit_config = Some(std::sync::Arc::new(Zuole {
         full: n(t0, "min_hp_ratio", 0.3),
         aspd: n(t0, "min_attack_speed", 0.),
         rate: n(t0, "min_sp_recovery_per_sec", 0.),
@@ -147,24 +146,15 @@ fn protect(b: &mut Battle, i: usize) {
         return;
     };
     let value = c.protection;
-    if value > 0.
+    let on = value > 0.
         && value < 1.
         && a.is_alive()
         && !a.is_hidden()
         && a.hp_ratio() < c.protect_below
         && a.content()
             .get::<State>()
-            .is_none_or(|s| b.time() >= s.protection_after - 1e-9)
-    {
-        b.apply_strongest(
-            i,
-            PROTECT,
-            DT * 1.5,
-            value,
-            json!({"physTakenMul":1.-value,"artsTakenMul":1.-value}),
-            Some(i),
-        );
-    }
+            .is_none_or(|s| b.time() >= s.protection_after - 1e-9);
+    b.lease_protect([i], i, |_, _| on.then_some(value));
 }
 
 fn decay(b: &mut Battle, i: usize, buff: &Buff) {

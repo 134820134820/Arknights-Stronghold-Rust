@@ -1,1 +1,6 @@
-abilities 2877 "lslime"
+abilities 2877 "lslime" |e| vec![
+    multi_target(4.),
+    damage_over_time(e.t("dot.damage") / e.t("dot.interval"), 0., 0., e.t("dot.duration")),
+    enrage_low_hp(e.t("selfbuff.hp_ratio"), 0., e.t("selfbuff.attack_speed")),
+    skill_attack(0., e.t("rangedamage.attack@damage"), 0., 1.4, e.t("rangedamage.interval")),
+]

@@ -14,7 +14,7 @@ struct Kazimierz {
     deploys: u32,
     pending: bool,
     rider: Option<(f64, LayerScale)>,
-    hand: Vec<usize>,
+    calls_hand: bool,
     legacy: Option<Legacy>,
     /// Track each member's latest successful cast for its extra-damage window.
     cast_at: std::collections::HashMap<usize, f64>,
@@ -68,11 +68,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
                 ),
             )
         }),
-        hand: if power && !legacy {
-            hand_slots(ctx.player, BOND, true)
-        } else {
-            Vec::new()
-        },
+        calls_hand: power && !legacy,
         legacy: (power && legacy).then(|| Legacy {
             interval: n(&p["damage_interval"]),
             radius: n(&p["range_radius"]),
@@ -207,8 +203,7 @@ fn legacy_rider(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64) {
     else {
         return;
     };
-    let mut rider = DamageEvent::new(None, DamageType::True, scale * b.actors()[source].attack());
-    rider.credit = Some(source);
+    let mut rider = DamageEvent::sourceless(DamageType::True, scale * b.actors()[source].attack(), Some(source), Some(source));
     rider.attack_type = AttackType::Addition;
     rider.calculation = Calculation::Precomputed;
     rider.can_dodge = false;
@@ -234,10 +229,8 @@ pub(super) fn install_hooks(h: &mut Hooks) {
             .on_death_context
             .on(0, false, |b, unit, reason, _, _| {
                 let actor = &b.actors()[unit];
-                // A knock-out a revive card already answered keeps its piece.
                 if reason != DeathReason::Killed
                     || !actor.is_waiting_operator()
-                    || actor.has_reborn_card()
                     || !actor.unit_content().is_some_and(|op| {
                         op.deployment_position
                             == Some(simcore_model::unit_content::DeploymentPosition::Melee)
@@ -248,18 +241,12 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                 let Some((effects, local)) = b.owner_effects(unit) else {
                     return;
                 };
-                let Some(cfg) = effects
+                if effects
                     .seat_state
                     .get::<Kazimierz>()
-                    .filter(|cfg| cfg.members.contains(&local))
-                else {
-                    return;
-                };
-                let tile = actor.tile();
-                for slot in cfg.hand.clone() {
-                    if b.spawn_bench_operator(unit, slot, tile).is_some() {
-                        break;
-                    }
+                    .is_some_and(|cfg| cfg.calls_hand && cfg.members.contains(&local))
+                {
+                    b.mark_bench_switch(unit, &[BOND.into()]);
                 }
             });
     });

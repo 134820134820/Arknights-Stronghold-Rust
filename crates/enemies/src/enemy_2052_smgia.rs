@@ -1,7 +1,7 @@
 use super::*;
 use simcore_model::combat::Status;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     every: f64,
     stun: f64,

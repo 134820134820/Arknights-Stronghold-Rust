@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, StatusEvent};
-use std::rc::Rc;
+use simcore_engine::engine::{Battle, DT, DamageEvent, StatusEvent};
 
 const S1: &str = "skchr_cello_1";
 const S2: &str = "skchr_cello_2";
@@ -31,7 +30,6 @@ struct Cello {
 struct Memory {
     partner: Option<usize>,
     pick: f64,
-    tango: f64,
 }
 
 pub(super) fn configure(
@@ -68,7 +66,7 @@ pub(super) fn configure(
         _ => return Err(format!("unknown Virtuosa skill {}", skill.id)),
     }
     u.install_owned_hooks = Some(install_owned);
-    u.kit_config = Some(Rc::new(Cello {
+    u.kit_config = Some(std::sync::Arc::new(Cello {
         element_ratio: n(bb, "ep_damage_ratio", 0.),
         song: n(t0, "ep_damage_ratio", 0.),
         sluggish: n(t0, "sluggish", 0.),
@@ -127,24 +125,22 @@ fn pick_partner(b: &mut Battle, i: usize) {
     m.partner = partner;
 }
 
-fn tango_tick(b: &mut Battle, i: usize) {
-    let mem = b.actor_mut(i).content_mut().get_or_default::<Memory>();
-    mem.tango += DT;
-    if mem.tango < 0.5 {
-        return;
-    }
-    mem.tango = 0.;
-    let Some(c) = b.actors()[i].unit_config::<Cello>() else {
-        return;
+/// The ally with the highest base HP, ATK and DEF in range each have that stat raised while S3 is on.
+fn hold_tango(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    let on = live(b, i) && a.active && a.skill_definition().is_some_and(|s| s.id == S3);
+    let values = a.unit_config::<Cello>().unwrap().tango;
+    let tops = if on {
+        [
+            top(other_operators(b, i), |j| b.actors()[j].base_hp()),
+            top(other_operators(b, i), |j| {
+                b.actors()[j].unit_content().map_or(0., |u| u.stats.atk)
+            }),
+            top(other_operators(b, i), |j| b.actors()[j].base_defenses().0),
+        ]
+    } else {
+        [None; 3]
     };
-    let values = c.tango;
-    let tops = [
-        top(other_operators(b, i), |j| b.actors()[j].base_hp()),
-        top(other_operators(b, i), |j| {
-            b.actors()[j].unit_content().map_or(0., |u| u.stats.atk)
-        }),
-        top(other_operators(b, i), |j| b.actors()[j].base_defenses().0),
-    ];
     for (((key, attr), amount), target) in [
         ("cello:tango:hp", "hpPct"),
         ("cello:tango:atk", "atkPct"),
@@ -154,23 +150,28 @@ fn tango_tick(b: &mut Battle, i: usize) {
     .zip(values)
     .zip(tops)
     {
-        if let Some(j) = target {
-            let mut f = Buff::new(key, json!({(attr): amount}));
-            f.left = 0.75;
-            f.source = Some(i);
-            b.actor_mut(j).put(f);
-        }
+        b.lease_on(target.as_slice(), key, i, amount, || json!({(attr): amount}));
     }
 }
 
-fn fragile_aura(b: &mut Battle, i: usize, fragile: f64, only_burst: bool) {
-    for j in b.range_targets_in_index_order(i, false) {
-        if !only_burst || has_burst(b, j) {
-            let mut status = StatusEvent::new(Status::ElementalFragile, 0.4);
-            status.value = Some(fragile);
-            b.apply_status(Some(i), j, status);
+/// 元素脆弱 on every enemy in range (the module), or on those in 元素爆发 (the talent, stronger during S3): one status,
+/// so an enemy both reach has the stronger.
+fn hold_fragile(b: &mut Battle, i: usize) {
+    let c = b.actors()[i].unit_config::<Cello>().unwrap();
+    let (module, talent) = (c.module_fragile, c.fragile * boost(b, i, c));
+    let foes = if live(b, i) { b.range_targets_in_index_order(i, false) } else { Vec::new() };
+    let all = 0..b.actors().len();
+    b.lease_status_by(all, Status::ElementalFragile.key(), i, |b, j| {
+        let mut value = 0.;
+        if foes.contains(&j) {
+            value = f64::max(module, if has_burst(b, j) { talent } else { 0. });
         }
-    }
+        (value > 0.).then(|| {
+            let mut status = StatusEvent::new(Status::ElementalFragile, f64::INFINITY);
+            status.value = Some(value);
+            status
+        })
+    });
 }
 
 #[derive(Debug, Default)]
@@ -201,19 +202,79 @@ fn install_mind_reconstruction(b: &mut Battle, i: usize, amp: f64) {
     }
 }
 
+/// The third module's damage on `enemy`, from `source`.
+#[derive(Clone, Copy, Debug)]
+struct Decay {
+    enemy: usize,
+    source: usize,
+    amount: f64,
+    next: f64,
+}
+
+#[derive(Debug, Default)]
+struct Decays {
+    running: Vec<Decay>,
+    /// (塑心, enemy) of the current bursts she has already met.
+    met: Vec<(usize, usize)>,
+}
+
+/// One frame of the third module's damage. It starts on an enemy as its apoptosis burst starts (or as she
+/// arrives in one): an enemy has one whoever gave it, with its value (S3 included) fixed then, a hit at once and
+/// one every `interval` until the burst or its 塑心 is gone.
+fn decay(b: &mut Battle, now: f64, slots: &[usize]) {
+    let sources: Vec<usize> = slots
+        .iter()
+        .copied()
+        .filter(|&i| live(b, i) && b.actors()[i].unit_config::<Cello>().unwrap().dot > 0.)
+        .collect();
+    if sources.is_empty() && b.content().get::<Decays>().is_none() {
+        return;
+    }
+    let bursting: Vec<usize> =
+        (0..b.actors().len()).filter(|&j| b.actors()[j].is_enemy() && live(b, j) && has_burst(b, j)).collect();
+    let mut state = std::mem::take(b.content_mut().get_or_default::<Decays>());
+    state.running.retain(|d| sources.contains(&d.source) && bursting.contains(&d.enemy));
+    state.met.retain(|(i, j)| sources.contains(i) && bursting.contains(j));
+    let mut due = Vec::new();
+    for &j in &bursting {
+        for &i in &sources {
+            if state.met.contains(&(i, j)) {
+                continue;
+            }
+            state.met.push((i, j));
+            if !state.running.iter().any(|d| d.enemy == j) {
+                let c = b.actors()[i].unit_config::<Cello>().unwrap();
+                state.running.push(Decay { enemy: j, source: i, amount: c.dot * boost(b, i, c), next: now });
+            }
+        }
+    }
+    for d in &mut state.running {
+        if now + 1e-9 >= d.next {
+            d.next += b.actors()[d.source].unit_config::<Cello>().unwrap().dot_interval;
+            due.push((d.enemy, d.source, d.amount));
+        }
+    }
+    *b.content_mut().get_or_default::<Decays>() = state;
+    for (j, source, amount) in due {
+        let mut hit = DamageEvent::sourceless(DamageType::Elemental, amount, None, Some(source));
+        hit.element = Some(APOPTOSIS);
+        hit.can_dodge = false;
+        hit.tags = vec!["talent", "elementDmg"];
+        b.deal_damage(j, hit);
+    }
+}
+
+pub(super) fn install(h: &mut Hooks) {
+    on_kit_tick::<Cello>(h, decay);
+}
+
 fn install_owned(b: &mut Battle, i: usize) {
     let c = b.actors()[i].unit_config::<Cello>().unwrap();
     let (amp, elite) = (c.amp, c.elite);
     let skill = b.actors()[i].skill_definition().map(|s| s.id.as_str());
     let (s1, s2) = (skill == Some(S1), skill == Some(S2));
-    let (song, sluggish, fragile, module_fragile, dot, interval) = (
-        c.song,
-        c.sluggish,
-        c.fragile,
-        c.module_fragile,
-        c.dot,
-        c.dot_interval,
-    );
+    let (song, sluggish, fragile, module_fragile) =
+        (c.song, c.sluggish, c.fragile, c.module_fragile);
     b.every_owned_effect(i, 1., false, move |b| {
         if live(b, i) {
             for j in b.range_targets_in_index_order(i, false) {
@@ -241,45 +302,11 @@ fn install_owned(b: &mut Battle, i: usize) {
                 }
             });
     }
-    if fragile > 0. {
-        b.every_owned_effect(i, 0.25, false, move |b| {
-            if live(b, i)
-                && let Some(c) = b.actors()[i].unit_config::<Cello>()
-            {
-                fragile_aura(b, i, fragile * boost(b, i, c), true);
-            }
-            true
-        });
+    if fragile > 0. || module_fragile > 0. {
+        b.hold_aura_on(i, Watch::ANYONE, move |b| hold_fragile(b, i));
     }
-    if dot > 0. {
-        b.every_owned_effect(i, interval, false, move |b| {
-            if live(b, i)
-                && let Some(c) = b.actors()[i].unit_config::<Cello>()
-            {
-                let amount = dot * boost(b, i, c);
-                for j in 0.. {
-                    if j >= b.actors().len() {
-                        break;
-                    }
-                    if b.actors()[j].is_enemy() && live(b, j) && has_burst(b, j) {
-                        let mut hit = DamageEvent::new(Some(i), DamageType::Elemental, amount);
-                        hit.element = Some(APOPTOSIS);
-                        hit.can_dodge = false;
-                        hit.tags = vec!["talent", "elementDmg"];
-                        b.deal_damage(j, hit);
-                    }
-                }
-            }
-            true
-        });
-    }
-    if module_fragile > 0. {
-        b.every_owned_effect(i, 0.25, false, move |b| {
-            if live(b, i) {
-                fragile_aura(b, i, module_fragile, false);
-            }
-            true
-        });
+    if b.actors()[i].skill_definition().is_some_and(|s| s.id == S3) {
+        b.hold_aura(i, move |b| hold_tango(b, i));
     }
     let h = b.hooks_mut();
     if s1 {
@@ -315,31 +342,20 @@ fn install_owned(b: &mut Battle, i: usize) {
         if b.hook_owner() != Some(i) {
             return;
         }
-        match s.id.as_str() {
-            S2 => pick_partner(b, i),
-            S3 => {
-                b.actor_mut(i)
-                    .content_mut()
-                    .get_or_default::<Memory>()
-                    .tango = f64::INFINITY
-            }
-            _ => {}
+        if s.id.as_str() == S2 {
+            pick_partner(b, i);
         }
     });
     h.on_skill_tick.on_owned(i, 0, false, |b, i, s| {
         if b.hook_owner() != Some(i) {
             return;
         }
-        match s.id.as_str() {
-            S2 => {
-                let m = b.actor_mut(i).content_mut().get_or_default::<Memory>();
-                m.pick -= DT;
-                if m.pick <= 0. || !m.partner.is_some_and(|j| live(b, j)) {
-                    pick_partner(b, i);
-                }
+        if s.id.as_str() == S2 {
+            let m = b.actor_mut(i).content_mut().get_or_default::<Memory>();
+            m.pick -= DT;
+            if m.pick <= 0. || !m.partner.is_some_and(|j| live(b, j)) {
+                pick_partner(b, i);
             }
-            S3 => tango_tick(b, i),
-            _ => {}
         }
     });
     h.on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {

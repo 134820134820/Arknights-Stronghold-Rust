@@ -71,14 +71,21 @@ pub(super) fn install(h: &mut Hooks) {
                     reset(b, unit, Glove::hurt);
                 }
             });
-        for seat in 0..b.player_effect_rosters().count() {
-            for index in 0..b.field_effects(seat).seat_hooks::<Glove>().len() {
-                start_timer(b, seat, index);
-            }
-        }
+        start(b, Landing::Opening);
     });
     h.on_deploy
         .on(0, false, |b, unit, _| reset(b, unit, Glove::deployed));
+}
+
+pub(super) fn start(b: &mut Battle, landing: Landing) {
+    for seat in 0..b.player_effect_rosters().count() {
+        for index in 0..b.field_effects(seat).seat_hooks::<Glove>().len() {
+            let (effects, roster) = b.player_effect_roster(seat);
+            if landing.takes(roster.start + effects.seat_hooks::<Glove>()[index].unit) {
+                start_timer(b, seat, index);
+            }
+        }
+    }
 }
 
 pub(super) fn lend(b: &mut Battle, unit: usize, tag: &str, p: &Value) {

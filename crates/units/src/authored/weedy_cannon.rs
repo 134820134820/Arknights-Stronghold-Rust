@@ -13,7 +13,7 @@ struct Cannon {
     attack: f64,
 }
 #[derive(Debug, Default)]
-struct Clock(f64);
+struct Clock(HeldClock);
 pub(super) fn configure(
     owner: &UnitContent,
     u: &mut UnitContent,
@@ -56,7 +56,7 @@ pub(super) fn configure(
     u.initial_token_flags
         .after
         .push(("trait:weedyCannon", json!({"noHeal":true})));
-    u.kit_config = Some(Rc::new(Cannon {
+    u.kit_config = Some(std::sync::Arc::new(Cannon {
         shot,
         force: n(boost, "base_force_level", 0.),
         life: n(talent("duration", ""), "duration", 20.),
@@ -109,7 +109,7 @@ fn shoot(b: &mut Battle, j: usize) {
 /// Weedy's third skill activates each available
 /// cannon within the specified Manhattan distance.
 pub(super) fn trigger_within(b: &mut Battle, i: usize, dist: f64) {
-    for j in 0..b.operator_count() {
+    for j in b.ally_indices().collect::<Vec<_>>() {
         let a = &b.actors()[j];
         if a.alive
             && a.summon_owner() == Some(i)
@@ -140,21 +140,20 @@ fn install_cannon(b: &mut Battle, j: usize) {
             b.respawn_hand_token_after(j, c.delay)
         }
     });
-    h.on_tick.on_owned(j, 0, false, |b, _| {
-        let j = b.hook_owner().unwrap();
+    h.on_tick.when(j, 0, Watch::ALLIES, move |b, _| {
         let Some(c) = b.actors()[j].unit_config::<Cannon>().cloned() else {
-            return;
+            return ON_CHANGE;
         };
         let Some(i) = b.actors()[j].summon_owner() else {
-            return;
+            return ON_CHANGE;
         };
         let key = format!("talent:weedy:cannonAtk:{}", j + 1);
         if !b.actors()[j].alive || !b.actors()[i].alive || !beside(b, j, i) {
-            b.actor_mut(j).content_mut().get_or_default::<Clock>().0 = 0.;
+            b.actor_mut(j).content_mut().get_or_default::<Clock>().0 = HeldClock::default();
             if c.attack != 0. {
                 b.actor_mut(i).remove(&key)
             }
-            return;
+            return ON_CHANGE;
         }
         if c.attack != 0. && !b.actors()[i].buffs.iter().any(|v| v.key == key) {
             let mut m = Buff::new(&key, json!({"atkPct":c.attack}));
@@ -162,17 +161,21 @@ fn install_cannon(b: &mut Battle, j: usize) {
             b.actor_mut(i).put(m);
         }
         if c.iv > 0. && c.sp > 0. {
-            let acc = &mut b.actor_mut(j).content_mut().get_or_default::<Clock>().0;
-            *acc += DT;
+            let tick = b.tick;
+            let clock = &mut b.actor_mut(j).content_mut().get_or_default::<Clock>().0;
+            clock.run(tick, true);
             let mut count = 0;
-            while *acc + 1e-9 >= c.iv {
-                *acc -= c.iv;
+            while clock.seconds + 1e-9 >= c.iv {
+                clock.seconds -= c.iv;
                 count += 1;
             }
+            let next = clock.reaches(c.iv);
             for _ in 0..count {
                 b.gain_skill_points(i, c.sp, SpSource::Talent, SpGainOptions::default());
             }
+            return next;
         }
+        ON_CHANGE
     });
     h.on_skill_open.on_owned(j, 0, false, |b, j, _| {
         if b.hook_owner() != Some(j) {

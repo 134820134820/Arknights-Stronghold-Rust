@@ -1,1 +1,1 @@
-abilities 3043 "crshd"
+abilities 3043 "crshd" |e| vec![front_reduction(e.t("weakness.damage_resistance")), neural(e.t("block.ep_damage_ratio"))]

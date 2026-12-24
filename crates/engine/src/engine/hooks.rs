@@ -1,5 +1,6 @@
 use super::*;
-use std::{cell::Cell, collections::HashSet};
+pub use super::presence::Watch;
+use std::cell::Cell;
 
 #[derive(Clone, Debug)]
 pub struct Subscription(Rc<Cell<bool>>);
@@ -15,7 +16,27 @@ struct Listener<F> {
     priority: i32,
     once: bool,
     handle: Subscription,
+    rest: Option<Rest>,
 }
+
+/// Lets a listener sleep: until something in `watch` changes from what it last ran at, or its time comes.
+#[derive(Clone)]
+struct Rest {
+    watch: Watch,
+    seen: Cell<u64>,
+    /// What its last call returned.
+    wake: Rc<Cell<f64>>,
+}
+
+impl Rest {
+    #[inline]
+    fn asleep(&self, b: &Battle, now: f64) -> bool {
+        now < self.wake.get() - 1e-6 && self.seen.get() == self.watch.count(&b.buff_seq)
+    }
+}
+
+/// For a `TickEvent::when` listener: nothing but a change wakes it.
+pub const ON_CHANGE: f64 = f64::INFINITY;
 
 pub struct Event<F>(Rc<Vec<Listener<F>>>);
 impl<F> Default for Event<F> {
@@ -31,6 +52,7 @@ impl<F: Clone> Clone for Listener<F> {
             priority: self.priority,
             once: self.once,
             handle: self.handle.clone(),
+            rest: self.rest.clone(),
         }
     }
 }
@@ -75,6 +97,16 @@ impl<F: Clone> Event<F> {
         once: bool,
         callback: F,
     ) -> Subscription {
+        self.listen(owner, priority, once, None, callback)
+    }
+    fn listen(
+        &mut self,
+        owner: Option<usize>,
+        priority: i32,
+        once: bool,
+        rest: Option<Rest>,
+        callback: F,
+    ) -> Subscription {
         let handle = Subscription(Rc::new(Cell::new(false)));
         let list = Rc::make_mut(&mut self.0);
         list.retain(|h| !h.handle.0.get());
@@ -87,6 +119,7 @@ impl<F: Clone> Event<F> {
                 priority,
                 once,
                 handle: handle.clone(),
+                rest,
             },
         );
         handle
@@ -133,6 +166,58 @@ capturing_event!(DamageTakenEvent(usize, &DamageEvent, f64));
 capturing_event!(DamageHitEvent(usize, &mut DamageEvent));
 capturing_event!(AttackEvent(usize, &[usize], bool, Option<&[(usize, u32)]>));
 capturing_event!(TickEvent(f64));
+capturing_event!(BlockEvent(usize, usize));
+
+impl TickEvent {
+    /// Call `run` at the end of a frame in which something in `watch` has changed since its last call, and once the
+    /// time that call returned has come (`ON_CHANGE`: never; the time it was given: the next frame too).
+    /// `watch` has to name all that `run` reads besides the clock; what `Watch` has no part for belongs in a listener of
+    /// every frame (`on`). `Battle::audit` calls it in the other frames too, and checks that it does nothing and still
+    /// names the same time.
+    #[track_caller]
+    pub fn when(
+        &mut self,
+        owner: impl Into<Option<usize>>,
+        priority: i32,
+        watch: Watch,
+        run: impl Fn(&mut Battle, f64) -> f64 + 'static,
+    ) -> Subscription {
+        let place = std::panic::Location::caller();
+        let wake = Rc::new(Cell::new(f64::NEG_INFINITY));
+        let rest = Rest {
+            watch,
+            seen: Cell::default(),
+            wake: Rc::clone(&wake),
+        };
+        let call = move |b: &mut Battle, now: f64| {
+            if !b.hooks.idle {
+                wake.set(run(b, now));
+                return;
+            }
+            let state = |b: &Battle| (b.buff_seq.revision(), Watch::HEALTH.count(&b.buff_seq));
+            let before = state(b);
+            let next = run(b, now);
+            if before != state(b) || next < wake.get() - 1e-6 {
+                b.fault.get_or_insert_with(|| format!("listener that depends on more than it watches: {place}"));
+            }
+        };
+        self.0.listen(owner.into(), priority, false, Some(rest), Rc::new(call))
+    }
+
+    /// `when` for a listener that does not depend on the clock.
+    #[track_caller]
+    pub fn watch(
+        &mut self,
+        owner: impl Into<Option<usize>>,
+        watch: Watch,
+        run: impl Fn(&mut Battle, f64) + 'static,
+    ) -> Subscription {
+        self.when(owner, 0, watch, move |b, now| {
+            run(b, now);
+            ON_CHANGE
+        })
+    }
+}
 capturing_event!(SkillTickEvent(usize, &SkillContent));
 
 impl SkillTickEvent {
@@ -157,15 +242,18 @@ macro_rules! events {
         pub struct Hooks {
             $($vis $name: events!(@event (fn(&mut Battle,$($ty),*)) $($event)?),)*
             // Only set during unit registration. Custom registries remain unrestricted.
-            kits: Option<HashSet<String>>,
+            kits: Option<Vec<u64>>,
             depth: usize,
             owner: Option<usize>,
             stopped: [bool; 32],
+            /// The listener called sleeps and has nothing to do (`Battle::audit` checks it).
+            idle: bool,
         }
         impl Hooks {
             pub fn may_use_kit(&self, kit: &str, skills: &[&str]) -> bool {
                 self.kits.as_ref().is_none_or(|keys| {
-                    keys.contains(kit) || skills.iter().any(|&id| keys.contains(id))
+                    let listed = |name: &str| keys.binary_search(&kit_id(name)).is_ok();
+                    listed(kit) || skills.iter().any(|&id| listed(id))
                 })
             }
 
@@ -203,9 +291,18 @@ macro_rules! events {
                 self.hooks.depth += 1;
                 let previous_owner = self.hooks.owner;
                 for listener in listeners.iter() {
+                    let mut idle = false;
+                    if let Some(rest) = &listener.rest {
+                        idle = rest.asleep(self, self.time());
+                        if idle && self.buff_seq.may_skip() {
+                            continue;
+                        }
+                        rest.seen.set(rest.watch.count(&self.buff_seq));
+                    }
                     if listener.handle.0.get() {
                         continue;
                     }
+                    self.hooks.idle = idle;
                     self.hooks.owner = listener.owner;
                     (listener.callback)(self, $($arg),*);
                     if listener.once {
@@ -288,12 +385,15 @@ events! {
     pub on_ammo_used(unit:usize, left:u32, skill:&SkillContent),
     pub on_skill_ammo_cost(unit:usize, cost:&mut usize),
     pub on_bard_regen(unit:usize, target:usize, value:&mut f64),
-    pub on_blocked(blocker:usize, enemy:usize),
+    pub on_blocked(blocker:usize, enemy:usize) = BlockEvent,
+    /// An operator let go of an enemy: neither lists the other any more.
+    pub on_unblocked(blocker:usize, enemy:usize) = BlockEvent,
     pub on_damage_applied(target:usize, damage:&DamageEvent, amount:f64, hp_removed:f64),
     pub on_damage_before_apply(target:usize, damage:&mut DamageEvent, amount:&mut f64),
     /// Resolve this event after dodge, block and
     /// shields but before HP changes or death. A
     /// shield may have absorbed the entire hit.
+    /// The target answers the damage: damage without a source lands too.
     pub on_damage_landing(target:usize, damage:&DamageEvent, amount:f64),
     pub on_damage_output(target:usize, damage:&mut DamageEvent, amount:&mut f64),
     pub on_dodge(target:usize, damage:&DamageEvent, cancelled:bool),
@@ -311,6 +411,8 @@ events! {
     pub on_boomerang_onward(unit:usize, flight:&ReturningAttack, target:Option<usize>, point:(f64,f64), handled:&mut bool),
     pub on_sp_gain(unit:usize, amount:&mut f64, source:SpSource, skill:&SkillContent),
     pub on_death_context(unit:usize, reason:DeathReason, killer:Option<usize>, dying:bool),
+    /// A hand chess took over from an operator that left.
+    pub on_bench_switch(left:usize, arrived:usize),
     pub on_bond_layer_gain(player:&str,bond:&str,source:Option<usize>,tile:Option<Tile>,reason:&str,amount:&mut f64),
     pub on_layer_gain(bond:&str, source:Option<usize>, reason:&str, amount:&mut f64),
     pub install_unit(unit:usize),
@@ -325,6 +427,8 @@ events! {
     pub on_before_skill_cleanup(unit:usize),
     pub on_knockout(unit:usize),
     pub on_deploy(i:usize,initial:bool),
+    /// The entrance is over. Follows on_deploy at once for a unit without one.
+    pub on_located(i:usize,initial:bool),
     pub on_predefined_deployment_poll(seat:usize),
     pub on_before_attack(source:usize, targets:&mut Vec<usize>, is_skill:bool, profile:&mut StrikeProfile),
     pub on_select_attack_targets(source:usize, targets:&mut Vec<usize>),
@@ -366,6 +470,13 @@ events! {
 }
 
 impl Hooks {
+    /// Drop what `hold_aura` and `hold_block_aura` run for `owner`.
+    pub(super) fn remove_auras(&mut self, owner: usize) {
+        self.on_tick.remove_owner(owner);
+        self.on_blocked.remove_owner(owner);
+        self.on_unblocked.remove_owner(owner);
+    }
+
     /// Sample the live HP ratio once per tick, independently of the events emitted by a hit or heal.
     pub fn on_hp_tick(&mut self, unit: usize, check: impl Fn(&mut Battle, usize, f64) + 'static) {
         self.on_tick.on_owned(unit, 0, false, move |battle, _| {
@@ -380,7 +491,7 @@ impl Hooks {
     pub(super) fn build(
         install_units: fn(&mut Self),
         install_effects: fn(&mut Self),
-        kits: Option<HashSet<String>>,
+        kits: Option<Vec<u64>>,
     ) -> Self {
         let mut h = Self::default();
         // A move deployment refreshes the terrain effect without resetting contact.
@@ -393,9 +504,7 @@ impl Hooks {
         unit_runtime::install(&mut h);
         super::doll::install(&mut h);
         install_effects(&mut h);
-        h.on_tick.on(0, false, |b, _| {
-            b.tick_stacking_speed();
-        });
+        h.on_tick.when(None, 0, Watch::ANYONE, |b, _| b.tick_stacking_speed());
         wave_runtime::install(&mut h);
         effect_runtime::install(&mut h);
         h.kits = kits;
@@ -407,37 +516,13 @@ impl Hooks {
 
 /// Register in authored order, before the first deployment. A future reinforcement
 /// can already be listening while it is still on a bench or in a player's hand.
-pub(super) fn field_kits(units: &Value, effects: &Value) -> HashSet<String> {
-    let mut keys = HashSet::new();
-    let mut include = |def: &Value| {
-        // A full loadout uses kitKey, a map actor uses id, and some listeners
-        // observe a character or a skill directly (including shared skills).
-        for v in [
-            &def["kitKey"],
-            &def["id"],
-            &def["charId"],
-            &def["skill"]["id"],
-        ] {
-            if let Some(key) = v.as_str() {
-                keys.insert(key.to_owned());
-            }
-        }
-    };
-    // The pack includes command reserves in units, for every player.
-    for area in ["units", "bench"] {
-        for seat in list(&units[area]) {
-            for row in list(seat) {
-                include(&row["definition"]);
-            }
-        }
-    }
-    for (_, def) in effects["mapUnits"].as_object().into_iter().flatten() {
-        include(def);
-    }
-    for (_, def) in effects["synergies"].as_object().into_iter().flatten() {
-        include(&def["summon"]);
-    }
-    keys
+pub(super) fn field_kits(field: &FieldRows) -> Vec<u64> {
+    // The rows include command reserves in units, for every player.
+    let pieces = field.units.iter().chain(&field.bench).flatten();
+    let pieces = pieces.flat_map(|row| &row.kits);
+    let mut kits: Vec<_> = pieces.chain(field.effect_kits.iter()).copied().collect();
+    kits.sort_unstable();
+    kits
 }
 
 #[cfg(test)]
@@ -445,18 +530,18 @@ mod tests {
     use super::*;
     #[test]
     fn kit_selection_covers_future_entries_and_skill_aliases() {
-        let units = json!({
+        let field = FieldRows::from_value(&json!({"unit":{
             "units":[[{"definition":{"kitKey":"board","charId":"alias"}}],
                      [{"definition":{"skill":{"id":"shared"}}}]],
             "bench":[[],[{"definition":{"kitKey":"reserve"}}]]
-        });
-        let effects = json!({
+        },"effect":{
             "mapUnits":{"m":{"id":"map"}},
             "synergies":{"later":{"summon":{"id":"summon"}}}
-        });
+        }}))
+        .unwrap();
         let mut hooks = Hooks::default();
         assert!(hooks.may_use_kit("unlisted", &[]));
-        hooks.kits = Some(field_kits(&units, &effects));
+        hooks.kits = Some(field_kits(&field));
         for key in ["board", "alias", "reserve", "map", "summon"] {
             assert!(hooks.may_use_kit(key, &[]), "{key}");
         }

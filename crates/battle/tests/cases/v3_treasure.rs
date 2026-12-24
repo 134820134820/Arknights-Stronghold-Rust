@@ -23,7 +23,7 @@ fn only_walking_enemies_destroy_the_chest_and_cancel_its_reward() {
         let input = spec_check::decode(spec).unwrap();
         let data = pack.resolve_input(&input).unwrap();
         let mut battle =
-            Battle::from_input(registry::CONTENT, &input, data.rows(), pack.effects()).unwrap();
+            Battle::from_input(registry::CONTENT, &input, &data, pack.shared_effects()).unwrap();
         for _ in 0..3000 {
             battle.advance_tick();
             if battle.result.is_some() || battle.fault().is_some() {

@@ -5,7 +5,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> f64 {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    prepare_strike: Some(|battle, enemy, ability, targets, _| {
+    lock_targets: Some(|battle, enemy, ability, targets| {
         let radius = *ability.config::<f64>().unwrap();
         let (x, y) = battle.actors()[enemy].position();
         let infected = battle.terrain_at_actor(enemy) == Some("infection");

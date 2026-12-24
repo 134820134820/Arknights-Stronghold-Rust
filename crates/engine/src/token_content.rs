@@ -46,23 +46,11 @@ struct Reinforcement(Option<usize>);
 pub(super) fn attach(
     actors: &mut [Actor],
     inputs: &[Value],
-    rows: &[Value],
-    definitions: &[Value],
+    rows: &[Arc<UnitRow>],
 ) -> SimResult<()> {
-    for (i, row) in rows.iter().take(actors.len()).enumerate() {
-        let mut defs = row["summons"].clone();
-        // The summon the operator comes with is given apart from the ones it can switch to.
-        if let Some(own) = definitions.get(i).filter(|v| v.is_object()) {
-            let def = &own["definition"];
-            let id = def["id"]
-                .as_str()
-                .ok_or("missing reinforcement definition")?;
-            if defs[id].is_null() {
-                defs[id] = def.clone();
-            }
-        }
-        if defs.as_object().is_some_and(|v| !v.is_empty()) {
-            actors[i].fields.content.insert(SummonDefinitions(defs));
+    for (actor, row) in actors.iter_mut().zip(rows) {
+        if !row.summons.is_empty() {
+            actor.fields.content.insert(Loadout(row.clone()));
         }
     }
     for (i, input) in inputs
@@ -83,7 +71,7 @@ pub(super) fn attach(
                 actors[i].key
             ));
         };
-        let def = &rows[i]["definition"];
+        let def = &rows[i].definition;
         let accepted = if let (Some(bind), Some(token)) = (host.board_token, actors[i].op.as_mut())
         {
             bind(&host, Rc::make_mut(token), def)?
@@ -110,14 +98,14 @@ pub(super) struct BoardCards {
 }
 
 impl BoardCards {
-    pub(super) fn attach(&mut self, start: usize, actors: &mut [Actor], rows: &[Value]) {
+    pub(super) fn attach(&mut self, start: usize, actors: &mut [Actor], rows: &[Arc<UnitRow>]) {
         self.selected.resize(start + actors.len(), None);
         let mut by_host_card = Vec::<(Option<usize>, String, usize)>::new();
         for (local, actor) in actors.iter_mut().enumerate() {
             let Some(token) = actor.token.filter(|t| t.kind == TokenKind::Hand) else {
                 continue;
             };
-            let def = &rows[local]["definition"];
+            let def = &rows[local].definition;
             let shared = by_host_card.iter().find_map(|(owner, key, index)| {
                 (*owner == token.owner && key == actor.key()).then_some(*index)
             });
@@ -162,27 +150,26 @@ struct TokenRoutes(Vec<Vec<Tile>>);
 pub(super) fn prepare_routes(
     content: &mut ContentState,
     spawns: &[Value],
-    data: &Value,
+    routes: &[RouteRow],
 ) -> SimResult<()> {
-    let rows = list(&data["routes"]);
     let used: BTreeSet<usize> = spawns
         .iter()
         .filter(|s| !s["route"].is_object())
         .map(|s| num(s, "routeIndex", 0.0) as usize)
-        .filter(|&i| rows.get(i).is_some_and(|r| r["motion"] != "FLY"))
+        .filter(|&i| routes.get(i).is_some_and(|r| !r.fly))
         .collect();
-    let routes = rows
+    let routes = routes
         .iter()
         .enumerate()
-        .filter(|(i, r)| r["motion"] != "FLY" && (used.is_empty() || used.contains(i)))
+        .filter(|(i, r)| !r.fly && (used.is_empty() || used.contains(i)))
         .map(|(_, r)| {
-            let mut path = vec![tile(&r["start"])?];
-            for cp in list(&r["checkpoints"]) {
-                if matches!(cp["type"].as_str(), Some("MOVE" | "APPEAR")) {
-                    path.push(tile(&cp["pos"])?);
+            let mut path = vec![whole_tile(r.start)?];
+            for cp in &r.checkpoints {
+                if matches!(cp.step, Step::Move | Step::Appear) {
+                    path.push(whole_tile(cp.place)?);
                 }
             }
-            path.push(tile(&r["end"])?);
+            path.push(whole_tile(r.end)?);
             Ok(path)
         })
         .collect::<SimResult<_>>()?;
@@ -212,7 +199,7 @@ fn extend_line(tiles: &mut BTreeSet<Tile>, (mut r, mut c): Tile, (end_r, end_c):
 }
 
 #[derive(Debug)]
-struct SummonDefinitions(Value);
+struct Loadout(Arc<UnitRow>);
 
 /// A summon whose category lacks DEFAULT cannot be selected by any enemy attack or skill
 /// (「不会受到攻击」). The category is fixed for the summon's lifetime, except for rally-point tokens,
@@ -224,8 +211,11 @@ fn enemies_cannot_select(key: &str) -> bool {
 
 impl Actor {
     /// The selected operator form, skill and module determine the summon variant.
+    pub fn summon_row(&self, id: &str) -> Option<&Arc<UnitRow>> {
+        self.content.get::<Loadout>()?.0.summon(id)
+    }
     pub fn summon_definition(&self, id: &str) -> Option<&Value> {
-        self.content.get::<SummonDefinitions>()?.0.get(id)
+        self.summon_row(id).map(|row| &*row.definition)
     }
 
     fn apply_token_flags(&mut self, def: &Value) {
@@ -350,7 +340,7 @@ impl Actor {
             return (!(can_overlap && self.is_summon() && self.flag(Flag::DeployOverlap)))
                 .then(|| self.rest_tile());
         }
-        if self.removed || self.op.is_none() || self.token.is_some_and(|t| t.removed) {
+        if self.removed || self.benched || self.op.is_none() || self.token.is_some_and(|t| t.removed) {
             return None;
         }
         (include_waiting || self.is_waiting_operator() && self.seq != 0 && self.respawn.is_finite())
@@ -547,8 +537,13 @@ impl Battle {
             }
         }
         a.fields.content.insert(MoveDeployment(true));
+        self.actors[i].entered_initially = false;
+        self.begin_entrance(i);
         self.on_deploy(i, false);
         self.actors[i].fields.content.insert(MoveDeployment(false));
+        if self.actors[i].alive && !self.actors[i].is_entering() {
+            self.locate(i);
+        }
         true
     }
 
@@ -702,8 +697,8 @@ impl Battle {
         tile: Tile,
         configure: impl FnOnce(&mut UnitContent, &Value),
     ) -> Option<usize> {
-        let def = self.actors[owner].summon_definition(id)?.clone();
-        self.spawn_defined_token(Some(owner), &def, tile, SummonPlacement::Tile, configure)
+        let row = self.actors[owner].summon_row(id)?.clone();
+        self.spawn_defined_token(Some(owner), &row, tile, SummonPlacement::Tile, configure)
     }
 
     /// The nearest free tile in the best terrain class of the player's half.
@@ -749,32 +744,32 @@ impl Battle {
     pub fn spawn_defined_token(
         &mut self,
         owner: impl Into<Option<usize>>,
-        def: &Value,
+        row: &UnitRow,
         tile: Tile,
         placement: SummonPlacement,
         configure: impl FnOnce(&mut UnitContent, &Value),
     ) -> Option<usize> {
-        self.spawn_defined_token_from(owner.into(), None, def, tile, placement, configure)
+        self.spawn_defined_token_from(owner.into(), None, row, tile, placement, configure)
     }
 
     /// Spawn an inline token for a player without attaching it to one of their operators.
     pub fn spawn_defined_token_for_seat(
         &mut self,
         seat: usize,
-        def: &Value,
+        row: &UnitRow,
         tile: Tile,
         placement: SummonPlacement,
         configure: impl FnOnce(&mut UnitContent, &Value),
     ) -> Option<usize> {
         self.field.players.get(seat)?;
-        self.spawn_defined_token_from(None, Some(seat), def, tile, placement, configure)
+        self.spawn_defined_token_from(None, Some(seat), row, tile, placement, configure)
     }
 
     fn spawn_defined_token_from(
         &mut self,
         owner: Option<usize>,
         seat: Option<usize>,
-        def: &Value,
+        row: &UnitRow,
         tile: Tile,
         placement: SummonPlacement,
         configure: impl FnOnce(&mut UnitContent, &Value),
@@ -785,15 +780,16 @@ impl Battle {
             } else {
                 "none"
             };
-        let mut content = match (self.registry.unit)(&json!({"definition": def}), mode) {
+        let mut content = match unit_content(self.registry.unit, row, mode) {
             Ok(unit) => unit,
             Err(reason) => {
                 self.fault.get_or_insert(reason);
                 return None;
             }
         };
+        let def = &*row.definition;
         configure(&mut content, def);
-        let name = def["name"].clone();
+        let name = row.name.clone();
         self.spawn_token_with_setup(
             Rc::new(content),
             name,
@@ -823,10 +819,8 @@ impl Battle {
             {
                 continue;
             }
-            self.actors[i].fields.blocker = Some(summon);
-            self.actors[summon].held.push(i);
             self.actors[i].moving = false;
-            self.on_blocked(summon, i);
+            self.hold_enemy(summon, i);
             added = true;
         }
         added
@@ -964,7 +958,7 @@ impl Battle {
         force_reduce: bool,
     ) -> bool {
         let a = &self.actors[i];
-        if a.op.is_none() || a.alive || a.removed || a.token.is_some_and(|t| t.removed) {
+        if a.op.is_none() || a.alive || a.removed || a.benched || a.token.is_some_and(|t| t.removed) {
             return false;
         }
         if tile.is_some_and(|p| !self.grid.inside(p)) {
@@ -1128,8 +1122,7 @@ impl Battle {
                 if !x.is_finite() || !y.is_finite() {
                     return None;
                 }
-                actor.fields.x = x;
-                actor.fields.y = y;
+                actor.place(x, y);
                 TokenKind::Mobile
             }
         };
@@ -1297,8 +1290,8 @@ impl Battle {
         if let Some(pursuit) = actor.pursuit.take() {
             pursuit.tick.remove();
         }
-        actor.fields.alive = false;
-        actor.fields.active = false;
+        actor.fields.presence.set_alive(false);
+        actor.fields.presence.set_active(false);
         // Board pieces retain their card and slot across a normal recycle.
         token.removed = actor.summon_card.is_none() || actor.removed;
         actor.fields.buffs.retain(|b| b.persist);
@@ -1321,7 +1314,7 @@ mod tests {
     #[test]
     fn reservations_follow_rest_tile_mobility_and_overlap() {
         let mut a = Actor::new("token".into(), (3, 4), Stats::default());
-        a.fields.alive = true;
+        a.fields.presence.set_alive(true);
         a.hover_to(8., 9.);
         assert_eq!(a.reservation(true, false), Some((3, 4)));
         a.clear_fallen_tile();
@@ -1336,7 +1329,7 @@ mod tests {
         a.persistent_token_flags("overlap", json!({"deployOverlap": true}));
         assert_eq!(a.reservation(false, false), Some((9, 8)));
         assert_eq!(a.reservation(false, true), None);
-        a.fields.alive = false;
+        a.fields.presence.set_alive(false);
         a.removed = true;
         assert_eq!(a.reservation(true, false), None);
     }
@@ -1352,7 +1345,7 @@ mod tests {
             ("token_10028_vigil_wolf", true),
         ] {
             let mut token = Actor::new(id.into(), (0, 0), Stats::default());
-            token.fields.alive = true;
+            token.fields.presence.set_alive(true);
             token.apply_token_flags(&Value::Null);
             assert_eq!(token.is_ally_aura_target(), selectable, "{id}");
             assert!(!token.flag(Flag::Invulnerable), "{id}");

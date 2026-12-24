@@ -1,9 +1,8 @@
 use super::*;
-use serde_json::json;
 use simcore_engine::engine::{
     AttackPath, AttackType, Battle, Buff, Calculation, DamageEvent, EnemyRelocation, HealOptions,
 };
-use std::{collections::HashSet, rc::Rc};
+use std::collections::HashSet;
 const S1: &str = "skchr_yu_1";
 const S2: &str = "skchr_yu_2";
 const S3: &str = "skchr_yu_3";
@@ -80,7 +79,7 @@ pub(super) fn configure(
     }
     let module = &d["moduleTalents"];
     u.install_owned_hooks = Some(install_yu);
-    u.kit_config = Some(Rc::new(Yu {
+    u.kit_config = Some(std::sync::Arc::new(Yu {
         host: s1.then(|| n(bb, "ep_damage_ratio", 0.)),
         protect: n(t, "damage_resistance", 0.),
         damage: n(t, "yu_t_1[enemy].atk_scale", 0.),
@@ -127,20 +126,10 @@ fn observe_host(b: &mut Battle, i: usize, _: &Buff, hit: &DamageEvent, _: f64, _
 
 fn install_yu(b: &mut Battle, i: usize) {
     let c = *b.actors()[i].unit_config::<Yu>().unwrap();
-    b.every_owned_effect(i, 0.1, false, move |b| {
+    b.hold_block_aura_on(i, Watch::ANYONE, move |b| {
         let a = &b.actors()[i];
-        if a.alive && !a.hidden && a.is_blocking() && c.protect > 0. {
-            let m = 1. - c.protect;
-            b.apply_strongest(
-                i,
-                "protect",
-                0.2,
-                c.protect,
-                json!({"physTakenMul":m,"artsTakenMul":m}),
-                Some(i),
-            );
-        }
-        true
+        let on = a.alive && !a.hidden && a.is_blocking() && c.protect > 0.;
+        b.lease_protect([i], i, |_, _| on.then_some(c.protect));
     });
     b.every_owned_effect(i, c.interval, false, move |b| {
         let a = &b.actors()[i];

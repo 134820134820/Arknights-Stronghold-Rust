@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Battle, Buff, Flag, HealOptions, hooks::Hooks};
-use std::rc::Rc;
 
 const S1: &str = "skchr_pallas_1";
 const S2: &str = "skchr_pallas_2";
@@ -60,7 +59,7 @@ pub(super) fn configure(
         }
         _ => unreachable!(),
     }
-    unit.kit_config = Some(Rc::new(Pallas {
+    unit.kit_config = Some(std::sync::Arc::new(Pallas {
         peak_hp: n(t0, "peak_performance.hp_ratio", 0.8),
         peak_atk: n(t0, "peak_performance.atk", 0.),
         heal: n(t1, "value", 0.),
@@ -150,7 +149,7 @@ fn peak(b: &mut Battle, _: f64, slots: &[usize]) {
             if !alive || (i != j && a.is_isolated()) {
                 continue;
             }
-            if c.peak_atk > 0. && minos(a) && a.hp_ratio() > c.peak_hp {
+            if c.peak_atk > 0. && a.hp_ratio() > c.peak_hp && minos(a) {
                 value = value.max(c.peak_atk);
             }
             if active && holder == Some(j) {

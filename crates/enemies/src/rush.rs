@@ -1,6 +1,6 @@
 use super::*;
 use simcore_engine::engine::DamageEvent;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     interval: f64,
     limit: u32,

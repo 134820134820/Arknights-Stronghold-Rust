@@ -1,1 +1,1 @@
-abilities 2916 "duckmi"
+abilities 2916 "duckmi" |e| vec![unblockable(), speed_burst(1. + e.t("run.attack@move_speed"))]

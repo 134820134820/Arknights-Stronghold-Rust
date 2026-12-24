@@ -1,1 +1,10 @@
-abilities 3049 "wolfLord"
+abilities 3049 "wolfLord" |e| vec![
+    phase_change(2.),
+    rebirth(e.t("Reborn.duration"), 1.),
+    invulnerable_phase(),
+    damage_reduction(e.t("Passive.damage_resistance")),
+    damage_over_time(0., 0., e.s("FearCage", "hp_ratio"), e.s("FearCage", "duration_bleed")),
+    aspd_down(50., 0., 1.5, 0.),
+    ramp_up(e.t("Passive2.atk"), 0.),
+    multi_hit(2.),
+]

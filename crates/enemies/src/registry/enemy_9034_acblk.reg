@@ -1,1 +1,1 @@
-abilities 1115 "shadowBlockAura"
+abilities 1115 "shadowBlockAura" |e| vec![stealth(), block_down(-e.t("Aura.block_cnt"), e.t("Aura.range_radius"))]

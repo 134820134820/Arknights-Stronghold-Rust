@@ -99,7 +99,7 @@ fn refresh(b: &mut Battle, seat: usize) {
     let jump = Value::Object(mods(&raid.bb, count));
     let members = raid.members.clone();
     if let Some(bonus) = bonus {
-        for i in seat_operators(b, seat) {
+        for i in seat_characters(b, seat) {
             let mut buff = Buff::new(MILESTONE, Value::Object(bonus.clone()));
             buff.persist = true;
             b.actor_mut(i).put(buff);
@@ -290,7 +290,7 @@ fn poll_seat(b: &mut Battle, start: usize, members: Vec<(usize, bool)>, delay: f
             actor.content().get::<EarlyRevive>().and_then(|s| s.0) == Some(actor.deployment());
         if revived {
             b.actor_mut(i).content_mut().insert(EarlyRevive(None));
-            b.refresh_block_contacts(i);
+            b.search_blockees(i);
             if !b.actors()[i].is_blocking() {
                 jump(b, i, ranged, Sp::Keep);
             }

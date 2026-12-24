@@ -3,7 +3,7 @@ use simcore_model::math::hypot;
 
 const CHARGE_RADIUS: f64 = 0.35; // Units this close to the charging boss are trampled.
 const LINK_WIDTH: f64 = 0.5;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     raw_zero_aspd: bool,
     erosion: f64,
@@ -13,7 +13,7 @@ pub(super) struct Params {
     hidden: Option<Hidden>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ChargeSpec {
     cooldown: f64,
     initial: f64,
@@ -22,14 +22,14 @@ struct ChargeSpec {
     scale: f64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Hidden {
     confession: f64,
     link: Option<(f64, f64)>,
     call: Option<SpringCall>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct SpringCall {
     initial: f64,
     cooldown: f64,
@@ -79,7 +79,6 @@ struct Gun {
     stacks: f64,
     left: f64,
     charge: Option<Charge>,
-    confession_clock: f64,
     contacts: Vec<(usize, f64)>,
     call_left: f64,
 }
@@ -217,18 +216,12 @@ pub(super) fn is_gun(actor: &Actor) -> bool {
 }
 
 fn confession(b: &mut Battle, unit: usize, scale: f64) {
-    if b.actors().iter().enumerate().any(|(i, actor)| {
-        i != unit && actor.alive && (is_gun(actor) || super::actrpa::is_spring(actor))
-    }) {
-        let mut buff = Buff::new(
-            "boss:confession",
-            json!({"physTakenMul":scale,"artsTakenMul":scale}),
-        );
-        buff.left = 0.35;
-        b.actor_mut(unit).put(buff);
-    } else {
-        b.actor_mut(unit).remove("boss:confession");
-    }
+    let shielded = b.actors()[unit].alive
+        && b.actors().iter().enumerate().any(|(i, actor)| {
+            i != unit && actor.alive && (is_gun(actor) || super::actrpa::is_spring(actor))
+        });
+    let mods = shielded.then(|| json!({"physTakenMul":scale,"artsTakenMul":scale}));
+    b.hold_own(unit, "boss:confession", mods);
 }
 
 fn seg_dist((px, py): (f64, f64), (ax, ay): (f64, f64), (bx, by): (f64, f64)) -> f64 {
@@ -291,19 +284,11 @@ fn tick_hidden(b: &mut Battle, unit: usize, hidden: &Hidden) {
     let Some(gun) = actor.content_mut().get_mut::<Gun>() else {
         return;
     };
-    gun.confession_clock += DT;
-    let refresh = gun.confession_clock >= 0.25 - 1e-9;
-    if refresh {
-        gun.confession_clock -= 0.25;
-    }
     gun.call_left -= DT;
     let call = hidden
         .call
         .as_ref()
         .filter(|_| gun.call_left <= 1e-9 && can_cast);
-    if refresh {
-        confession(b, unit, hidden.confession);
-    }
     if let Some((interval, amount)) = hidden.link {
         links(b, unit, interval.max(DT), amount);
     }
@@ -351,6 +336,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(params) = ability.config::<Params>() else {
             return;
         };
+        if let Some(scale) = params.hidden.as_ref().map(|h| h.confession) {
+            battle.hold_aura_on(enemy, Watch::ANYONE, move |b| confession(b, enemy, scale));
+        }
         let actor = battle.actor_mut(enemy);
         let mut buff = Buff::new("boss:unblockable", Value::Null);
         buff.persist = true;
@@ -365,7 +353,6 @@ pub(super) const HOOKS: Hooks = Hooks {
                 .as_ref()
                 .map_or(f64::INFINITY, |skill| skill.initial),
             charge: None,
-            confession_clock: 0.,
             contacts: Vec::new(),
             call_left: params
                 .hidden
@@ -376,7 +363,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         battle.schedule_boss_mirror(enemy, "boss_battle_multi_player");
     }),
     // Replaces the attack's target only when the gun's own radius holds a target.
-    prepare_strike: Some(|battle, enemy, _, targets, _| aim(battle, enemy, targets)),
+    lock_targets: Some(|battle, enemy, _, targets| aim(battle, enemy, targets)),
     // The current strike already counts toward the new attack speed.
     after_attack: Some(|battle, enemy, ability, targets| {
         let Some(params) = ability.config::<Params>() else {

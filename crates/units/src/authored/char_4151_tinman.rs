@@ -1,10 +1,10 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, Calculation, DT, DamageEvent, EnemyShotTarget, StatusEvent,
+    AttackType, Battle, Buff, Calculation, DT, DamageEvent, EnemyShotTarget,
 };
 use simcore_model::math::hypot;
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 
 pub(super) const SKILLS: &[&str] = &["skchr_tinman_1", "skchr_tinman_2"];
 const WITHER: &str = "tinman:wither";
@@ -18,7 +18,6 @@ struct Tinman {
     weak: f64,
     wither: f64,
     sp: f64,
-    alternate: bool,
 }
 
 #[derive(Debug)]
@@ -49,7 +48,7 @@ pub(super) fn configure(
     let bb = &d["skill"]["bb"];
     let alternate = k.id == SKILLS[0];
     k.kind = instant_kind(k.charges);
-    unit.kit_config = Some(Rc::new(Tinman {
+    unit.kit_config = Some(std::sync::Arc::new(Tinman {
         duration: n(
             bb,
             "projectile_delay_time",
@@ -69,7 +68,6 @@ pub(super) fn configure(
         },
         wither: n(&d["namedTalents"][1]["bb"], "skill@damage_scale", 1.),
         sp: n(&d["moduleTalents"], "sp_recovery_per_sec", 0.),
-        alternate,
     }));
     unit.install_owned_hooks = Some(install_tinman);
     Ok(())
@@ -128,18 +126,23 @@ fn sync(b: &mut Battle, index: usize) {
     b.content_mut().get_or_default::<Zones>().0[index] = Some(zone);
 }
 
-fn weaken(b: &mut Battle, i: usize, x: f64, y: f64, c: Tinman) {
-    if c.weak <= 0. {
-        return;
-    }
-    for j in b.foes_overlapping_circle((x, y), c.radius) {
-        if b.actors()[j].is_flying() {
-            continue;
-        }
-        let mut event = StatusEvent::new(Status::Weaken, 0.25 + 0.05);
-        event.value = Some(c.weak);
-        b.apply_status(Some(i), j, event);
-    }
+/// S2's enemies on the ground inside any of the zones she still has out are weakened.
+fn weaken(b: &mut Battle, i: usize, c: Tinman) {
+    let zones: Vec<_> = b
+        .content_mut()
+        .get_or_default::<Zones>()
+        .0
+        .iter()
+        .flatten()
+        .filter(|z| z.source == i)
+        .map(|z| (z.x, z.y))
+        .collect();
+    let foes: Vec<_> =
+        zones.into_iter().flat_map(|at| b.foes_overlapping_circle(at, c.radius)).collect();
+    let all = 0..b.actors().len();
+    b.lease_status(all, Status::Weaken, i, c.weak, |b, j| {
+        !b.actors()[j].is_flying() && foes.contains(&j)
+    });
 }
 
 // An enemy entering the zone gets its own damage timer: the first tick comes after a random
@@ -173,8 +176,7 @@ fn zone_damage(b: &mut Battle, i: usize, x: f64, y: f64, c: Tinman, attack: f64)
                 continue;
             }
             *next += 1.;
-            let mut hit = DamageEvent::new(None, DamageType::Arts, attack * c.damage);
-            hit.credit = Some(i);
+            let mut hit = DamageEvent::sourceless(DamageType::Arts, attack * c.damage, Some(i), Some(i));
             hit.attack_type = AttackType::Buff;
             hit.calculation = Calculation::Precomputed;
             hit.is_skill = true;
@@ -323,7 +325,12 @@ fn land(b: &mut Battle, i: usize, id: usize, (x, y): (f64, f64), c: Tinman, atta
             .on(0, false, move |b, _, _| sync(b, index));
         (tick, hit)
     });
+    let weakens = (c.weak > 0.)
+        .then(|| b.hooks_mut().on_tick.on(0, false, move |b, _| weaken(b, i, c)));
     b.after_effect(c.duration, false, move |b| {
+        if let Some(tick) = weakens {
+            tick.remove();
+        }
         if let Some((tick, hit)) = coverage {
             tick.remove();
             hit.remove();
@@ -337,18 +344,15 @@ fn land(b: &mut Battle, i: usize, id: usize, (x, y): (f64, f64), c: Tinman, atta
                 .get_or_default::<Count>()
                 .running -= 1;
         }
+        if c.weak > 0. {
+            weaken(b, i, c);
+        }
     });
     sync(b, index);
-    let step = if c.alternate { 0.25 } else { 1. };
-    let total = (c.duration / step).round().max(1.) as usize;
-    let mut elapsed = 0;
     if c.damage > 0. {
         zone_damage(b, i, x, y, c, attack);
     }
-    b.every_effect(step, true, move |b| {
-        sync(b, index);
-        weaken(b, i, x, y, c);
-        elapsed += 1;
-        elapsed < total
-    });
+    if c.weak > 0. {
+        weaken(b, i, c);
+    }
 }

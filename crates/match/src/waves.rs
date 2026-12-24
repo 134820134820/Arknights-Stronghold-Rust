@@ -156,9 +156,20 @@ fn entry_list(gd: &GameData) -> Vec<(&str, &Value)> {
 }
 
 pub fn pick_round_entry(gd: &GameData, rng: &mut Rng, ty: &str, round: i32) -> Option<Value> {
+    pick_listed_entry(gd, &entry_list(gd), rng, ty, round)
+}
+
+fn pick_listed_entry(
+    gd: &GameData,
+    list: &[(&str, &Value)],
+    rng: &mut Rng,
+    ty: &str,
+    round: i32,
+) -> Option<Value> {
     let half = round <= first_half_max(gd);
-    let candidates: Vec<_> = entry_list(gd)
-        .into_iter()
+    let candidates: Vec<_> = list
+        .iter()
+        .copied()
         .filter(|(key, e)| {
             e["type"] == ty
                 && truthy(&e["firstHalf"]) == half
@@ -178,7 +189,7 @@ pub fn pick_round_entry(gd: &GameData, rng: &mut Rng, ty: &str, round: i32) -> O
         })
         .collect();
     if candidates.is_empty() && ty != "SPECIAL" {
-        return pick_round_entry(gd, rng, "SPECIAL", round);
+        return pick_listed_entry(gd, list, rng, "SPECIAL", round);
     }
     let &(key, e) = weighted_pick(rng, &candidates)?;
     let pick_key = |rng: &mut Rng, list: &Value| {
@@ -256,9 +267,10 @@ pub fn setup_match_waves(gd: &GameData, rng: &mut Rng) -> Value {
         .and_then(|_| weighted_pick(rng, &gd.boss_weights(true)).copied());
     let mut srng = schedule_rng(rng);
     let type_slots = make_type_schedule(gd, &mut srng, &chosen);
+    let entries = entry_list(gd);
     let mut picks = vec![None];
     for (i, ty) in type_slots.iter().enumerate() {
-        picks.push(pick_round_entry(gd, &mut srng, ty, i as i32 + 1));
+        picks.push(pick_listed_entry(gd, &entries, &mut srng, ty, i as i32 + 1));
     }
     json!({"stageId":stage,"factions":chosen,"bossId":boss,"hiddenBossId":hidden,"typeSlots":type_slots,"picks":picks})
 }
@@ -472,44 +484,62 @@ fn entries_view(gd: &GameData, pick: Option<&Value>) -> Value {
     out
 }
 
-/// Round data shared by checkpoints. A replacement or mutable edit invalidates its parsed waves.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
+/// Round data shared by checkpoints: JSON, waves, or both once each has been asked for. A mutable edit is made on the
+/// JSON and invalidates the waves.
+#[derive(Clone)]
 pub struct RoundWaves(std::sync::Arc<WaveData>);
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
+#[derive(Clone)]
 struct WaveData {
-    raw: Value,
-    #[serde(skip)]
+    raw: std::sync::OnceLock<Value>,
     parsed: std::sync::OnceLock<Vec<Result<std::sync::Arc<Wave>, String>>>,
 }
 
 impl From<Value> for RoundWaves {
     fn from(raw: Value) -> Self {
         Self(std::sync::Arc::new(WaveData {
-            raw,
+            raw: raw.into(),
             parsed: Default::default(),
         }))
+    }
+}
+
+impl From<Wave> for RoundWaves {
+    fn from(wave: Wave) -> Self {
+        Self(std::sync::Arc::new(WaveData {
+            raw: Default::default(),
+            parsed: vec![Ok(std::sync::Arc::new(wave))].into(),
+        }))
+    }
+}
+
+impl serde::Serialize for RoundWaves {
+    fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+        (**self).serialize(out)
     }
 }
 
 impl std::ops::Deref for RoundWaves {
     type Target = Value;
     fn deref(&self) -> &Value {
-        &self.0.raw
+        self.0.raw.get_or_init(|| json!(**self.parsed(0).expect("a planned wave")))
     }
 }
 
 impl std::ops::DerefMut for RoundWaves {
     fn deref_mut(&mut self) -> &mut Value {
+        let _: &Value = self;
         let data = std::sync::Arc::make_mut(&mut self.0);
         data.parsed.take();
-        &mut data.raw
+        data.raw.get_mut().unwrap()
     }
 }
 
 impl RoundWaves {
+    pub fn is_null(&self) -> bool {
+        self.0.raw.get().is_some_and(Value::is_null)
+    }
+
     pub(crate) fn parsed(&self, group: usize) -> Result<&std::sync::Arc<Wave>, &str> {
         let waves = self.0.parsed.get_or_init(|| {
             let parse = |raw: &Value| {

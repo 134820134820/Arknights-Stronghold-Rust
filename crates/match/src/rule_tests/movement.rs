@@ -230,9 +230,13 @@ fn promotion_inherits_a_fielded_copy_but_never_fields_a_hand_only_purchase() {
         }
         let frame = decision::view(&g, 0, DecisionKind::Prep).unwrap();
         let me = &frame["observation"]["self"];
-        assert_eq!(me["canArrange"], false);
-        assert_eq!(me["moves"], json!([]));
-        assert!(g.plan_move(0, &json!(["withdraw", elite])).is_err());
+        // The promotion's reward is pending, and the board stays open under it.
+        assert!(!me["shop"]["offer"].is_null());
+        assert_eq!(me["canArrange"], true);
+        assert_eq!(
+            g.plan_move(0, &json!(["withdraw", elite])).is_ok(),
+            deployed
+        );
     }
 }
 

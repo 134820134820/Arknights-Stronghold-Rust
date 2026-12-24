@@ -2,7 +2,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DamageEvent, HealOptions, SpGainOptions, SpSource,
+    Attr, Battle, Buff, BuffTicker, DamageEvent, HealOptions, SpGainOptions, SpSource,
 };
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_model::unit_content::DeploymentPosition;
@@ -17,18 +17,12 @@ const DELIVERY: &str = "token_10056_angel2_target";
 const DELIVERY_RADIUS: f64 = 1.;
 const DELIVERY_ROUNDS: usize = 5;
 const BARRIER: &str = "angel2:barrier";
+const ALLY_BARRIER: &str = "angel2:barrier:ally";
 const STEAL: &str = "angel2:steal";
 const STOLEN: &str = "angel2:stolen";
 // Bomb radius in tiles, and seconds between bombs.
 const BOMB_RADIUS: f64 = 1.3;
 const BOMB_GAP: f64 = 0.1;
-// Seconds between steps of the barrier's decay, then the refresh period and duration of the buffs
-// from her second and third talents.
-const DECAY_INTERVAL: f64 = 0.5;
-const COVENANT_PERIOD: f64 = 0.5;
-const COVENANT_DURATION: f64 = 0.75;
-const CALM_PERIOD: f64 = 0.25;
-const CALM_DURATION: f64 = 0.4;
 
 #[derive(Clone, Copy, Debug)]
 struct Angel {
@@ -93,7 +87,7 @@ pub(super) fn configure(
         );
     }
     unit.install_owned_hooks = Some(install_angel);
-    unit.kit_config = Some(Rc::new(Angel {
+    unit.kit_config = Some(std::sync::Arc::new(Angel {
         delivery: (n(bb, "attack@cannon_atk_scale", 1.), n(bb, "attack@sp", 0.)),
         steal: n(bb, "steal", 0.),
         extra: n(bb, "addtional_ammo_each", 0.).floor().max(0.) as usize,
@@ -120,33 +114,84 @@ pub(super) fn configure(
     Ok(())
 }
 
-fn decay(b: &mut Battle, target: usize, buff: &Buff) {
-    let Some(ticker) = buff.ticker else {
-        return;
-    };
-    let mut updated = buff.clone();
-    updated.set_absorption((buff.absorption() - ticker.data).max(0.));
-    b.actor_mut(target).put(updated);
+/// S2's shield: a share of its giver's max HP that loses 1/`duration` of itself each second.
+#[derive(Clone, Copy, Debug)]
+struct Shield {
+    source: usize,
+    total: f64,
+    duration: f64,
 }
 
-fn barrier(b: &mut Battle, target: usize, ratio: f64, duration: f64) {
+/// The shields given to an ally that wait for the one it wears; they neither absorb nor decay until their turn.
+#[derive(Debug, Default)]
+struct WaitingShields {
+    deployment: u32,
+    shields: Vec<Shield>,
+}
+
+fn decay(b: &mut Battle, target: usize, buff: &Buff) {
+    let left = buff.absorption() - buff.ticker.unwrap().data;
+    let mut updated = buff.clone();
+    updated.set_absorption(left.max(0.));
+    b.actor_mut(target).put(updated);
+    if left <= 1e-6 {
+        b.actor_mut(target).remove(&buff.key);
+        next_barrier(b, target, buff);
+    }
+}
+
+fn wear(b: &mut Battle, target: usize, key: &str, shield: Shield) {
+    let mut buff = Buff::new(key, Value::Null);
+    buff.source = Some(shield.source);
+    buff.set_absorption(shield.total);
+    buff.ticker =
+        Some(BuffTicker { interval: 1., acc: 0., data: shield.total / shield.duration, tick: decay });
+    buff.on_injury_remove = Some(next_barrier);
+    b.actor_mut(target).put(buff);
+}
+
+fn next_barrier(b: &mut Battle, target: usize, gone: &Buff) {
     let a = b.actor_mut(target);
-    let total = a.max_hp() * ratio;
+    if gone.key != ALLY_BARRIER || !a.is_alive() {
+        return;
+    }
+    let deployment = a.deployment();
+    let waiting = a.content_mut().get_or_default::<WaitingShields>();
+    if waiting.deployment == deployment && !waiting.shields.is_empty() {
+        let next = waiting.shields.remove(0);
+        wear(b, target, ALLY_BARRIER, next);
+    }
+}
+
+/// Her own shield stands beside the others'. An ally's does not: the shields of two of her on one ally take
+/// turns, the first one given first. Hers from an earlier cast ends when she gives a new one.
+fn barrier(b: &mut Battle, source: usize, target: usize, c: Angel) {
+    let total = b.actors()[source].max_hp() * c.shield_ratio;
     if total <= 0. {
         return;
     }
-    let mut buff = Buff::new(BARRIER, Value::Null);
-    buff.set_absorption(total);
-    if duration > 0. {
-        buff.left = duration;
-        buff.ticker = Some(BuffTicker {
-            interval: DECAY_INTERVAL,
-            acc: 0.,
-            data: (total * DECAY_INTERVAL) / duration,
-            tick: decay,
-        });
+    let shield = Shield { source, total, duration: c.shield_duration };
+    if source == target {
+        wear(b, target, &format!("{BARRIER}:{}", source + 1), shield);
+        return;
     }
-    a.put(buff);
+    let a = b.actor_mut(target);
+    let deployment = a.deployment();
+    let waiting = a.content_mut().get_or_default::<WaitingShields>();
+    if waiting.deployment != deployment {
+        *waiting = WaitingShields { deployment, shields: Vec::new() };
+    }
+    waiting.shields.retain(|s| s.source != source);
+    waiting.shields.push(shield);
+    let worn = b.actors()[target].buffs().iter().find(|v| v.key == ALLY_BARRIER).cloned();
+    match worn {
+        Some(old) if old.source != Some(source) => {}
+        Some(old) => {
+            b.actor_mut(target).remove(ALLY_BARRIER);
+            next_barrier(b, target, &old);
+        }
+        None => next_barrier(b, target, &Buff::new(ALLY_BARRIER, Value::Null)),
+    }
 }
 
 fn bomb(b: &mut Battle, source: usize, round: &Round) {
@@ -384,42 +429,40 @@ fn install_angel(b: &mut Battle, i: usize) {
             }
         });
     if c.covenant != 0. {
-        b.every_owned_effect(i, COVENANT_PERIOD, false, move |b| {
-            if b.actors()[i].is_alive() && !b.actors()[i].is_hidden() {
-                // Operators fielded mid-battle count too.
-                for j in 0..b.actors().len() {
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
+            let on = b.actors()[i].is_alive() && !b.actors()[i].is_hidden();
+            // Operators fielded mid-battle are on it too.
+            let all = 0..b.actors().len();
+            b.lease_strongest_by(
+                all,
+                "angel2:covenant",
+                i,
+                |b, j| {
                     let a = &b.actors()[j];
-                    if a.is_alive()
+                    let ammo = on
+                        && a.is_alive()
                         && !a.is_enemy()
                         && !a.is_hidden()
                         && a.is_operator()
                         && a.skill_definition()
-                            .is_some_and(|k| k.kind == SkillKind::Ammo)
-                    {
-                        let mult = if a.bonds.iter().any(|bond| bond == "lateranoShip") {
-                            c.laterano
+                            .is_some_and(|k| k.kind == SkillKind::Ammo);
+                    ammo.then(|| {
+                        if a.bonds.iter().any(|bond| bond == "lateranoShip") {
+                            c.covenant * c.laterano
                         } else {
-                            1.
-                        };
-                        let mut buff =
-                            Buff::new("angel2:covenant", json!({"atkPct":c.covenant * mult}));
-                        buff.left = COVENANT_DURATION;
-                        b.actor_mut(j).put(buff);
-                    }
-                }
-            }
-            true
+                            c.covenant
+                        }
+                    })
+                },
+                |_, _, atk| json!({"atkPct":atk}),
+            );
         });
     }
     if let Some((threshold, sp)) = c.calm {
-        b.every_owned_effect(i, CALM_PERIOD, false, move |b| {
+        b.hold_aura(i, move |b| {
             let a = b.actor_mut(i);
-            if a.is_alive() && !a.is_hidden() && a.effective_hp_ratio() >= threshold {
-                let mut buff = Buff::new("angel2:calm", json!({"spRecoveryFlat":sp}));
-                buff.left = CALM_DURATION;
-                a.put(buff);
-            }
-            true
+            let on = a.is_alive() && !a.is_hidden() && a.effective_hp_ratio() >= threshold;
+            b.hold_stats(i, "angel2:calm", on.then(|| [(Attr::SpRecoveryFlat, sp)]));
         });
     }
     let skill = b.actors()[i].skill_definition().unwrap().id.as_str();
@@ -520,7 +563,7 @@ fn install_steal(b: &mut Battle, i: usize) {
         b.after_effect(2. * simcore_engine::engine::DT, false, move |b| {
             let a = &b.actors()[i];
             if a.alive && a.active && a.deployment() == deployment && a.skill_casts() == cast {
-                barrier(b, i, c.shield_ratio, c.shield_duration);
+                barrier(b, i, i, c);
             }
         });
         if let Some(j) = victim {
@@ -529,7 +572,7 @@ fn install_steal(b: &mut Battle, i: usize) {
             b.actor_mut(j).put(stolen);
             b.actor_mut(i)
                 .put(Buff::new(STEAL, json!({"aspd":c.steal})));
-            barrier(b, j, c.shield_ratio, c.shield_duration);
+            barrier(b, i, j, c);
             b.actor_mut(i).add_ammo(c.extra);
         }
     });

@@ -1,9 +1,6 @@
 use super::*;
 use simcore_engine::engine::{Battle, DamageEvent};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 const S1: &str = "skchr_acnipe_1";
 const S2: &str = "skchr_acnipe_2";
@@ -59,7 +56,7 @@ pub(super) fn configure(
     }
     let wind_prob = n(wind, "prob", 0.);
     unit.install_owned_hooks = Some(install_stormeye);
-    unit.kit_config = Some(Rc::new(Stormeye {
+    unit.kit_config = Some(std::sync::Arc::new(Stormeye {
         wind_scale: n(wind, "atk_scale", 1.),
         wind_prob,
         skill_prob: n(bb, "talent@prob", wind_prob),

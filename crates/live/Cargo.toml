@@ -6,10 +6,16 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+sha2.workspace = true
+simcore-enemies.workspace = true
+simcore-model.workspace = true
 simcore-match.workspace = true
 simcore-season.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+simcore.workspace = true
 
 [lints]
 workspace = true

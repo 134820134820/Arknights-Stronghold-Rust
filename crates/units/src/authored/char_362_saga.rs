@@ -2,7 +2,6 @@ use super::char_4221_ju::{DYING, apply_dying};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Battle, Buff, DT, DamageEvent, Flag, SpGainOptions, SpSource};
-use std::rc::Rc;
 
 const S1: &str = "skcom_charge_cost[3]";
 const S2: &str = "skchr_saga_2";
@@ -83,7 +82,7 @@ pub(super) fn configure(
             skill.start.push(SkillStart::Dp(n(bb, "cost", 0.)));
         }
     }
-    unit.kit_config = Some(Rc::new(Saga {
+    unit.kit_config = Some(std::sync::Arc::new(Saga {
         life: n(t0, "interval", 10.),
         speed: (1. + n(t0, "move_speed", -0.8)).max(0.),
         sp: n(t0, "sp", 0.),

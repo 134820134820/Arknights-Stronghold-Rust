@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, HealOptions};
-use std::rc::Rc;
+use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, HealOptions};
 
 const S1: &str = "skchr_billro_1";
 const S2: &str = "skchr_billro_2";
@@ -75,7 +74,7 @@ pub(super) fn configure(
     }
     let t0 = &d["namedTalents"][0]["bb"];
     unit.install_owned_hooks = Some(install_owner);
-    unit.kit_config = Some(Rc::new(Billro {
+    unit.kit_config = Some(std::sync::Arc::new(Billro {
         sand_chains,
         atk: n(bb, "atk", 0.),
         mark_scale: n(bb, "attack@damage_scale", 0.2), // S3 mark
@@ -95,11 +94,6 @@ pub(super) fn configure(
 
 fn kit(b: &Battle, i: usize) -> Option<Billro> {
     b.actors()[i].unit_config::<Billro>().copied()
-}
-
-/// Asked at skill start, when the cast has already spent its charge, hence the +1.
-fn is_charged(b: &Battle, i: usize, skill: &SkillContent) -> bool {
-    skill.charges > 1 && b.actors()[i].charges() + 1 >= skill.charges
 }
 
 // S3: the mark is shared, and its first source owns it and sets its multiplier.
@@ -170,12 +164,11 @@ fn install_owner(b: &mut Battle, owner: usize) {
     let (s2, s3) = (skill == S2, skill == S3);
     let h = b.hooks_mut();
     // 生命之餐 runs before module PLX-X.
-    h.on_skill_start.on_owned(owner, 0, false, |b, i, sk| {
+    h.on_skill_start.on_owned(owner, 0, false, |b, i, _| {
         if b.hook_owner() != Some(i) {
             return;
         }
-        // Charged: cast with every charge stored.
-        let charged = is_charged(b, i, sk);
+        let charged = b.actors()[i].charged_cast();
         let k = kit(b, i).unwrap();
 
         let scale = if charged { k.charged_heal } else { k.heal };
@@ -183,25 +176,15 @@ fn install_owner(b: &mut Battle, owner: usize) {
         b.heal_with_options(i, i, amount, HealOptions::SELF);
     });
     let i = owner;
-    b.every_owned_effect(owner, 0.1, false, move |b| {
+    b.hold_aura(owner, move |b| {
         let a = &b.actors()[i];
-        if !a.alive || a.hidden {
-            return true;
-        }
-        let on = a.charges() >= 1 && !a.active;
-        let has = a.buffs().iter().any(|x| x.key == "billro:t2");
-        if on && !has {
-            b.actor_mut(i)
-                .put(Buff::new("billro:t2", json!({"spRecoveryFlat": k.sp})));
-        } else if !on && has {
-            b.actor_mut(i).remove("billro:t2");
-        }
-        true
+        let on = a.alive && !a.hidden && a.charges() >= 1 && !a.active;
+        b.hold_stats(i, "billro:t2", on.then(|| [(Attr::SpRecoveryFlat, k.sp)]));
     });
     let h = b.hooks_mut();
     if k.keep_def != 0. || k.keep_res != 0. {
         h.on_skill_start.on_owned(owner, 0, false, |b, i, sk| {
-            if b.hook_owner() != Some(i) || (sk.id == S1 && is_charged(b, i, sk)) {
+            if b.hook_owner() != Some(i) || (sk.id == S1 && b.actors()[i].charged_cast()) {
                 return;
             }
             let k = kit(b, i).unwrap();
@@ -258,9 +241,8 @@ fn install_owner(b: &mut Battle, owner: usize) {
         if sk.id == S2 && !k.sand_chains {
             return;
         }
-        // Read the charge state before paying the skill's SP cost.
-        let charged = sk.charges > 1 && b.actors()[i].charges() >= sk.charges;
         let a = b.actor_mut(i);
+        let charged = a.charged_cast();
         a.content_mut().insert(Cast {
             charged,
             ..Cast::default()

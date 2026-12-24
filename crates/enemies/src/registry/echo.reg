@@ -1,1 +1,8 @@
-abilities 3000 "echo"
+abilities 3000 "echo" |e| vec![
+    hit_counted(0.),
+    phase_change(2.),
+    retaliate(),
+    ramp_up(e.t("2.atk"), e.t("1.attack_speed")),
+    skill_attack(1., 0., 0., 1.6, num(e.skill("Skill"), "cooldown", 0.)),
+    apoptosis(e.t("3.ep_damage_ratio")),
+]

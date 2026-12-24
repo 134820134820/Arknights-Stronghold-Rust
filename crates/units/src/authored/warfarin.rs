@@ -4,7 +4,6 @@ use simcore_engine::engine::{
     Actor, Battle, Buff, BuffTicker, DeathReason,
 };
 use simcore_engine::engine::{SpGainOptions, SpSource};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_bldsk_1", "skchr_bldsk_2"];
 
@@ -56,7 +55,7 @@ pub(super) fn configure(
             interval: n(bb, "interval", 1.).max(0.1),
         })
     };
-    unit.kit_config = Some(Rc::new(Warfarin {
+    unit.kit_config = Some(std::sync::Arc::new(Warfarin {
         bandage,
         plasma,
         self_sp: n(t, "bldsk_t_1[self].sp", 2.),

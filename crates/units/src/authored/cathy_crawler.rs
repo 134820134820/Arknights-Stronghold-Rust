@@ -12,7 +12,14 @@ struct Crawler {
     period: f64,
 }
 #[derive(Default, Debug)]
-struct Connection(Option<usize>);
+struct Connection {
+    patient: Option<usize>,
+    /// The interval runs from here: the connection, then the patient's latest hit.
+    since: f64,
+    refills: u32,
+    /// The next refill of S2's aura while it is on the patient.
+    boost: Option<f64>,
+}
 
 pub(super) fn configure(
     owner: &UnitContent,
@@ -37,7 +44,7 @@ pub(super) fn configure(
         .and_then(|v| v.0)
         .unwrap_or(refill);
     unit.install_owned_hooks = Some(install_owner);
-    unit.kit_config = Some(Rc::new(Crawler {
+    unit.kit_config = Some(std::sync::Arc::new(Crawler {
         maximum: n(bb, "max_shield_ratio", 0.),
         refill,
         overclock,
@@ -94,16 +101,23 @@ fn pick(b: &mut Battle, i: usize) {
                 && a.alive
                 && a.content()
                     .get::<Connection>()
-                    .is_some_and(|c| c.0 == Some(j))
+                    .is_some_and(|c| c.patient == Some(j))
         }))
         .then_some(j)
     });
-    b.actor_mut(i).content_mut().insert(Connection(target));
+    let since = b.time();
+    b.actor_mut(i).content_mut().insert(Connection {
+        patient: target,
+        since,
+        ..Default::default()
+    });
     if let (Some(j), Some(c)) = (target, b.actors()[i].unit_config::<Crawler>().copied()) {
         give(b, i, j, c.maximum);
     }
 }
-// Reconnects immediately when the former patient is gone.
+// Every hit on the patient restarts the 5 s wait, after which the refills come 1 s apart, the first of them a
+// full second later. While Catherine's S2 is on those refills do nothing and the skill refills instead: at once,
+// then every second, hit or not. The device reconnects immediately when the former patient is gone.
 fn tick(b: &mut Battle, i: usize, c: Crawler) -> bool {
     if !b.actors()[i].alive {
         return false;
@@ -111,7 +125,7 @@ fn tick(b: &mut Battle, i: usize, c: Crawler) -> bool {
     let Some(j) = b.actors()[i]
         .content()
         .get::<Connection>()
-        .and_then(|p| p.0)
+        .and_then(|p| p.patient)
         .filter(|&j| valid(&b.actors()[j]))
     else {
         pick(b, i);
@@ -121,13 +135,26 @@ fn tick(b: &mut Battle, i: usize, c: Crawler) -> bool {
         let a = &b.actors()[o];
         a.alive && a.active && a.unit_config::<Overclock>().is_some()
     });
-    if overclock || b.time() - b.actors()[j].last_hit_time() >= c.idle - 1e-9 {
-        give(
-            b,
-            i,
-            j,
-            c.period * if overclock { c.overclock } else { c.refill },
-        );
+    let now = b.time();
+    let hit = b.actors()[j].last_hit_time();
+    let state = b.actor_mut(i).content_mut().get_or_default::<Connection>();
+    if hit > state.since {
+        (state.since, state.refills) = (hit, 0);
+    }
+    let due = state.since + c.idle + c.period * f64::from(state.refills + 1);
+    let refill = now >= due - 1e-9;
+    state.refills += u32::from(refill);
+    let ratio = if overclock {
+        let next = state.boost.unwrap_or(now);
+        let boost = now >= next - 1e-9;
+        state.boost = Some(if boost { next + c.period } else { next });
+        boost.then_some(c.overclock)
+    } else {
+        state.boost = None;
+        refill.then_some(c.refill)
+    };
+    if let Some(ratio) = ratio {
+        give(b, i, j, c.period * ratio);
     }
     true
 }
@@ -143,13 +170,13 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 pick(b, i);
             }
         });
-    b.every_owned_effect(owner, c.period, false, move |b| tick(b, owner, c));
+    b.every_owned_effect(owner, simcore_engine::engine::DT, false, move |b| tick(b, owner, c));
     b.hooks_mut().on_death.on_owned(owner, 0, false, |b, i| {
         if b.hook_owner() == Some(i) {
             b.actor_mut(i)
                 .content_mut()
                 .get_or_default::<Connection>()
-                .0 = None;
+                .patient = None;
         }
     });
 }

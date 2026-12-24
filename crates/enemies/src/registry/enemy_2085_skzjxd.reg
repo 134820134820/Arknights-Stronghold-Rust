@@ -1,1 +1,1 @@
-abilities 2100 "skzjxd"
+abilities 2100 "skzjxd" |e| vec![unblockable(), front_reduction(e.t("Weakness.damage_resistance"))]

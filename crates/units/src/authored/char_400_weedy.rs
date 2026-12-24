@@ -48,7 +48,7 @@ pub(super) fn configure(
         skill.attack.enabled = true;
         skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.0));
     }
-    unit.kit_config = Some(Rc::new(Weedy {
+    unit.kit_config = Some(std::sync::Arc::new(Weedy {
         s1: skill.id == S1,
         s2_force: (skill.id == S2).then(|| n(bb, "base_force_level", 0.0)),
         stun: n(bb, "stun", 0.0),
@@ -363,8 +363,8 @@ pub(super) fn install(hooks: &mut Hooks) {
             b.actor_mut(i).content_mut().get_or_default::<Blocked>().0 = Some(n);
         }
     });
-    // PUS-X: a redeployment on a ranged tile gives value × her cost back.
-    hooks.on_deploy.on(0, false, |b, i, initial| {
+    // Module X: a redeployment on a ranged tile gives a share of her cost back, at the end of the entrance.
+    hooks.on_located.on(0, false, |b, i, initial| {
         let Some(c) = config(b, i) else { return };
         if c.refund > 0.0 && !initial && !b.low_ground(i) {
             b.add_dp(i, c.cost * c.refund);

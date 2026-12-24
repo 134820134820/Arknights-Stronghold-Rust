@@ -10,7 +10,7 @@ const COLLISION: f64 = 0.45;
 const SPIN: f64 = (50. * PI) / 180.;
 const SOUL: &str = "enemy_1428_lrsoul";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     initial: f64,
     cooldown: f64,

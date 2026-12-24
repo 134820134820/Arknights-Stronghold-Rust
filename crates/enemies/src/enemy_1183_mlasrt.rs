@@ -10,7 +10,7 @@ const ON_ATTACK: f64 = 1.5;
 /// Flight speed of the powered shot, in tiles per second.
 const SHOT_SPEED: f64 = 10.;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     erosion: burn_hit::Params,
     skill: SpSkill,

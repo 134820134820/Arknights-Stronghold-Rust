@@ -1,7 +1,7 @@
 // Enemies that take periodic damage while being displaced.
 use super::*;
 use simcore_engine::engine::{AttackType, DamageEvent};
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     ice: bool,
     damage: f64,

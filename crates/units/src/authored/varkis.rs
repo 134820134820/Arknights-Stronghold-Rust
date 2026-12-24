@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_varkis_1", "skchr_varkis_2"];
 const GUARD: &str = "varkis:guard";
@@ -42,7 +41,7 @@ pub(super) fn configure(
     let cut = n(tb, "damage_resistance", 0.0);
     if let Some(ratio) = num(&tb["hp_ratio"]).filter(|_| cut > 0.0) {
         unit.install_owned_hooks = Some(install_guard);
-        unit.kit_config = Some(Rc::new(Guard {
+        unit.kit_config = Some(std::sync::Arc::new(Guard {
             ratio,
             resistance: cut,
         }));

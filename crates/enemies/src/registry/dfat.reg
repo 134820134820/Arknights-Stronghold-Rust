@@ -1,1 +1,5 @@
-abilities 2859 "dfat"
+abilities 2859 "dfat" |e| vec![
+    death_spawn(1.),
+    stun(e.s("StunAttack", "stun"), 1.),
+    power_attack(e.every("StunAttack"), 1.),
+]

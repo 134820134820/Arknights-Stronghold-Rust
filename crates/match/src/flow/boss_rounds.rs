@@ -55,7 +55,7 @@ impl Match {
         .map(|g| g.into_iter().map(|p| p.player_id.clone()).collect())
         .collect();
         let factions = if self.wave_setup.is_null() {
-            json!(self.state.factions)
+            json!(self.state.factions).into()
         } else {
             self.wave_setup.clone()
         };
@@ -161,9 +161,8 @@ impl Match {
             let seed = derive(self.state.seed, &format!("{field_id}:{round}"));
             let mut flags = self.gd.fight_flags(round);
             // Each player gains and uses their own layers
-            // in ordinary and leader battles. Joint defence
-            // does not grant new layers. Final settlement
-            // does not carry the leader battle gains forward.
+            // in ordinary and leader battles, and keeps them for the hidden round. Joint defence does not grant
+            // new layers.
             flags["layerGainsEnabled"] = json!(true);
             flags["enemyScale"] = self.gd.enemy_scale(round);
             let header = self.battle_header(json!({
@@ -257,6 +256,7 @@ impl Match {
         let ps = &mut self.players[seat];
         add_battle_stats(ps, pp, perfect);
         settle_bounties(ps, battle_coins(pp), perfect);
+        self.apply_battle_layers(seat, pp);
         self.emit_effect(
             seat,
             "onBattleResult",

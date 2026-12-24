@@ -145,7 +145,6 @@ impl Match {
         replace: Option<u64>,
     ) -> MoveResult {
         self.equip_check_base(seat, item_uid, target_uid, replace)?;
-        self.reward_page(seat)?;
         let ps = &self.players[seat];
         let (Some(item), Some(target)) = (map_piece(ps, item_uid), map_piece(ps, target_uid))
         else {
@@ -299,7 +298,6 @@ impl Match {
 
     pub fn destroy_item(&mut self, seat: usize, uid: u64) -> MoveResult {
         self.gate(seat)?;
-        self.reward_page(seat)?;
         let ps = &mut self.players[seat];
         let loc = ps
             .find(uid)

@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Buff, DamageEvent, Flag, SkillActivation, hooks::Hooks};
-use std::rc::Rc;
 
 const S1: &str = "skchr_lessng_1";
 const S2: &str = "skchr_lessng_2";
@@ -66,7 +65,7 @@ pub(super) fn configure(
         aspd: n(tb, "attack_speed", 0.),
         hp_ratio: n(tb, "hp_ratio", 1.),
     });
-    unit.kit_config = Some(Rc::new(Lessing {
+    unit.kit_config = Some(std::sync::Arc::new(Lessing {
         damage_cut: n(&talent[0]["bb"], "damage_resistance", 0.),
         duel_cut_scale: n(bb, "talent_scale", 1.),
         duel_atk: n(bb, "atk", 0.),

@@ -1,1 +1,1 @@
-abilities 3760 "dustDeathBlast"
+abilities 3760 "dustDeathBlast" |e| vec![death_blast(e.t("Boom.atk_scale"), 1.3)]

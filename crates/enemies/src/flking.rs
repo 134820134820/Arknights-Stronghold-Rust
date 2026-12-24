@@ -1,5 +1,5 @@
 use super::*;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     skill: Value,
     scale: f64,
@@ -27,6 +27,24 @@ pub(super) fn splash(b: &mut Battle, i: usize, j: usize, scale: f64, kind: Damag
         helpers::enemy_hit(b, Some(i), k, b.actors()[i].attack() * scale, kind, &["splash"]);
     }
 }
+/// While it is up every operator has half its ATK and DEF, and one that falls waits twice as long.
+fn hold_tombstone(b: &mut Battle, i: usize) {
+    let up = b.actors()[i].is_alive();
+    let wants = |b: &Battle, j: usize| {
+        let u = &b.actors()[j];
+        up && !u.is_enemy() && u.is_alive() && !u.is_device()
+    };
+    let all = 0..b.actors().len();
+    let stats = || json!({"atkMul":0.5,"defMul":0.5});
+    b.lease_strongest(all.clone(), "ab:tombstone", i, 0.5, wants, |_, _| stats());
+    b.lease_aura(all, "ab:tombRedeploy", None, Some(i), wants, || {
+        let mut redeploy = Buff::new("ab:tombRedeploy", json!({"redeployMul":2}));
+        redeploy.source = Some(i);
+        redeploy.persist = true;
+        redeploy
+    });
+}
+
 pub(super) const HOOKS: Hooks = Hooks {
     attack_profile: Some(|_, _| EnemyAttackProfile {
         no_air_targets: true,
@@ -48,23 +66,9 @@ pub(super) const HOOKS: Hooks = Hooks {
             splash(b, i, j, params.scale, event.kind);
         }
     }),
+    spawn: Some(|b, i, _| b.hold_aura_on(i, Watch::ANYONE, move |b| hold_tombstone(b, i))),
     tick_hidden: true,
     tick: Some(|b, i, a| {
-        if half_second_pulse(b.actor_mut(i)) {
-            for u in b
-                .actors_mut()
-                .iter_mut()
-                .filter(|u| !u.is_enemy() && u.is_alive() && !u.is_device())
-            {
-                let mut stat = Buff::new("ab:tombstone", json!({"atkMul":0.5,"defMul":0.5}));
-                stat.left = 0.6;
-                u.put(stat);
-                let mut redeploy = Buff::new("ab:tombRedeploy", json!({"redeployMul":2}));
-                redeploy.left = 0.6;
-                redeploy.persist = true;
-                u.put(redeploy);
-            }
-        }
         b.add_dp(None, -0.5 * b.dp_rate() * DT);
         let skill = &a.config::<Params>().unwrap().skill;
         if !skill.is_null() {

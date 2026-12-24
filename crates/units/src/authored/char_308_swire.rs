@@ -1,6 +1,5 @@
 use super::*;
 use serde_json::json;
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_swire_1", "skchr_swire_2"];
 const GUIDE: &str = "talent:swire_guide";
@@ -80,14 +79,10 @@ pub(super) fn configure(
     skill: &mut SkillContent,
 ) -> Result<(), String> {
     attack_bonus(skill, &d["skill"]["bb"]);
-    unit.kit_config = Some(Rc::new(Guide::read(d)));
+    unit.kit_config = Some(std::sync::Arc::new(Guide::read(d)));
     unit.install_owned_hooks = Some(install);
     Ok(())
 }
-
-/// The value her grants were made with (the skill scales it).
-#[derive(Debug, Default)]
-struct Granted(Option<f64>);
 
 /// Talent 1: ATK for the allies in the talent grid (the skill's grid while S1 runs), held each frame.
 /// With several sources the strongest counts.
@@ -108,18 +103,12 @@ fn refresh(b: &mut Battle, i: usize) {
             && tiles.contains(&ally.tile())
     };
     let allies: Vec<usize> = b.ally_indices().collect();
-    let last = b.actor_mut(i).content_mut().get_or_default::<Granted>();
-    let changed = last.0.is_some_and(|x| (x - attack).abs() > 1e-12);
-    last.0 = Some(attack);
-    if changed {
-        b.lease_strongest(allies.clone(), GUIDE, i, 0., |_, _| false, |_, _| Value::Null);
-    }
     b.lease_strongest(allies, GUIDE, i, attack, wants, |_, _| json!({"atkPct": attack}));
 }
 
 fn install(b: &mut Battle, unit: usize) {
     let hooks = b.hooks_mut();
-    hooks.on_tick.on_owned(unit, 0, false, |b, _| refresh(b, b.hook_owner().unwrap()));
+    hooks.on_tick.watch(unit, Watch::ALLIES, |b, _| refresh(b, b.hook_owner().unwrap()));
     // The S1 mode swaps the talent's grid and value the moment it starts or ends.
     hooks.on_skill_open.on_owned(unit, 0, false, |b, i, _| {
         if b.hook_owner() == Some(i) {

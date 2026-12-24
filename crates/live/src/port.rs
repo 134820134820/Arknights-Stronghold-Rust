@@ -1,4 +1,4 @@
-use super::{Live, Season, Value, json};
+use super::{Live, Season, Value, enemy_traits, json, wave_sites};
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -15,8 +15,16 @@ enum Setup {
     Open { directory: PathBuf, clock: String },
 }
 
+/// A table of one mode, worked out from the season alone.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Table {
+    EnemyTraits { mode: String },
+    WaveSites { mode: String },
+}
+
 impl Port {
-    /// Answer one request: `open` first, then the `live_*` requests. An error leaves the match as it was.
+    /// Answer one request: `open` first, then the tables and the `live_*` requests. An error leaves the match as it was.
     pub fn request(&mut self, request: &Value) -> Result<Value, String> {
         if request["op"].as_str().ok_or("expected a string op")? == "open" {
             if self.session.is_some() {
@@ -41,6 +49,12 @@ impl Port {
             return Ok(info);
         }
         let (season, live) = self.session.as_mut().ok_or("call open first")?;
+        if matches!(request["op"].as_str(), Some("enemy_traits" | "wave_sites")) {
+            return match Table::deserialize(request).map_err(|e| e.to_string())? {
+                Table::EnemyTraits { mode } => enemy_traits::table(season, &mode),
+                Table::WaveSites { mode } => wave_sites::table(season, &mode),
+            };
+        }
         live.request(season, request)
     }
 

@@ -13,7 +13,7 @@ use super::*;
 const DRAIN_INTERVAL: f64 = 0.1; // Time between self-damage ticks.
 const SPEED: &str = "enemy_nscola[speed]";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     drain: f64,
     per: f64,

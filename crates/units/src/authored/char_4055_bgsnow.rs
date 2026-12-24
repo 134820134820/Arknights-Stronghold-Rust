@@ -1,7 +1,6 @@
 // 鸿雪 and her typewriters.
 use super::*;
 use simcore_engine::engine::{Battle, DamageEvent, StatusEvent, hooks::Hooks};
-use std::rc::Rc;
 
 const S1: &str = "skchr_bgsnow_1";
 const S2: &str = "skchr_bgsnow_2";
@@ -67,7 +66,7 @@ fn configure_gun(
         }
         _ => return Err(format!("unsupported typewriter skill {}", sk.id)),
     };
-    unit.kit_config = Some(Rc::new(Gun {
+    unit.kit_config = Some(std::sync::Arc::new(Gun {
         skill,
         scale,
         prob: n(bb, "prob", 0.),
@@ -129,7 +128,7 @@ fn board_token(owner: &UnitContent, token: &mut UnitContent, d: &Value) -> Resul
         ring8: weak["description"].as_str().unwrap_or("").contains("八格"),
         duration: n(w, "duration", 4.),
     };
-    token.kit_config = Some(Rc::new((*gun, data)));
+    token.kit_config = Some(std::sync::Arc::new((*gun, data)));
     Ok(true)
 }
 pub(super) fn configure(
@@ -165,7 +164,7 @@ pub(super) fn install(h: &mut Hooks) {
             // Activating the owner's second skill asks each
             // available typewriter to cast. The simulation
             // applies the owner's opening actions first.
-            for t in 0..b.operator_count() {
+            for t in b.ally_indices().collect::<Vec<_>>() {
                 if b.actors()[t].alive
                     && b.actors()[t].summon_owner() == Some(i)
                     && b.actors()[t].unit_config::<(Gun, Typewriter)>().is_some()
@@ -254,6 +253,7 @@ pub(super) fn install(h: &mut Hooks) {
         let (dr, dc) = ((r - or).abs(), (c - oc).abs());
         let near = owner.alive && (if t.ring8 { dr.max(dc) } else { dr + dc }) == 1;
         let mut e = StatusEvent::new(Status::DefDown, t.duration);
+        e.group = Some("bgsnow:defDown"); // the talent's DEF cut
         e.value = Some(if near { t.near_cut } else { t.cut });
         b.apply_status(Some(i), j, e);
     });

@@ -1,1 +1,5 @@
-abilities 2952 "msnip"
+abilities 2952 "msnip" |e| vec![
+    stealth(),
+    line_attack(e.s("CrossAttack", "atk_scale"), e.cd("CrossAttack")),
+    stun(e.s("CrossAttack", "stun"), 0.),
+]

@@ -26,24 +26,13 @@ pub fn read(game: &mut Match, seat: usize, choice: &Value) -> Result<DecisionKin
     }
     game.state.phase = match kind {
         BondGroup => {
-            let groups: [Vec<String>; 2] = field(choice, "groups")?;
-            let mut known = BTreeSet::new();
-            if !game.gd.is_solo()
-                || groups
-                    .iter()
-                    .any(|group| group.len() != game.gd.bans(&game.gd.difficulty()).0 as usize)
-                || groups.iter().flatten().any(|id| {
-                    !known.insert(id)
-                        || game.gd.bond(id).is_none_or(|b| b["isCore"] != true)
-                        || game.state.disabled_bonds.contains(id)
+            let offer = BondChoice::observed(&game.gd, field(choice, "groups")?)
+                .filter(|offer| {
+                    let off = &game.state.disabled_bonds;
+                    !offer.groups.iter().flatten().any(|id| off.contains(id))
                 })
-            {
-                return Err("invalid or incomplete bond groups".into());
-            }
-            game.state.bond_choice = Some(BondChoice {
-                groups,
-                picked: None,
-            });
+                .ok_or("invalid or incomplete bond groups")?;
+            game.state.bond_choice = Some(offer);
             Phase::InfoCheck
         }
         InfoReady => Phase::InfoCheck,

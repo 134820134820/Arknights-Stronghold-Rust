@@ -1,8 +1,8 @@
 // 维娜·维多利亚 and her summoned lion.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, StatusEvent, hooks::Hooks};
-use std::{collections::BTreeSet, rc::Rc};
+use simcore_engine::engine::{Attr, Battle, DamageEvent, Flag, hooks::Hooks};
+use std::collections::BTreeSet;
 const LION: &str = "token_10040_siege2_vlion";
 const NINE: [[i32; 2]; 9] = [
     [1, -1],
@@ -61,7 +61,7 @@ pub(super) fn configure(
     let mode =
         skill_index(SKILLS, &s.id).ok_or_else(|| format!("unknown kit skill {}", s.id))? as u8 + 1;
     let normal = n(t1, "not_combat_normal", n(t1, "not_combat", 0.));
-    u.kit_config = Some(Rc::new(Siege {
+    u.kit_config = Some(std::sync::Arc::new(Siege {
         mode,
         default: d["loadout"]["skillIsDefault"] != false,
         area,
@@ -108,51 +108,42 @@ pub(super) fn configure(
     });
     Ok(())
 }
-fn buff(b: &mut Battle, i: usize, key: &str, mods: Value) {
-    let mut v = Buff::new(key, mods);
-    v.left = 0.4;
-    b.actor_mut(i).put(v);
-}
-fn pulse(b: &mut Battle, i: usize, c: &Siege) {
-    let mut allies = b.side_units_in_grid(i, Some(&c.area), Some(false), 0, false);
-    allies.retain(|&j| !b.actors()[j].device && (j == i || !b.actors()[j].flag(Flag::Isolated)));
-    if !allies.contains(&i) {
-        allies.push(i);
-    }
-    let n = allies.len() - 1;
-    if c.dr > 0. {
-        for j in allies {
-            buff(b, j, "siege2:sigh", json!({"physTakenMul":1.-c.dr}));
+fn hold(b: &mut Battle, i: usize, c: &Siege) {
+    let alive = b.actors()[i].alive;
+    let mut allies = Vec::new();
+    if alive {
+        allies = b.side_units_in_grid(i, Some(&c.area), Some(false), 0, false);
+        allies.retain(|&j| !b.actors()[j].device && (j == i || !b.actors()[j].flag(Flag::Isolated)));
+        if !allies.contains(&i) {
+            allies.push(i);
         }
     }
-    if n > 0 && c.atk != 0. {
-        buff(b, i, "siege2:kings", json!({"atkPct":c.atk*n as f64}));
+    let n = allies.len().saturating_sub(1);
+    if c.dr > 0. {
+        b.lease_on(&allies, "siege2:sigh", i, c.dr, || json!({"physTakenMul":1.-c.dr}));
     }
-    if c.aspd != 0. && !b.actors()[i].is_blocking() {
-        buff(b, i, "siege2:free", json!({"aspd":c.aspd}));
-    }
-    if c.mode == 2 && c.sp > 0. && n >= c.need {
-        buff(b, i, "siege2:homeland", json!({"spRecoveryFlat":c.sp}));
-    }
+    let kings = n > 0 && c.atk != 0.;
+    b.hold_stats(i, "siege2:kings", kings.then(|| [(Attr::AtkPct, c.atk*n as f64)]));
+    let free = alive && c.aspd != 0. && !b.actors()[i].is_blocking();
+    b.hold_stats(i, "siege2:free", free.then(|| [(Attr::Aspd, c.aspd)]));
+    let homeland = alive && c.mode == 2 && c.sp > 0. && n >= c.need;
+    b.hold_stats(i, "siege2:homeland", homeland.then(|| [(Attr::SpRecoveryFlat, c.sp)]));
     if c.frag > 0. {
-        for j in 0..b.actors().len() {
+        let all = 0..b.actors().len();
+        b.lease_status(all, Status::Fragile, i, c.frag, |b, j| {
             let a = &b.actors()[j];
-            if a.is_enemy()
+            alive
+                && a.is_enemy()
                 && a.alive
                 && a.blocker
                     .is_some_and(|s| s == i || b.actors()[s].summon_owner() == Some(i))
-            {
-                let mut e = StatusEvent::new(Status::Fragile, 0.4);
-                e.value = Some(c.frag);
-                b.apply_status(Some(i), j, e);
-            }
-        }
+        });
     }
 }
 fn install_owned(b: &mut Battle, i: usize) {
     let c = b.actors()[i].unit_config::<Siege>().unwrap().clone();
     if c.default {
-        b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
+        b.hooks_mut().on_tick.watch(i, Watch::ANYONE, |b, _| {
             let i = b.hook_owner().unwrap();
             let a = &b.actors()[i];
             if !a.alive || !a.active {
@@ -252,12 +243,7 @@ fn install_owned(b: &mut Battle, i: usize) {
                 }
             });
     }
-    b.every_owned_effect(i, 0.25, false, move |b| {
-        if b.actors()[i].alive {
-            pulse(b, i, &c);
-        }
-        true
-    });
+    b.hold_block_aura_on(i, Watch::ANYONE, move |b| hold(b, i, &c));
 }
 
 pub(super) fn install(h: &mut Hooks) {

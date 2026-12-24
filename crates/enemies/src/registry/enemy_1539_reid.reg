@@ -1,1 +1,5 @@
-abilities 3036 "reid"
+abilities 3036 "reid" |e| vec![
+    enrage_low_hp(e.t("atkup.hp_ratio"), e.t("AtkUp.atk"), 0.),
+    rebirth(e.t("Reborn.duration"), e.t("Reborn.hp_ratio")),
+    speed_burst(1. + e.s("Rush", "move_speed")),
+]

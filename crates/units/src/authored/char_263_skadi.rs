@@ -1,11 +1,10 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_skadi_2", "skchr_skadi_3"];
 
-const ABYSSAL: &[&str] = &[
+pub(super) const ABYSSAL: &[&str] = &[
     "char_263_skadi",
     "char_143_ghost",
     "char_218_cuttle",
@@ -71,13 +70,13 @@ pub(super) fn configure(
     unit.talents.push(Talent::RosterPermanent {
         key: "talent:skadi_predator".into(),
         mods: vec![("atkPct".into(), n(&talents[0]["bb"], "atk", 0.0))],
-        characters: ABYSSAL,
+        covers: |id, _| ABYSSAL.contains(&id),
         sourced: true,
     });
     if tide.is_some() {
         unit.install_owned_hooks = Some(install_tide);
     }
-    unit.kit_config = Some(Rc::new(Skadi { tide }));
+    unit.kit_config = Some(std::sync::Arc::new(Skadi { tide }));
     Ok(())
 }
 

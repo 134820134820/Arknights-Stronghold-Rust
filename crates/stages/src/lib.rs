@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use simcore_engine::engine::hooks::ON_CHANGE;
 use simcore_engine::engine::{
     Actor, Attr, Buff,
     stage::{COLS, ROWS, StageRules},
@@ -7,6 +8,7 @@ use simcore_model::{
     battle_spec::{DeviceOwners, device_override, device_switch_on as truthy},
     grid::{Grid, Tile},
     json::{list, number},
+    math::floor_to_i32,
 };
 use std::collections::BTreeMap;
 
@@ -18,7 +20,14 @@ trait Rule {
     }
     fn enter(&self, _actor: &mut Actor, _now: f64) {}
     fn leave(&self, _actor: &mut Actor) {}
-    fn refresh(&self, _actor: &mut Actor, _tile: Option<usize>, _now: f64) {}
+    /// Runs while `actor` is under the rule. Returns when it has to run again if nobody moves and no buff changes.
+    fn refresh(&self, _actor: &mut Actor, _tile: Option<usize>, _now: f64) -> f64 {
+        ON_CHANGE
+    }
+    /// Gives an actor on the tile its time back, every frame. False if the rule has no such time.
+    fn sustain(&self, _actor: &mut Actor) -> bool {
+        false
+    }
     fn reset(&self, _actor: &mut Actor) {}
     fn pulse(&self) -> Option<Pulse> {
         None
@@ -76,8 +85,8 @@ fn index((r, c): Tile) -> Option<usize> {
 
 fn rounded_tile(x: f64, y: f64) -> Tile {
     fn round(v: f64) -> i32 {
-        let lo = v.floor();
-        lo as i32 + i32::from(v - lo >= 0.5)
+        let lo = floor_to_i32(v);
+        lo + i32::from(v - f64::from(lo) >= 0.5)
     }
     (round(y), round(x))
 }
@@ -166,7 +175,8 @@ impl StageContent {
 }
 
 impl StageContent {
-    fn refresh_live(&self, actor: &mut Actor, now: f64) {
+    fn refresh_live(&self, actor: &mut Actor, now: f64) -> f64 {
+        let mut next = ON_CHANGE;
         let key = index(if actor.is_enemy() {
             rounded_tile(actor.x, actor.y)
         } else {
@@ -189,12 +199,13 @@ impl StageContent {
                 }
             }
             if let Some(i) = terrain {
-                self.rules[i].refresh(actor, key, now);
+                next = self.rules[i].refresh(actor, key, now);
             }
         }
         for rule in &self.rules[TILE_RULES.len()..] {
-            rule.refresh(actor, key, now);
+            next = next.min(rule.refresh(actor, key, now));
         }
+        next
     }
 }
 
@@ -219,14 +230,19 @@ impl StageRules for StageContent {
         }
     }
 
-    fn refresh(&self, actor: &mut Actor, now: f64) {
+    fn refresh(&self, actor: &mut Actor, now: f64) -> f64 {
         if !actor.alive
             || actor.device
             || actor.unit_content().is_some_and(|unit| unit.terrain_immune)
         {
-            return;
+            return ON_CHANGE;
         }
-        self.refresh_live(actor, now);
+        self.refresh_live(actor, now)
+    }
+
+    fn sustain(&self, actor: &mut Actor) -> bool {
+        let tile = actor.content.get::<ActiveTile>().and_then(|tile| tile.0);
+        actor.alive && tile.is_some_and(|i| self.rules[i].sustain(actor))
     }
 
     fn has_pulses(&self) -> bool {

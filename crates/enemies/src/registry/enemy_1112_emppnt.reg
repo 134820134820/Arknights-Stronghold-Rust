@@ -1,1 +1,1 @@
-abilities 2304 "mortarShell"
+abilities 2304 "mortarShell" |_| vec![splash(1.45)]

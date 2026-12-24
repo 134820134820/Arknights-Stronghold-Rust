@@ -1,1 +1,1 @@
-abilities 3033 "dsfull"
+abilities 3033 "dsfull" |e| vec![death_spawn(e.t("0.cnt"))]

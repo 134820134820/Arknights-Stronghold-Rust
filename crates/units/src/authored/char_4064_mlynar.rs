@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Battle, Buff, Calculation, DamageEvent, Flag};
-use std::rc::Rc;
 
 use crate::professions::{librator_charge, set_librator_charge};
 
@@ -11,8 +10,6 @@ const S3: &str = "skchr_mlynar_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 // Radius of "周围" in tiles, then the refresh interval and buff lifetime of the 游侠 bonus.
 const AROUND_RADIUS: f64 = 1.5;
-const RANGER_INTERVAL: f64 = 0.2;
-const RANGER_DURATION: f64 = 0.3;
 const CHARACTER: &str = "char_4064_mlynar";
 
 #[derive(Debug)]
@@ -74,7 +71,7 @@ pub(super) fn configure(
         });
     }
     unit.install_owned_hooks = Some(install_owned);
-    unit.kit_config = Some(Rc::new(Mlynar {
+    unit.kit_config = Some(std::sync::Arc::new(Mlynar {
         nearby_threshold: n(ranger, "cnt", 3.) as usize,
         base_scale: n(ranger, "atk_scale_base", 1.),
         nearby_scale: n(ranger, "atk_scale_up", 1.),
@@ -95,9 +92,13 @@ fn on_field(actor: &Actor) -> bool {
 
 fn ranger(battle: &mut Battle, unit: usize) {
     let actor = &battle.actors()[unit];
-    let Some(c) = actor.unit_config::<Mlynar>().filter(|_| on_field(actor)) else {
+    let Some(c) = actor.unit_config::<Mlynar>() else {
         return;
     };
+    if !on_field(actor) {
+        battle.hold_own(unit, "mlynar:ranger", None);
+        return;
+    }
     let (x, y) = actor.position();
     let nearby = battle
         .actors()
@@ -110,18 +111,10 @@ fn ranger(battle: &mut Battle, unit: usize) {
                 && e.body_near(x, y, AROUND_RADIUS)
         })
         .count();
-    let reduction = if nearby >= c.nearby_threshold {
-        c.resistance
-    } else {
-        0.
-    };
-    let actor = battle.actor_mut(unit);
-    actor.content_mut().get_or_default::<Nearby>().0 = nearby;
-    if reduction > 0. {
-        let mut buff = Buff::new("mlynar:ranger", json!({"dmgTakenMul": 1. - reduction}));
-        buff.left = RANGER_DURATION;
-        actor.put(buff);
-    }
+    let on = nearby >= c.nearby_threshold && c.resistance > 0.;
+    let mods = on.then(|| json!({"dmgTakenMul": 1. - c.resistance}));
+    battle.actor_mut(unit).content_mut().get_or_default::<Nearby>().0 = nearby;
+    battle.hold_own(unit, "mlynar:ranger", mods);
 }
 
 fn leader(battle: &Battle) -> Option<usize> {
@@ -238,6 +231,8 @@ fn update_ramp(b: &mut Battle, unit: usize) {
     }
 }
 
+const MARK: &str = "mlynar:mark:";
+
 fn mark_hit(b: &mut Battle, target: usize, buff: &Buff, hit: &DamageEvent, _: f64, _: bool) {
     let (Some(unit), Some(source)) = (buff.source, hit.source) else {
         return;
@@ -247,6 +242,7 @@ fn mark_hit(b: &mut Battle, target: usize, buff: &Buff, hit: &DamageEvent, _: f6
     if !on_field(actor)
         || !actor.active
         || !b.actors()[target].alive
+        || first_mark(b, target) != Some(unit)
         || !b.body_in_current_range(unit, target)
         || !striker.is_operator()
         || !is_kazimierz(striker)
@@ -269,10 +265,15 @@ fn mark_hit(b: &mut Battle, target: usize, buff: &Buff, hit: &DamageEvent, _: f6
     b.deal_damage(target, extra);
 }
 
+/// Of the marks one enemy holds, the first answers.
+fn first_mark(b: &Battle, target: usize) -> Option<usize> {
+    b.actors()[target].buffs().iter().find(|f| f.key.starts_with(MARK)).and_then(|f| f.source)
+}
+
 fn sync_marks(b: &mut Battle, unit: usize, target: Option<usize>) {
     let actor = &b.actors()[unit];
     let active = on_field(actor) && actor.active;
-    let key = format!("mlynar:mark:{}", unit + 1);
+    let key = format!("{MARK}{}", unit + 1);
     for target in target.map_or(b.operator_count()..b.actors().len(), |i| i..i + 1) {
         let actor = &b.actors()[target];
         let want =
@@ -308,10 +309,7 @@ fn install_owned(b: &mut Battle, unit: usize) {
         c.skill == S3,
         c.skill == S3 && c.mark > 0.,
     );
-    b.every_owned_effect(unit, RANGER_INTERVAL, false, move |b| {
-        ranger(b, unit);
-        true
-    });
+    b.hold_aura_on(unit, Watch::ANYONE | Watch::PLACES, move |b| ranger(b, unit));
     taunt(b, unit);
 
     let hooks = b.hooks_mut();
@@ -337,9 +335,7 @@ fn install_owned(b: &mut Battle, unit: usize) {
         hooks.on_death.on_owned(unit, 0, false, |b, _| {
             sync_reflections(b, b.hook_owner().unwrap(), None);
         });
-        hooks.on_tick.on_owned(unit, 0, false, |b, _| {
-            sync_reflections(b, b.hook_owner().unwrap(), None);
-        });
+        hooks.on_tick.watch(unit, Watch::ALLIES, move |b, _| sync_reflections(b, unit, None));
         hooks.on_skill_start.on_owned(unit, 0, false, |b, i, _| {
             if b.hook_owner() == Some(i) {
                 sync_reflections(b, i, None);
@@ -451,7 +447,7 @@ fn install_owned(b: &mut Battle, unit: usize) {
         hooks.on_death.on_owned(unit, 0, false, |b, _| {
             sync_marks(b, b.hook_owner().unwrap(), None);
         });
-        hooks.on_tick.on_owned(unit, 0, false, |b, _| {
+        hooks.on_tick.watch(unit, Watch::ANYONE, |b, _| {
             sync_marks(b, b.hook_owner().unwrap(), None);
         });
         hooks.on_skill_start.on_owned(unit, 0, false, |b, i, _| {

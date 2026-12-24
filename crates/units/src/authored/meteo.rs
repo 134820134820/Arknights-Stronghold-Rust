@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff};
-use std::rc::Rc;
+use simcore_model::projectile_flight::flight;
 
 pub(super) const SKILLS: &[&str] = &["skchr_meteo_1", "skchr_meteo_2"];
 const S2: &str = "skchr_meteo_2";
@@ -23,7 +23,7 @@ pub(super) fn configure(
         skill.attack.splash_radius = Some(2.0);
     }
     let bonus = n(t, "atk", 0.0);
-    unit.kit_config = Some(Rc::new(BlastContent {
+    unit.kit_config = Some(std::sync::Arc::new(BlastContent {
         probability: n(t, "prob", 0.0),
         bonus,
         // The next-attack bonus adds to other percentage ATK
@@ -64,19 +64,25 @@ struct Burst {
     radius: f64,
 }
 
-// S2: the best target in range is taken when the cast starts. When the spell fires, every enemy within the
-// splash radius of it is hit, with one talent roll for the whole burst (the burst is not an attack), then
-// DEF is cut. If the target is dead by then, there is no burst.
-fn burst(battle: &mut Battle, i: usize) {
+// S2: the best target in range at the cast's start, then on the strike a bomb thrown at it. A target dead by
+// then takes the bomb with it.
+fn throw_bomb(battle: &mut Battle, i: usize) {
+    let Some(primary) = battle.spell_targets(i).first().copied().filter(|&j| battle.actors()[j].alive) else {
+        return;
+    };
+    let from = battle.actors()[i].position();
+    let speed = flight("projectile_meteo_s2").speed;
+    battle.projectile_from(i, from, primary, speed, true, move |battle, _, x, y| burst(battle, i, (x, y)));
+}
+
+// Where the bomb lands: every foe within its radius, one talent roll for the whole burst (the burst is not an
+// attack), then the DEF cut.
+fn burst(battle: &mut Battle, i: usize, at: (f64, f64)) {
     let Some(config) = battle.actors()[i].unit_config::<BlastContent>().copied() else {
         return;
     };
     let Some(b) = config.burst else { return };
-    let Some(primary) = battle.spell_targets(i).first().copied().filter(|&j| battle.actors()[j].alive) else {
-        return;
-    };
-    let (x, y) = (battle.actors()[primary].x, battle.actors()[primary].y);
-    let victims = battle.foes_overlapping_circle((x, y), b.radius);
+    let victims = battle.foes_overlapping_circle(at, b.radius);
     let proc = config.probability > 0.0 && battle.rng_draw() < config.probability;
     let amount = battle.actors()[i].s.atk
         * b.scale
@@ -91,7 +97,8 @@ fn burst(battle: &mut Battle, i: usize) {
     if b.def != 0.0 && b.duration > 0.0 {
         for &j in &victims {
             if battle.actors()[j].alive {
-                let mut buff = Buff::new("meteo:def", json!({"defFlat": b.def}));
+                // one for each source
+                let mut buff = Buff::new(&format!("meteo:def:{}", i + 1), json!({"defFlat": b.def}));
                 buff.left = b.duration;
                 buff.source = Some(i);
                 battle.actor_mut(j).put(buff);
@@ -179,7 +186,7 @@ fn install_owned(b: &mut Battle, i: usize) {
         });
         hooks.on_skill_spell.on_owned(i, 0, false, |b, i, k| {
             if b.hook_owner() == Some(i) && k.id == S2 {
-                burst(b, i);
+                throw_bomb(b, i);
             }
         });
     }

@@ -1,1 +1,1 @@
-abilities 2700 "mtrsnp"
+abilities 2700 "mtrsnp" |e| vec![ground_only(), first_strike(e.t("shotbuff.attack@headshot_atk_scale"), 1.)]

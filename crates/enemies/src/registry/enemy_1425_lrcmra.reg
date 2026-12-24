@@ -1,1 +1,5 @@
-abilities 3680 "chimeraPollution"
+abilities 3680 "chimeraPollution" |e| vec![
+    terrain(),
+    ground_zone(2. * e.t("OrigAura.damage"), 1.2, 0.),
+    sp_drain(-e.t("OrigAura.sp_recover_ratio")),
+]

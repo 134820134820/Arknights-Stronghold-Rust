@@ -1,1 +1,4 @@
-abilities 2306 "invisibleShield"
+abilities 2306 "invisibleShield" |e| vec![
+    stealth_aura(num(e.record, "radius", 2.), e.t("InvisibleShield.duration"), e.cd("InvisibleShield")),
+    death_spawn(e.t("DeadSpawn.cnt")),
+]

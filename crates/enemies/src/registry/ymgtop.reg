@@ -1,1 +1,5 @@
-abilities 2994 "ymgtop"
+abilities 2994 "ymgtop" |e| vec![
+    damage_aura(e.t("RotateDamage.attack@atk_scale") / e.t("RotateDamage.interval"), 1.),
+    ground_only(),
+    push_weakness(),
+]

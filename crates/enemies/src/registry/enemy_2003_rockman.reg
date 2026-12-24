@@ -1,1 +1,4 @@
-abilities 3030 "rockman"
+abilities 3030 "rockman" |e| vec![
+    stun(e.s("StunAttack", "stun"), 0.),
+    skill_attack(e.s("StunAttack", "atk_scale"), 0., 1., 0., e.cd("StunAttack")),
+]

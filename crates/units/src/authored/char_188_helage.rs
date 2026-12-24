@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, hooks::Hooks};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_helage_1", "skchr_helage_2", "skchr_helage_3"];
 
@@ -53,7 +52,7 @@ pub(super) fn configure(
             skill.max_targets = Some(n(bb, "attack@max_target", 1.).max(1.) as usize);
         }
     }
-    unit.kit_config = Some(Rc::new(Helage {
+    unit.kit_config = Some(std::sync::Arc::new(Helage {
         max_aspd: n(t0, "min_attack_speed", 0.),
         min_hp: n(t0, "min_hp_ratio", 0.),
         regen: n(t1, "hp_recovery_per_sec", 0.),
@@ -113,17 +112,8 @@ fn berserk(b: &mut Battle, i: usize, cfg: Helage) {
 
 fn protect(b: &mut Battle, i: usize, cfg: Helage) {
     let a = &b.actors()[i];
-    if cfg.protect > 0. && a.alive && !a.hidden && a.hp() / a.max_hp() < cfg.protect_hp {
-        let taken = 1. - cfg.protect;
-        b.apply_strongest(
-            i,
-            "protect",
-            0.05,
-            cfg.protect,
-            json!({"physTakenMul": taken, "artsTakenMul": taken}),
-            Some(i),
-        );
-    }
+    let on = cfg.protect > 0. && a.alive && !a.hidden && a.hp() / a.max_hp() < cfg.protect_hp;
+    b.lease_protect([i], i, |_, _| on.then_some(cfg.protect));
 }
 
 pub(super) fn install(h: &mut Hooks) {

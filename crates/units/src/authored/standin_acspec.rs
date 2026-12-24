@@ -2,7 +2,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent};
-use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_acspec_3"];
 
@@ -53,7 +52,7 @@ pub(super) fn configure(
         });
     }
     u.install_owned_hooks = Some(install_misery);
-    u.kit_config = Some(Rc::new(Misery {
+    u.kit_config = Some(std::sync::Arc::new(Misery {
         range: grid(&d["skill"]["rangeGrid"]).unwrap_or_else(|| RING_X4.to_vec()),
         damage: n(bb, "atk_scale", 0.),
         force: n(bb, "force", 0.),
@@ -161,7 +160,7 @@ fn space_burst(b: &mut Battle, i: usize) {
 fn install_misery(b: &mut Battle, unit: usize) {
     let h = b.hooks_mut();
     h.on_tick
-        .on_owned(unit, 0, false, |b, _| refresh(b, b.hook_owner().unwrap()));
+        .watch(unit, Watch::ANYONE, |b, _| refresh(b, b.hook_owner().unwrap()));
     h.on_battle_start
         .on_owned(unit, 0, false, |b| refresh(b, b.hook_owner().unwrap()));
     h.on_deploy.on_owned(unit, 0, false, |b, i, _| {

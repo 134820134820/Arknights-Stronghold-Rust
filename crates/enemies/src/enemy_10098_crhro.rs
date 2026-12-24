@@ -1,7 +1,7 @@
 use super::helpers::elem;
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     neural: f64,
     duration: f64,

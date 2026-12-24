@@ -1,1 +1,30 @@
-abilities 3013 "mech"
+abilities 3013 "mech" |e| match e.key {
+    "enemy_9027_acfnca" => vec![
+        no_attack(),
+        stationary(),
+        invulnerable_phase(),
+        charge(e.s("FalldownImpl", "atk_scale"), 0.),
+        aspd_down(-e.s("Bound", "attack_speed"), 0., 1.5, 0.),
+    ],
+    "enemy_9028_acfncb" => vec![first_strike(e.t("FirstAtkDouble.damage_scale"), 1.)],
+    _ => {
+        let mut tags = vec![
+            unblockable(),
+            stationary(),
+            immovable(),
+            front_reduction(1. - e.t("Armor.damage_scale")),
+            summon(2. * e.s("SommonSquad", "cnt"), e.cd("SommonSquad")),
+        ];
+        if e.is("enemy_9029_acfnc_2") {
+            tags.extend([
+                chain(1. + e.t("Summon.attack@hit_times"), e.t("Summon.attack@chain.atk_scale")),
+                // Its plates (enemy_9027_acfnca) fly out, slam down and slow whoever is between them.
+                charge(1., 0.),
+                aspd_down(100., 0., 1.5, 0.),
+            ]);
+        } else {
+            tags.push(phase_change(2.));
+        }
+        tags
+    }
+}

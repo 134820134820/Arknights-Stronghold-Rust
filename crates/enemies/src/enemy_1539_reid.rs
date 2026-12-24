@@ -5,7 +5,7 @@ use super::*;
 const RUSH_SELECTOR: f64 = 2.;
 const REBORN: &str = "ab:reborn";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     rush: Value,
     rush_family: u8,

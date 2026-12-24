@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, Flag, HealOptions, SpGainOptions, SpSource};
-use std::rc::Rc;
 
 const S1: &str = "skcom_def_up[3]";
 const S2: &str = "skchr_mudrok_2";
@@ -68,7 +67,7 @@ pub(super) fn configure(
     let atk = n(tb, "atk", 0.);
     let def = n(tb, "def", 0.);
     u.install_owned_hooks = Some(install_mudrok);
-    u.kit_config = Some(Rc::new(Mudrok {
+    u.kit_config = Some(std::sync::Arc::new(Mudrok {
         grid: range,
         stun: n(bb, "stun", if skill.id == S2 { 0.5 } else { 3. }),
         sleep: n(bb, "sleep", 10.),
@@ -213,11 +212,12 @@ fn install_mudrok(b: &mut Battle, owner: usize) {
     if let Some(mods) = lonely {
         let i = owner;
         // The solo bonus applies while no ally stands on the eight neighbouring tiles.
-        b.every_owned_effect(owner, 0.2, false, move |b| {
+        b.hold_aura_on(owner, Watch::ANYONE, move |b| {
             let a = &b.actors()[i];
-            if a.alive && !a.hidden {
-                let (r, c) = a.tile();
-                let alone = !b.actors().iter().enumerate().any(|(j, ally)| {
+            let (r, c) = a.tile();
+            let alone = a.alive
+                && !a.hidden
+                && !b.actors().iter().enumerate().any(|(j, ally)| {
                     let (ar, ac) = ally.tile();
                     j != i
                         && ally.alive
@@ -227,19 +227,28 @@ fn install_mudrok(b: &mut Battle, owner: usize) {
                         && (r - ar).abs() <= 1
                         && (c - ac).abs() <= 1
                 });
-                let present = a.buffs.iter().any(|f| f.key == MODULE);
-                if alone && !present {
-                    b.actor_mut(i).put(Buff::new(MODULE, mods.clone()));
-                } else if !alone && present {
-                    b.actor_mut(i).remove(MODULE);
-                }
-            }
-            true
+            b.hold_own(i, MODULE, alone.then(|| mods.clone()));
         });
     }
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    // S3: everything in range is slowed while she sleeps
+    h.install_unit.on(0, false, |b, i| {
+        let a = &b.actors()[i];
+        if a.unit_config::<Mudrok>().is_none() || a.skill_definition().is_none_or(|s| s.id != S3) {
+            return;
+        }
+        b.hold_aura(i, move |b| {
+            let a = &b.actors()[i];
+            let c = a.unit_config::<Mudrok>().unwrap();
+            let asleep =
+                a.alive && a.active && a.content.get::<Memory>().is_some_and(|m| m.asleep.is_some());
+            let foes = if asleep { targets_in_grid(b, i, &c.grid) } else { Vec::new() };
+            let (slow, key) = (c.slow, format!("mudrok:slow:{}", i + 1));
+            b.lease_on(&foes, &key, i, slow, || json!({"moveMul":slow}));
+        });
+    });
     h.on_skill_spell.on(0, false, |b, i, skill| {
         if skill.id == S2 && let Some(c) = b.actors()[i].unit_config::<Mudrok>() {
             heal_self(b, i, c.skill_heal);
@@ -284,14 +293,8 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         let targets = targets_in_grid(b, i, &c.grid);
-        let (slow, stun, sleep, awake) = (c.slow, c.stun, c.sleep, c.awake.clone());
+        let (stun, sleep, awake) = (c.stun, c.sleep, c.awake.clone());
         let elapsed = t + DT;
-        let key = format!("mudrok:slow:{}", i + 1);
-        for &j in &targets {
-            let mut buff = Buff::new(&key, json!({"moveMul":slow}));
-            buff.left = 0.25; // how long the aura lasts after its last refresh
-            b.actor_mut(j).put(buff);
-        }
         let a = b.actor_mut(i);
         if elapsed + 1e-9 < sleep {
             a.content_mut().get_or_default::<Memory>().asleep = Some(elapsed);

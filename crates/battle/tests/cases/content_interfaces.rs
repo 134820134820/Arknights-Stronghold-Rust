@@ -23,7 +23,7 @@ fn note(b: &mut Battle, event: &'static str) {
 fn effects(
     player: &Value,
     data: &Value,
-    units: &[&Value],
+    units: &[std::sync::Arc<simcore_engine::unit_content::UnitRow>],
     gains: bool,
 ) -> Result<PlayerEffects, String> {
     let mut effects = simcore_effects::prepare_player_rows(player, data, units, gains)?;
@@ -124,6 +124,7 @@ fn enemy_hatred_orders_active_trace_cursors_after_characters_unless_blocked_or_t
         b.start_pursuit(blocker, 1., 1., false, true).unwrap(),
         [foe]
     );
+    b.advance_tick();
     assert_eq!(b.actors()[foe].blocker(), Some(blocker));
     let mut blocked = [far, blocker, character];
     b.sort_enemy_attack_targets(foe, &mut blocked);
@@ -291,10 +292,10 @@ fn registered_content_runs_at_the_native_battle_boundaries() {
     data["wave"][&enemy]["hooks"] = json!([enemy]);
     data["wave"][&enemy]["ability"] = json!({"key":enemy,"kind":"refraction"});
     let registry = Registry {
-        unit: simcore_units::from_data,
+        unit: simcore_units::load,
         unit_hooks: |_| {},
         effects,
-        late_garrisons: None,
+        land: None,
         effect_hooks: |h| {
             h.on_effect_setup.on(0, true, |b| {
                 note(b, "setup");
@@ -393,6 +394,8 @@ fn registered_content_runs_at_the_native_battle_boundaries() {
         .flat_map(|r| (-10..=10).map(move |c| [r, c]))
         .collect();
     definition.skill.as_mut().unwrap().timed_at_deployment(0.5);
+    // only a skill that opens on deployment opens by itself; this one does as its owner lands
+    definition.skill.as_mut().unwrap().id = "skchr_ines_3".into();
     // The test is about the battle boundaries, not the begin animation the copied skill brings:
     // without it the deployment cast is made at once.
     definition.skill.as_mut().unwrap().begin_anim = 0.;
@@ -538,10 +541,10 @@ fn deployment_launch_and_lethal_events_preserve_actor_identity() {
     data["unit"]["units"][0][0]["definition"]["bonds"] = json!(["testBond"]);
     spec["spawns"][0]["time"] = json!(0);
     let registry = Registry {
-        unit: simcore_units::from_data,
+        unit: simcore_units::load,
         unit_hooks: |_| {},
         effects: simcore_effects::prepare_player_rows,
-        late_garrisons: None,
+        land: None,
         effect_hooks: |h| {
             h.on_deploy.on(0, false, |b, i, initial| {
                 if !initial {
@@ -594,6 +597,7 @@ fn deployment_launch_and_lethal_events_preserve_actor_identity() {
         )
         .unwrap();
     assert_eq!(b.start_pursuit(id, 0.75, 2., false, true).unwrap(), [foe]);
+    b.search_blockees(id);
     assert_eq!(b.actors()[foe].blocker, Some(id));
     assert!(b.start_pursuit(id, 0.75, 2., false, true).is_err());
     assert_eq!(b.current_range_targets(id, true, false, None, 1), [foe]);
@@ -604,6 +608,15 @@ fn deployment_launch_and_lethal_events_preserve_actor_identity() {
                 note(b, "launch");
             }
         });
+    // It launches on the tick after its entrance.
+    for _ in 0..30 {
+        b.advance_tick();
+    }
+    assert!(
+        !b.content()
+            .get::<Events>()
+            .is_some_and(|v| v.0.contains(&"launch"))
+    );
     b.advance_tick();
     assert!(
         b.content()

@@ -1,1 +1,13 @@
-abilities 3054 "mace"
+abilities 3054 "mace" |e| vec![
+    phase_change(2.),
+    rebirth(e.t("Reborn.duration"), 1.),
+    invulnerable_phase(),
+    stealth(),
+    status_resist(0.5),
+    def_penetration(e.t("DefPenetrate.enemy_blkswb_t_2[reborn].def_penetrate")),
+    blink(e.cd("Blink")),
+    skill_attack(e.s("CircleAttack", "atk_scale"), 0., 0., e.s("CircleAttack", "range_radius"), e.cd("CircleAttack")),
+    multi_hit(2.),
+    sp_drain(0.),
+    disable(e.t("ClearSp.duration")),
+]

@@ -15,7 +15,7 @@ struct Transform {
     arts: f64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     phys: f64,
     arts: f64,
@@ -129,6 +129,12 @@ pub(super) const HOOKS: Hooks = Hooks {
         let form = state.form.unwrap();
         state.complete = true;
         actor.remove("ab:origin");
+        // The modes of its later forms.
+        actor.set_enemy_mode(match form {
+            Form::Avenger => 1,
+            Form::Ghost => 2,
+            Form::Caster => 3,
+        });
         let p = ability.config::<Params>().unwrap();
         let mut mods = p.mods[form as usize].clone();
         let bat = actor.enemy_definition().unwrap().bat;

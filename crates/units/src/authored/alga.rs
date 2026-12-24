@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{AttackType, AuraClock, Battle, Buff, hooks::Hooks};
-use std::rc::Rc;
 pub(super) const SKILLS: &[&str] = &["skchr_alga_1", "skchr_alga_2"];
 const MARK: &str = "alga_2";
 #[derive(Debug)]
@@ -31,7 +30,7 @@ pub(super) fn configure(
         s.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
         s.attack.hits = Some(2);
     }
-    u.kit_config = Some(Rc::new(Alga {
+    u.kit_config = Some(std::sync::Arc::new(Alga {
         grid: grid(&t["rangeGrid"]).unwrap_or_default(),
         base: n(&t["bb"], "alga[atk_up].atk", 0.),
         elite: n(&t["bb"], "alga[check_enemy].atk", 0.),
@@ -54,7 +53,7 @@ fn elite(b: &Battle, i: usize) -> bool {
 /// attack range (untargetable ones too) or blocked by her. The condition is checked at once and then
 /// every 0.1 s; the ATK buff is replaced when its value changes and ends when the ally leaves the grid.
 /// Each Alga checks separately, but only the strongest ATK buff counts.
-fn aura(b: &mut Battle, i: usize) {
+fn aura(b: &mut Battle, i: usize) -> f64 {
     let a = &b.actors()[i];
     let c = a.unit_config::<Alga>().unwrap();
     let on = a.is_alive() && !a.is_hidden();
@@ -66,7 +65,9 @@ fn aura(b: &mut Battle, i: usize) {
             .collect()
     });
     let now = b.time();
-    let due = b.pulse_aura(i, AURA, now, inside.as_deref(), |_| AuraClock { first: 0., interval: 0.1 });
+    let state = b.revision();
+    let clock = |_| AuraClock { first: 0., interval: 0.1 };
+    let (due, next) = b.sample_aura(i, AURA, now, inside.as_deref(), clock, state);
     let mut values = std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<Granted>().0);
     let gone: Vec<usize> =
         values.keys().copied().filter(|j| !inside.as_ref().is_some_and(|v| v.contains(&(i, *j)))).collect();
@@ -93,6 +94,7 @@ fn aura(b: &mut Battle, i: usize) {
         }
     }
     b.actor_mut(i).content_mut().get_or_default::<Granted>().0 = values;
+    next
 }
 const AURA: &str = "alga:aura";
 /// The bonus she gives each operator.
@@ -104,7 +106,7 @@ pub(super) fn install(h: &mut Hooks) {
             .unit_config::<Alga>()
             .is_some_and(|c| !c.grid.is_empty() && (c.base != 0. || c.elite != 0.))
         {
-            b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| aura(b, i));
+            b.hooks_mut().on_tick.when(i, 0, Watch::ANYONE, move |b, _| aura(b, i));
         }
     });
     h.on_damage_applied.on(0, false, |b, j, d, _, _| {

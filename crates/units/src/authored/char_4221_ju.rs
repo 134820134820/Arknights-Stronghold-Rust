@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent};
 use simcore_engine::engine::{SpGainOptions, SpSource};
-use std::{collections::HashSet, rc::Rc};
+use std::collections::HashSet;
 
 pub(super) const SKILLS: &[&str] = &["skchr_ju_1", "skchr_ju_2"];
 pub(super) const DYING: &str = "saga:dying";
@@ -49,7 +49,7 @@ pub(super) fn configure(
     };
     unit.profile.skip_enemy_buff = Some(DYING);
     unit.install_owned_hooks = Some(install_owner);
-    unit.kit_config = Some(Rc::new(Ju {
+    unit.kit_config = Some(std::sync::Arc::new(Ju {
         dying_sp: n(t, "sp", 0.),
         dying_life: n(t, "interval", 10.),
         dying_speed: (1. + n(t, "move_speed", 0.)).max(0.),

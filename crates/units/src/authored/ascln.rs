@@ -4,14 +4,11 @@ use simcore_engine::engine::{
     Actor, AttackPath, AttackType, Battle, Buff, BuffTicker, DamageCancellation, DamageEvent,
     DeathReason, HealOptions,
 };
-use std::rc::Rc;
 
 const S1: &str = "skchr_ascln_1";
 const S2: &str = "skchr_ascln_2";
 const S3: &str = "skchr_ascln_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
-const AURA_IV: f64 = 0.25; // aura refresh interval, in seconds
-const AURA_DUR: f64 = 0.4;
 const DREAD: &str = "ascln:dread";
 const SHADOW: &str = "talent:ascln:shadow";
 
@@ -78,7 +75,7 @@ pub(super) fn configure(
             mods: Vec::new(),
         });
     }
-    u.kit_config = Some(Rc::new(Ascalon {
+    u.kit_config = Some(std::sync::Arc::new(Ascalon {
         duration: n(t0, "debuff_duration", 25.),
         interval: if interval > 0. { interval } else { 1. },
         ratio: n(t0, "atk_ratio", 0.),
@@ -156,13 +153,16 @@ fn dread_tick(b: &mut Battle, j: usize, buff: &Buff) {
     }
 }
 
+/// One stack of layers for every 阿斯卡纶: all of them add layers to the first one's, which keeps her attack, ratio
+/// and slow and leaves with her.
 fn add_dread(b: &mut Battle, i: usize, j: usize, cfg: Ascalon) {
     let target = &b.actors()[j];
     if !target.alive || target.hp() <= 0. || cfg.duration <= 0. {
         return;
     }
-    let key = format!("{DREAD}#{}", i + 1);
-    let old = target.buffs().iter().find(|f| f.key == key);
+    let old = target.buffs().iter().find(|f| f.key == DREAD);
+    let owner = old.and_then(|f| f.source).unwrap_or(i);
+    let cfg = b.actors()[owner].unit_config::<Ascalon>().copied().unwrap_or(cfg);
     let mut clock = old.and_then(|buff| buff.ticker).unwrap_or(BuffTicker {
         interval: cfg.interval,
         acc: 0.,
@@ -171,7 +171,7 @@ fn add_dread(b: &mut Battle, i: usize, j: usize, cfg: Ascalon) {
     });
     clock.data = (clock.data + 1.).min(cfg.cap);
     let mut buff = Buff::new(
-        &key,
+        DREAD,
         json!({"moveMul": (1. - cfg.slow * clock.data).max(0.)}),
     );
     if let Some(old) = old {
@@ -179,24 +179,15 @@ fn add_dread(b: &mut Battle, i: usize, j: usize, cfg: Ascalon) {
         buff.seq = old.seq;
     }
     buff.ticker = Some(clock);
-    buff.source = Some(i);
+    buff.source = Some(owner);
     buff.left = cfg.duration;
     b.actor_mut(j).put(buff);
 }
 
 fn slow(b: &mut Battle, i: usize, value: f64) {
-    if b.actors()[i].alive && !b.actors()[i].hidden && b.actors()[i].active && value > 0. {
-        for j in b.range_targets_in_index_order(i, false) {
-            b.apply_strongest(
-                j,
-                "ascln:s2slow",
-                AURA_DUR,
-                value,
-                json!({"moveMul": (1. - value).max(0.)}),
-                Some(i),
-            );
-        }
-    }
+    let on = b.actors()[i].alive && !b.actors()[i].hidden && b.actors()[i].active;
+    let foes = if on { b.range_targets_in_index_order(i, false) } else { Vec::new() };
+    b.lease_on(&foes, "ascln:s2slow", i, value, || json!({"moveMul": (1. - value).max(0.)}));
 }
 
 fn s3_active(actor: &Actor) -> bool {
@@ -304,24 +295,16 @@ pub(super) fn install(h: &mut Hooks) {
         }
         if cfg.module_slow < 0. {
             let key = format!("ascln:ambx#{}", i + 1);
-            b.every_owned_effect(i, AURA_IV, true, move |b| {
-                if b.actors()[i].alive && !b.actors()[i].hidden {
-                    for j in b.range_targets_in_index_order(i, false) {
-                        let mut buff =
-                            Buff::new(&key, json!({"moveMul": (1. + cfg.module_slow).max(0.)}));
-                        buff.left = AURA_DUR;
-                        buff.source = Some(i);
-                        b.actor_mut(j).put(buff);
-                    }
-                }
-                true
+            b.hold_aura_on(i, Watch::ANYONE, move |b| {
+                let on = b.actors()[i].alive && !b.actors()[i].hidden;
+                let foes = if on { b.range_targets_in_index_order(i, false) } else { Vec::new() };
+                b.lease_on(&foes, &key, i, cfg.module_slow, || {
+                    json!({"moveMul": (1. + cfg.module_slow).max(0.)})
+                });
             });
         }
         if cfg.range_slow > 0. {
-            b.every_owned_effect(i, AURA_IV, false, move |b| {
-                slow(b, i, cfg.range_slow);
-                true
-            });
+            b.hold_aura_on(i, Watch::ANYONE, move |b| slow(b, i, cfg.range_slow));
         }
     });
     h.on_deploy.on(0, false, |b, i, _| {
@@ -331,7 +314,9 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_start.on(0, false, |b, i, _| {
-        if let Some(cfg) = b.actors()[i].unit_config::<Ascalon>().copied() {
+        if let Some(cfg) = b.actors()[i].unit_config::<Ascalon>().copied()
+            && cfg.range_slow > 0.
+        {
             slow(b, i, cfg.range_slow);
         }
     });
@@ -350,21 +335,21 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_death_context.on(0, false, |b, j, reason, _, _| {
         let foe = b.actors()[j].is_enemy();
         let fall = b.actors()[j].position();
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             let a = &b.actors()[i];
             let Some(cfg) = a.unit_config::<Ascalon>().copied() else {
                 continue;
             };
-            let key = format!("{DREAD}#{}", i + 1);
+            let mine = |f: &Buff| f.key == DREAD && f.source == Some(i);
             if j == i {
                 // Only enemies still in the enemy list; a fallen one already dropped from it keeps its debuff.
                 for k in b.operator_count()..b.actors().len() {
-                    if b.in_enemy_list(k) {
-                        b.actor_mut(k).remove(&key);
+                    if b.in_enemy_list(k) && b.actors()[k].buffs().iter().any(mine) {
+                        b.actor_mut(k).remove(DREAD);
                     }
                 }
             } else if foe && reason == DeathReason::Killed && a.alive && !a.hidden {
-                if cfg.heal > 0. && b.actors()[j].buffs().iter().any(|f| f.key == key) {
+                if cfg.heal > 0. && b.actors()[j].buffs().iter().any(mine) {
                     heal_self(b, i, cfg.heal);
                 }
                 if cfg.radius > 0.

@@ -1,1 +1,6 @@
-abilities 900 "deathZone"
+abilities 900 "deathZone" |e| vec![death_zone(
+    e.t("PollutedDie.polluted_damage_low"),
+    0.,
+    e.t("PollutedDie.projectile_range"),
+    e.t("PollutedDie.projectile_life_time"),
+)]

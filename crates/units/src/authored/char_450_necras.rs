@@ -3,7 +3,7 @@ use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, DeathReason, Flag, HealOptions};
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_model::grid::Tile;
-use std::{collections::VecDeque, rc::Rc};
+use std::collections::VecDeque;
 
 const S1: &str = "skchr_necras_1";
 const S2: &str = "skchr_necras_2";
@@ -129,7 +129,7 @@ pub(super) fn configure(
         .unwrap_or(&Value::Null);
     let mod_duration = n(&talents[0]["bb"], "atk_duration", 0.);
     u.board_token = Some(skeleton_kit);
-    u.kit_config = Some(Rc::new(Necras {
+    u.kit_config = Some(std::sync::Arc::new(Necras {
         cap: n(base, "max_token_cnt", 3.) as usize,
         upgrade: json!({"hpPct":n(base,"max_hp",0.),"atkPct":n(base,"atk",0.),
                         "defPct":n(base,"def",0.),"blockCnt":n(base,"block_cnt",0.)}),
@@ -169,7 +169,7 @@ fn skeleton_kit_config(u: &mut UnitContent, def: &Value) -> Result<(), String> {
         skill.attack.no_attack = true;
         u.skill = Some(skill);
     }
-    u.kit_config = Some(Rc::new(Skeleton {
+    u.kit_config = Some(std::sync::Arc::new(Skeleton {
         scale: n(bb, "attack@atk_scale", 0.),
         grid: attack_grid,
     }));
@@ -389,7 +389,7 @@ fn crown_strike(b: &mut Battle, i: usize, epoch: u64, left: usize, scale: f64) {
         return;
     }
     if b.actors()[i].flag(Flag::Stun) {
-        b.after_effect(0.1, false, move |b| crown_strike(b, i, epoch, left, scale));
+        b.after_effect(DT, false, move |b| crown_strike(b, i, epoch, left, scale));
         return;
     }
     // The S3 attack is a separate loop, not a spell on skill open. Each cast hits at its
@@ -402,34 +402,37 @@ fn crown_strike(b: &mut Battle, i: usize, epoch: u64, left: usize, scale: f64) {
         simcore_model::wave_content::event_steps_from(0.566667, 0., 1. / speed_scale as f32);
     let hit_time = f64::from(ticks) * DT;
     let finish = (1.6 * speed_scale / DT).round().max(f64::from(ticks)) * DT;
-    // A stun or freeze cancels this attack, even if it expires before the hit. Both set Flag::Stun.
-    let hit_at = b.time() + hit_time;
+    let start = b.time();
+    let mut landed = false;
     b.every_owned_effect(i, DT, false, move |b| {
-        if !active_cast(b, i, epoch) || b.actors()[i].flag(Flag::Stun) {
+        if !active_cast(b, i, epoch) {
             return false;
         }
-        if b.time() + 1e-9 < hit_at {
+        let elapsed = b.time() - start + 1e-9;
+        // A stun or freeze interrupts this attack even if it ends before the strike. Both effects set
+        // Flag::Stun.
+        let interrupted = b.actors()[i].flag(Flag::Stun);
+        if !interrupted && !landed && elapsed >= hit_time {
+            landed = true;
+            for e in b.unsorted_range_targets(i) {
+                strike(b, i, e, scale, &["skill", "necras:s3"], false);
+            }
+        }
+        if !interrupted && elapsed < finish {
             return true;
         }
-        for e in b.unsorted_range_targets(i) {
-            strike(b, i, e, scale, &["skill", "necras:s3"], false);
-        }
-        false
-    });
-    b.after_effect(finish, false, move |b| {
-        if !active_cast(b, i, epoch) {
-            return;
-        }
+        // The cast ends here, whether its clip ran out or it was interrupted: S3 swallows and the loop counts.
+        // The attack cooldown runs on from the swing's start.
         swallow(b, i, epoch);
+        let wait = start + period - b.time();
         if left <= 1 {
             b.end_skill(i);
-        } else if period > finish + 1e-9 {
-            b.after_effect(period - finish, false, move |b| {
-                crown_strike(b, i, epoch, left - 1, scale)
-            });
+        } else if wait > 1e-9 {
+            b.after_effect(wait, false, move |b| crown_strike(b, i, epoch, left - 1, scale));
         } else {
             crown_strike(b, i, epoch, left - 1, scale);
         }
+        false
     });
 }
 
@@ -584,7 +587,7 @@ pub(super) fn install(h: &mut Hooks) {
         if reason != DeathReason::Killed || !b.actors()[e].is_enemy() {
             return;
         }
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             let Some(c) = b.actors()[i].unit_config::<Necras>() else {
                 continue;
             };
@@ -611,7 +614,7 @@ pub(super) fn install(h: &mut Hooks) {
         if reason != DeathReason::Killed {
             return;
         }
-        for i in 0..b.operator_count() {
+        for i in b.ally_indices().collect::<Vec<_>>() {
             let a = &b.actors()[i];
             let Some(Necras {
                 skill: NecrasSkill::Links { summons, .. },

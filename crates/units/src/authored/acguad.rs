@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, hooks::Subscription};
-use std::rc::Rc;
 
 const S3: &str = "skchr_acguad_3";
 pub(super) const SKILLS: &[&str] = &[S3];
@@ -46,7 +45,7 @@ pub(super) fn configure(
         u.profile.blocked_scale = scale;
     }
     u.install_owned_hooks = Some(install_sharp);
-    u.kit_config = Some(Rc::new(Sharp {
+    u.kit_config = Some(std::sync::Arc::new(Sharp {
         delay: n(t1, "interval", 30.),
         speed: n(t1, "attack_speed", 0.),
         layer: n(bb, "atk_each_stack", 0.),

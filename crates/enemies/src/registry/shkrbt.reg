@@ -1,1 +1,1 @@
-abilities 3109 "shkrbt"
+abilities 3109 "shkrbt" |e| vec![blink(e.s("Blink", "cooldown"))]

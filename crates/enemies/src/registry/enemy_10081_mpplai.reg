@@ -1,1 +1,9 @@
-abilities 2874 "mpplai"
+abilities 2874 "mpplai" |e| vec![
+    dormant(),
+    invulnerable_phase(),
+    unblockable_phase(),
+    phase_change(2.),
+    multi_target(2.),
+    hit_shield(e.t("Passive.phy_max_count"), 0.),
+    enrage_low_hp(0.5, e.t("Mode_Fuchou_Anger.atk"), 0.),
+]

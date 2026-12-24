@@ -1,7 +1,7 @@
 use super::helpers::{area_allies_in_cross, hurt};
 use super::*;
 use simcore_engine::engine::EnemyShotTarget;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     skill: Value,
     rage: Value,

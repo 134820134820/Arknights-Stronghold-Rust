@@ -173,12 +173,13 @@ fn reward_overlay_and_observed_prices_override_the_shop() {
     let read = live.request(season(), &req).unwrap();
     let options = read["legal"].as_array().unwrap();
     assert!(options.contains(&json!(["pickReward", 0])));
+    // The reward takes the goods' place; everything else on the board stays open.
     assert!(
-        options
+        !options
             .iter()
-            .all(|a| a[0] == "pickReward" || a[0] == "end")
+            .any(|a| ["buy", "freeze", "refresh", "levelUp"].contains(&a[0].as_str().unwrap()))
     );
-    assert!(live.request(season(), &plan(&read["decision_id"])).is_err());
+    assert!(live.request(season(), &plan(&read["decision_id"])).is_ok());
 }
 
 #[test]
@@ -387,12 +388,24 @@ fn visible_opening_and_draft_keep_exact_seats_and_choices() {
 fn every_early_decision_reads_back_like_the_simulation() {
     use simcore_match::flow::phases::{Boundary, Flow};
     use std::collections::BTreeSet;
-    for seed in 1..=10 {
-        let (mode, seats) = if seed % 2 == 1 {
-            ("mode_single_20", 1)
-        } else {
-            ("mode_multi_normal", 4)
-        };
+    let gd = season().modes.get("mode_single_20").unwrap();
+    let modes = gd.config()["modes"].as_object().unwrap();
+    let modes: Vec<_> = modes
+        .iter()
+        .filter_map(|(id, row)| match row["type"].as_str()? {
+            "SINGLE" => Some((id.as_str(), 1)),
+            "MULTI" => Some((id.as_str(), 4)),
+            _ => None,
+        })
+        .collect();
+    for level in 1..=20 {
+        assert!(modes.contains(&(format!("mode_single_{level}").as_str(), 1)));
+    }
+    assert!(modes.iter().any(|(_, seats)| *seats == 4));
+    for ((mode, seats), seed) in modes
+        .into_iter()
+        .flat_map(|mode| (1..=5).map(move |seed| (mode, seed)))
+    {
         let players = (0..seats)
             .map(|seat| Seat::from_account(seat, &json!({})).unwrap())
             .collect();
@@ -410,8 +423,17 @@ fn every_early_decision_reads_back_like_the_simulation() {
             let req = json!({"op":"live_view","game_id":"check","seat":d.seat,"seats":seats,"mode":mode,"view":source["observation"]});
             let read = Live::default()
                 .request(season(), &req)
-                .unwrap_or_else(|e| panic!("seed {seed} {:?}: {e}", d.kind));
-            assert_eq!(read["legal"], source["legal"], "seed {seed} {:?}", d.kind);
+                .unwrap_or_else(|e| panic!("{mode} seed {seed} {:?}: {e}", d.kind));
+            assert_eq!(
+                read["legal"], source["legal"],
+                "{mode} seed {seed} {:?}",
+                d.kind
+            );
+            assert_eq!(
+                read["observation"]["choice"], source["observation"]["choice"],
+                "{mode} seed {seed} {:?}",
+                d.kind
+            );
             if d.kind == DecisionKind::Prep {
                 for key in source["observation"]["self"].as_object().unwrap().keys() {
                     if matches!(
@@ -423,7 +445,7 @@ fn every_early_decision_reads_back_like_the_simulation() {
                     }
                     assert_eq!(
                         read["observation"]["self"][key], source["observation"]["self"][key],
-                        "{key}, seed {seed}"
+                        "{key}, {mode} seed {seed}"
                     );
                 }
                 reached.insert(d.seat);

@@ -1,7 +1,7 @@
 use super::helpers::area_allies;
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Params {
     children: usize,
     aspd: f64,

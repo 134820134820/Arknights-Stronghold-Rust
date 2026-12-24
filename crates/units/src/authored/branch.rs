@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, Flag, HealOptions, StatusEvent};
-use std::rc::Rc;
 #[derive(Debug)]
 struct Quake(Vec<[i32; 2]>, f64);
 #[derive(Debug)]
@@ -47,7 +46,7 @@ pub(super) fn configure(
         config.resistance = (-val("one_minus_status_resistance", 0.)).clamp(0., 0.95);
     }
     unit.install_owned_hooks = Some(install_branch);
-    unit.kit_config = Some(Rc::new(config));
+    unit.kit_config = Some(std::sync::Arc::new(config));
     Ok(())
 }
 

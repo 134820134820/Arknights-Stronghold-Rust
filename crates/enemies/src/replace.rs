@@ -1,5 +1,6 @@
 use super::creation::is_creation;
 use super::*;
+use simcore_engine::engine::Attr;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Params {
@@ -16,25 +17,19 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
-pub(super) fn tick(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
+/// It grows with the number of creations on the field.
+fn spawn(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
     let Some(&Params { boost, cap, .. }) = ability.config::<Params>() else {
         return;
     };
-    if boost > 0. {
-        let count = battle
-            .actors()
-            .iter()
-            .filter(|a| a.is_alive() && is_creation(a))
-            .count();
-        let n = (count as f64).min(cap);
-        if n > 0. {
-            let mut b = Buff::new("reg:lord", json!({"atkPct":boost*n}));
-            b.left = 0.35; // Short duration: the aura keeps refreshing it.
-            battle.actors_mut()[i].put(b);
-        } else {
-            battle.actors_mut()[i].remove("reg:lord");
-        }
+    if boost <= 0. {
+        return;
     }
+    battle.hold_aura_on(i, Watch::ANYONE, move |b| {
+        let count = b.actors().iter().filter(|a| a.is_alive() && is_creation(a)).count();
+        let n = if b.actors()[i].is_alive() { (count as f64).min(cap) } else { 0. };
+        b.hold_stats(i, "reg:lord", (n > 0.).then(|| [(Attr::AtkPct, boost*n)]));
+    });
 }
 
 pub(super) fn death(battle: &mut Battle, parent: usize, ability: &EnemyAbility, _: Option<usize>) {
@@ -45,8 +40,7 @@ pub(super) fn death(battle: &mut Battle, parent: usize, ability: &EnemyAbility, 
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    tick: Some(tick),
-    tick_hidden: true,
+    spawn: Some(spawn),
     death: Some(death),
     requires_child: true,
     ..Hooks::EMPTY

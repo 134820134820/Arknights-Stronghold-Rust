@@ -1,5 +1,4 @@
 use super::*;
-use simcore_engine::engine::hooks::StrikeProfile;
 
 pub(super) fn read(input: AbilityInput<'_>) -> burn_hit::Params {
     burn_hit::Params {
@@ -18,7 +17,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     // The elemental damage added to its hits uses the shared after-damage hook.
     dealt: burn_hit::HOOKS.dealt,
-    prepare_strike: Some(prefer_high_ground),
+    lock_targets: Some(prefer_high_ground),
     ..Hooks::EMPTY
 };
 
@@ -28,7 +27,6 @@ fn prefer_high_ground(
     enemy: usize,
     _: &EnemyAbility,
     targets: &mut Vec<usize>,
-    _: &mut StrikeProfile,
 ) {
     let Some(definition) = battle.actors()[enemy].enemy_definition() else {
         return;

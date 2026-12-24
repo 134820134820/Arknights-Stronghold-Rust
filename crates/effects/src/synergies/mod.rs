@@ -49,20 +49,6 @@ impl Context<'_> {
     }
 }
 
-fn hand_slots(player: &Value, bond: &str, melee_only: bool) -> Vec<usize> {
-    let mut slots: Vec<_> = list(&player["contentInfo"]["handPieces"])
-        .iter()
-        .filter(|piece| {
-            list(&piece["bonds"]).iter().any(|id| id == bond)
-                && (!melee_only || s(&piece["position"]).eq_ignore_ascii_case("MELEE"))
-        })
-        .filter_map(|piece| usize::try_from(piece["slot"].as_u64()?).ok())
-        .collect();
-    slots.sort_unstable_by_key(|&slot| std::cmp::Reverse(slot));
-    slots.dedup();
-    slots
-}
-
 #[derive(Debug)]
 struct LayerScale {
     base: f64,
@@ -289,37 +275,16 @@ pub(super) fn install(
     Ok(())
 }
 
-/// The seat's operators on or off the field, including those that joined from the hand.
-fn seat_operators(b: &simcore_engine::engine::Battle, seat: usize) -> Vec<usize> {
-    b.ally_indices()
-        .filter(|&i| b.actors()[i].is_operator() && b.field_slot(i) == seat)
-        .collect()
-}
-
-/// Bond effects are global buffs that every character takes when it deploys and filters by its own bonds, so an
-/// operator that joins from the hand gets them like the opening roster. Which bonds are active stays as it was.
-/// Resolve the arrival as a roster of one, then move its membership and buffs into the running seat state.
-pub(super) fn install_late(
-    battle: &mut simcore_engine::engine::Battle,
+/// Resolve a landing character as a roster of one, then move its membership and buffs into the running seat state.
+/// Which bonds are active stays as it was.
+pub(super) fn land(
+    battle: &mut Battle,
     unit: usize,
     player: &Value,
     input: &Value,
     data: &Value,
+    character: &Character,
 ) -> Result<(), String> {
-    use simcore_model::unit_content::DeploymentPosition;
-    let id = s(&input["chessId"]);
-    let mut definition = data["units"][id].clone();
-    let actor = &battle.actors()[unit];
-    definition["synergies"] = json!(actor.bonds);
-    let content = actor.unit_content().expect("bench actor has a kit");
-    if content.place_on_ranged {
-        definition["placeOnRanged"] = json!(true);
-    }
-    let position = match content.deployment_position {
-        Some(DeploymentPosition::Melee) => "MELEE",
-        Some(DeploymentPosition::Ranged) => "RANGED",
-        _ => "",
-    };
     let roster = json!({
         "units": [input],
         "side": player["side"],
@@ -327,10 +292,7 @@ pub(super) fn install_late(
         "bondEffectOverrides": player["bondEffectOverrides"],
     });
     let seat = battle.field_slot(unit);
-    let (live, local) = battle
-        .owner_effects_mut(unit)
-        .expect("bench actor has a seat");
-    live.buffs.resize_with(local + 1, Vec::new);
+    let (live, local) = battle.owner_effects_mut(unit).expect("a landing character has a seat");
     let mut arrival = PlayerEffects {
         layers: std::mem::take(&mut live.layers),
         buffs: vec![Vec::new()],
@@ -339,20 +301,15 @@ pub(super) fn install_late(
     let installed = install(
         &roster,
         data,
-        &[position],
-        &[id.ends_with("_b")],
-        &[&definition],
+        &[character.position],
+        &[character.elite],
+        &[&character.definition],
         &mut arrival,
     );
     live.layers = std::mem::take(&mut arrival.layers);
     installed?;
     join(live, &mut arrival, local);
-    for record in arrival.buffs.remove(0) {
-        let mut buff = simcore_engine::engine::Buff::new(&record.key, record.mods);
-        buff.flags = record.flags;
-        buff.persist = true;
-        battle.actor_mut(unit).put(buff);
-    }
+    put_all(battle, unit, arrival.buffs.remove(0));
     egirship_1::install_late(battle, seat, local);
     lethania::aura(battle, seat, None);
     Ok(())
