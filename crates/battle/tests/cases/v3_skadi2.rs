@@ -77,8 +77,7 @@ fn skadi2_s3_bleeds_and_hits_on_the_cast_clock_twenty_times() {
 }
 
 // S3's tide damages each enemy on its own clock, first after 0.9 s and then every 1.0 s, and stops
-// when the enemy leaves: an enemy that walks in mid-skill takes its first tide 0.9 s after it entered,
-// not on the cast's clock.
+// when the enemy leaves: an enemy that walks in mid-skill takes its first tide 0.9 s after it entered.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn skadi2_s3_tide_starts_its_clock_when_an_enemy_enters() {

@@ -12,8 +12,7 @@ pub(super) fn configure(
 ) -> Result<(), String> {
     let raw = &d["skill"];
     let bb = &raw["bb"];
-    // The number of extra targets is read from the skill text ("额外攻击N个目标" / "额外攻击一个目标");
-    // `attack@times` is not a hit count.
+    // The number of extra targets is read from the skill text ("额外攻击N个目标" / "额外攻击一个目标").
     let desc = string(raw, "description", "");
     let extra = desc
         .split_once("额外攻击")
@@ -40,7 +39,7 @@ pub(super) fn configure(
     unit.kit_config = Some(std::sync::Arc::new(Poison {
         duration: n(t, "duration", 0.0),
         damage: n(t, "poison_damage", 0.0),
-        // MAR-Y module: "范围内存在地面敌人时攻击速度+8"
+        // MAR-Y module: attack speed while a ground enemy is in range.
         ground: n(&d["moduleTalents"], "attack_speed", 0.0),
     }));
     Ok(())

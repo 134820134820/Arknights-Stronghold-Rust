@@ -160,7 +160,7 @@ pub(super) fn install(h: &mut hooks::Hooks) {
             }
         }
     });
-    // Older content subscribes to the compact arguments at the default priority.
+    // Default-priority listeners receive the compact arguments.
     h.on_damage_hit.on(0, false, |b, j, d| {
         b.on_hit(
             d.source,

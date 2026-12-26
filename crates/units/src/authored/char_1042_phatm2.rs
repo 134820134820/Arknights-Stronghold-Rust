@@ -2,7 +2,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DT, DamageEvent, Flag, StatusEvent, Grant};
+    Battle, Buff, BuffTicker, DamageEvent, Flag, StatusEvent, Grant};
 use simcore_model::math::hypot;
 
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
@@ -301,8 +301,8 @@ fn delirium_tick(b: &mut Battle, target: usize, buff: &Buff) {
     dot.next += dot.config.interval;
     let (i, cfg, atk) = (dot.source, dot.config, dot.attack);
     let gone = !b.actors()[i].alive;
-    // This neural damage is fixed: the target's resistance is divided out in advance, because the
-    // damage still goes through the normal elemental hit.
+    // This neural damage is fixed: the target's resistance is divided out before the elemental hit applies
+    // it.
     const MIN_INTAKE: f64 = 0.05; // damage never falls below 5%
     let resistance = b.actors()[target]
         .enemy_definition()
@@ -693,13 +693,14 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_tick.on_kit::<Bacchus>(|b, i, skill| {
+        let dt = b.dt();
         if skill.id != S3 {
             return;
         }
         let Some(c) = b.actors()[i].unit_config::<Bacchus>() else {
             return;
         };
-        let shorten = DT * c.burst_recovery;
+        let shorten = dt * c.burst_recovery;
         if shorten <= 0. {
             return;
         }

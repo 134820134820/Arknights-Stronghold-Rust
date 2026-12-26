@@ -2,7 +2,7 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore::pack::Pack;
-use simcore_engine::engine::{Battle, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, PushDirection, SpGainOptions, SpSource};
 
 const DT: f64 = 1. / 30.;
 
@@ -193,7 +193,7 @@ fn ebnhlz_s2_replaces_the_next_attack() {
     );
     let waited = b.time() - used;
     assert!(
-        (waited - (cd + 0.366667)).abs() < 3. * DT,
+        (waited - (cd + 11. / 30.)).abs() < 3. * DT,
         "spawned {waited} s after use, cooldown {cd}"
     );
     assert!(!b.actors()[0].replacing());
@@ -201,7 +201,7 @@ fn ebnhlz_s2_replaces_the_next_attack() {
     let next = b.actors()[0].attack_cooldown();
     let iv = b.actors()[0].interval();
     assert!(
-        (next - (iv - 0.366667)).abs() < 2. * DT,
+        (next - (iv - 11. / 30.)).abs() < 2. * DT,
         "attack cooldown {next}, interval {iv}"
     );
 }
@@ -358,4 +358,21 @@ fn area_splash_targets_are_splash_only_for_a_dynamic_attack_type() {
             assert!(t.3, "{chess}: {t:?}");
         }
     }
+}
+
+// The remnant's pull applies the whole push force toward the source, so a target closer than the push is long comes
+// out on the far side.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn drag_toward_source_carries_a_close_target_past_the_source() {
+    let mut b = battle(support::pack(), json!([unit("chess_char_4_01_b", 9, 7, 0)]), 1, 0.01);
+    while b.time() < 1. {
+        step(&mut b);
+    }
+    let slime = slimes(&b)[0];
+    b.actor_mut(slime).set_position((7.5, 9.));
+    let force = b.actors()[slime].mass();
+    let moved = b.push_enemy(0, slime, force, PushDirection::Inward, false);
+    let (x, _) = b.actors()[slime].position();
+    assert!((moved - 1.7).abs() < 1e-6 && (x - 5.8).abs() < 1e-6, "moved {moved} to {x}");
 }

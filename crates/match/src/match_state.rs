@@ -110,6 +110,10 @@ pub struct MatchOptions {
 
 #[derive(Clone)]
 pub struct Match {
+    /// The part of a co-op team that a lone seat stands for. What the rules count for the whole team, the layers
+    /// of the hidden round and the lives lost in overtime, is scaled by it, and the first leader group is that
+    /// team's.
+    pub team_share: Option<f64>,
     pub gd: Arc<GameData>,
     pub state: MatchState,
     pub players: Vec<PlayerState>,
@@ -123,6 +127,32 @@ pub struct Match {
 }
 
 impl Match {
+    /// Let the one seat of a co-op match stand for `share` of a team, above 0 and at most 1.
+    pub fn set_team_share(&mut self, share: f64) -> Result<(), String> {
+        if self.gd.is_solo() || self.players.len() != 1 || !(share > 0. && share <= 1.) {
+            return Err("a team share needs a co-op match of one seat, above 0 and at most 1".into());
+        }
+        self.team_share = Some(share);
+        Ok(())
+    }
+
+    /// Seats in the first leader group, a pair as long as the team has two seats. `seats` of them play here.
+    pub(crate) fn first_leader_group(&self, seats: usize) -> usize {
+        self.team_share.map_or(seats, |share| (1. / share).round().min(2.) as usize)
+    }
+
+    /// Activated layers and team life that this game's hidden round requires.
+    pub fn hidden_limits(&self) -> (f64, f64) {
+        let (layers, life) = crate::final_assault::hidden_limits(&self.gd);
+        (layers * self.team_share.unwrap_or(1.), life)
+    }
+
+    /// Whole lives this game's leader battle has cost by its overtime.
+    pub(crate) fn overtime_lives(&self, time: f64) -> f64 {
+        let start = Some(self.gd.boss_overtime_start(self.state.round));
+        (self.gd.boss_overtime_due(time, start) * self.team_share.unwrap_or(1.)).floor()
+    }
+
     /// A planning query has read-only access to all seats and pools. A real
     /// draw advances the stream even if the attempted plan returns None.
     pub(crate) fn draw_meta<T>(&mut self, plan: impl FnOnce(&Self, &mut Rng) -> T) -> T {
@@ -208,6 +238,7 @@ impl Match {
             outcome: Value::Null,
         };
         Ok(Self {
+            team_share: None,
             base_maps: Arc::new(crate::flow::infra::BaseMaps::new(&gd, &state)),
             gd,
             state,

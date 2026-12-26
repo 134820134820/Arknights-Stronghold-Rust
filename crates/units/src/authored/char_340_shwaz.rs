@@ -59,7 +59,7 @@ pub(super) fn configure(
     let front = n(&data["traitBb"], "atk_scale", 1.);
     let mut scale = n(t0, "atk_scale", 1.);
     if front != 1. && scale == front {
-        // ARC-Y stage 1 merges its hidden 105% into talent 0. Use backups.json's named 160%.
+        // At ARC-Y stage 1 the talent's `atk_scale` holds the trait's 105%; the talent itself is 160%.
         scale = 1.6;
     }
     let crossfire = n(t1, "atk", 0.);

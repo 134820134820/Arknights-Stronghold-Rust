@@ -2,7 +2,6 @@ use super::*;
 use crate::math::powi;
 use simcore_model::projectile_flight::AftershockTiming;
 use simcore_model::unit_content::Aftershocks;
-use simcore_model::wave_content::FRAME;
 
 #[derive(Debug)]
 pub(super) struct HealingTimer {
@@ -27,8 +26,8 @@ impl Battle {
     ) {
         let r = impact.splash;
         let amount = amount * self.actors[i].op.as_ref().unwrap().profile.splash_scale;
-        // Freeze the same end as the original arena walk, but not enemy state:
-        // an earlier hit can alter the next target or create a new enemy.
+        // The pass covers the enemies on the field when the shot lands and reads their state live: an earlier hit
+        // can alter the next target.
         let mut pass = FramePass::new(self.n_ops, self.actors.len());
         while let Some(j) = pass.next(&self.frame_order) {
             let a = &self.actors[j];
@@ -66,7 +65,9 @@ impl Battle {
         for k in 1..=count {
             let delay = match timing {
                 AftershockTiming::AtStop(stay) => stay,
-                AftershockTiming::Apart(delta) => f64::from(self.shot_gap(i, delta)) * DT * k as f64,
+                AftershockTiming::Apart(delta) => {
+                    f64::from(self.shot_gap(i, delta)) * self.dt() * k as f64
+                }
             };
             self.after_effect(delay, false, move |b| {
                 // Shock count is fixed at impact, but each delayed pulse reads the live profile radius.
@@ -88,6 +89,7 @@ impl Battle {
     }
     /// Frames between two shots of the attack unit `i` makes now, `delta` seconds at its clip's playback scale.
     fn shot_gap(&self, i: usize, delta: f64) -> u32 {
+        let frame = self.frame();
         let a = &self.actors[i];
         let record = a.op.as_ref().and_then(|op| {
             let windup = op.attack_windup.as_ref()?;
@@ -98,9 +100,9 @@ impl Battle {
             }
         });
         match record {
-            Some(t) => t.delta_ticks(delta, a.interval(), a.slow_down()),
+            Some(t) => t.delta_ticks(frame, delta, a.interval(), a.slow_down()),
             // An ability without a clip keeps its playback scale at 1.
-            None => (delta as f32 / FRAME).round_ties_even() as u32,
+            None => self.frame().wait(delta as f32),
         }
     }
     pub(super) fn chain_damage(
@@ -314,7 +316,8 @@ impl Battle {
     }
     /// Returns when the next stack is due.
     pub(super) fn tick_stacking_speed(&mut self) -> f64 {
-        let now = self.time() + DT;
+        let dt = self.dt();
+        let now = self.time() + self.dt();
         let mut next = hooks::ON_CHANGE;
         for &i in &self.stacking_speed_units {
             let a = &mut self.actors[i];
@@ -335,7 +338,7 @@ impl Battle {
                     let count =
                         (((now - a.deployed_at + 1e-9) / interval).floor() as usize).min(*cap);
                     if count < *cap {
-                        next = next.min(a.deployed_at + (count + 1) as f64 * interval - DT - 1e-9);
+                        next = next.min(a.deployed_at + (count + 1) as f64 * interval - dt - 1e-9);
                     }
                     if count > 0 {
                         let aspd = count as f64 * step;

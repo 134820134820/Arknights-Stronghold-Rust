@@ -9,7 +9,7 @@ pub fn choice_id(entry: &Value) -> Option<&str> {
     Some(entry["data"]["effectId"].as_str().unwrap_or(key))
 }
 
-/// Battle's official morph pairing grants the other equipped items' bond IDs.
+/// The morph pairing grants the other equipped items' bond IDs.
 pub fn equipment_bond_grants<'a>(
     input: &'a Value,
     effect: &'a Value,
@@ -411,7 +411,7 @@ impl PlayerEffects {
         modifiers
     }
 
-    /// Legacy listeners must be routed explicitly before they can share a field.
+    /// Whether every listener here is of a kind that a shared field routes.
     pub fn supports_shared_field(&self) -> bool {
         !self.state.has_other_types(&[
             TypeId::of::<DeploymentSp>(),
@@ -723,7 +723,7 @@ impl ReviveOnExit {
                 }
                 granted
             }
-            // The template has no once-per-frame guard: every knock-out rolls.
+            // Every knock-out rolls.
             ReviveTrigger::Roll {
                 eligible,
                 bond,
@@ -905,7 +905,7 @@ mod tests {
         assert!(!rolled.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
         layers.settle("bond", 100., 100., 999., None);
         assert!(rolled.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
-        // No once-per-frame guard here: a second knock-out rolls again.
+        // A second knock-out rolls again.
         assert!(rolled.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
         // A knock-out an earlier revive already answered does not roll.
         let after_roll = rng.0;

@@ -21,7 +21,7 @@ pub(super) fn configure(
     push_mod(&mut skill.mods, "hpPct", val("max_hp", 0.0));
     skill.attack_allies_and_ignore_abnormal = true;
     let t1 = &d["namedTalents"][1]["bb"];
-    // 酋长之威: "同时攻击阻挡的所有敌人".
+    // 酋长之威: attacks hit every blocked enemy at once.
     unit.profile.hit_all_blocked = true;
     let mods: Mods = [
         ("rangeExtend", n(t1, "ability_range_forward_extend", 0.0)),

@@ -2,8 +2,10 @@
 //! liquid-nitrogen shells, Logos' execution splash and talent shots.
 use crate::support;
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, Buff, DT, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, Frame, SpGainOptions, SpSource};
 use simcore_model::combat::Status;
+
+const DT: f64 = Frame::FIELD.seconds;
 
 const SLIME: &str = "enemy_1007_slime";
 
@@ -336,8 +338,7 @@ fn podenco_spores_wait_for_the_bottle() {
     assert_eq!(hits.len(), 5, "{hits:?}");
 }
 
-// An enemy is hit when it first touches the spores and again 1 s after its own last hit, not on one
-// zone-wide clock.
+// An enemy is hit when it first touches the spores and again 1 s after its own last hit.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn podenco_spores_hit_a_late_enemy_when_it_enters() {
@@ -563,7 +564,7 @@ fn weedy_cannon_shell_acts_when_it_arrives() {
     );
 }
 
-// The cannon fires 10 frames after its cast starts (as Weedy's third skill opens), not at the start.
+// The cannon fires 11 frames after its cast starts, as Weedy's third skill opens.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn weedy_cannon_fires_on_its_attack_event() {
@@ -572,7 +573,7 @@ fn weedy_cannon_fires_on_its_attack_event() {
     let shell = cannon_shell(&fly(&mut b, 60, |_, _| {}), cannon);
     // a shot is first seen after the frame it leaves
     assert!(
-        (9..=11).contains(&frames(open, shell.born)),
+        (10..=12).contains(&frames(open, shell.born)),
         "{open} {shell:?}"
     );
 }

@@ -7,8 +7,8 @@ pub(super) fn configure(
     d: &Value,
     skill: &mut SkillContent,
 ) -> Result<(), String> {
-    // The selected skill, talent and module-adjusted stats are already
-    // resolved from chess.json by the season pack. Both skills retain TAKE_DAMAGE.
+    // The selected skill, talent and module-adjusted stats are already resolved in the unit definition. Both
+    // skills retain TAKE_DAMAGE.
     let bb = &d["skill"]["bb"];
     let t = &d["namedTalents"][0]["bb"];
     let val = |key, default| n(bb, key, default);

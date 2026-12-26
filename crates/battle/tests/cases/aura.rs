@@ -244,7 +244,7 @@ fn a_pulse_clock_starts_on_entering_and_afresh_on_a_return() {
     assert_eq!(pulse(&mut b, 0, 0.5, Some(&one)), [(0, e)]);
     assert!(pulse(&mut b, 0, 1.0, Some(&one)).is_empty());
     assert_eq!(pulse(&mut b, 0, 1.5, Some(&one)), [(0, e)]);
-    // leaves at 1.6, back at 1.7: first pulse 0.5 s after the return, not on the old beat (2.5)
+    // leaves at 1.6, back at 1.7: first pulse 0.5 s after the return
     assert!(pulse(&mut b, 0, 1.6, Some(&[])).is_empty());
     assert!(pulse(&mut b, 0, 1.7, Some(&one)).is_empty());
     assert!(pulse(&mut b, 0, 2.1, Some(&one)).is_empty());

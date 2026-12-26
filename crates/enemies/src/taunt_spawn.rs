@@ -1,6 +1,4 @@
-// Enemies that spawn with a taunt level, one of them behind a shield. Only a marked source could wear
-// that shield down, and no unit of this mode carries the mark, so the shield never breaks and its
-// breaking is not modelled.
+// Enemies that spawn with a taunt level, one of them behind a shield that never breaks.
 use super::helpers::taunt;
 use super::*;
 #[derive(Clone, Debug)]

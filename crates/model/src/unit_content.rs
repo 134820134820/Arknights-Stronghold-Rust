@@ -4,6 +4,7 @@ pub use crate::combat::{
 
 use crate::projectile_flight::AftershockTiming;
 use crate::rng::Rng;
+use crate::wave_content::{Frame, event_steps_from};
 
 pub type Range = Vec<[i32; 2]>;
 pub type Mods = Vec<(String, f64)>;
@@ -57,6 +58,8 @@ pub struct AttackProfile {
     pub splash_scale: f64,
     pub aftershocks: Option<Aftershocks>,
     pub splash_others_only: bool,
+    /// The splash misses flyers whatever the main target may be.
+    pub splash_ground_only: bool,
     /// The splash targets of the attack are SPLASH hits (dynamic_attack_type); otherwise NORMAL like the main one.
     pub splash_dynamic: bool,
     pub fly_scale: f64,
@@ -238,7 +241,7 @@ pub struct SkillAttack {
     pub heal_hit_sp: f64,
     pub self_heal_barrier: Option<HealBarrier>,
     pub ignore_ranged_scale: bool,
-    /// The full-strength ranged hit belongs to the attack profile fixed at launch, not to the live skill.
+    /// The full-strength ranged hit is decided by the attack profile at launch.
     pub ranged_scale_at_launch: bool,
     pub target_atk_debuff: Option<(f64, f64)>,
 }
@@ -273,8 +276,6 @@ pub struct SkillContent {
     pub trigger_conditions: Vec<TriggerCondition>,
     pub trigger_skill_range: Option<Range>,
     pub trigger_custom_range: Option<Range>,
-    /// After a successful trigger, wait this many seconds
-    /// before the skill starts. Zero means an immediate cast.
     /// How the skill's heal reaches its target while it is live, when not as the default attack's (the attack it
     /// makes, or its root ability's heal).
     pub heal_flight: Option<crate::heal_flight::HealFlight>,
@@ -290,6 +291,8 @@ pub struct SkillContent {
     pub trigger_heal: Option<bool>,
     pub trigger_flying_in_skill_range: bool,
     pub range: Option<Range>,
+    /// The range the skill's data gives, which the garrison auras take; `range` may be a kit's own reach.
+    pub mode_range: Option<Range>,
     pub range_extend: Option<i32>,
     pub no_range_extend: bool,
     pub target_priority: Option<TargetPriority>,
@@ -301,8 +304,13 @@ pub struct SkillContent {
     /// How a cast of a charge-up skill empties the SP.
     pub charge_up: Option<crate::skill_cast_state::ChargeUp>,
     pub ammo: usize,
-    /// Keep the skill active through the final round's attack cycle.
-    pub finish_ammo_cycle: bool,
+    /// The skill ends with the last round.
+    pub ends_with_last_round: bool,
+    /// The time of the attack clip's own finishing event, which ends the skill after
+    /// the last round before the clip does. Few clips have one.
+    pub attack_finished_at: Option<f64>,
+    /// That event comes as the last round lands instead, wherever the clip is.
+    pub ends_on_landing: bool,
     pub uses_cartridges: bool,
     pub manual: bool,
     pub activate_on_deploy: bool,
@@ -832,33 +840,24 @@ impl CastHit {
         }
     }
 
-    /// Seconds from the cast ability's start to its spell at this attack interval.
-    pub fn delay(&self, interval: f64) -> f64 {
+    /// Frames from the cast ability's start to its spell at this attack interval: an event of the clip is passed on
+    /// the first frame after it (event_steps_from), a wait runs to the nearest frame.
+    pub fn delay(&self, frame: Frame, interval: f64) -> u32 {
+        let event = |t: f64, scale: f64| event_steps_from(frame, t as f32, 0., 1. / scale as f32);
+        let timeout = |hold: &CastHold| frame.wait(hold.end(interval).seconds as f32);
         match self {
             CastHit::Event {
                 t,
                 clip,
                 time,
                 max_scale,
-            } => t * scale(*clip, *time, *max_scale, interval),
-            CastHit::Fixed(seconds) => *seconds,
-            CastHit::AtEnd(timeout) => {
-                let seconds = timeout.end(interval).seconds;
-                // Clip durations are exported to six decimals. Restore an exact
-                // frame boundary before the timer rounds up (e.g. 0.566667 s).
-                let boundary = (seconds * 30.).round() / 30.;
-                if matches!(timeout, CastHold::Clip { .. })
-                    && (seconds - boundary).abs() <= 0.000_000_5
-                {
-                    boundary
-                } else {
-                    seconds
-                }
-            }
-            CastHit::Within { t, timeout } => t.min(timeout.end(interval).seconds),
-            CastHit::Channel { t, ends, timeout } => {
-                let d = timeout.end(interval).seconds;
-                (t * (d / ends).min(1.0)).min(d)
+            } => event(*t, scale(*clip, *time, *max_scale, interval)),
+            CastHit::Fixed(seconds) if *seconds <= 0. => 0,
+            CastHit::Fixed(seconds) => frame.wait(*seconds as f32),
+            CastHit::AtEnd(hold) => timeout(hold),
+            CastHit::Within { t, timeout: hold } => event(*t, 1.).min(timeout(hold)),
+            CastHit::Channel { t, ends, timeout: hold } => {
+                event(*t, (hold.end(interval).seconds / ends).min(1.0)).min(timeout(hold))
             }
         }
     }

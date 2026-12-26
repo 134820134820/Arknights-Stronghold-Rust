@@ -4,8 +4,8 @@
 // terminal's route at its position, offset by -0.05 on
 // the vertical axis. The cart appears without an added
 // delay and skips route waits. The terminal attacks its
-// blocker in melee but cannot attack while free. The
-// simulation excludes summoned carts from wave totals.
+// blocker in melee but cannot attack while free.
+// Summoned carts do not count in wave totals.
 use super::*;
 
 #[derive(Clone, Debug)]

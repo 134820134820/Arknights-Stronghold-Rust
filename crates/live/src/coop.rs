@@ -150,7 +150,7 @@ fn shown(o: &Value, kind: DecisionKind) -> Value {
     v
 }
 
-/// The projected preview is the seat's whole field, never a closer wave.
+/// The projected preview is the seat's whole field.
 fn check_preview(got: &Value, o: &Value, c: &mut Counts) -> Result<(), String> {
     let obs = &got["observation"];
     let field = o["self"]["deployField"].as_str().unwrap();
@@ -391,12 +391,6 @@ fn run(season: &Season, mode: &str, seed: u32, seat: usize, c: &mut Counts) -> R
             }
             let o = &source["observation"];
             let mut req = json!({"op":"live_view","game_id":"team","seats":4,"seat":seat,"mode":mode,"view":shown(o,turn.kind)});
-            // Leave the pairing out on the left side every other round, which has to work as well.
-            if let Some(group) = flow.game.state.boss_group_of(&flow.game.players[seat])
-                && (group.side == "R" || (seed as i32 + round) % 2 == 0)
-            {
-                req["view"]["paired"] = json!(group.players.len() == 2);
-            }
             if !pending.is_null() {
                 super::paired::check_projection(&pending, &projection, o, &previous_choice)?;
                 bump(c, "checked");

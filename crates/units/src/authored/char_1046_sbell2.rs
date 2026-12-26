@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Attr, Battle, DT, DamageEvent, Flag, PushDirection, StatusEvent};
+use simcore_engine::engine::{Attr, Battle, DamageEvent, Flag, PushDirection, StatusEvent};
 use simcore_model::{grid::Tile, math::hypot};
 use std::collections::BTreeMap;
 
@@ -173,7 +173,7 @@ fn add_snow(b: &mut Battle, i: usize, p: Tile, c: Config) -> bool {
     true
 }
 
-// sbell2 talents[0].lay
+// Talent 1: lays snow on every tile of her range.
 fn lay(b: &mut Battle, i: usize, c: Config) {
     for p in b.range_tiles_of(i).collect::<Vec<_>>() {
         add_snow(b, i, p, c);
@@ -210,15 +210,16 @@ fn hold_snow(b: &mut Battle, i: usize, c: Config) {
     );
 }
 
-// sbell2 talents[0] tick
+// Talent 1, every tick.
 fn snow_tick(b: &mut Battle, i: usize, c: Config) {
+    let dt = b.dt();
     let interval = if b.actors()[i].active {
         c.active_interval
     } else {
         c.interval
     };
     let field = snow(b, i);
-    field.acc += DT;
+    field.acc += dt;
     if field.acc + 1e-9 >= interval {
         field.acc = 0.;
         lay(b, i, c);
@@ -257,7 +258,7 @@ fn snow_tick(b: &mut Battle, i: usize, c: Config) {
         field.dot_acc = 0.;
         return;
     }
-    field.dot_acc += DT;
+    field.dot_acc += dt;
     if field.dot_acc + 1e-9 < 1. {
         return;
     }
@@ -340,12 +341,9 @@ fn snow_forward(b: &mut Battle, i: usize, c: Config) {
     }
 }
 
-// S3 start: lure every enemy in range except fliers and bosses.
+// S3 start: lure every enemy in range, fliers and leaders included, unless it is immune to luring.
 fn lure(b: &mut Battle, i: usize, c: Config) {
     for j in b.range_targets_in_index_order(i, false) {
-        if b.actors()[j].is_flying() || b.actors()[j].is_boss() {
-            continue;
-        }
         if let Some(p) = lure_goal(b, i, j) {
             let mut e = StatusEvent::new(Status::Attract, c.lure);
             e.point = Some(p);

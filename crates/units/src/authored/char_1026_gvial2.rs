@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, BuffTicker, DT, HealOptions};
+use simcore_engine::engine::{Battle, Buff, BuffTicker, CLIP_FRAME, HealOptions};
 use simcore_model::projectile_flight::flight;
 
 const S1: &str = "skchr_gvial2_1";
@@ -81,7 +81,7 @@ pub(super) fn configure(
             0.
         },
         bleed_duration: n(bb, "final_duration", 20.),
-        bleed_interval: n(bb, "interval", 0.1).max(DT),
+        bleed_interval: n(bb, "interval", 0.1).max(CLIP_FRAME),
     }));
     Ok(())
 }
@@ -148,7 +148,7 @@ fn install_gavial(b: &mut Battle, i: usize) {
         });
     }
     if c.blocked_vulnerability > 1. {
-        // Enemies she blocks take more physical damage from any source, not only from her.
+        // Enemies she blocks take more physical damage from any source.
         h.on_damage_hit.on_owned(i, 0, false, |b, j, hit| {
             let Some(i) = b.hook_owner() else { return };
             if hit.kind == DamageType::Phys && b.actors()[j].blocker() == Some(i) {

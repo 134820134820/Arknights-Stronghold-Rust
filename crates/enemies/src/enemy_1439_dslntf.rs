@@ -49,19 +49,20 @@ pub(super) const HOOKS: Hooks = Hooks {
         let mut buff = Buff::new("ab:combat", json!({"movePct": p.speed}));
         buff.persist = true;
         actor.put(buff);
-        actor.restart_in_enemy_mode(1); // the ability's own mode
+        actor.switch_enemy_mode(1); // the ability's own mode
         actor.skip_route_wait();
     }),
     tick_hidden: true,
     // Each target takes at most one aura pulse per interval, however many nuclei are in range.
     tick: Some(|battle, source, ability| {
+        let dt = battle.dt();
         let Some(p) = ability.config::<Params>() else {
             return;
         };
         let actor = battle.actor_mut(source);
         let state = actor.content_mut().get_or_default::<Nucleus>();
         if p.interval > 0. {
-            state.elapsed += DT;
+            state.elapsed += dt;
             if state.elapsed < p.interval - 1e-9 {
                 return;
             }

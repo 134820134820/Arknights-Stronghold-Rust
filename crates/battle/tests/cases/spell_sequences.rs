@@ -30,15 +30,15 @@ fn chen_dash_waits_for_the_opening_then_slashes_every_twelve_frames() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn skill_modes_belong_to_the_buff_owner_and_keep_normal_attacks_separate() {
     for (chess, k, evt) in [
-        ("char_112_siege", 2, 1.066667),
-        ("char_245_cello", 1, 0.866667),
-        ("char_2013_cerber", 1, 0.233333),
-        ("char_2013_cerber", 2, 0.966667),
+        ("char_112_siege", 2, 32. / 30.),
+        ("char_245_cello", 1, 26. / 30.),
+        ("char_2013_cerber", 1, 7. / 30.),
+        ("char_2013_cerber", 2, 29. / 30.),
         ("char_017_huang", 1, 0.6),
-        ("char_4195_radian", 1, 0.133333),
-        ("chess_char_4_15_b", 1, 0.466667),
+        ("char_4195_radian", 1, 4. / 30.),
+        ("chess_char_4_15_b", 1, 14. / 30.),
         ("char_4212_nasti", 2, 0.5),
-        ("char_1035_wisdel", 2, 0.533333),
+        ("char_1035_wisdel", 2, 16. / 30.),
         ("chess_char_5_11_a", 1, 0.3),
     ] {
         assert_eq!(
@@ -59,7 +59,7 @@ fn skill_modes_belong_to_the_buff_owner_and_keep_normal_attacks_separate() {
             .default
             .unwrap()
             .event,
-        Some(0.333333)
+        Some(10. / 30.)
     );
 }
 
@@ -96,14 +96,14 @@ fn fixed_trigger_delays_repeat_the_skill_hit_after_the_scaled_wait() {
             "{chess} {times:?}"
         );
     }
-    // Varkis's three spells come at fixed points of the clip, not at a set interval.
+    // Varkis's three spells come at fixed points of the clip.
     assert_eq!(
         skill_timing("chess_char_1_10_b", 0).unwrap().follow,
-        [Some(0.5), Some(0.533333)]
+        [Some(0.5), Some(16. / 30.)]
     );
     assert_eq!(
         skill_timing("chess_char_3_25_b", 0).unwrap().follow,
-        [Some(0.533333), None]
+        [Some(16. / 30.), None]
     );
 }
 
@@ -132,7 +132,7 @@ fn grouped_replacements_wait_for_the_child_that_plays_the_attack() {
     assert_eq!(observed, [(24, 275), (14, 166), (19, 199)]);
     assert_eq!(
         skill_timing("char_4039_horn", 0).unwrap().event,
-        Some(0.366667)
+        Some(11. / 30.)
     );
 }
 
@@ -144,11 +144,17 @@ fn gladiia_replacement_waits_for_the_begin_event_of_the_channel() {
     step(&mut b, 235);
     assert_eq!(
         &b.content().get::<Landings>().unwrap().0[..5],
-        &[23, 76, 130, 184, 230]
+        &[23, 76, 130, 184, 231]
     );
     let t = skill_timing("chess_char_5_09_a", 0).unwrap();
-    assert_eq!(t.strike_ticks(1.8, 1.), 10);
-    assert_eq!(t.strike_ticks(0.9, 1.), 5);
+    assert_eq!(
+        t.strike_ticks(simcore_engine::engine::Frame::FIELD, 1.8, 1.),
+        11
+    );
+    assert_eq!(
+        t.strike_ticks(simcore_engine::engine::Frame::FIELD, 0.9, 1.),
+        6
+    );
 }
 
 #[test]
@@ -162,7 +168,7 @@ fn zuole_replacement_uses_its_loop_event_when_already_attacking() {
         &[21, 54, 90, 125]
     );
     let t = skill_timing("char_4121_zuole", 0).unwrap();
-    assert_eq!(t.three.unwrap().begin, 0.233333);
+    assert_eq!(t.three.unwrap().begin, 7. / 30.);
     assert_eq!(t.continued().three.unwrap().begin, 0.);
 }
 
@@ -208,7 +214,7 @@ fn replacement_volley_staggers_the_second_arrow_and_freeze() {
         watch(&mut b);
         step(&mut b, 79);
         b.gain_skill_points(0, 200., SpSource::Init, SpGainOptions::IGNORE_LOCK);
-        step(&mut b, 36);
+        step(&mut b, 38);
         if id == "chess_char_4_09_a" {
             use simcore_engine::engine::Flag;
             let j = enemy(&b);
@@ -217,7 +223,7 @@ fn replacement_volley_staggers_the_second_arrow_and_freeze() {
             step(&mut b, 20);
             assert!(b.actors()[j].flag(Flag::Freeze));
         } else {
-            step(&mut b, 20);
+            step(&mut b, 18);
         }
         observed.push(b.content().get::<Landings>().unwrap().0.clone());
     }
@@ -225,7 +231,7 @@ fn replacement_volley_staggers_the_second_arrow_and_freeze() {
     // Gnosis waits 0.2 seconds following the first projectile.
     assert_eq!(
         observed,
-        [vec![11, 35, 62, 90, 96, 118], vec![20, 68, 113, 119]]
+        [vec![11, 35, 62, 90, 96, 118], vec![20, 69, 115, 121]]
     );
 }
 
@@ -261,8 +267,7 @@ fn exusiai_uses_the_blackboard_for_three_four_and_five_shots() {
 }
 
 /// Archetto S3 takes its two targets before the first arrow only. With three enemies, the first arrow
-/// hits two; one of them dies, and the later arrows still go to the survivor alone instead of picking up
-/// the third enemy.
+/// hits two; one of them dies, and the later arrows still go to the survivor alone.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn archet_three_arrows_keep_the_first_spell_targets() {
@@ -303,7 +308,7 @@ fn archet_three_arrows_keep_the_first_spell_targets() {
 }
 
 /// New Covenant Exusiai S3: the first shot leaves at the end of the wind-up,
-/// then four more follow, one every scaled 0.1 s (not on one frame).
+/// then four more follow, one every scaled 0.1 s.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn new_covenant_volley_spaces_its_five_shots() {
@@ -311,7 +316,7 @@ fn new_covenant_volley_spaces_its_five_shots() {
     let volley = &on[2..7];
     assert_eq!(volley, [94, 97, 100, 103, 106], "{on:?}");
     assert_eq!(on[0], 87, "delivery shot on skill open");
-    // Normal attacks outside the skill are unchanged.
+    // Normal attacks outside the skill keep their timing.
     assert_eq!(impacts("char_1041_angel2", 2, false), [17, 51]);
 }
 
@@ -325,10 +330,10 @@ fn hoolheyak_spells_follow_the_pre_delay_and_trigger_interval() {
     assert_eq!(
         impacts(id, 1, true),
         [
-            97, 99, 101, 103, 105, 107, 109, 111, 113, 145, 147, 149, 151, 153, 155, 157, 159, 161
+            97, 99, 101, 103, 105, 107, 109, 111, 113, 146, 148, 150, 152, 154, 156, 158, 160, 162
         ]
     );
-    // S1 and normal attacks are unchanged.
+    // S1 and normal attacks keep their timing.
     assert_eq!(impacts(id, 1, false), [18, 66]);
     assert_eq!(impacts(id, 0, true), [114, 162]);
 }

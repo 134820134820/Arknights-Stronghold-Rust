@@ -22,8 +22,7 @@ impl BloodAmber {
         let actor = battle.actor_mut(j);
         if self.aspd >= 0.
             || self.duration <= 0.
-            || actor.is_enemy()
-            || actor.is_device()
+            || !actor.is_default_ally()
             || !actor.is_alive()
             // Only a targetable attacker on the map can
             // be slowed. Sleep and levitation prevent

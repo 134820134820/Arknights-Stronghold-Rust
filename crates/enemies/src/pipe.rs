@@ -1,6 +1,6 @@
 // The pipe and string leaders and their gold and dark echoes.
 use super::echo::{self, Form};
-use super::helpers::{area_allies, aspd_floor, elem, fair_order, hurt};
+use super::helpers::{area_allies, aspd_floor, elem, hurt, most_hated};
 use super::*;
 use simcore_engine::engine::EnemyShotTarget;
 use simcore_model::{clip::playback_scale, projectile_flight::flight};
@@ -76,7 +76,6 @@ struct Pipe {
     low: bool,
     sp: f64,
     left: f64,
-    turn: usize,
 }
 
 fn echoes_of(b: &Battle, form: Form) -> Vec<usize> {
@@ -121,8 +120,8 @@ fn shot_radius(form: Form) -> f64 {
 // clip at 0.5. A faster attack shortens the clip, and only a slowdown stretches it.
 fn attack_clip(form: Form) -> (f64, f64) {
     match form {
-        Form::Gold => (1.833333, 0.5),
-        Form::Dark => (3.333333, 0.833333),
+        Form::Gold => (55. / 30., 0.5),
+        Form::Dark => (100. / 30., 25. / 30.),
     }
 }
 
@@ -171,15 +170,15 @@ fn normal_attack(b: &mut Battle, i: usize, target: usize, form: Form, echo_targe
 // Primary Arts and element, then one independent gauge hit around each primary target. The first shot leaves
 // 1.533333 s into a 4.167 s clip; the other two follow SPELL_GAP apart. The rest are lost if the pipe cannot
 // finish the cast.
-const SKILL_EVENTS: [f64; 3] = [1.533333, 1.533333 + SPELL_GAP, 1.533333 + 2. * SPELL_GAP];
+const SKILL_EVENTS: [f64; 3] = [46. / 30., 46. / 30. + SPELL_GAP, 46. / 30. + 2. * SPELL_GAP];
 
 /// The string's skill shot leaves 2.033333 s into its clip.
-const STRING_SKILL_EVENT: f64 = 2.033333;
+const STRING_SKILL_EVENT: f64 = 61. / 30.;
 
 fn skill_cast(form: Form) -> Cast {
     match form {
-        Form::Gold => Cast::AttackSpeed { clip: 3.333333, max_scale: Some(1.) },
-        Form::Dark => Cast::Clip(4.166667),
+        Form::Gold => Cast::AttackSpeed { clip: 100. / 30., max_scale: Some(1.) },
+        Form::Dark => Cast::Clip(125. / 30.),
     }
 }
 
@@ -214,9 +213,8 @@ fn pipe_burst(b: &mut Battle, i: usize, (x, y): (f64, f64), splash: f64, ratio: 
         let (x, y) = b.actors()[target].position();
         for j in 0..b.actors().len() {
             let a = &b.actors()[j];
-            if !a.is_enemy()
+            if a.is_default_ally()
                 && a.is_alive()
-                && !a.is_device()
                 && !a.is_hidden()
                 // The circle tests each enemy's centre, unlike the projectile that picked the primary targets.
                 && a.centre_in_circle(x, y, splash)
@@ -255,6 +253,7 @@ fn string_skill(b: &mut Battle, i: usize, echo: usize, ratio: f64) {
 }
 
 fn tick(b: &mut Battle, i: usize, p: &Params) {
+    let dt = b.dt();
     let now = b.time();
     let a = b.actor_mut(i);
     let low = a.effective_hp_ratio() < p.threshold;
@@ -263,13 +262,13 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
     let Some(state) = a.content_mut().get_mut::<Pipe>() else {
         return;
     };
-    state.sp = p.max_sp.min(state.sp + DT * p.increment);
+    state.sp = p.max_sp.min(state.sp + dt * p.increment);
     let changed = state.low != low;
     if changed {
         state.low = low;
         state.acc = 0.;
     }
-    state.acc += DT;
+    state.acc += dt;
     let summon_ready = state.acc >= if low { p.low } else { p.high };
     if summon_ready {
         state.acc = 0.;
@@ -291,32 +290,31 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
     }
 
     let a = b.actor_mut(i);
-    let interval = a.attack_period();
+    let interval = a.free_attack_spacing(a.content().get::<Pipe>().map_or(0., |s| s.attack) + dt);
     let clip = skill_cast(p.form).seconds(a);
     let Some(state) = a.content_mut().get_mut::<Pipe>() else {
         return;
     };
     if can_cast {
-        state.attack += DT;
+        state.attack += dt;
     }
     if can_cast && state.attack + 1e-9 >= interval && now >= state.held_until {
-        let mut turn = state.turn;
         let echoes = echoes_of(b, p.form);
         let target = if echoes.is_empty() {
-            fair_order(b, i, &mut turn).first().copied()
+            most_hated(b, i).first().copied()
         } else {
-            Some(echoes[(b.rng_draw() * echoes.len() as f64) as usize])
+            // The most hated echo: the taunts are equal, so the latest one.
+            echoes.iter().copied().max_by_key(|&j| b.actors()[j].aggro_order())
         };
         if let Some(target) = target {
             let Some(state) = b.actor_mut(i).content_mut().get_mut::<Pipe>() else {
                 return;
             };
             state.attack = 0.;
-            state.turn = turn;
             if !(p.form == Form::Dark && silenced) && !echoes.is_empty() && state.left <= 1e-9 && state.sp >= p.cost - 1e-6 {
                 state.held_until = now + clip;
                 state.sp = (state.sp - p.cost).max(0.);
-                state.left = (p.cooldown + clip).max(DT);
+                state.left = (p.cooldown + clip).max(CLIP_FRAME);
                 for echo in echoes {
                     match p.form {
                         Form::Dark => pipe_skill(b, i, echo, p.splash, p.element),
@@ -329,7 +327,7 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
         }
     }
     if let Some(state) = b.actor_mut(i).content_mut().get_mut::<Pipe>() {
-        state.left -= DT;
+        state.left -= dt;
     }
 }
 
@@ -350,7 +348,6 @@ pub(super) const HOOKS: Hooks = Hooks {
             low: false,
             sp: p.initial_sp,
             left: p.initial,
-            turn: 0,
         });
         if p.form == Form::Gold {
             let mut buff = Buff::new("boss:eternal", Value::Null);

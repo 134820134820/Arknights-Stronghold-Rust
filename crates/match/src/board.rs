@@ -189,7 +189,7 @@ pub fn build_deploy_map(
 }
 
 pub fn position_class(rec: &Value) -> Position {
-    // Only the base trait text is checked; localized records carry the explicit flag instead.
+    // The base trait text is checked unless the record carries the explicit flag.
     if rec["rangedTilesOnly"] == true {
         return Position::High;
     }

@@ -367,21 +367,19 @@ pub struct ProjectileStep {
     pub speed: f64,
     pub age: f64,
     pub max_age: f64,
-    /// A native visible bolt allows speed changes independently of removability.
+    /// Effects may change its speed, whether or not they may remove it.
     pub speed_changeable: bool,
     pub removable: bool,
     pub hit_dead: bool,
 }
 
-/// Object-local callbacks belong to their buff/projectile rather than the global event bus.
+/// Callbacks held by their buff or projectile.
 pub type BuffOnRemove = fn(&mut Battle, usize, &Buff);
 pub type ProjectileOnHit = Rc<dyn Fn(&mut Battle, Option<usize>, f64, f64)>;
 /// A straight projectile meeting a unit on its path: (battle, unit, x, y) -> end the projectile.
 pub type ProjectileMeet = Rc<dyn Fn(&mut Battle, usize, f64, f64) -> bool>;
 
 events! {
-    // Port-first declarations. The owning package wires dispatch with its first content consumer.
-    // A dormant declaration does not make the event an implemented interface.
     pub on_ammo_used(unit:usize, left:u32, skill:&SkillContent),
     pub on_skill_ammo_cost(unit:usize, cost:&mut usize),
     pub on_bard_regen(unit:usize, target:usize, value:&mut f64),

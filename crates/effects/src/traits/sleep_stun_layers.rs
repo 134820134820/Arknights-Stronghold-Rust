@@ -12,8 +12,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     let (p, i) = (ctx.p, ctx.i);
     let (self_bonds, behind) = match s(&p["bond_type"]) {
         "bond_self" => (true, false),
-        // Range b-4 is the tile behind only. The carrier's own bonds come from its separate `bond_self` row
-        // (「自身及身后一格」 is split into two rows), so counting the carrier here would pay it twice.
+        // Range b-4 is the tile behind only. The carrier's own bonds come from its separate `bond_self` row.
         "bond_allinrange" if s(&p["bond_range_id"]) == "b-4" => (false, true),
         _ => return false,
     };
@@ -82,7 +81,7 @@ pub(super) fn install(h: &mut Hooks) {
                 let holder = &battle.actors()[unit];
                 if !holder.is_alive()
                     || holder.is_hidden()
-                    || !battle.inside_range(unit, target, AROUND_8)
+                    || !battle.inside_range(unit, target, X4)
                 {
                     continue;
                 }

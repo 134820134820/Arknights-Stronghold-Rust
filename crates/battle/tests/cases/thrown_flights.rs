@@ -280,7 +280,7 @@ const STRING: &str = "enemy_9022_acdumm";
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn the_pipes_shots_fly_to_their_target() {
-    for (key, event) in [(PIPE, 0.833333), (STRING, 0.5)] {
+    for (key, event) in [(PIPE, 25. / 30.), (STRING, 0.5)] {
         let mut frames = Vec::new();
         for col in [4, 7] {
             let mut spec = board_spec(vec![defender(col)], key, 10, 1);

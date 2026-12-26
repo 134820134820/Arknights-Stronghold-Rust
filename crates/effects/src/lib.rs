@@ -49,21 +49,10 @@ fn cast_succeeds(skill: &simcore_model::unit_content::SkillContent) -> bool {
     skill.kind != simcore_model::unit_content::SkillKind::Passive && !skill.no_events
 }
 
-/// Arcane, Kazimierz, Iberia and Yan share
-/// this damage rule. Ordinary hits, splash
-/// and damage over time qualify, including
-/// arts, true and elemental damage.
-/// Additional damage cannot trigger another
-/// bonus. Dodged and blocked hits and
-/// hits fully absorbed by a shield do not
-/// qualify. The simulation assumes full
-/// absorption takes effect before the
-/// Iberia bonus checks the hit. It also
-/// excludes direct HP loss and elemental
-/// buildup. Buildup is distinct from the
-/// damage a burst deals when the gauge
-/// fills. Counting buildup as a new hit
-/// could repeatedly trigger the same talent.
+/// Arcane, Kazimierz, Iberia and Yan share this damage rule. Ordinary hits, splash and damage over time
+/// qualify, including arts, true and elemental damage. Additional damage, dodged and blocked hits, hits fully
+/// absorbed by a shield, direct HP loss and elemental buildup do not. Buildup is distinct from the damage a
+/// burst deals when the gauge fills.
 fn non_addition_damage(hit: &simcore_engine::engine::DamageEvent) -> bool {
     hit.attack_type != simcore_engine::engine::AttackType::Addition
         && hit.kind != simcore_model::combat::DamageType::Element

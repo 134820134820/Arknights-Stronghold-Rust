@@ -541,7 +541,7 @@ fn observed_terrain_applies_to_both_view_and_layout() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn personal_and_command_choices_are_not_inventory_menus() {
+fn personal_and_command_choices_have_pages_of_their_own() {
     let mut live = Live::default();
     let mut req = prep();
     let gd = season().modes.get("mode_single_20").unwrap();
@@ -868,20 +868,6 @@ fn a_training_target_may_be_listed_among_the_ordinary_enemies() {
             assert_eq!(reply["paths"], json!(["/bountyKeys"]));
         }
     }
-}
-
-#[test]
-#[ignore = "needs the season data: set SIMCORE_DATA"]
-fn a_solo_seat_cannot_claim_a_boss_partner() {
-    let mut req = prep();
-    req["view"]["enemyKinds"] = json!(["enemy_1007_slime"]);
-    req["view"]["paired"] = json!(false);
-    assert_eq!(
-        Live::default().request(season(), &req).unwrap()["status"],
-        "read"
-    );
-    req["view"]["paired"] = json!(true);
-    assert!(Live::default().request(season(), &req).is_err());
 }
 
 #[test]

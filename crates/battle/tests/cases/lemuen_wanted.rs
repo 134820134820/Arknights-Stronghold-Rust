@@ -45,7 +45,7 @@ fn lemuen_dea_x_scales_damage_by_distance_and_her_wanted_bonus() {
     assert!((own / plain - 1.35).abs() < 1e-9, "{own} / {plain}");
 }
 
-// Any Laterano hit on a wanted enemy is scaled, not only an attack or a skill hit.
+// Every Laterano hit on a wanted enemy is scaled, whatever deals it.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn lemuen_wanted_bonus_scales_every_laterano_hit() {

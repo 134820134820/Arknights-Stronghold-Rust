@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag, HealOptions, InjuryDodge};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, HealOptions, InjuryDodge};
 use simcore_model::grid::Tile;
 use std::{collections::HashSet, sync::Arc};
 
@@ -199,13 +199,14 @@ fn unblocked(b: &mut Battle, i: usize, c: &Chen) {
 
 // Tracks the time since the most recent applied damage.
 fn tick(b: &mut Battle, _: f64) {
+    let dt = b.dt();
     let Some(i) = b.hook_owner() else { return };
     let Some(c) = b.actors()[i].unit_config::<Chen>().cloned() else {
         return;
     };
     if b.actors()[i].is_alive() && !b.actors()[i].is_hidden() {
         let state = b.actor_mut(i).content_mut().get_or_default::<State>();
-        state.elapsed += DT;
+        state.elapsed += dt;
         if state.elapsed >= 1. - 1e-9 {
             state.elapsed -= 1.;
             state.seconds += 1;
@@ -289,6 +290,7 @@ fn handover(b: &Battle, i: usize, dash: &mut Dash, c: &DashProfile) -> bool {
 }
 
 fn dash_tick(b: &mut Battle, i: usize, c: &DashProfile, duration: f64) {
+    let dt = b.dt();
     let Some(mut dash) = b.actors()[i]
         .content()
         .get::<Dash>()
@@ -298,7 +300,7 @@ fn dash_tick(b: &mut Battle, i: usize, c: &DashProfile, duration: f64) {
         return;
     };
     b.actor_mut(i)
-        .set_skill_time_left(Some(duration.max(0.01) + DT));
+        .set_skill_time_left(Some(duration.max(0.01) + dt));
     let Some(start) = dash.first_slash else {
         return;
     };
@@ -344,6 +346,7 @@ fn wave_blocked(b: &Battle, wave: &Wave) -> bool {
 }
 
 fn wave_tick(b: &mut Battle, i: usize, profile: WaveProfile) {
+    let dt = b.dt();
     let a = b.actor_mut(i);
     let Some(mut wave) = a
         .content_mut()
@@ -363,8 +366,8 @@ fn wave_tick(b: &mut Battle, i: usize, profile: WaveProfile) {
         wave.hit.clear();
     }
     if !wave_blocked(b, &wave) {
-        wave.x += f64::from(wave.dc) * WAVE_SPEED * DT;
-        wave.y += f64::from(wave.dr) * WAVE_SPEED * DT;
+        wave.x += f64::from(wave.dc) * WAVE_SPEED * dt;
+        wave.y += f64::from(wave.dr) * WAVE_SPEED * dt;
     }
     let candidates = b.foes_overlapping_circle((wave.x, wave.y), WAVE_HIT_RADIUS);
     b.actor_mut(i).content_mut().insert(Some(wave));

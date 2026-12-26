@@ -410,7 +410,7 @@ impl Grid {
         let path = self.field_path(start, end);
         if path.is_empty() { vec![end] } else { path }
     }
-    /// Whether a ground path around the obstacles exists. The distance search alone answers that.
+    /// Whether a ground path around the obstacles exists.
     pub fn ground_reachable(&self, start: Tile, end: Tile) -> bool {
         self.inside(start)
             && self.inside(end)
@@ -695,7 +695,7 @@ mod ray_tests {
     }
 
     #[test]
-    fn flight_cost_crosses_air_tiles_and_crates_without_reusing_ground_costs() {
+    fn flight_cost_crosses_air_tiles_and_crates() {
         let mut cells = vec![1; N];
         cells[key((0, 1))] = 128;
         let mut grid = Grid::new(&json!({"r0":0,"r1":1,"c0":0,"c1":3}), &json!(cells)).unwrap();

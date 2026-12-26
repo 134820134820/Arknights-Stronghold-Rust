@@ -78,31 +78,27 @@ fn visible_enemies(battle: &Battle, unit: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Every cold or frozen enemy in her range takes more damage: cold and freeze each carry their own strength,
-/// from the moment they land. Returns the enemies in range.
+/// Every cold or frozen enemy in her range is fragile: cold and freeze each carry their own strength, from the moment
+/// they land. Returns the enemies in range.
 fn hold_fragile(battle: &mut Battle, unit: usize, config: Gnosis) -> Vec<usize> {
     let up = battle.actors()[unit].alive;
     let foes = if up { visible_enemies(battle, unit) } else { Vec::new() };
-    // one for each source
-    let key = format!("gnosis:fragile:{}", unit + 1);
     let all = 0..battle.actors().len();
-    battle.lease_strongest_by(
-        all,
-        &key,
-        unit,
-        |b, j| {
-            let enemy = &b.actors()[j];
-            let value = if enemy.flag(Flag::Freeze) {
-                config.fragile_freeze
-            } else if enemy.flag(Flag::Cold) {
-                config.fragile_cold
-            } else {
-                0.
-            };
-            (value != 0. && foes.contains(&j)).then_some(value)
-        },
-        |_, _, value| json!({"dmgTakenMul": value}),
-    );
+    battle.lease_status_by(all, Status::Fragile.key(), unit, |b, j| {
+        let enemy = &b.actors()[j];
+        let scale = if enemy.flag(Flag::Freeze) {
+            config.fragile_freeze
+        } else if enemy.flag(Flag::Cold) {
+            config.fragile_cold
+        } else {
+            0.
+        };
+        (scale != 0. && foes.contains(&j)).then(|| {
+            let mut event = StatusEvent::new(Status::Fragile, f64::INFINITY);
+            event.value = Some(scale - 1.);
+            event
+        })
+    });
     foes
 }
 

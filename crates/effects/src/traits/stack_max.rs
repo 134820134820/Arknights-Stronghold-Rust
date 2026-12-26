@@ -1,4 +1,5 @@
 use super::*;
+use gain_buff::AROUND_EIGHT;
 use layer_grant::{CapChange, ids};
 use simcore_engine::engine::Battle;
 
@@ -94,7 +95,7 @@ fn apply_stack_max(b: &mut Battle, seat: usize, rule: &StackMax) {
                     Scope::Global => true,
                     Scope::Front => *i == source_id
                         || b.inside_range(source_id, *i, &[[0, 1]]),
-                    Scope::Around => b.inside_range(source_id, *i, AROUND_8),
+                    Scope::Around => b.inside_range(source_id, *i, AROUND_EIGHT),
                 }
         })
         .map(|(i, _)| i)

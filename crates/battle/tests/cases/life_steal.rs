@@ -114,7 +114,7 @@ fn scythe_blocks_ordinary_self_healing_only_during_the_skill() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn scythe_follows_the_replacement_cast_not_its_registration() {
+fn scythe_follows_the_replacement_cast() {
     use simcore_engine::engine::Flag;
 
     for cancel in [true, false] {

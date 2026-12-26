@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DT, DamageEvent, RedeployCost, StatusEvent, TileCoverage, hooks::Hooks,
+    Battle, Buff, DamageEvent, RedeployCost, StatusEvent, TileCoverage, hooks::Hooks,
 };
 
 const TOKEN: &str = "token_10037_mitm_trshrb";
@@ -124,6 +124,7 @@ fn blast(b: &mut Battle, owner: usize, scale: f64) {
 }
 
 fn tick_dp(b: &mut Battle, owner: usize, interval: f64, packets: f64, per: f64) {
+    let dt = b.dt();
     let Some(clock) = b
         .actor_mut(owner)
         .content_mut()
@@ -132,7 +133,7 @@ fn tick_dp(b: &mut Battle, owner: usize, interval: f64, packets: f64, per: f64) 
     else {
         return;
     };
-    clock.acc += DT;
+    clock.acc += dt;
     let mut added = 0;
     while added < 64 && clock.acc + 1e-9 >= interval && clock.given < packets {
         clock.acc -= interval;
@@ -408,7 +409,7 @@ fn install_owned(b: &mut Battle, owner: usize) {
 }
 
 fn install_car(b: &mut Battle, car: usize) {
-    // A downed car comes back in its own time, not by its card.
+    // A downed car comes back in its own time.
     b.set_summon_deployment_condition(car, |b, i, _| {
         b.actors()[i]
             .summon_owner()

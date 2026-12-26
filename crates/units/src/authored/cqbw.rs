@@ -156,7 +156,6 @@ fn mine(b: &mut Battle, i: usize) {
             .find_map(|t| num(&t["bb"]["duration"]))
             .unwrap_or(120.);
         u.profile.no_attack = true;
-        u.initial_token_flags.after.push(("trait:untargetable", json!({"untargetable":true})));
         if let Ok(mut sk) = skill_definition(&d["skill"]) {
             sk.kind = SkillKind::Passive;
             u.skill = Some(sk);

@@ -72,9 +72,10 @@ fn neural_rider(battle: &mut Battle, target: usize, damage: &DamageEvent, _: f64
 }
 
 fn tick(battle: &mut Battle, enemy: usize, _: &EnemyAbility) {
+    let dt = battle.dt();
     let actor = battle.actor_mut(enemy);
     let clock = &mut actor.content_mut().get_or_default::<PulseClock>().0;
-    *clock += DT;
+    *clock += dt;
     if *clock < PULSE_INTERVAL - 1e-9 {
         return;
     }

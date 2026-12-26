@@ -80,7 +80,7 @@ fn default_units_and_explicit_diy_choices_resolve_full_skills() {
     for (id, chess) in season.raw()["chess"].as_object().unwrap() {
         let mut input = serde_json::json!({"chessId":id});
         if chess["isDiy"] == true {
-            // DIY is a slot, not a default character. Test one explicit selection in every slot.
+            // DIY is a slot the player fills. Test one explicit selection in every slot.
             assert!(season.pack.chess_row(&input).is_err(), "{id}");
             input["diy"] = serde_json::json!({"charId":"char_4152_morphs","skillIndex":0});
         }
@@ -187,6 +187,7 @@ mod cases {
     mod blaze2_effects;
     mod block_assignment;
     mod boss_exit;
+    mod boss_scenes;
     mod box_collision;
     mod candle_damage;
     mod cast_interruption;
@@ -194,6 +195,7 @@ mod cases {
     mod cello_apoptosis;
     mod chain_healing;
     mod charge_up;
+    mod cold_shield;
     mod collider_overlap;
     mod content_interfaces;
     mod control_during_attack;
@@ -203,11 +205,14 @@ mod cases {
     mod elemental_healing;
     mod entrance;
     mod enemy_attack_slots;
+    mod enemy_mode_switch;
     mod fatal_hit_protection;
     mod freeling_lifetime;
     mod funnel_dispatch;
     mod garrison_grants;
+    mod garrison_ranges;
     mod ground_spread;
+    mod halo_links;
     mod ground_steering;
     mod heal_priority;
     mod healing_equipment;
@@ -221,6 +226,7 @@ mod cases {
     mod kill_credit;
     mod kit_clocks;
     mod landing_effects;
+    mod leaders;
     mod lemuen_wanted;
     mod life_steal;
     mod loss_without_hit;
@@ -248,6 +254,7 @@ mod cases {
     mod single_kits;
     mod skill_attack_events;
     mod skill_attack_state;
+    mod skill_endings;
     mod skill_lifecycle;
     mod skill_points;
     mod skill_projectiles;

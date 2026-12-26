@@ -15,7 +15,7 @@ pub(super) fn configure(
     let bb = &d["skill"]["bb"];
     let t0 = &d["namedTalents"][0]["bb"];
     let t1 = &d["namedTalents"][1]["bb"];
-    // Both skills hit directly instead of firing the normal bolt.
+    // Both skills hit directly, without a projectile.
     skill.attack.projectile = Some(Projectile::None);
     // S2 自然震慑: DEF / RES cut on every enemy in range; S1 传音回响: 2 targets, enemy ASPD cut.
     let skill_mods = if skill.id == S1 {

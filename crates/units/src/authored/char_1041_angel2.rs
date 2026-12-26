@@ -560,7 +560,7 @@ fn install_steal(b: &mut Battle, i: usize) {
         // The skill opens on frame 17. Its caster receives the barrier two frames later.
         let cast = b.actors()[i].skill_casts();
         let deployment = b.actors()[i].deployment();
-        b.after_effect(2. * simcore_engine::engine::DT, false, move |b| {
+        b.after_effect(2. * simcore_engine::engine::CLIP_FRAME, false, move |b| {
             let a = &b.actors()[i];
             if a.alive && a.active && a.deployment() == deployment && a.skill_casts() == cast {
                 barrier(b, i, i, c);

@@ -2,9 +2,11 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore_engine::engine::{
-    Battle, Buff, DT, DamageEvent, SkillActivation, SpGainOptions, SpSource,
+    Battle, Buff, DamageEvent, Frame, SkillActivation, SpGainOptions, SpSource,
 };
 use simcore_model::combat::DamageType;
+
+const DT: f64 = Frame::FIELD.seconds;
 
 fn field() -> Value {
     crate::base_spec()
@@ -442,4 +444,30 @@ fn regulation_walking_summons_count_for_leaks() {
     assert_eq!(row["total"], 2);
     assert_eq!(leaks[0]["counted"], true);
     assert_eq!(leaks[0]["lpr"].as_f64(), Some(1.));
+}
+
+/// The tumor's blocker attacks at a fifth of its speed, once however many it blocks: the factor multiplies the attack
+/// speed and goes with the block.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_blocked_tumor_leaves_a_fifth_of_the_attack_speed() {
+    use crate::attack_field::{op, scenario, step};
+    use crate::summon_field::enemies;
+    let mut b = scenario(vec![op("chess_char_1_16_a", 0, 5)], "enemy_1138_tumor", 6, 2);
+    let base = b.actors()[0].interval();
+    b.actor_mut(0).put(Buff::new("test:fast", json!({"aspd":68.,"batPct":-0.5})));
+    assert!((b.actors()[0].interval() - base * 0.5 / 1.68).abs() < 1e-9);
+    let tumors = enemies(&b);
+    for &j in &tumors {
+        b.reposition_enemy(j, (5.2, 9.));
+    }
+    step(&mut b, 3);
+    assert_eq!(b.actors()[0].blocked_enemies().len(), 2);
+    let slowed = |b: &Battle| (b.actors()[0].interval() - base * 0.5 / 0.336).abs() < 1e-9;
+    assert!(slowed(&b), "{} from {base}", b.actors()[0].interval());
+    b.kill_wave_actor(tumors[0], None);
+    step(&mut b, 1);
+    assert!(slowed(&b));
+    b.kill_wave_actor(tumors[1], None);
+    assert!((b.actors()[0].interval() - base * 0.5 / 1.68).abs() < 1e-9);
 }

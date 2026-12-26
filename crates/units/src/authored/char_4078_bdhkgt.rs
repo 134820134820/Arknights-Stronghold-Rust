@@ -1,7 +1,7 @@
 // Operator skill and module implementation for char_4078_bdhkgt.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackPath, Buff, DT, DamageEvent};
+use simcore_engine::engine::{AttackPath, Buff, DamageEvent};
 
 pub(super) const SKILLS: &[&str] = &["skchr_bdhkgt_1", S2];
 const S2: &str = "skchr_bdhkgt_2";
@@ -111,6 +111,7 @@ fn install(b: &mut Battle, i: usize) {
 
 impl Wheel {
     fn launch(self, b: &mut Battle, i: usize) {
+        let dt = b.dt();
         // The wheel aims at the third tile ahead, clamped to the field.
         let actor = &b.actors()[i];
         let (row, col) = actor.tile();
@@ -134,7 +135,7 @@ impl Wheel {
             .set_skill_time_left(Some(flight + self.duration + 0.9));
         let mut ready = std::collections::BTreeMap::new();
         let deployment = b.actors()[i].deployment();
-        b.every_owned_effect(i, DT, false, move |b| {
+        b.every_owned_effect(i, dt, false, move |b| {
             let now = b.time();
             let elapsed = now - start;
             if elapsed >= flight + self.duration || b.actors()[i].deployment() != deployment {

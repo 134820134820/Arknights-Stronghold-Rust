@@ -35,7 +35,7 @@ fn flood(mut b: Battle, points: &[(f64, f64)]) -> Vec<bool> {
     ids.iter().map(|&j| wet(&b, j)).collect()
 }
 
-// Three anchors span the whole area between them, not a circle round each, every edge pushed out by 0.325.
+// Three anchors span the whole area between them, every edge pushed out by 0.325.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn three_anchors_flood_the_area_between_them() {

@@ -100,19 +100,20 @@ fn before_attack(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
         return;
     }
     if c.free_all {
-        free_all_prisoners(battle);
+        free_all_prisoners(battle, Some(i));
     } else {
-        free_prisoner(battle.actor_mut(i));
+        free_prisoner(battle.actor_mut(i), true);
     }
 }
 
-pub(super) fn free_all_prisoners(battle: &mut Battle) {
-    for actor in battle.actors_mut() {
-        free_prisoner(actor);
+/// Free every prisoner; `by` is the one that frees itself with its own attack.
+pub(super) fn free_all_prisoners(battle: &mut Battle, by: Option<usize>) {
+    for (i, actor) in battle.actors_mut().iter_mut().enumerate() {
+        free_prisoner(actor, by == Some(i));
     }
 }
 
-fn free_prisoner(actor: &mut Actor) {
+fn free_prisoner(actor: &mut Actor, itself: bool) {
     if !actor.is_alive() {
         return;
     }
@@ -125,8 +126,12 @@ fn free_prisoner(actor: &mut Actor) {
             .get_or_default::<ConfinementState>()
             .liberate()
     {
-        // The liberator's second mode.
-        actor.set_enemy_mode(2);
+        // The liberator's mode: with the next attack when its own attacks freed it, at once when another enemy did.
+        if itself {
+            actor.switch_enemy_mode_before_attack(2);
+        } else {
+            actor.switch_enemy_mode(2);
+        }
         actor.remove(CONFINED_BUFF);
         actor.put(Buff::new(LIBERTY_BUFF, liberty_mods(ab)));
     }

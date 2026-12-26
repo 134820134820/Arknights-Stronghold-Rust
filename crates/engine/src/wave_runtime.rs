@@ -4,7 +4,7 @@ use super::*;
 pub(super) const MAX_ALIVE_ENEMIES: usize = 600;
 
 /// Only the first run of a marked action shows a route preview. Bounties are appended to
-/// the input, so compare nominal times, not input order or adjusted birth times.
+/// the input, so compare nominal times.
 /// An empty slot shows no preview.
 fn preview_times(spec: &BattleInput, queue: &[Spawn]) -> Vec<f32> {
     let mut times: Vec<_> =
@@ -16,7 +16,7 @@ fn preview_times(spec: &BattleInput, queue: &[Spawn]) -> Vec<f32> {
                     .filter(|s| s.input["actionIndex"].as_u64() == Some(index))
                     .min_by(|a, b| num(&a.input, "time", 0.).total_cmp(&num(&b.input, "time", 0.)))
             })
-            // Each marked action shows two route cursors, not two per enemy.
+            // Each marked action shows two route cursors, however many enemies it spawns.
             .flat_map(|s| {
                 let start = s.at as f32 - 3.;
                 [start, start + 0.3]
@@ -26,28 +26,30 @@ fn preview_times(spec: &BattleInput, queue: &[Spawn]) -> Vec<f32> {
     times
 }
 
+/// Leader fights run on a longer frame, all but that of 入门协议.
+pub(super) fn battle_frame(spec: &BattleInput) -> Frame {
+    if spec.kind.is_final() && spec.mode != "mode_training_2" {
+        Frame::LEADER
+    } else {
+        Frame::FIELD
+    }
+}
+
 /// The queue waits only for positive differences between offsets. A negative first preview
 /// runs immediately and moves the cursor back. Every preview or spawn then takes one step.
 pub(super) fn schedule_fragment(spec: &BattleInput, queue: &mut [Spawn]) {
     let mut previews = preview_times(spec, queue).into_iter().peekable();
     queue.sort_by(|a, b| a.at.total_cmp(&b.at));
-    // Leader battles advance the spawn queue in 0.05 s steps. The 30 Hz field
-    // runs an action on the first tick at or past its accumulated deadline.
-    let (frame, seconds) = if spec.kind.is_final() {
-        (0.05_f32, 0.05_f64)
-    } else {
-        (simcore_model::wave_content::FRAME, DT)
-    };
+    let frame = battle_frame(spec);
     let mut cursor = 0.;
     let mut elapsed = 0.;
     let mut execute = |offset: f32| {
         if offset > cursor {
             // Each gap is rounded to whole steps separately.
-            let frames = (offset - cursor) / frame;
-            elapsed += f64::from(frames.round_ties_even().max(1.));
+            elapsed += f64::from(frame.wait(offset - cursor));
         }
         cursor = offset;
-        let at = elapsed * seconds;
+        let at = elapsed * frame.seconds;
         elapsed += 1.;
         at
     };
@@ -73,7 +75,7 @@ struct BossSpawns {
     definitions: Arc<EnemyTable>,
     overrides: Value,
     scale: Value,
-    portals: Vec<(Tile, &'static str)>,
+    goals: Vec<Tile>,
     mirrors: std::collections::BTreeSet<String>,
 }
 
@@ -81,28 +83,19 @@ pub(super) fn prepare_boss_spawns(
     content: &mut ContentState,
     spec: &BattleInput,
     data: &FieldRows,
-    portal_pickup: bool,
 ) {
-    let portals = list(&data.stage["tileSpecialByCell"])
+    let goals = list(&data.stage["tileSpecialByCell"])
         .iter()
-        .enumerate()
-        .filter_map(|(i, v)| {
-            let kind = match v.as_str()? {
-                "telin" if portal_pickup => "telin",
-                "telout" if portal_pickup => "telout",
-                "end" => "end",
-                _ => return None,
-            };
-            let i = i as i32;
-            Some(((i / targeting::COLS, i % targeting::COLS), kind))
-        })
+        .zip(0..)
+        .filter(|(mark, _)| *mark == "end")
+        .map(|(_, i)| (i / targeting::COLS, i % targeting::COLS))
         .collect();
     content.insert(BossSpawns {
         branches: data.boss_branches.clone(),
         definitions: data.enemies.clone(),
         overrides: spec.enemy_overrides.clone(),
         scale: spec.enemy_scale.clone(),
-        portals,
+        goals,
         mirrors: Default::default(),
     });
 }
@@ -390,7 +383,7 @@ impl Actor {
     pub fn finish_enemy_rebirth(&mut self, hp_ratio: f64) {
         self.restore_enemy_rebirth_progress(hp_ratio);
         self.clear_route();
-        self.reset_attack_cooldown();
+        self.reattach_attacks();
     }
     pub fn base_defenses(&self) -> (f64, f64) {
         (self.base.def, self.base.res)
@@ -663,18 +656,6 @@ impl Actor {
         }
     }
 
-    /// Update a deployed ally's radial targeting and block capacity without redeploying it.
-    /// A form change of a radial attacker: its radius, block and whether its splash targets take SPLASH hits
-    /// (dynamic_attack_type).
-    pub fn set_radial_attack_form(&mut self, radius: f64, block: f64, splash_dynamic: bool) {
-        let Some(unit) = &mut self.op else { return };
-        let profile = &mut Rc::make_mut(unit).profile;
-        profile.radius = Some(radius);
-        profile.splash_dynamic = splash_dynamic;
-        self.base.block = block;
-        self.recalc();
-    }
-
     pub fn clear_route(&mut self) {
         self.route.path.clear();
     }
@@ -755,7 +736,9 @@ impl Battle {
                 }
             }
             // Interrupt the attack but retain the cooldown progress since its start.
-            if !e.attack_cycle() {
+            if e.attack_cycle() {
+                e.cut_attack(now);
+            } else {
                 e.cd = e.attack_period();
             }
             // `palsy[stack]` paralyses for 0.5 s: the enemy neither moves nor attacks, blocked or not.
@@ -1049,7 +1032,7 @@ impl Battle {
         periodic_owner: Option<usize>,
         tick: impl FnMut(&mut Battle) -> bool + 'static,
     ) {
-        let period = interval.max(DT);
+        let period = interval.max(self.dt());
         self.schedule(
             if immediate { 0.0 } else { period },
             Action::Wave {
@@ -1201,41 +1184,51 @@ impl Battle {
     pub fn nearest_boss_goal(&self, (r, c): Tile) -> Option<Tile> {
         let spawns = self.content.get::<BossSpawns>()?;
         spawns
-            .portals
+            .goals
             .iter()
-            .filter_map(|&(tile, kind)| (kind == "end" && self.grid.inside(tile)).then_some(tile))
+            .copied()
+            .filter(|&tile| self.grid.inside(tile))
             .min_by_key(|&(y, x)| (y - r).pow(2) + (x - c).pow(2))
     }
 
-    pub(super) fn pick_up_boss_portal(&mut self, actor: usize) -> bool {
-        let Some(spawns) = self.content.get::<BossSpawns>() else {
-            return false;
-        };
-        let tile = self.actors[actor].tile();
-        let (r, c) = tile;
-        if !spawns.portals.contains(&(tile, "telin")) {
-            return false;
+    /// An enemy at an exit. In a leader battle its first one takes no life, whichever tile it is: it spawns anew in the
+    /// form it first entered with, at full health and with none of its effects, on the level's `boss_escaped_walk` or
+    /// `boss_escaped_fly` branch for that form. The tutorial level has no such branch: there the enemy is gone.
+    pub(super) fn reach_exit(&mut self, actor: usize) {
+        let a = &self.actors[actor];
+        if a.escaped || self.content.get::<BossSpawns>().is_none() {
+            return self.leak(actor, false);
         }
-        let Some(exit) = spawns
-            .portals
-            .iter()
-            .filter_map(|&(p, kind)| (kind == "telout" && self.grid.inside(p)).then_some(p))
-            .max_by_key(|&(y, x)| ((y - r).pow(2) + (x - c).pow(2), std::cmp::Reverse((y, x))))
-        else {
-            return false;
+        let def = Rc::clone(a.entered_as.as_ref().unwrap());
+        let branch = if def.flying { "boss_escaped_fly" } else { "boss_escaped_walk" };
+        let Some(row) = self.boss_branch_route(branch) else {
+            return self.exit_field(actor);
         };
-        let goal = self.nearest_boss_goal(tile);
-        let route = &mut self.actors[actor].route;
-        route.legs.splice(
-            route.leg + 1..route.leg + 1,
-            [Leg::Hide, Leg::Wait(3.), Leg::Appear(exit)],
-        );
-        if let Some(goal) = goal {
-            route
-                .legs
-                .push(Leg::Move(MoveCheckpoint::centered(goal), true));
-        }
-        true
+        let route = tile(&row["start"]).and_then(|start| {
+            compile_spawn_route(&self.grid, &RouteRow::from_value(row)?, start)
+        });
+        let route = match route {
+            Ok(route) => route,
+            Err(reason) => {
+                self.fault.get_or_insert(reason);
+                return;
+            }
+        };
+        let (counted, in_total, unite) = (a.counted, a.in_total, a.unite_runtime);
+        let spawn = Spawn {
+            at: self.time(),
+            input: Rc::clone(a.input.as_ref().unwrap()),
+            children: Rc::clone(&a.children),
+            def,
+            route,
+            counted,
+        };
+        self.exit_field(actor);
+        let next = self.spawn(spawn, None);
+        let next = &mut self.actors[next];
+        next.in_total = in_total;
+        next.unite_runtime = unite;
+        next.escaped = true;
     }
 
     pub fn boss_summon_mods_for(&self, parent: usize, hp_ratio: f64) -> Value {
@@ -1319,34 +1312,45 @@ impl Battle {
             return;
         };
         for (definitions, input, tile) in std::mem::take(&mut pending.0) {
-            let def = match enemy_for_spawn(
-                &definitions,
-                &Value::Null,
-                &input,
-                true,
-                self.registry.waves.read_ability,
-            ) {
-                Ok(def) => def,
-                Err(reason) => {
-                    self.fault.get_or_insert(reason);
-                    return;
-                }
-            };
-            let spawn = Spawn {
-                at: self.time(),
-                input: Rc::new(input),
-                def: Rc::new(def),
-                route: Route {
-                    start: tile,
-                    legs: vec![Leg::Move(MoveCheckpoint::centered(tile), true)],
-                    ..Default::default()
-                },
-                children: Children::default(),
-                counted: false,
-            };
-            let index = self.spawn(spawn, Some((f64::from(tile.1), f64::from(tile.0))));
-            self.actors[index].exempt_from_timeout_leak = true;
+            self.place_enemy_device(&definitions, input, tile);
         }
+    }
+
+    /// A device of the enemy's side set down during the battle, described by its own `record`. Like
+    /// a map device it is no enemy of the wave: not counted, and the battle does not wait for it.
+    pub fn spawn_enemy_device(&mut self, record: Value, tile: Tile) -> Option<usize> {
+        if self.enemy_capacity_reached() {
+            self.fault.get_or_insert_with(|| format!("enemy capacity reached while spawning {}", record["key"]));
+            return None;
+        }
+        let key = record["key"].as_str()?.to_owned();
+        let input = json!({"enemyKey": key, "fixedDevice": true});
+        self.place_enemy_device(&json!({ (key): record }), input, tile)
+    }
+
+    fn place_enemy_device(&mut self, definitions: &Value, input: Value, tile: Tile) -> Option<usize> {
+        let def = match enemy_for_spawn(definitions, &Value::Null, &input, true, self.registry.waves.read_ability) {
+            Ok(def) => def,
+            Err(reason) => {
+                self.fault.get_or_insert(reason);
+                return None;
+            }
+        };
+        let spawn = Spawn {
+            at: self.time(),
+            input: Rc::new(input),
+            def: Rc::new(def),
+            route: Route {
+                start: tile,
+                legs: vec![Leg::Move(MoveCheckpoint::centered(tile), true)],
+                ..Default::default()
+            },
+            children: Children::default(),
+            counted: false,
+        };
+        let index = self.spawn(spawn, Some((f64::from(tile.1), f64::from(tile.0))));
+        self.actors[index].exempt_from_timeout_leak = true;
+        Some(index)
     }
 
     /// A runtime spawn stays outside the scheduled wave total even if its kills/leaks count.
@@ -1396,9 +1400,9 @@ impl Battle {
         }
     }
 
-    /// In a paired leader field, schedules the second copy of the leader's spawns, once per leader.
+    /// Schedules the second copy of the leader's spawns where a second leader comes, once per leader.
     pub fn schedule_boss_mirror(&mut self, leader: usize, branch: &str) {
-        if self.field.players.len() < 2 || !self.actors[leader].is_boss() {
+        if !self.field.second_leader || !self.actors[leader].is_boss() {
             return;
         }
         let key = self.actors[leader].key.clone();
@@ -1662,9 +1666,8 @@ pub(super) fn install(h: &mut hooks::Hooks) {
             (b.registry.waves.blocked)(b, i, blocker, &a);
         }
     });
-    // 阻隔工事 (100 HP, 0 DEF, 0 RES): "如果阻隔工事阻挡了敌人，敌人会破坏此工事". The blocked enemy breaks it
-    // by attacking it, so HP decides how many hits it takes. An enemy that cannot attack breaks it
-    // after one attack interval, so a harmless walker does not stall on it.
+    // 阻隔工事 (100 HP, 0 DEF, 0 RES): the blocked enemy breaks it by attacking it, so HP decides how many
+    // hits it takes. An enemy that cannot attack breaks it after one attack interval.
     h.on_blocked.on(0, false, |b, device, enemy| {
         let harmless = b.actors[enemy]
             .enemy

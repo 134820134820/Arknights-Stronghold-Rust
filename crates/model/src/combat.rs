@@ -308,7 +308,7 @@ impl Status {
     /// levitation, bind, silence, both disarms and
     /// movement slows do not automatically
     /// qualify. An effect can explicitly allow
-    /// resistance, as the bond's ground bind does. Angelina's does not.
+    /// resistance, as the bond's ground bind does.
     pub const fn is_status_resistible(self) -> bool {
         matches!(
             self,

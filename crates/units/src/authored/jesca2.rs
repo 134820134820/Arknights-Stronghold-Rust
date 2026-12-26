@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use simcore_engine::{
-    engine::{Actor, Battle, Buff, DT, DamageEvent, Flag},
+    engine::{Actor, Battle, Buff, DamageEvent, Flag},
     math::hypot,
 };
 use std::collections::BTreeSet;
@@ -227,11 +227,12 @@ fn explode(b: &mut Battle, o: usize, s: &Shell, c: Guard) {
 }
 // Shells fly 5 tiles per second and explode on touching an enemy or at the target point.
 fn fly_shells(b: &mut Battle, o: usize, c: Guard) {
+    let dt = b.dt();
     let mut shells = std::mem::take(&mut field(b, o).shells);
     shells.retain_mut(|s| {
         let (dx, dy) = (s.tx - s.x, s.ty - s.y);
         let d = hypot(dx, dy);
-        let step = 5. * DT;
+        let step = 5. * dt;
         let mut hit = !b.foes_overlapping_circle((s.x, s.y), 0.5).is_empty();
         if !hit {
             if d <= step {

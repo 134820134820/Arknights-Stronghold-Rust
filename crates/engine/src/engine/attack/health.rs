@@ -309,7 +309,7 @@ impl Battle {
         let phase = self.final_phase.as_mut()?;
         let pool = phase.pool.as_mut()?;
         let before = pool.hp();
-        let hp_damage = Self::boss_hit_amount(hp_damage);
+        let hp_damage = pool.share(Self::boss_hit_amount(hp_damage), self.actors[target].s.hp);
         let dealt = pool.damage(hp_damage);
         pool.sync_actor(&mut self.actors[target]);
         if let Some(i) = killer.filter(|&i| !self.actors[i].is_enemy()) {

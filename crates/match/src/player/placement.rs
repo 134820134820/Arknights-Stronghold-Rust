@@ -444,8 +444,8 @@ impl Placement<'_> {
         drag.landing(target, occ.as_ref())?;
         if from != Some(at) {
             if let Area::Board(i) = loc.area {
-                // 序列Ⅰ keeps summons in legal positions. Check ranges once,
-                // after *both* sides of a swap reach their new tiles.
+                // Summons stay in legal positions. Check ranges once, after *both*
+                // sides of a swap reach their new tiles.
                 let mut actor = p;
                 actor.dir = Some(dir.into());
                 if let Some(q) = occ {
@@ -619,7 +619,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn shield_uses_ability_adjacency_instead_of_owners_attack_range() {
+    fn shield_is_placed_on_an_adjacent_tile() {
         let gd = GameData::new(
             std::sync::Arc::new(json!({
                 "chess":{"owner":{"rangeGrid":[[0,0],[0,1],[0,2]]}},

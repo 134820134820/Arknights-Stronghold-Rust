@@ -57,7 +57,7 @@ fn spawned(b: &mut Battle, n: usize) -> Vec<usize> {
     panic!("enemies did not spawn");
 }
 
-/// Give the enemy exactly `mass` 重量 (MASS_LEVEL) and put it at (x, row 9).
+/// Give the enemy exactly `mass` weight and put it at (x, row 9).
 fn place(b: &mut Battle, j: usize, x: f64, mass: f64) {
     let base = b.actors()[j].mass();
     let mut buff = Buff::new("test:mass", json!({"massFlat": mass - base}));

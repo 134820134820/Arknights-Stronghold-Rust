@@ -73,8 +73,8 @@ pub(crate) fn with_mon3tr() -> (Battle, usize, usize) {
         Some("uniequip_002_kalts"),
         "enemy_1007_slime",
     );
-    // The season has no deployable Mon3tr row. Exercise the real board-token installer
-    // with the PHY-X half-HP talent and a stationary host definition.
+    // Mon3tr comes through the board-token installer, with the PHY-X half-HP talent and a stationary
+    // host definition.
     let owner = b.actors()[0].unit_content().unwrap();
     let mut token = (*owner).clone();
     token.id = "token_10002_kalts_mon3tr".into();

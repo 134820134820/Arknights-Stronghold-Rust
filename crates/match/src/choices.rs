@@ -332,7 +332,7 @@ fn bounty_draft_cards(
             .as_str()
             .is_some_and(|id| gd.enemy(id).is_some())
     };
-    // This is the in-game name for the perfect-defense bounty pool.
+    // The perfect-defense bounty pool.
     if kind == "training" {
         let pool: Vec<_> = all
             .iter()
@@ -909,7 +909,7 @@ fn numeric_or(value: &Value, fallback: f64) -> f64 {
     if n.is_finite() { n } else { fallback }
 }
 
-/// Unequipped gear on the equipment bar is not counted as a unit; the game's ruling on this is unconfirmed.
+/// The units in the hand. Gear on the equipment bar is not a unit.
 fn bench_units(ps: &crate::player_state::PlayerState) -> usize {
     ps.hand.iter().flatten().count()
 }

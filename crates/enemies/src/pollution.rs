@@ -29,9 +29,8 @@ pub(super) fn targets(battle: &Battle, x: f64, y: f64, radius: f64) -> Vec<usize
         .enumerate()
         .filter_map(|(i, a)| {
             (a.is_alive()
-                && !a.is_enemy()
+                && a.is_default_ally()
                 && !a.is_hidden()
-                && !a.is_device()
                 && a.overlaps_circle(x, y, radius))
             .then_some(i)
         })

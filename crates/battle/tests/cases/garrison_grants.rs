@@ -1,7 +1,6 @@
 use crate::equipment_field::{setup, start};
 
-// Granted garrison effects are not deduplicated: every granter gives its target its own copy, with its
-// own per-battle cap.
+// Every granter of a garrison effect gives its target its own copy, with its own per-battle cap.
 use crate::support;
 
 use serde_json::{Value, json};
@@ -45,7 +44,7 @@ fn layers(b: &Battle, bond: &str) -> f64 {
     b.field_effects(0).layers.live(bond)
 }
 
-// 阿米娅 garrison_114: 「身前一格干员提升盟约层数时，每次提升的层数额外 +1 / +2」.
+// 阿米娅 garrison_114: every layer gain of the operator in front of her is 1 / 2 layers larger.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn two_elite_amiya_behind_one_operator_each_add_their_copy() {
@@ -257,8 +256,7 @@ fn sp_timing_only_earlier_deployments_count_for_zima() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn zima_counts_hellagur_but_not_letos_opening_grant() {
-    // 46 permanent + 8 carried + 8 from Hellagur = 62 at Zima's birth.
-    // Counting Leto early would give 70. Dropping either valid eight gives 54.
+    // 46 permanent + 8 carried + 8 from Hellagur = 62 at Zima's birth. Leto's eight come after it.
     let mut spec = setup("chess_char_5_02_b", &[]);
     let player = &mut spec["players"][0];
     player["units"][0]["skillIndex"] = json!(2);

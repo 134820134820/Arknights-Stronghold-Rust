@@ -118,6 +118,7 @@ fn blink(battle: &mut Battle, source: usize, blocker: usize, skill: &Value) {
 }
 
 fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
+    let dt = battle.dt();
     let Some(p) = ability.config::<Params>() else {
         return;
     };
@@ -130,7 +131,7 @@ fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
         return;
     };
     for clock in state.blink.iter_mut().chain(state.circle.iter_mut()) {
-        *clock -= DT;
+        *clock -= dt;
     }
     let form = usize::from(state.form == Form::Second);
     let skill = &p.blink[form];
@@ -140,7 +141,7 @@ fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
         && !skill.is_null()
         && state.blink[form] <= 1e-9
     {
-        state.blink[form] = num(skill, "cooldown", 0.).max(DT);
+        state.blink[form] = num(skill, "cooldown", 0.).max(CLIP_FRAME);
         blink(battle, source, blocker, skill);
     }
 }
@@ -165,7 +166,7 @@ fn circle(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bool) -
         .actor_mut(source)
         .content_mut()
         .get_mut::<Mace>()?
-        .circle[form] = (num(skill, "cooldown", 0.) + CIRCLE_CLIP).max(DT);
+        .circle[form] = (num(skill, "cooldown", 0.) + CIRCLE_CLIP).max(CLIP_FRAME);
     let targets: Vec<_> = helpers::area_allies(battle, source, x, y, radius).collect();
     for target in targets {
         let damage = battle.actors()[source].attack() * num(bb, "atk_scale", 0.);
@@ -229,7 +230,7 @@ fn clear_skill_points(
 // The second form starts with stealth and full HP.
 fn finish(actor: &mut Actor, p: &Params) {
     actor.content_mut().insert(Mace::new(p, Form::Second));
-    actor.set_enemy_mode(1); // reborn
+    actor.switch_enemy_mode(1); // reborn
     let mut stealth = Buff::new("ab:stealth", Value::Null);
     stealth.persist = true;
     stealth.flags = json!({"stealth": true});

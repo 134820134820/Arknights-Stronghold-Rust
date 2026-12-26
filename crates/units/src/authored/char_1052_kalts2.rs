@@ -61,7 +61,6 @@ pub(super) fn configure(
         0 => push_mod(&mut s.mods, "aspd", n(bb, "attack_speed", 0.)),
         1 => {
             s.kind = SkillKind::Ammo;
-            s.finish_ammo_cycle = true;
             s.range = grid(&d["skill"]["rangeGrid"]);
             // Without an official trigger rule in the data, the skill triggers on its own active range.
             if s.rule != SkillTrigger::Official {
@@ -238,7 +237,7 @@ fn s2_burst(b: &mut Battle, i: usize, j: usize, attack: Option<u32>) {
         }
     };
     // The second effect follows the first at the same impact point, even on the final shot.
-    let gap = 13. * simcore_engine::engine::DT;
+    let gap = 13. * simcore_engine::engine::CLIP_FRAME;
     if on_enemy {
         hurt(b);
     } else {

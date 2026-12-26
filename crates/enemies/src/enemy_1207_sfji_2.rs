@@ -21,7 +21,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Blades {
 #[derive(Debug, Default)]
 struct BladeState {
     spent: f64,
-    clear_cooldown: bool,
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -42,21 +41,10 @@ pub(super) const HOOKS: Hooks = Hooks {
         if state.spent < count {
             state.spent += 1.;
             if state.spent >= count {
-                state.clear_cooldown = true;
                 actor.remove("ab:blade");
+                // The attack that throws the last blade plays out first.
+                actor.switch_enemy_mode_after_attack(1);
             }
-        }
-    }),
-    tick_hidden: true,
-    tick: Some(|battle, source, _| {
-        let actor = battle.actor_mut(source);
-        if std::mem::take(
-            &mut actor
-                .content_mut()
-                .get_or_default::<BladeState>()
-                .clear_cooldown,
-        ) {
-            actor.reset_attack_cooldown();
         }
     }),
     death: Some(|battle, source, ability, _| {

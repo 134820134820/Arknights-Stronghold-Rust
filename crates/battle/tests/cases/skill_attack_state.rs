@@ -48,8 +48,7 @@ fn cast_soon(b: &mut Battle, i: usize) -> f64 {
 
 const BGSNOW: &str = "chess_char_5_23_a";
 
-// The skill holds the normal attack for its 1.6 s clip, but not its own shot, which goes off inside the
-// clip at 0.533 s, not after it.
+// The skill holds the normal attack for its 1.6 s clip. Its own shot goes off inside the clip, at 0.533 s.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_skill_state_cast_strikes_its_skill_attack_on_its_spell() {
@@ -100,7 +99,7 @@ fn a_skill_state_cast_strikes_its_skill_attack_on_its_spell() {
 
 // A cast timed by the attack interval takes the interval after the skill's own buffs are applied. Golden
 // Turdus S2 (a 1.5 s clip, never played slower) with a start that triples her attack speed holds a third
-// of her interval, not 1.5 s.
+// of her interval.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_skill_state_hold_takes_the_interval_after_the_skill_start() {
@@ -175,8 +174,7 @@ fn tocka_s2_with_no_one_to_pick_ends_and_gives_its_sp_back() {
     );
 }
 
-// This S2 aims its ball at the spell, not at the cast's start. With no enemy in range then, it throws
-// nothing and its SP comes back.
+// This S2 aims its ball at the spell. With no enemy in range then, it throws nothing and its SP comes back.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn greyy2_s2_with_no_target_at_its_spell_gives_its_sp_back() {

@@ -35,8 +35,7 @@ pub struct UnitContent {
     pub id: String,
     pub character_id: String,
     pub deployment_position: Option<DeploymentPosition>,
-    /// A melee operator whose trait reads "可以放置于远程位": its class stays melee, but it may stand on
-    /// ranged tiles.
+    /// A melee operator that may also stand on ranged tiles.
     pub place_on_ranged: bool,
     pub tier: u32,
     pub profession: String,

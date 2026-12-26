@@ -180,7 +180,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
             .map(|(seat, (_, roster))| (seat, roster.start))
             .collect();
         for (seat, start) in seats {
-            // The first strike comes after one second, not immediately.
+            // The first strike comes after one second.
             b.every_effect(1., false, move |b| strike_blocked(b, seat, start));
         }
     });

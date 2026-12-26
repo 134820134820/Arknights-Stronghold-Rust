@@ -144,11 +144,11 @@ impl Battle {
             return 0.;
         }
         let table = PUSH[(row + 2) as usize];
-        let mut distance = table[usize::from(effect)];
+        let distance = table[usize::from(effect)];
         if direction == PushDirection::Inward {
+            // A pull applies its full push force toward the source: a target close to it is thrown past to the far side.
             dx = -dx;
             dy = -dy;
-            distance = distance.min((d - 0.6708).max(0.));
         }
         let moved = self.slide(target, dx, dy, distance);
         self.hold_unbalanced(target, if moved > 0. { table[2] } else { 0.1 });

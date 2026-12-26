@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, HealOptions, RedeployCost};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, HealOptions, RedeployCost};
 
 const WOLF: &str = "token_10028_vigil_wolf";
 const MARK: &str = "token:pack_mark";
@@ -375,10 +375,11 @@ fn cast(b: &mut Battle, o: usize, c: Owner) {
 }
 // Pays `cost` DP every `iv` seconds, up to `cap` in total; at most 8 payouts per tick.
 fn gain_dp(b: &mut Battle, o: usize, cost: f64, iv: f64, cap: f64) {
+    let dt = b.dt();
     if iv <= 0. || cost <= 0. {
         return;
     }
-    field(b, o).elapsed += DT;
+    field(b, o).elapsed += dt;
     for _ in 0..8 {
         let f = field(b, o);
         if f.elapsed < iv - 1e-9 || f.paid + cost > cap + 1e-9 {

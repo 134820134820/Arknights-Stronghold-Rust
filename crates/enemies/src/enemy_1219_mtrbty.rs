@@ -1,3 +1,4 @@
+use super::enemy_1216_cansld::put_the_gun_away;
 use super::*;
 
 const MARK: &str = "reg:noAtkHeal";
@@ -27,7 +28,14 @@ pub(super) const HOOKS: Hooks = Hooks {
         ..Default::default()
     }),
     // Head shots while the shot's SP is there.
-    spawn: Some(|battle, i, _| battle.actor_mut(i).set_enemy_mode(1)),
+    spawn: Some(|battle, i, _| battle.actor_mut(i).switch_enemy_mode(1)),
+    tick: Some(|battle, i, _| {
+        let now = battle.time();
+        let actor = battle.actor_mut(i);
+        if actor.content().get::<Headshot>().is_some_and(|shot| shot.spent) {
+            put_the_gun_away(actor, now);
+        }
+    }),
     lock_targets: Some(select),
     hit_out: Some(hit),
     dealt: Some(disarm),
@@ -83,7 +91,7 @@ fn hit(
     event.amount *= params.scale;
     if let Some(def) = actor.enemy_definition() {
         actor.set_enemy_attack_form(def.dmg_type, true);
-        actor.set_enemy_mode(0);
+        actor.switch_enemy_mode_before_attack(0);
     }
 }
 

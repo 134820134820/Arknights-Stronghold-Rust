@@ -197,5 +197,5 @@ fn skill(boss: &str, slowed: bool) -> Vec<u32> {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn the_skills_shots_leave_on_the_events_of_their_clips() {
     let found = [skill(PIPE, false), skill(PIPE, true), skill(STRING, false), skill(STRING, true)];
-    assert_eq!(found, [vec![50, 58, 65], vec![81, 94, 106], vec![65], vec![106]]);
+    assert_eq!(found, [vec![53, 60, 68], vec![83, 96, 108], vec![67], vec![107]]);
 }

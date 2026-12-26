@@ -48,6 +48,7 @@ impl Default for Orbit {
 }
 
 fn tick(battle: &mut Battle, actor: usize, ability: &EnemyAbility) {
+    let dt = battle.dt();
     let Some(params) = ability.config::<Params>() else {
         return;
     };
@@ -98,7 +99,7 @@ fn tick(battle: &mut Battle, actor: usize, ability: &EnemyAbility) {
         .get_or_default::<Orbit>();
     let mut fragments = std::mem::take(&mut state.fragments);
     fragments.retain_mut(|angle| {
-        *angle += SPIN * DT;
+        *angle += SPIN * dt;
         let position = (x + cos(*angle) * ORBIT, y - sin(*angle) * ORBIT);
         let hit = helpers::area_allies(battle, actor, position.0, position.1, COLLISION).next();
         if let Some(target) = hit {

@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag};
+use simcore_model::math::round_half_even;
 use std::cmp::Reverse;
 
 const S1: &str = "skchr_rmixer_1";
@@ -76,6 +77,7 @@ pub(super) fn configure(
                 "attack@trigger_time",
                 if k.id == S2 { 42. } else { 30. },
             ) as usize;
+            k.ends_on_landing = k.id == S2;
             attack_bonus(k, bb);
             push_mod(&mut k.mods, "defPct", n(bb, "def", 0.));
             if k.id == S3 {
@@ -157,6 +159,7 @@ fn observe_counter(b: &mut Battle, i: usize, _: &Buff, hit: &DamageEvent, _: f64
         || a.flag(Flag::Stun)
         || a.flag(Flag::Disarm)
         || !a.ammo_skill_running()
+        || a.skill_rounds() == 0
         || hit.kind == DamageType::Element
         || hit.tags.contains(&"hpLoss")
     {
@@ -170,21 +173,23 @@ fn observe_counter(b: &mut Battle, i: usize, _: &Buff, hit: &DamageEvent, _: f64
         targets[..=p].rotate_right(1);
     }
     targets.truncate(c.counter_targets);
-    let next = now + b.actors()[i].interval() * c.counter_ratio;
-    state(b, i).counter_ready = next;
+    let period = b.actors()[i].interval() * c.counter_ratio;
+    state(b, i).counter_ready = now + period;
     if targets.is_empty() {
         // Without a target the volley still spends a round and counts, but leaves the last attack time as it was.
         let last = b.actors()[i].last_attack_time();
         b.actor_mut(i).record_attack(last);
-        if let Some(unit) = b.actors()[i].unit_content().cloned()
-            && b.spend_skill_ammo(i, 1, unit.skill.as_ref())
-        {
-            b.end_skill(i);
+        if let Some(unit) = b.actors()[i].unit_content().cloned() {
+            b.spend_skill_ammo(i, 1, unit.skill.as_ref());
         }
     } else {
         state(b, i).in_counter = true;
         b.force_attack(i, Some(&targets), false);
         state(b, i).in_counter = false;
+    }
+    if b.actors()[i].skill_rounds() == 0 {
+        // A counter has no clip and lasts one interval whether or not it found a target; the strike comes on its first frame.
+        b.close_after_last_round(i, (round_half_even(period / b.dt()) as u32).saturating_sub(1));
     }
 }
 
@@ -287,7 +292,6 @@ fn install_mixer(b: &mut Battle, i: usize) {
                 if *prevented
                     || c.fatal_cost == 0
                     || !a.ammo_skill_running()
-                    || a.skill_rounds() == 0
                     || a.flag(Flag::Undying)
                 {
                     return;
@@ -301,9 +305,7 @@ fn install_mixer(b: &mut Battle, i: usize) {
                 };
                 *prevented = true;
                 b.actor_mut(i).set_current_hp(hp);
-                if b.spend_skill_ammo(i, c.fatal_cost, None) {
-                    b.end_skill(i);
-                }
+                b.drain_skill_ammo(i, c.fatal_cost);
             });
     }
     if c.speed_floor {

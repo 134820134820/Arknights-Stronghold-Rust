@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_model::math::hypot;
-use simcore_engine::engine::{Actor, AttackType, Battle, Buff, DT, DamageEvent, Flag};
+use simcore_engine::engine::{Actor, AttackType, Battle, Buff, CLIP_FRAME, DamageEvent, Flag};
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use std::collections::{HashMap, HashSet};
 
@@ -86,6 +86,7 @@ pub(super) fn configure(
             k.attack.enabled = true;
             k.attack.attack_scale = Some(n(bb, "attack@atk_scale", 1.));
             k.max_targets = Some(2);
+            k.ends_on_landing = true;
         }
         "skchr_lemuen_2" => {
             attack_bonus(k, bb);
@@ -257,6 +258,7 @@ fn end_aim(b: &mut Battle, i: usize) {
 }
 
 fn aim_tick(b: &mut Battle, i: usize, k: &SkillContent, c: Lemuen) {
+    let dt = b.dt();
     let a = &b.actors()[i];
     let Some(state) = a.content.get::<Cast>() else { return };
     if b.time() + 1e-9 < state.aim_ready_at || a.buffs().iter().any(|f| f.key == RECOVER) {
@@ -295,7 +297,7 @@ fn aim_tick(b: &mut Battle, i: usize, k: &SkillContent, c: Lemuen) {
         b.actor_mut(i).put(aim);
         (j, 0.)
     };
-    let time = time + DT;
+    let time = time + dt;
     let scale = c.aim_max.min(
         c.aim_scale + c.aim_growth * c.aim_max_steps.min(((time + 1e-9) / c.aim_step).floor()),
     );
@@ -308,7 +310,7 @@ fn aim_tick(b: &mut Battle, i: usize, k: &SkillContent, c: Lemuen) {
     end_aim(b, i);
     // The 35-frame recovery separates consecutive S2 locks within this cast.
     let mut recovery = Buff::new(RECOVER, Value::Null);
-    recovery.left = 35. * DT;
+    recovery.left = 35. * CLIP_FRAME;
     recovery.flags = json!({"disarm":true});
     b.actor_mut(i).put(recovery);
     b.spend_skill_ammo(i, 1, Some(k));
@@ -323,6 +325,7 @@ fn aim_tick(b: &mut Battle, i: usize, k: &SkillContent, c: Lemuen) {
 }
 
 fn lock_tick(b: &mut Battle, i: usize, k: &SkillContent, c: Lemuen) {
+    let dt = b.dt();
     let mut state = std::mem::take(b.actor_mut(i).content_mut().get_or_default::<Cast>());
     for lock in &mut state.locks {
         lock.refresh(b);
@@ -330,7 +333,7 @@ fn lock_tick(b: &mut Battle, i: usize, k: &SkillContent, c: Lemuen) {
     let a = &b.actors()[i];
     let mut spend = false;
     if on_field(a) && !a.flag(Flag::Stun) {
-        state.progress += DT;
+        state.progress += dt;
         if state.progress + 1e-9 >= c.lock_interval {
             let mut targets =
                 b.current_range_targets(i, true, false, Some(TargetPriority::LowDef), 0);
@@ -502,10 +505,11 @@ fn install_lemuen(b: &mut Battle, i: usize) {
         }
     });
     h.on_skill_open.on_owned(i, 0, false, |b, i, k| {
+        let dt = b.dt();
         if b.hook_owner() != Some(i) {
             return;
         }
-        let aim_ready_at = b.time() + 2. * DT;
+        let aim_ready_at = b.time() + 2. * dt;
         let a = b.actor_mut(i);
         if let Some(c) = a.unit_config::<Lemuen>().copied() {
             a.content_mut().insert(Cast {
@@ -560,8 +564,7 @@ fn install_wanted(h: &mut Hooks) {
             reconcile(b);
         }
     });
-    // Every Laterano hit on a wanted enemy is scaled, whatever its damage type,
-    // not only attacks and skills.
+    // Every Laterano hit on a wanted enemy is scaled, whatever its damage type.
     h.on_damage_hit.on(0, false, |b, j, d| {
         if !d
             .source

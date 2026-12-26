@@ -6,7 +6,7 @@ use simcore_engine::engine::{Battle, Buff};
 use simcore_model::combat::Status;
 
 // A stun stops the wind-up but not the attack cooldown. An enemy stunned for longer than its interval
-// right after a strike winds up again as the stun ends, not a whole interval after it.
+// right after a strike winds up again as the stun ends.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn an_enemy_attack_cooldown_runs_through_a_stun() {
@@ -24,7 +24,6 @@ fn an_enemy_attack_cooldown_runs_through_a_stun() {
         "struck at {next} while stunned until {}",
         at + span
     );
-    // A frozen cooldown would hold the next strike until t1 + span + iv.
     assert!(
         next < t[1] + span + iv - 0.3,
         "next strike {next}: t1 {} iv {iv} stun {span}",
@@ -124,7 +123,7 @@ fn closures_slow_down_slows_enemy_clips_like_any_other() {
 
 // Under status resistance a palsy stack is shed every clamp(10 × max(0.001, 1 − resistance), 0.03, 10) s,
 // recomputed after each stack. With three stacks at resistance 0.5 the first goes after 5 s; raised to
-// 0.8 meanwhile, the next goes 2 s later, not 5.
+// 0.8 meanwhile, the next goes 2 s later.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn palsy_decay_takes_the_resistance_anew_after_each_stack() {
@@ -168,8 +167,8 @@ fn palsy_decay_takes_the_resistance_anew_after_each_stack() {
     assert!((drops[1] - drops[0] - 2.).abs() < 0.1, "{drops:?}");
 }
 
-// stmgun_2's cannon is immune to stun, silence, levitation and freeze for its whole 10 s cast,
-// not just the 5 s of shells: a stun 6 s in takes no hold, one after the cast does.
+// stmgun_2's cannon is immune to stun, silence, levitation and freeze for its whole 10 s cast: a stun 6 s
+// in takes no hold, one after the cast does.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn the_cannon_cast_is_immune_to_control_for_all_of_its_cast() {
@@ -357,7 +356,8 @@ fn a_stun_immune_cast_keeps_its_stand_through_a_stun() {
 }
 
 // The leader launches its armor plates 10 s in. The timer runs while the armor is on, even through a
-// stun, which holds only the cast: stunned for 3 s from 6 s on, it still launches at 10 s.
+// stun, which holds only the cast: stunned for 3 s from 6 s on, it still casts at 10 s. The plates move
+// two 25/30 s wind-ups after the cast begins: the leader's and their own.
 fn plates_launch(pack: &Pack, stun: Option<(f64, f64)>) -> f64 {
     const LEADER: &str = "enemy_9029_acfnc_2";
     const PLATE: &str = "enemy_9027_acfnca";
@@ -418,7 +418,7 @@ fn a_stun_does_not_stop_the_armor_launch_timer() {
     let free = plates_launch(pack, None);
     let stunned = plates_launch(pack, Some((6., 3.)));
     assert!(
-        (free - 10.).abs() < 0.2,
+        (free - 10. - 2. * 25. / 30.).abs() < 0.2,
         "launched {free} s after the armor came"
     );
     assert!(

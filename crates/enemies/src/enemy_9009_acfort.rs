@@ -7,7 +7,7 @@ use super::*;
 use simcore_model::math::hypot;
 
 /// Seconds from the start of the KillOthers cast to the grab.
-const GRAB_AT: f64 = 0.633333;
+const GRAB_AT: f64 = 19. / 30.;
 
 #[derive(Clone, Debug)]
 pub(super) struct Params {
@@ -99,7 +99,7 @@ fn fire(battle: &mut Battle, i: usize, p: &Params) -> Option<f64> {
         .get_mut::<Cloud>()
         .unwrap();
     let hits = std::mem::take(&mut state.ammo).floor() as usize;
-    state.fire_left = (num(&p.fire, "cooldown", 0.) + CLIP).max(DT);
+    state.fire_left = (num(&p.fire, "cooldown", 0.) + CLIP).max(CLIP_FRAME);
     let scale = num(&p.fire["bb"], "atk_scale", 1.);
     for _ in 0..hits {
         let choices = targets(battle, i);
@@ -135,7 +135,7 @@ fn kill_others(battle: &mut Battle, i: usize, p: &Params) -> Option<f64> {
     let cap = p.max_ammo;
     let cast = Cast::Specified(duration).seconds(&battle.actors()[i]);
     begin_skill(battle.actor_mut(i), "KillOthers", num(&p.grab, "cooldown", 0.), cast);
-    on_skill_event(battle, i, "KillOthers", GRAB_AT, move |battle| {
+    on_skill_event(battle, i, "KillOthers", event_delay(battle.frame(), GRAB_AT, 1.), move |battle| {
         for j in prey {
             if !battle.actors()[j].is_alive() {
                 continue;
@@ -168,9 +168,10 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     tick_hidden: true,
     tick: Some(|battle, i, ability| {
+        let dt = battle.dt();
         let p = ability.config::<Params>().unwrap();
         let actor = battle.actor_mut(i);
-        actor.content_mut().get_mut::<Cloud>().unwrap().fire_left -= DT;
+        actor.content_mut().get_mut::<Cloud>().unwrap().fire_left -= dt;
         if !p.grab.is_null() {
             tick_skill(actor, "KillOthers", num(&p.grab, "initCooldown", 0.));
         }

@@ -31,6 +31,7 @@ impl Battle {
     }
 
     pub(super) fn move_attracted(&mut self, i: usize) {
+        let dt = self.dt();
         let actor = &mut self.actors[i];
         let start = actor.tile();
         let flying = actor.enemy.as_ref().is_some_and(|e| e.flying);
@@ -59,7 +60,7 @@ impl Battle {
             a.next = 0;
             a.version = self.grid.version;
         }
-        let mut distance = actor.fields.s.speed * 0.5 * DT;
+        let mut distance = actor.fields.s.speed * 0.5 * dt;
         while distance > 1e-9 {
             let Some(&(r, c)) = a.path.get(a.next) else {
                 break;

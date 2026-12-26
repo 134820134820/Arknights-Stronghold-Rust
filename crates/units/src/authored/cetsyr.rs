@@ -1,6 +1,6 @@
 use super::*;
 use radian::NoInspire;
-use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, Flag};
+use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, Flag};
 use simcore_engine::math::{cos, hypot, sin};
 
 pub(super) const SKILLS: &[&str] = &["skchr_cetsyr_1", "skchr_cetsyr_2", "skchr_cetsyr_3"];
@@ -186,6 +186,7 @@ fn encourage(b: &mut Battle, i: usize) {
 
 /// S3: every `interval` while the skill runs, the allies in range share out their HP.
 fn skill_tick(b: &mut Battle, i: usize, _: &SkillContent) {
+    let dt = b.dt();
     let Some(c) = b.actors()[i].unit_config::<Bard>().copied() else {
         return;
     };
@@ -193,7 +194,7 @@ fn skill_tick(b: &mut Battle, i: usize, _: &SkillContent) {
         return;
     };
     let state = b.actor_mut(i).content_mut().get_or_default::<Motes>();
-    state.redistribute += DT;
+    state.redistribute += dt;
     if state.redistribute + 1e-9 < interval {
         return;
     }
@@ -220,6 +221,7 @@ fn skill_tick(b: &mut Battle, i: usize, _: &SkillContent) {
 }
 
 fn attack_motes(b: &mut Battle, i: usize, c: Bard) {
+    let dt = b.dt();
     let CetsyrSkill::Future {
         count,
         speed,
@@ -241,7 +243,7 @@ fn attack_motes(b: &mut Battle, i: usize, c: Bard) {
     };
     let elapsed = (now - state.launched).max(0.);
     // The orbit starts 1 tile out and widens by 0.01 per tick up to `radius`.
-    let distance = (1. + 0.01 * (elapsed / DT).round()).min(radius);
+    let distance = (1. + 0.01 * (elapsed / dt).round()).min(radius);
     let center = a.position();
     for slot in 0..count {
         let Some(ready) = b.actors()[i].content.get::<Motes>()
@@ -287,6 +289,7 @@ fn module_pulse(b: &mut Battle, i: usize, c: Bard) {
 }
 
 fn install_cetsyr(b: &mut Battle, i: usize) {
+    let dt = b.dt();
     let c = *b.actors()[i].unit_config::<Bard>().unwrap();
     b.actor_mut(i).content_mut().insert(NoInspire);
     // The first heal comes 1 s after an ally enters the aura.
@@ -301,13 +304,13 @@ fn install_cetsyr(b: &mut Battle, i: usize) {
         ..Motes::default()
     });
     if matches!(c.skill, CetsyrSkill::Future { .. }) {
-        b.every_owned_effect(i, DT, false, move |b| {
+        b.every_owned_effect(i, dt, false, move |b| {
             attack_motes(b, i, c);
             true
         });
     }
     let key = format!("cetsyr:mote:{}", i + 1);
-    b.every_owned_effect(i, DT, false, move |b| {
+    b.every_owned_effect(i, dt, false, move |b| {
         orbit(b, i, c, &key);
         true
     });

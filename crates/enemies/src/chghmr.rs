@@ -78,8 +78,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         let k = (actor.interval() / CLIP).clamp(0.1, 1.);
         let cast = b.time();
-        b.actor_mut(i).content_mut().insert(Swing(cast, cast + EVENT * k));
-        b.after_effect(EVENT * k, false, move |b| strike(b, i, j, cast, atk));
+        let event = event_delay(b.frame(), EVENT, k);
+        b.actor_mut(i).content_mut().insert(Swing(cast, cast + event));
+        b.after_effect(event, false, move |b| strike(b, i, j, cast, atk));
         Some(CLIP * k)
     }),
     ..Hooks::EMPTY

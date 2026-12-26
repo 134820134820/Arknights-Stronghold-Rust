@@ -95,6 +95,8 @@ pub struct AttackTiming {
     pub slowed: bool,
     /// The clip (length, strike) after the first attack of a stay in the attack state.
     pub later: Option<(f64, f64)>,
+    /// The attack is a group that casts one of several abilities. Its cooldown keeps a remainder below half a frame.
+    pub group: bool,
 }
 
 /// The loop a channelled skill plays from its cast on, after an opening of `begin` seconds: every `t` seconds
@@ -108,10 +110,10 @@ pub struct Channel {
 
 impl Channel {
     /// Ticks from `elapsed` ticks into the skill to the loop's next event.
-    fn next_event(self, elapsed: u32) -> u32 {
-        let begin = (self.begin as f32 / FRAME).round_ties_even() as u32;
+    fn next_event(self, frame: Frame, elapsed: u32) -> u32 {
+        let begin = frame.round(self.begin as f32);
         (0..)
-            .map(|n| begin + event_steps((self.event + f64::from(n) * self.t) as f32, 1.))
+            .map(|n| begin + event_steps(frame, (self.event + f64::from(n) * self.t) as f32, 1.))
             .find(|&tick| tick > elapsed)
             .map_or(0, |tick| tick - elapsed)
     }
@@ -132,9 +134,40 @@ pub struct ThreePart {
     pub fix_slow: bool,
 }
 
-/// The 1/30 s frame as a fixed-point value converted to float, slightly under 1/30.
-#[allow(clippy::excessive_precision)]
-pub const FRAME: f32 = 0.033_333_301_5;
+/// One frame of a battle: 1/30 s, or 0.05 s in a leader fight. Cooldowns, waits and animations all move by it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub seconds: f64,
+    /// The frame as a fixed-point value converted to float, which waits and animation time are counted in.
+    pub single: f32,
+}
+
+impl Frame {
+    pub const FIELD: Self = Self {
+        seconds: 1. / 30.,
+        #[allow(clippy::excessive_precision)]
+        single: 0.033_333_301_5,
+    };
+    pub const LEADER: Self = Self {
+        seconds: 0.05,
+        single: 0.05,
+    };
+
+    /// Frames of a wait: to the nearest, ties to even, at least one.
+    pub fn wait(self, seconds: f32) -> u32 {
+        self.round(seconds).max(1)
+    }
+
+    fn round(self, seconds: f32) -> u32 {
+        (seconds / self.single).round_ties_even() as u32
+    }
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self::FIELD
+    }
+}
 
 /// Delay from the first strike. Fixed waits round each gap separately.
 #[derive(Clone, Copy, Debug, Default)]
@@ -205,15 +238,15 @@ impl AttackTiming {
     /// Scale all three segments against the attack interval.
     /// Return the opening wait in frames, playback speed
     /// of the strike segment and timeout in frames.
-    pub fn three_playback(&self, iv: f64) -> Option<(u32, f32, u32)> {
+    pub fn three_playback(&self, frame: Frame, iv: f64) -> Option<(u32, f32, u32)> {
         let p = self.three?;
         let k = self.three_scale(iv, p);
         let fb = if p.begin > 0. {
-            ((((k * p.begin) as f32) / FRAME).round_ties_even() as u32).max(1)
+            frame.wait((k * p.begin) as f32)
         } else {
             0
         };
-        let timeout = ((iv as f32 / FRAME).round_ties_even() as u32).max(1);
+        let timeout = frame.wait(iv as f32);
         Some((fb, (1. / k as f32) * self.s as f32, timeout))
     }
     fn three_scale(&self, iv: f64, p: ThreePart) -> f64 {
@@ -277,36 +310,52 @@ impl AttackTiming {
     }
     /// An attack that listens to its skill's loop waits for the loop's next event, `elapsed` ticks into the
     /// skill. It gives up after one interval and strikes then.
-    pub fn on_channel(&self, elapsed: u32) -> Self {
+    pub fn on_channel(&self, frame: Frame, elapsed: u32) -> Self {
         self.channel.map_or(*self, |channel| Self {
             wait: false,
-            pre_delay: f64::from(channel.next_event(elapsed)) / 30.,
+            pre_delay: f64::from(channel.next_event(frame, elapsed)) * frame.seconds,
             channel: None,
             ..*self
         })
     }
     /// Fixed waits round each interval to whole frames; event waits share the original animation clock.
-    pub fn follow_ticks(&self, iv: f64, slow: f64) -> FollowTiming {
+    pub fn follow_ticks(&self, frame: Frame, iv: f64, slow: f64) -> FollowTiming {
         // Without a delay the hits come together.
         if let Some((delta, count)) = self.trigger_delta.filter(|&(delta, _)| delta > 0.) {
-            return FollowTiming::Interval { gap: self.delta_ticks(delta, iv, slow), count };
+            return FollowTiming::Interval {
+                gap: self.delta_ticks(frame, delta, iv, slow),
+                count,
+            };
         }
         if self.follow[0].is_none() {
             return FollowTiming::Single;
         }
-        let ticks = self.strike_ticks(iv, slow);
+        let ticks = self.strike_ticks(frame, iv, slow);
         FollowTiming::Events(self.follow.map(|event| {
             event.map_or(0, |e| {
                 let mut next = *self;
                 next.event = Some(e);
-                next.strike_ticks(iv, slow).saturating_sub(ticks)
+                next.strike_ticks(frame, iv, slow).saturating_sub(ticks)
             })
         }))
     }
 
+    /// Frames from the cast to its end: up to its last strike, then what is left of the cast, at least
+    /// `min_post_delay` and one frame.
+    pub fn cast_ticks(&self, frame: Frame, iv: f64, slow: f64) -> u32 {
+        let last = self.strike_ticks(frame, iv, slow)
+            + match self.follow_ticks(frame, iv, slow) {
+                FollowTiming::Single => 0,
+                FollowTiming::Events(steps) => steps[0].max(steps[1]),
+                FollowTiming::Interval { gap, count } => gap * count as u32,
+            };
+        let left = self.swing(iv, slow).1 - f64::from(last) * frame.seconds;
+        last + frame.wait(left.max(self.min_post_delay) as f32)
+    }
+
     /// Frames between two hits at the clip's playback scale.
-    pub fn delta_ticks(&self, delta: f64, iv: f64, slow: f64) -> u32 {
-        (((delta * self.scale(iv, slow)) as f32 / FRAME).round_ties_even() as u32).max(1)
+    pub fn delta_ticks(&self, frame: Frame, delta: f64, iv: f64, slow: f64) -> u32 {
+        frame.wait((delta * self.scale(iv, slow)) as f32)
     }
 
     /// Count logic ticks from the cast to
@@ -318,59 +367,56 @@ impl AttackTiming {
     /// the next tick. A fixed delay instead
     /// rounds to the nearest frame, ties to
     /// even, and waits at least one frame.
-    pub fn strike_ticks(&self, iv: f64, slow: f64) -> u32 {
+    pub fn strike_ticks(&self, frame: Frame, iv: f64, slow: f64) -> u32 {
         if let Some(p) = self.three {
             // Round the scaled opening to whole frames with
             // a minimum of one, or zero when absent. Then wait
             // for the strike event or the attack's timeout.
             let k = self.three_scale(iv, p);
-            let timeout = ((iv as f32 / FRAME).round_ties_even() as u32).max(1);
+            let timeout = frame.wait(iv as f32);
             let fb = if p.begin > 0. {
-                ((((k * p.begin) as f32) / FRAME).round_ties_even() as u32).max(1)
+                frame.wait((k * p.begin) as f32)
             } else {
                 0
             };
             let Some(event) = self.event else {
                 return timeout;
             };
-            return (fb + event_steps(event as f32, (1. / k as f32) * self.s as f32)).min(timeout);
+            return (fb + event_steps(frame, event as f32, (1. / k as f32) * self.s as f32))
+                .min(timeout);
         }
         let k = self.scale(iv, slow);
         if !self.wait {
-            let wait = self.swing(iv, slow).0 as f32;
-            let frames = (wait / FRAME).round_ties_even();
-            return (frames as u32).max(1);
+            return frame.wait(self.swing(iv, slow).0 as f32);
         }
         let Some(event) = self.event else {
-            // no event: the wait's timeout, the cast's end (the data leaves such records out)
-            return (self.swing(iv, slow).1 as f32 / FRAME)
-                .round_ties_even()
-                .max(1.) as u32;
+            // no event: the wait's timeout, the cast's end
+            return frame.wait(self.swing(iv, slow).1 as f32);
         };
-        event_steps(event as f32, (1. / k as f32) * self.s as f32)
+        event_steps(frame, event as f32, (1. / k as f32) * self.s as f32)
     }
 }
 
 /// Advance playback time once per frame. The event
 /// fires on the first step strictly past its time.
-fn event_steps(event: f32, speed: f32) -> u32 {
-    event_steps_from(event, 0., speed)
+fn event_steps(frame: Frame, event: f32, speed: f32) -> u32 {
+    event_steps_from(frame, event, 0., speed)
 }
 
 /// `event_steps` from an animation time already reached (`time`): the steps still to come.
-pub fn event_steps_from(event: f32, mut time: f32, speed: f32) -> u32 {
+pub fn event_steps_from(frame: Frame, event: f32, mut time: f32, speed: f32) -> u32 {
     let mut n = 0u32;
     while time <= event && n < 100_000 {
-        time += speed * FRAME;
+        time += speed * frame.single;
         n += 1;
     }
     n
 }
 
 /// The animation time after `steps` more frames at `speed` (accumulated in float as `event_steps`).
-pub fn advance_animation(mut time: f32, speed: f32, steps: u32) -> f32 {
+pub fn advance_animation(frame: Frame, mut time: f32, speed: f32, steps: u32) -> f32 {
     for _ in 0..steps {
-        time += speed * FRAME;
+        time += speed * frame.single;
     }
     time
 }
@@ -385,6 +431,18 @@ impl EnemyDef {
             .filter(|(free, blocked)| free.is_some() || blocked.is_some())
             .unwrap_or((self.attack_timing.as_ref(), self.combat_timing.as_ref()));
         (free.or(blocked), blocked.or(free))
+    }
+    /// Whether the blocked and the unblocked attack of `mode` each have a cooldown of their own.
+    pub fn own_combat_cooldown(&self, mode: usize) -> bool {
+        self.own_combat_modes >> mode & 1 != 0
+    }
+    /// The speed of what the attack of `mode` throws, unblocked or blocked; None when it strikes on its event.
+    pub fn shot_speed(&self, mode: usize, blocked: bool) -> Option<f64> {
+        /// Fast enough to be on its target the next frame: a projectile attached to it.
+        const ATTACHED: f64 = 1e6;
+        let (free, held) = *self.shots.get(mode).or(self.shots.first())?;
+        let speed = crate::projectile_flight::flight(if blocked { held } else { free }?).speed;
+        Some(if speed > 0. { speed } else { ATTACHED })
     }
     /// Return wind-up and recovery time for a normal attack at interval iv.
     /// Prefer explicit attack timing. Otherwise speed up the animation for faster
@@ -483,6 +541,10 @@ pub struct EnemyDef {
     pub combat_timing: Option<AttackTiming>,
     /// The attacks of every mode, where they differ (enemy_attack.rs).
     pub mode_attacks: &'static [crate::enemy_attack::ModeAttacks],
+    /// The modes whose free and blocked attacks each have a cooldown of their own, as bits.
+    pub own_combat_modes: u8,
+    /// What the attacks of every mode throw (enemy_attack.rs).
+    pub shots: &'static [crate::enemy_attack::ModeShots],
     pub attack_moves: bool,
     pub ability: Option<EnemyAbility>,
     pub child_keys: Vec<Option<String>>,
@@ -764,6 +826,8 @@ fn enemy_definition(
         attack_timing: free.or(blocked).or_else(|| attack_timing_record(&record["attackTiming"])),
         combat_timing: blocked,
         mode_attacks,
+        own_combat_modes: crate::enemy_attack::own_combat_modes(canonical_key),
+        shots: crate::enemy_attack::shots(canonical_key),
         attack_moves: record["attackMoves"].as_bool().unwrap_or(false),
         born_delay: record["bornDelay"]
             .as_f64()
@@ -808,9 +872,16 @@ pub fn finite_or(value: &Value, default: f64) -> f64 {
     number.filter(|n| n.is_finite()).unwrap_or(default)
 }
 
+/// A clip's time, which lies on a thirtieth of a second. The pack rounds it to six places, and the frame an event is
+/// passed on (`event_steps`) hangs on the rest.
+fn clip_time(t: f64) -> f64 {
+    let frame = (t * 30.).round() / 30.;
+    if (t - frame).abs() < 1e-6 { frame } else { t }
+}
+
 /// Pack `attackTiming` / an `attackWindup` record: None when absent, null or incomplete.
 pub fn attack_timing_record(v: &Value) -> Option<AttackTiming> {
-    let t = v["T"].as_f64().filter(|t| t.is_finite() && *t > 0.)?;
+    let t = v["T"].as_f64().filter(|t| t.is_finite() && *t > 0.).map(clip_time)?;
     let wait = match v["wait"].as_f64()? {
         1. => true,
         0. => false,
@@ -841,12 +912,12 @@ pub fn attack_timing_record(v: &Value) -> Option<AttackTiming> {
             .zip(v["additionalTimes"].as_u64())
             .map(|(dt, count)| (dt, count as usize)),
         follow: std::array::from_fn(|i| {
-            v["followEvents"][i].as_f64().filter(|&e| e > 0. && e <= t)
+            v["followEvents"][i].as_f64().map(clip_time).filter(|&e| e > 0. && e <= t)
         }),
         event: v["event"]
             .as_f64()
             .filter(|e| e.is_finite())
-            .map(|e| e.clamp(0., t)),
+            .map(|e| clip_time(e).clamp(0., t)),
         wait,
         max_scale: v["mas"].as_f64().filter(|m| m.is_finite())?,
         pre_delay: v["preDelay"]
@@ -865,17 +936,18 @@ pub fn attack_timing_record(v: &Value) -> Option<AttackTiming> {
         down: facing_clip(&v["down"]),
         channel: v["loop"].as_object().and_then(|l| {
             Some(Channel {
-                begin: l["begin"].as_f64()?,
-                t: l["T"].as_f64().filter(|t| *t > 0.)?,
-                event: l["event"].as_f64()?,
+                begin: clip_time(l["begin"].as_f64()?),
+                t: l["T"].as_f64().filter(|t| *t > 0.).map(clip_time)?,
+                event: clip_time(l["event"].as_f64()?),
             })
         }),
-        pick: std::array::from_fn(|i| v["pick"][i][0].as_f64().zip(v["pick"][i][1].as_f64())),
+        pick: std::array::from_fn(|i| v["pick"][i][0].as_f64().map(clip_time).zip(v["pick"][i][1].as_f64())),
         select: v["select"].as_u64().filter(|s| *s <= 3).unwrap_or(0) as u8,
         three: three_part(&v["three"]),
         reload: three_part(&v["reload"]),
         slowed: true,
         later: None,
+        group: v["group"].as_u64() == Some(1),
     })
 }
 
@@ -883,7 +955,7 @@ fn facing_clip(v: &Value) -> Option<(f64, Option<f64>)> {
     v["T"]
         .as_f64()
         .filter(|t| t.is_finite() && *t > 0.)
-        .map(|t| (t, v["event"].as_f64().filter(|e| e.is_finite())))
+        .map(|t| (clip_time(t), v["event"].as_f64().filter(|e| e.is_finite()).map(clip_time)))
 }
 
 fn three_part(p: &Value) -> Option<ThreePart> {
@@ -891,7 +963,7 @@ fn three_part(p: &Value) -> Option<ThreePart> {
         let time = |k: &str| {
             p[k].as_f64()
                 .filter(|x| x.is_finite() && *x > 0.)
-                .unwrap_or(0.)
+                .map_or(0., clip_time)
         };
         ThreePart {
             begin: time("begin"),

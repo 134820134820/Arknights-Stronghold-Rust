@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, StatusEvent};
 use std::collections::BTreeMap;
 
 const S1: &str = "skchr_halo2_1";
@@ -26,7 +26,7 @@ struct Halo {
     radius: f64,
     pull: f64,
     link_scale: f64,
-    keep_locks: bool,
+    chains: bool,
 }
 
 #[derive(Debug, Default)]
@@ -34,8 +34,9 @@ struct State {
     stacks: usize,
     /// The fragility check on each enemy (see `fragile`).
     checks: BTreeMap<usize, Check>,
+    /// The enemies linked.
     locked: Vec<usize>,
-    linking: bool,
+    next_link: f64,
 }
 
 /// The check on an enemy: when it next looks for her aura, since when it runs, whether the fragility has
@@ -49,6 +50,9 @@ struct Check {
 
 /// Seconds between two talent checks.
 const CHECK_EVERY: f64 = 0.1;
+
+/// Seconds between two refreshes of the links.
+const LINK_EVERY: f64 = 0.1;
 
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -107,7 +111,7 @@ pub(super) fn configure(
         radius,
         pull: n(bb, "force", 0.),
         link_scale: n(bb, "atk_scale_link", n(bb, "atk_scale", 1.)),
-        keep_locks: k.id == S3 && d["loadout"]["skillIsDefault"] != false,
+        chains: k.id == S3,
     }));
     Ok(())
 }
@@ -118,6 +122,7 @@ pub(super) fn configure(
 /// she is gone. An enemy back in range before that check keeps its Fragile and its elapsed time.
 /// Several sources do not stack: the strongest counts.
 fn fragile(b: &mut Battle, i: usize) -> f64 {
+    let dt = b.dt();
     let a = &b.actors()[i];
     let on = a.alive && !a.hidden;
     let c = a.unit_config::<Halo>().unwrap();
@@ -131,7 +136,7 @@ fn fragile(b: &mut Battle, i: usize) -> f64 {
             return false;
         }
         // The checks slept through found nothing new.
-        while on && check.next <= now - DT + 1e-9 {
+        while on && check.next <= now - dt + 1e-9 {
             check.next += CHECK_EVERY;
         }
         if on && now + 1e-9 < check.next {
@@ -210,89 +215,77 @@ fn candidates(b: &Battle, prev: usize, radius: f64) -> impl Iterator<Item = (usi
     })
 }
 
+/// S3's links are refreshed apart from the attack: each refresh keeps the linked enemies still in reach, then takes new
+/// ones in the attack's order up to max_target; an enemy out of reach loses the link.
+fn link_enemies(b: &mut Battle, i: usize) {
+    let (priority, limit) = super::strike_targeting(b, i);
+    let found = b.attack_candidates(i, priority);
+    let next = b.time() + LINK_EVERY;
+    let state = b.actor_mut(i).content_mut().get_or_default::<State>();
+    let (mut links, fresh): (Vec<_>, Vec<_>) = found.into_iter().partition(|j| state.locked.contains(j));
+    links.extend(fresh);
+    links.truncate(limit);
+    state.locked = links;
+    state.next_link = next;
+}
+
+/// The linked enemies the attack can reach now, in its order.
+fn linked_targets(b: &Battle, i: usize) -> Vec<usize> {
+    let mut found = b.attack_candidates(i, super::strike_targeting(b, i).0);
+    let locked = b.actors()[i].content().get::<State>().map_or(&[][..], |s| &s.locked);
+    found.retain(|j| locked.contains(j));
+    found
+}
+
 fn install_halo(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
     let c = a.unit_config::<Halo>().unwrap();
     let s2 = a.skill_definition().is_some_and(|k| k.id == S2);
     let s1 = a.skill_definition().is_some_and(|k| k.id == S1);
-    let (keep_locks, share, sp) = (c.keep_locks, c.share, c.sp);
+    let (chains, share, sp) = (c.chains, c.share, c.sp);
     let h = b.hooks_mut();
-    // Select S3 targets anew for each strike.
-    if keep_locks {
-        h.on_select_attack_targets
-            .on_owned(i, 0, false, |b, i, targets| {
-                if b.hook_owner() != Some(i) || !b.actors()[i].active {
-                    return;
-                }
-                let a = &b.actors()[i];
-                let c = a.unit_config::<Halo>().unwrap();
-                let limit = c.links;
-                let mut keep = a
-                    .content()
-                    .get::<State>()
-                    .map_or_else(Vec::new, |s| s.locked.clone());
-                keep.retain(|&j| {
-                    let target = &b.actors()[j];
-                    target.is_area_target()
-                        && !target.stealthed()
-                        && !target.flag(Flag::Sleep)
-                        && b.body_in_current_range(i, j)
-                });
-                for &j in targets.iter() {
-                    if keep.len() == limit {
-                        break;
-                    }
-                    if !keep.contains(&j) {
-                        keep.push(j);
-                    }
-                }
-                *targets = keep.clone();
-                b.actor_mut(i)
-                    .content_mut()
-                    .get_or_default::<State>()
-                    .locked = keep;
-            });
+    if chains {
+        // The first refresh comes as the skill begins.
+        h.on_skill_open.on_owned(i, 0, false, |b, i, _| {
+            if b.hook_owner() == Some(i) {
+                link_enemies(b, i);
+            }
+        });
+        h.on_skill_tick.on_owned(i, 0, false, |b, i, _| {
+            if b.hook_owner() == Some(i)
+                && b.actors()[i].content().get::<State>().is_none_or(|s| b.time() + 1e-9 >= s.next_link)
+            {
+                link_enemies(b, i);
+            }
+        });
+        // The attack takes only linked enemies.
+        h.on_select_attack_targets.on_owned(i, 0, false, |b, i, targets| {
+            if b.hook_owner() == Some(i) && b.actors()[i].active {
+                *targets = linked_targets(b, i);
+            }
+        });
         if share > 0. {
-            h.on_damage_hit.on_owned(i, 0, false, |b, j, hit| {
-                if hit.kind != DamageType::Arts || hit.tags.contains(&"link") {
-                    return;
-                }
+            // Arts damage that has a source is dealt on, without one, to the other linked enemies the attack can reach
+            // at that moment: a share of the hit's final attack, before resistance, whether or not the hit then lands.
+            h.on_damage_before_apply.on_owned(i, 0, false, |b, j, hit, _| {
                 let i = b.hook_owner().unwrap();
                 let a = &b.actors()[i];
-                let Some(c) = a
-                    .unit_config::<Halo>()
-                    .filter(|c| c.keep_locks && c.share > 0. && a.active)
-                else {
+                if hit.kind != DamageType::Arts
+                    || hit.source.is_none()
+                    || !a.active
+                    || !a.content().get::<State>().is_some_and(|s| s.locked.contains(&j))
+                {
                     return;
-                };
-                let Some(state) = a
-                    .content()
-                    .get::<State>()
-                    .filter(|s| !s.linking && s.locked.len() > 1 && s.locked.contains(&j))
-                else {
-                    return;
-                };
-                let locks = state.locked.clone();
-                let amount = hit.amount * c.share;
-                b.actor_mut(i)
-                    .content_mut()
-                    .get_mut::<State>()
-                    .unwrap()
-                    .linking = true;
-                for k in locks.into_iter().filter(|&k| k != j) {
-                    if b.actors()[k].alive {
+                }
+                let amount = hit.amount * a.unit_config::<Halo>().unwrap().share;
+                for k in linked_targets(b, i) {
+                    if k != j && b.actors()[k].alive {
                         let mut rider = DamageEvent::sourceless(DamageType::Arts, amount, None, Some(i));
-                        rider.can_dodge = false;
                         rider.is_skill = true;
                         rider.tags = vec!["skill", "link"];
                         b.deal_damage(k, rider);
                     }
                 }
-                b.actor_mut(i)
-                    .content_mut()
-                    .get_mut::<State>()
-                    .unwrap()
-                    .linking = false;
             });
         }
         h.on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {

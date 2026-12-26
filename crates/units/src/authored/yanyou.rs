@@ -1,6 +1,6 @@
 use super::*;
 use simcore_engine::{
-    engine::{Battle, DT, DamageEvent, Flag},
+    engine::{Battle, DamageEvent, Flag},
     math::hypot,
 };
 
@@ -115,6 +115,7 @@ fn refresh_keys(b: &mut Battle, i: usize, radius: f64) {
     s.keys = keys;
 }
 fn hover(b: &mut Battle, i: usize, c: Flyer) {
+    let dt = b.dt();
     let a = &b.actors()[i];
     if !a.hidden
         && !a.flag(Flag::Stun)
@@ -128,7 +129,7 @@ fn hover(b: &mut Battle, i: usize, c: Flyer) {
         let dy = t.y + a.content.get::<Hover>().unwrap().dy - y;
         let d = hypot(dx, dy);
         if d > 0.250001 {
-            let step = (d - 0.25).min(c.speed * DT);
+            let step = (d - 0.25).min(c.speed * dt);
             let [r0, r1, c0, c1] = b.battlefield().rect;
             let a = b.actor_mut(i);
             a.hover_to(
@@ -148,6 +149,7 @@ fn hold_fragile(b: &mut Battle, i: usize, fragile: f64) {
     b.lease_status_on(&foes, Status::ElementalFragile, i, fragile);
 }
 fn flame_tick(b: &mut Battle, i: usize, c: Flyer) {
+    let dt = b.dt();
     let Some(j) = lock_of(b, i).filter(|_| !b.actors()[i].flag(Flag::Silence)) else {
         b.end_skill(i);
         return;
@@ -156,7 +158,7 @@ fn flame_tick(b: &mut Battle, i: usize, c: Flyer) {
         return;
     }
     let s = b.actor_mut(i).content_mut().get_or_default::<Hover>();
-    s.pulse += DT;
+    s.pulse += dt;
     if s.pulse < 1. - 1e-9 {
         return;
     }

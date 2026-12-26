@@ -94,6 +94,7 @@ fn in_beam(battle: &Battle, enemy: usize, j: usize, beam: &Beam) -> bool {
 }
 
 fn beam_step(battle: &mut Battle, enemy: usize, p: &Params) {
+    let dt = battle.dt();
     let now = battle.time();
     let actor = battle.actor_mut(enemy);
     let state = actor.content_mut().get_or_default::<Souls>();
@@ -106,7 +107,7 @@ fn beam_step(battle: &mut Battle, enemy: usize, p: &Params) {
         actor.remove(BOOST);
         return;
     }
-    beam.elapsed += DT;
+    beam.elapsed += dt;
     // The beam appears 0.2 seconds into the cast. It cannot
     // deal damage or grant its attack bonus before then.
     if beam.elapsed < PRE_DELAY - 1e-9 {
@@ -190,6 +191,7 @@ fn tick(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
 
 /// The laser replaces an attack. It needs a target in line and at least one soul held.
 fn attack_turn(battle: &mut Battle, enemy: usize, ability: &EnemyAbility, _own_only: bool) -> Option<f64> {
+    let dt = battle.dt();
     let p = ability.config::<Params>()?;
     let actor = &battle.actors()[enemy];
     let stacks = actor.content().get::<Souls>().map_or(0, |s| s.stacks);
@@ -215,7 +217,7 @@ fn attack_turn(battle: &mut Battle, enemy: usize, ability: &EnemyAbility, _own_o
     // The tick that follows this turn is the cast's first frame.
     actor.content_mut().get_or_default::<Souls>().beam = Some(Beam {
         serial,
-        elapsed: -DT,
+        elapsed: -dt,
         shining: false,
         cap: (p.ladder * f64::from(stacks)).abs(),
         origin: (x, y),

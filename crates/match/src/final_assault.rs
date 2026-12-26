@@ -45,7 +45,7 @@ pub fn pair_players<'a>(
 }
 
 pub fn boss_pool_hp(gd: &GameData, boss_id: &str, alive_count: Option<f64>) -> f64 {
-    // No extra leader health multiplier applies: it is 1 in this season.
+    // The leader health multiplier is 1 in this season.
     gd.boss_pool_hp(boss_id, alive_count)
 }
 
@@ -86,13 +86,26 @@ impl SharedBossPool {
     }
 }
 
-pub fn hidden_eligible(gd: &GameData, layer_sum: f64, team_lp: f64) -> bool {
+/// Activated layers and team life that the hidden round requires.
+pub fn hidden_limits(gd: &GameData) -> (f64, f64) {
     let hc = gd.hidden_core();
     let threshold = if gd.is_solo() { "single" } else { "multi" };
+    (
+        crate::num(&hc[threshold], f64::NAN),
+        crate::num(&hc["minTeamLpExclusive"], f64::NAN),
+    )
+}
+
+pub fn hidden_eligible(
+    gd: &GameData,
+    (layers, life): (f64, f64),
+    layer_sum: f64,
+    team_lp: f64,
+) -> bool {
     gd.hidden_round().is_some()
-        && crate::array(&hc["difficulties"])
+        && crate::array(&gd.hidden_core()["difficulties"])
             .iter()
             .any(|d| d == gd.difficulty().as_ref())
-        && layer_sum > crate::num(&hc[threshold], f64::NAN)
-        && team_lp > crate::num(&hc["minTeamLpExclusive"], f64::NAN)
+        && layer_sum > layers
+        && team_lp > life
 }

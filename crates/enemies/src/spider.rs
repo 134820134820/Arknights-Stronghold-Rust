@@ -51,7 +51,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     let net = input.skill("Net");
     let rain = input.skill("AcidRain");
     let (start, period) = match (num(net, "cooldown", 0.), num(net, "spCost", 0.)) {
-        (cd, _) if cd > 0. => (num(net, "initCooldown", 0.), cd.max(DT)),
+        (cd, _) if cd > 0. => (num(net, "initCooldown", 0.), cd.max(CLIP_FRAME)),
         (_, sp) if sp > 0. => (sp, sp),
         _ => (f64::INFINITY, f64::INFINITY),
     };
@@ -74,7 +74,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
         poison_duration: talent("Poison.attack@duration", 0.),
         rain: (!rain.is_null()).then(|| Rain {
             initial: num(rain, "initCooldown", 0.),
-            cooldown: num(rain, "cooldown", 0.).max(DT),
+            cooldown: num(rain, "cooldown", 0.).max(CLIP_FRAME),
             duration: num(&rain["bb"], "duration", 25.),
             interval: num(&rain["bb"], "interval", 0.5).max(0.05),
             damage: num(&rain["bb"], "damage", 75.),
@@ -110,8 +110,7 @@ enum Selection {
 
 impl Selection {
     fn accepts(self, b: &Battle, i: usize, j: usize) -> bool {
-        // Net/Selector0 and Selector1 both require profession mask 639.
-        // enemy_can_target already rejects devices. Only Net excludes tokens.
+        // The attack and the net never take devices. The net takes operators only.
         b.enemy_can_target(i, j, true)
             && (matches!(self, Self::Attack) || b.actors()[j].is_operator())
     }
@@ -235,9 +234,9 @@ impl RainField {
     // before its animation ends.
     fn refresh(self, b: &mut Battle, source: usize, rain: Rain) {
         let remaining = self.end - b.time();
-        for (i, a) in b.actors_mut().iter_mut().enumerate() {
-            let covered = i != source
-                && !a.is_device()
+        for a in b.actors_mut() {
+            // The rain falls on the player's units, trap-or-item summons excepted.
+            let covered = a.is_default_ally()
                 && a.alive
                 && !a.hidden
                 && (a.tile().1 - self.col).signum() == self.side;
@@ -268,16 +267,12 @@ fn acid_tick(b: &mut Battle, i: usize, buff: &Buff) {
     let (Some(source), Some(ticker)) = (buff.source, buff.ticker) else {
         return;
     };
-    if b.actors()[i].is_enemy() {
-        b.lose_hp(i, ticker.data, None, &[]);
-    } else {
-        let mut hit = DamageEvent::new(Some(source), DamageType::True, ticker.data);
-        hit.can_dodge = false;
-        hit.ignore_select = true;
-        hit.is_skill = true;
-        hit.tags.push("enemyAbility");
-        b.deal_damage(i, hit);
-    }
+    let mut hit = DamageEvent::new(Some(source), DamageType::True, ticker.data);
+    hit.can_dodge = false;
+    hit.ignore_select = true;
+    hit.is_skill = true;
+    hit.tags.push("enemyAbility");
+    b.deal_damage(i, hit);
 }
 
 #[derive(Debug)]
@@ -297,10 +292,10 @@ enum ActionKind {
 
 impl Action {
     fn skill(a: &Actor, kind: ActionKind, frames: f64, event: f64) -> Self {
-        let clip = Cast::Clip(frames * DT);
+        let clip = Cast::Clip(frames * CLIP_FRAME);
         Self {
             clip: Default::default(),
-            event: clip.at(a, event * DT),
+            event: clip.at(a, event * CLIP_FRAME),
             end: clip.seconds(a),
             kind,
         }
@@ -331,6 +326,7 @@ fn shoot(b: &mut Battle, i: usize, targets: Vec<usize>, damage: f64, duration: f
 }
 
 fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
+    let dt = b.dt();
     let Params::Leader {
         attack_targets,
         attack_batch,
@@ -349,32 +345,32 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
     let now = b.time();
     let a = b.actor_mut(i);
     let can_cast = super::helpers::observe_attack_state(a, now);
-    let interval = a.attack_period();
+    let interval = a.free_attack_spacing(a.content().get::<Leader>().map_or(0., |s| s.attack) + dt);
     let rate = a.slow_down();
     let Some(s) = a.content_mut().get_mut::<Leader>() else {
         return;
     };
-    s.evade += DT;
+    s.evade += dt;
     let check = s.evade + 1e-9 >= 1.;
     if check {
         s.evade -= 1.;
     }
     if can_cast {
-        s.attack += DT;
+        s.attack += dt;
     }
     // Skill timers keep running while control effects prevent a cast; each skill's cooldown starts when
     // its cast ends. The main attack's interval restarts as the skill starts.
     let casting = s.action.as_ref().map(|a| &a.kind);
     if !matches!(casting, Some(ActionKind::Net)) {
-        s.net -= DT * rate;
+        s.net -= dt * rate;
     }
     if !matches!(casting, Some(ActionKind::Rain)) {
-        s.rain -= DT * rate;
+        s.rain -= dt * rate;
     }
     let mut shots = None;
     let mut web_shot = false;
     if let Some(action) = &mut s.action {
-        let (release, done) = action.clip.advance(DT, can_cast, action.event, action.end);
+        let (release, done) = action.clip.advance(dt, can_cast, action.event, action.end);
         match &mut action.kind {
             ActionKind::Attack(targets) if release => shots = Some(std::mem::take(targets)),
             ActionKind::Net => {
@@ -516,10 +512,11 @@ fn spawn_web(b: &mut Battle, i: usize, web: &str, j: usize) {
 }
 
 fn is_ally(a: &Actor) -> bool {
-    a.alive && !a.is_enemy() && !a.device
+    a.alive && a.is_default_ally()
 }
 
 fn web_tick(b: &mut Battle, i: usize, duration: f64, loss: f64) {
+    let dt = b.dt();
     let now = b.time();
     let a = b.actor_mut(i);
     let hp_loss = a.effective_max_hp() * loss;
@@ -530,7 +527,7 @@ fn web_tick(b: &mut Battle, i: usize, duration: f64, loss: f64) {
     if s.summoned_at == Some(now) {
         return;
     }
-    s.elapsed += DT;
+    s.elapsed += dt;
     let host = s.host;
     if s.elapsed + 1e-9 >= 1. {
         s.elapsed -= 1.;

@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Attr, Battle, DT, DamageEvent, Flag};
+use simcore_engine::engine::{Attr, Battle, DamageEvent, Flag};
 
 pub(super) const SKILLS: &[&str] = &["skchr_acfend_3"];
 
@@ -69,6 +69,7 @@ fn hold_talents(b: &mut Battle, i: usize, c: Mechanist) {
 }
 
 fn stress_tick(b: &mut Battle, i: usize, _: &SkillContent) {
+    let dt = b.dt();
     let Some(c) = b.actors()[i].unit_config::<Mechanist>().copied() else {
         return;
     };
@@ -77,7 +78,7 @@ fn stress_tick(b: &mut Battle, i: usize, _: &SkillContent) {
         .content_mut()
         .get_or_default::<StressTime>()
         .0;
-    *timer += DT;
+    *timer += dt;
     if *timer + 1e-6 < STRESS_INTERVAL {
         return;
     }

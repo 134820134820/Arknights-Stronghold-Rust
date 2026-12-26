@@ -1,7 +1,7 @@
 use super::char_4221_ju::{DYING, apply_dying};
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, DT, DamageEvent, Flag, SpGainOptions, SpSource};
+use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag, SpGainOptions, SpSource};
 
 const S1: &str = "skcom_charge_cost[3]";
 const S2: &str = "skchr_saga_2";
@@ -242,6 +242,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_tick.on_kit::<Saga>(|b, i, skill| {
+        let dt = b.dt();
         let Some(c) = b.actors()[i]
             .unit_config::<Saga>()
             .filter(|_| skill.id == S3)
@@ -253,7 +254,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let state = b.actor_mut(i).content_mut().get_or_default::<Cast>();
-        state.elapsed += DT;
+        state.elapsed += dt;
         let mut gained = 0.;
         for _ in 0..8 {
             // At most 8 pulses are paid out in one tick.
@@ -269,12 +270,13 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {
+        let dt = b.dt();
         let a = &b.actors()[i];
         if let Some(c) = a.unit_config::<Saga>()
             && a.alive
             && a.skill_definition().is_some_and(|s| s.id == S3)
             && let Some(state) = a.content().get::<Cast>()
-            && b.time() + DT + 1e-9 >= state.until
+            && b.time() + dt + 1e-9 >= state.until
             && state.dp < c.dp_total - 1e-9
         {
             b.add_dp(i, c.dp_total - state.dp);

@@ -25,8 +25,8 @@ fn settle_with(m: &mut Match, result: Value) {
     m.settle(None, None);
 }
 
-// 折桠 garrison_184_a 「<进入休整期时>转化2层【乌萨斯】临时层数为固定层数」 (SERVER_CONVERT_TEMP_BOND, count 2): of the 5
-// temporary layers a battle ended with, 2 become fixed; the other 3 are gone (nothing keeps them).
+// 折桠 garrison_184_a (SERVER_CONVERT_TEMP_BOND, count 2) turns 2 temporary 【乌萨斯】 layers into fixed ones: of
+// the 5 temporary layers a battle ended with, 2 become fixed and the other 3 are gone.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn temp_layer_class_settlement_converts_then_drops_the_rest() {
@@ -60,7 +60,7 @@ fn temp_layer_class_settlement_converts_then_drops_the_rest() {
     assert_eq!(m.players[0].layers["ursusShip"], 10.);
 }
 
-// 乌啾 garrison_21_a 「场上每有一名【乌萨斯】干员，转化1层」: three on the board convert 3, capped by what is held.
+// 乌啾 garrison_21_a converts 1 layer per 【乌萨斯】 on the board: three convert 3, capped by what is held.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn temp_layer_class_settlement_per_member_conversion_is_capped_by_the_temp_layers() {
@@ -79,8 +79,8 @@ fn temp_layer_class_settlement_per_member_conversion_is_capped_by_the_temp_layer
 }
 
 // Joint defence starts with the temporary layers left at
-// the end of the player's own battle. The simulation
-// assumes they remain available until joint defence ends.
+// the end of the player's own battle. They remain
+// available until joint defence ends.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn temp_layer_class_unite_input_carries_the_own_battle_temp_layers() {

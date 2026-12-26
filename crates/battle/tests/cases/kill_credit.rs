@@ -124,7 +124,7 @@ fn a_kill_by_a_buff_nobody_is_the_source_of_is_nobodys() {
         let units = &mut spec["players"][0]["units"];
         units[0]["col"] = json!(5);
         units[1]["col"] = json!(6);
-        units[1]["chessId"] = json!("chess_char_1_05_a");
+        units[1]["chessId"] = json!("chess_char_1_12_a");
     });
     b.retreat(1, DeathReason::Retreat, false, false);
     cast(&mut b);

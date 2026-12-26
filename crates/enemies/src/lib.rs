@@ -1,12 +1,12 @@
 use serde_json::{Value, json};
 use simcore_engine::engine::{
-    Actor, AttackPath, Battle, Buff, DT, DamageEvent, DeathReason, EnemyAttackProfile, Flag,
-    Grant, WaveChildSpawn, WaveRegistry, WaveSchedule, WaveTimer, cast_turns,
+    Actor, AttackPath, Battle, Buff, CLIP_FRAME, DamageEvent, DeathReason, EnemyAttackProfile,
+    Flag, Grant, WaveChildSpawn, WaveRegistry, WaveSchedule, WaveTimer, cast_turns,
     hooks::{ON_CHANGE, Watch},
 };
 use simcore_model::{
     json::num,
-    wave_content::{EnemyAbility, finite_or},
+    wave_content::{EnemyAbility, Frame, event_steps_from, finite_or},
 };
 
 use simcore_model::combat::{DamageType, Status};
@@ -214,16 +214,17 @@ use skill_slots::{
     any_cast_running, begin_skill, begin_skill_cast, cast_live, cast_running, cast_serial,
     detach_skill, finish_skill_cast, hold_during_cast, interrupt_casts, on_skill_event,
     reset_main_attack_at_cast_end, set_skill_timer, skill_casting, skill_ready, skill_timer,
-    skill_timer_out, stun_immune_cast, tick_mode_skill, tick_skill,
+    skill_timer_out, stun_immune_cast, switch_mode, tick_mode_skill, tick_skill,
 };
 
 include!(concat!(env!("OUT_DIR"), "/abilities.rs"));
 
+pub use golden_echo::{KEY as GOLDEN_ECHO, record as golden_echo_record};
+
 /// The registration, with its slot, of enemy `key`'s ability.
 fn registration(key: &str, record: &Value) -> Option<(usize, &'static Registration)> {
     let kind = if record.is_null() {
-        // Native key registrations share a registry with pack ability kinds.
-        // An empty hook list must not select an archetype by accident.
+        // An enemy without a pack record is looked up by its own key.
         key.strip_prefix("enemy_")?;
         key
     } else {
@@ -351,8 +352,9 @@ pub const REGISTRY: WaveRegistry = WaveRegistry {
 struct PulseElapsed(f64);
 
 fn half_second_pulse(source: &mut Actor) -> bool {
+    let dt = source.dt();
     let elapsed = &mut source.content_mut().get_or_default::<PulseElapsed>().0;
-    *elapsed += DT;
+    *elapsed += dt;
     if *elapsed < 0.5 - 1e-9 {
         return false;
     }
@@ -447,11 +449,16 @@ impl Cast {
         }
     }
 
-    /// When the event at `t` seconds of the unscaled clip comes in the cast. The skill's effect follows
-    /// that event.
+    /// When the event at `t` seconds of the unscaled clip comes in the cast: on the first frame after it.
+    /// The skill's effect follows that event.
     fn at(self, actor: &Actor, t: f64) -> f64 {
-        t * self.scale(actor)
+        event_delay(actor.frame(), t, self.scale(actor))
     }
+}
+
+/// When a clip stretched by `scale` has passed its event at `t`: on the first frame after it.
+fn event_delay(frame: Frame, t: f64, scale: f64) -> f64 {
+    f64::from(event_steps_from(frame, t as f32, 0., 1. / scale as f32)) * frame.seconds
 }
 
 /// A cast of one of the enemy's skills in progress (skill_slots.rs keeps one per skill).
@@ -500,7 +507,9 @@ fn displaced(actor: &mut Actor) -> Option<(f64, f64, f64)> {
         .replace((x, y, hidden))?;
     let (dx, dy) = (x - px, y - py);
     let distance = simcore_model::math::hypot(dx, dy);
-    (!hidden && !was_hidden && distance - (actor.movement_speed() * 0.5 * DT * 1.5 + 0.001) > 0.05)
+    (!hidden
+        && !was_hidden
+        && distance - (actor.movement_speed() * 0.5 * actor.dt() * 1.5 + 0.001) > 0.05)
         .then_some((dx, dy, distance))
 }
 

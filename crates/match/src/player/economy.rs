@@ -6,6 +6,7 @@ use super::{
 use crate::{
     array,
     bonds_meta::LAYER_CAP,
+    builtin_meta::gear_due,
     map_piece,
     match_state::Match,
     number,
@@ -14,6 +15,7 @@ use crate::{
     truthy,
 };
 use serde_json::{Map, Value, json};
+use simcore_season::bonds::CountMode;
 
 pub(crate) const BAD_TARGET: MoveError = MoveError("BAD_TARGET", None);
 pub(crate) const HAND_FULL: MoveError = MoveError("HAND_FULL", None);
@@ -81,16 +83,29 @@ impl Match {
         reason: &str,
     ) -> f64 {
         // A core bond left out of the match still takes grants that need no activation.
-        let ps = &mut self.players[player];
         // Some bonds never hold layers: every grant to them is lost.
-        if self.gd.bond(bond).is_none()
-            || self.gd.no_stack(bond)
-            || !n.is_finite()
-            || n <= 0.
-            || require_active && !ps.bonds.get(bond).is_some_and(|b| b.active)
+        if self.gd.bond(bond).is_none() || self.gd.no_stack(bond) || !n.is_finite() || n <= 0. {
+            return 0.;
+        }
+        let active = |ps: &PlayerState| ps.bonds.get(bond).is_some_and(|b| b.active);
+        // 远见, 奇迹 and 投资人 count the bench as well: no move changes whether they are active.
+        let fielded = self
+            .gd
+            .bond_rules
+            .index
+            .get(bond)
+            .is_none_or(|&i| !matches!(self.gd.bond_rules.rules[i].count, CountMode::Owned));
+        if require_active
+            && !active(if fielded {
+                self.lineup(player)
+            } else {
+                &self.players[player]
+            })
         {
             return 0.;
         }
+        let gear = gear_due(self, player, bond);
+        let ps = &mut self.players[player];
         let before = ps.layers.get(bond).copied().unwrap_or(0.);
         let add = n.floor().min(LAYER_CAP - before);
         if add <= 0. {
@@ -98,6 +113,10 @@ impl Match {
         }
         ps.layers.insert(bond.into(), before + add);
         self.recompute_player(player);
+        // An active bond pays for the step at once, an inactive one owes it.
+        if !active(&self.players[player]) && gear_due(self, player, bond) > gear {
+            self.lineup(player);
+        }
         self.emit_effect(
             player,
             "onLayers",

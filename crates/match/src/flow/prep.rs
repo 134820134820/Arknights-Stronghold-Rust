@@ -1,10 +1,21 @@
 //! A preparation phase asks each living seat for as many actions as needed.
 //! Moves are ordinary actions before "end". Virtual time cannot time out a player.
 use super::phases::{DecisionKind, Flow, FlowEvent};
-use crate::match_state::Phase;
+use crate::{match_state::Phase, player_state::PlayerState};
 use serde_json::{Value, json};
 
 impl crate::match_state::Match {
+    /// The seat as an effect sees it when its outcome depends on who stands on the board
+    /// or which bonds that activates. Every such effect looks through here, so the count
+    /// tells a player when a lineup held in the middle of a preparation has had its use.
+    /// Neither end of a preparation counts.
+    pub(crate) fn lineup(&mut self, seat: usize) -> &PlayerState {
+        if self.state.is_prep() && self.effect_dispatch.prep_end.is_empty() {
+            self.players[seat].lineup_reads += 1;
+        }
+        &self.players[seat]
+    }
+
     pub fn start_preparation(&mut self, seat: usize) {
         let round = self.state.round;
         self.players[seat].ready = false;
@@ -13,6 +24,7 @@ impl crate::match_state::Match {
         self.recompute_player(seat);
         self.emit_effect(seat, "onPrepStart", json!({"round":round}));
         self.recompute_player(seat);
+        self.players[seat].lineup_reads = 0;
     }
 }
 

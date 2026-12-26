@@ -40,7 +40,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         if !target.is_empty() {
             let actor = battle.actor_mut(i);
             actor.content_mut().get_or_default::<Snowball>().thrown = true;
-            actor.set_enemy_mode(1); // its ordinary mode
+            actor.switch_enemy_mode_after_attack(1); // its ordinary mode
         }
     }),
     hit_out: Some(hit),

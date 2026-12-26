@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, Calculation, DT, DamageEvent, DeathReason, HealOptions, hooks::Hooks,
+    AttackType, Battle, Buff, Calculation, DamageEvent, DeathReason, HealOptions, hooks::Hooks,
 };
 use simcore_model::math::{atan2, cos, sin};
 use std::f64::consts::PI;
@@ -480,6 +480,7 @@ pub(super) fn install(h: &mut Hooks) {
         shield_pulse(b, i, sh, c);
     });
     h.on_skill_tick.on_kit::<Hoshiguma>(|b, i, skill| {
+        let dt = b.dt();
         if skill.id != S2 {
             return;
         }
@@ -490,7 +491,7 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(mut sh) = a.content().get::<State>().and_then(|s| s.shield) else {
             return;
         };
-        sh.elapsed += DT;
+        sh.elapsed += dt;
         while sh.elapsed + 1e-9 >= c.pulse_interval {
             sh.elapsed -= c.pulse_interval;
             shield_pulse(b, i, sh, c);
@@ -503,7 +504,7 @@ pub(super) fn install(h: &mut Hooks) {
         } else {
             1.
         };
-        sh.turned += SHIELD_SPEED * speed * DT;
+        sh.turned += SHIELD_SPEED * speed * dt;
         b.actor_mut(i)
             .content_mut()
             .get_or_default::<State>()

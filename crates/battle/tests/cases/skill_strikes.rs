@@ -51,11 +51,10 @@ fn angelina_glides_during_the_chant_then_attacks_for_the_whole_skill() {
         .unwrap()
         .0
         .iter()
-        .map(|t| ((t - start) / simcore_engine::engine::DT).round() as i32 + 1)
+        .map(|t| ((t - start) / simcore_engine::engine::Frame::FIELD.seconds).round() as i32 + 1)
         .collect();
     eprintln!("lift={lift:?} open={open:?} shots={shots:?}");
-    // No second 75-frame disarm after the yellow bar. The exact
-    // first/last shot also depends on the exported attack windup.
+    // She attacks as soon as the glide is over, within a wind-up of the skill's opening.
     assert!(shots[0] - open.unwrap() <= 11);
     assert!(shots.len() >= 31);
     assert!(shots.windows(2).all(|x| x[1] - x[0] == 21));
@@ -71,7 +70,7 @@ fn zuole_s3_last_slash_alone_doubles_and_stuns() {
     let target = b.actors().iter().position(|a| a.is_enemy()).unwrap();
     cast(&mut b);
     let hits = losses(&mut b, target, 50);
-    assert_eq!(hits[0].0, 7);
+    assert_eq!(hits[0].0, 8);
     assert_eq!(
         hits.iter().map(|x| x.0 - hits[0].0).collect::<Vec<_>>(),
         [0, 9, 12, 15, 18, 21, 30]
@@ -169,7 +168,7 @@ fn flametail_red_pine_strikes_twice_on_the_fixed_clip() {
             .any(|x| x.key == "flamtl:redPine")
     );
     let hits = losses(&mut b, target, 31);
-    assert_eq!(hits[0].0, 16);
+    assert_eq!(hits[0].0, 17);
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[1].0 - hits[0].0, 6);
     assert!((hits[0].1 - hits[1].1).abs() < 1e-6);
@@ -192,7 +191,7 @@ fn thorn_tide_staggers_enemies_but_each_keeps_a_one_second_period() {
     struct Alchemy(Vec<usize>);
     b.hooks_mut().on_damage_taken.on(0, false, |b, j, hit, _| {
         if hit.tags.contains(&"alchemy") {
-            let frame = (b.time() / simcore_engine::engine::DT).round() as usize;
+            let frame = (b.time() / simcore_engine::engine::Frame::FIELD.seconds).round() as usize;
             b.actor_mut(j)
                 .content_mut()
                 .get_or_default::<Alchemy>()
@@ -206,7 +205,7 @@ fn thorn_tide_staggers_enemies_but_each_keeps_a_one_second_period() {
         if i == 0 {
             // All three enemies are on the spawn tile of the zone. The
             // first membership check runs one tick after the spell.
-            let frame = (b.time() / simcore_engine::engine::DT).round() as usize;
+            let frame = (b.time() / simcore_engine::engine::Frame::FIELD.seconds).round() as usize;
             b.actor_mut(i).content_mut().get_or_default::<ZoneEntry>().0 = frame + 1;
         }
     });
@@ -245,7 +244,7 @@ fn thorn_tide_staggers_enemies_but_each_keeps_a_one_second_period() {
         support::step(&mut b).unwrap();
     }
     b.reposition_enemy(j, pos);
-    let reentry = (b.time() / simcore_engine::engine::DT).round() as usize;
+    let reentry = (b.time() / simcore_engine::engine::Frame::FIELD.seconds).round() as usize;
     for _ in 0..31 {
         support::step(&mut b).unwrap();
     }
@@ -274,7 +273,7 @@ fn angelina_s2_projectile_flight_depends_on_distance() {
             support::step(&mut b).unwrap();
             if b.actors()[0].active && b.actors()[target].hp() < hp {
                 let launch = b.actors()[0].content().get::<Launches>().unwrap().0[0];
-                let dt = simcore_engine::engine::DT;
+                let dt = simcore_engine::engine::Frame::FIELD.seconds;
                 return (
                     (launch / dt).round() as i32,
                     ((step_time - launch) / dt).round() as i32,
@@ -306,7 +305,7 @@ fn flametail_reselects_between_red_pine_strikes() {
     b.reposition_enemy(second, outside);
     let hp = b.actors()[second].hp();
     cast(&mut b);
-    let hits = losses(&mut b, first, 16);
+    let hits = losses(&mut b, first, 17);
     assert_eq!(hits.len(), 1);
     assert!(hits[0].2);
     assert_eq!(b.actors()[second].hp(), hp);
@@ -366,7 +365,7 @@ fn angelina_default_s1_and_s3_have_tracking_projectiles() {
             if b.actors()[target].hp() < hp
                 && let Some(shots) = b.actors()[0].content().get::<Launches>()
             {
-                let dt = simcore_engine::engine::DT;
+                let dt = simcore_engine::engine::Frame::FIELD.seconds;
                 return ((now - shots.0[0]) / dt).round() as i32;
             }
         }

@@ -213,7 +213,7 @@ fn vtsk_multi_combat_cooldown_counts_from_its_cast_end() {
     let pack = support::pack();
     let (hits, blocked) = run(pack, VTSK, &[(9, 9)], 60.);
     assert!(blocked > 0.99, "{blocked}");
-    // Each MultiCombat lands two extra hits right after the attack hit it rides on.
+    // The hits of one MultiCombat come within a second of each other.
     let casts: Vec<f64> = hits
         .iter()
         .filter(|h| !h.attack && h.time > 7.)
@@ -252,9 +252,8 @@ fn uareap_fires_three_missiles_within_its_range() {
 
 const BDGUAD: &str = "enemy_1409_bdguad_2";
 
-// A stun interrupts an enemy's cast, and the 15 s cooldown restarts at the interrupt rather than at the
-// end of the 3.03 s cast. Stunned 2.5 s in, after both shells, the guard casts again 2.5 + 15 s after
-// the first cast began, not 15 + 3.03 s.
+// A stun interrupts an enemy's cast, and the 15 s cooldown restarts at the interrupt. Stunned 2.5 s into
+// its 3.03 s cast, after both shells, the guard casts again 2.5 + 15 s after the first cast began.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn an_interrupted_cast_restarts_the_cooldown_at_the_interrupt() {
@@ -285,8 +284,7 @@ fn an_interrupted_cast_restarts_the_cooldown_at_the_interrupt() {
     );
 }
 
-// MultiCombat is its own cast, not extra hits on an attack: it strikes the blocker 3.033 s in, then twice
-// more 0.1 s apart.
+// MultiCombat is its own cast: it strikes the blocker 3.033 s in, then twice more 0.1 s apart.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn vtsk_multi_combat_strikes_three_times_a_tenth_apart() {
@@ -570,8 +568,8 @@ fn ymgtop_spin_deals_one_attack_before_defense() {
 }
 
 // The mode switch (first after 10 s, cooldown 60 s) belongs to the default mode: its timer stands still
-// through the 60 s spin, so the next spin starts 60 s after the top is back in the default mode, not as
-// the first one ends. (The fixture's battle ends before that.)
+// through the 60 s spin, so the next spin starts 60 s after the top is back in the default mode.
+// (The fixture's battle ends before that.)
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn ymgtop_cooldown_stands_still_while_it_spins() {
@@ -649,7 +647,7 @@ const DEKGHT_2: &str = "enemy_1513_dekght_2";
 // The burst skill takes the place of an attack on the frame that attack would start, one interval (4
 // s) after the last began. Normal shots land 1.1 s into the attack (1 s wind-up and the flight). The
 // skill throws a shell (speed 10) at 1 s; the target it hits goes off 2.5 s later. The cast restarts
-// the main attack's interval, so the next shot lands 4 + 1.1 s after the cast began.
+// the main attack's interval, so the next shot lands 4 + 1.1 s and a frame after the cast began.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn dekght_2_burst_follows_the_shell_it_throws() {
@@ -667,14 +665,14 @@ fn dekght_2_burst_follows_the_shell_it_throws() {
         .find(|h| h.attack && h.time > burst)
         .expect("no attack after")
         .time;
-    let cast = before - 1.1 + 4.;
+    let cast = before - 1.1 + 4. + 1. / 30.;
     assert!(
         (burst - cast - 3.6).abs() < 0.05,
         "burst {} s into the cast: {hits:?}",
         burst - cast
     );
     assert!(
-        (after - cast - 5.1).abs() < 0.05,
+        (after - cast - 5.1 - 1. / 30.).abs() < 0.05,
         "next shot {} s after the cast: {hits:?}",
         after - cast
     );
@@ -712,7 +710,7 @@ fn uareap_volley_waits_for_its_ranged_attack() {
     assert!(missiles.len() >= 4, "{hits:?}");
     let gap = missiles[3] - missiles[0];
     assert!(
-        (gap - 4. * 3.5).abs() < 0.05,
+        (gap - 4. * (3.5 + 1. / 30.)).abs() < 0.05,
         "volleys {gap} s apart: {missiles:?}"
     );
 }
@@ -890,7 +888,7 @@ fn slowdown_slows_an_enemy_skill_timer_and_its_clip() {
 }
 
 // The clip's strike point moves with its rate: under 迟钝 of 0.5 mpbarr's cart comes 1.8 s into its 5 s
-// cast, not 0.9 s.
+// cast.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn slowdown_delays_the_carts_summon_with_its_clip() {
@@ -1014,9 +1012,69 @@ fn the_drones_bugs_come_seven_tenths_into_its_cast_even_if_it_falls() {
     );
 }
 
+// They come 1, 0 and -1 tiles beside where the drone cast, and the wave waits for them.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_last_drones_bugs_come_a_tile_apart_after_it_falls() {
+    let pack = support::pack();
+    let spec = &mut crate::base_spec();
+    spec["stageId"] = json!("act3autochess_m04");
+    spec["players"][0]["units"] = json!([]);
+    spec["routes"] =
+        json!([{"motion": "WALK", "start": [9, 10], "end": [9, 2], "checkpoints": []}]);
+    spec["spawns"] =
+        json!([{"time": 0, "enemyKey": WDARFT, "count": 1, "interval": 1, "routeIndex": 0}]);
+    let mut data = pack.resolve(spec).unwrap();
+    data["effect"] = pack.effects().clone();
+    let mut b = support::build(spec, &data).unwrap();
+    let drone = |b: &Battle| (0..b.actors().len()).find(|&i| b.actors()[i].key() == WDARFT);
+    let mut last = None;
+    let (x, y) = loop {
+        assert!(b.time() < 20., "no cast");
+        support::step(&mut b).unwrap();
+        let Some(i) = drone(&b) else { continue };
+        let at = b.actors()[i].position();
+        if last == Some(at) {
+            b.kill_wave_actor(i, None);
+            break at;
+        }
+        last = Some(at);
+    };
+    let fell = b.time();
+    let bugs = loop {
+        assert!(b.result.is_none() && b.time() < fell + 1., "no bugs");
+        let bugs: Vec<_> = b
+            .actors()
+            .iter()
+            .filter(|a| a.is_enemy() && a.is_alive())
+            .map(|a| a.position())
+            .collect();
+        if !bugs.is_empty() {
+            break bugs;
+        }
+        support::step(&mut b).unwrap();
+    };
+    assert_eq!(bugs.len(), 3);
+    for (bug, dx) in bugs.iter().zip([1., 0., -1.]) {
+        assert!((bug.0 - x - dx).abs() < 0.1 && (bug.1 - y).abs() < 0.1, "{bugs:?} around {x} {y}");
+    }
+}
+
+// The splash covers the struck unit's tile and the four beside it.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn wdrrl_2_first_blow_reaches_beside_its_target_and_not_across_the_corner() {
+    let pack = support::pack();
+    let (hits, _) = run(pack, "enemy_1320_wdrrl_2", &[(9, 10), (10, 10), (10, 11)], 30.);
+    // A crate of the stage at (10, 9) blocks it.
+    assert_eq!(hits.iter().find(|h| h.attack).map(|h| h.target), Some(3), "{hits:?}");
+    let splashed: Vec<_> = hits.iter().filter(|h| !h.attack).map(|h| h.target).collect();
+    assert_eq!(splashed, [1], "{hits:?}");
+}
+
 // The siege leader's attack (wind-up 0.4 s) comes every 4 s; on a ready frame it casts C4 in its
-// place, which lasts 4.8 s. No attack can start during the cast, so the next one starts only as the
-// cast ends, not one interval after the cast began.
+// place, which lasts 4.8 s. No attack can start during the cast, so the next one starts as the cast
+// ends.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn an_enemy_starts_no_attack_while_it_casts() {
@@ -1062,7 +1120,8 @@ fn a_charge_restarts_the_knights_attack_as_it_ends() {
 // The siege leader's 1.3 s attack clip shoots 0.3 s in and normally is never stretched. Under 迟钝 of 0.5
 // the interval doubles to 8 s and the clip may play up to 1 / 0.5 = 2 times slower (at most 2.5): the
 // shot leaves 0.6 s in. The slow comes at 0.2 s, after the first attack began at 0.1 s; the second begins
-// at 7.933 s, as the remaining cooldown, stretched by the lower attack speed, runs out.
+// on the frame after 7.933 s, when the remaining cooldown, stretched by the lower attack speed, has run out.
+// Its grenade flies at 5 tiles a second and lands 4 frames on.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn slowdown_widens_the_attack_clips_cap() {
@@ -1075,7 +1134,7 @@ fn slowdown_widens_the_attack_clips_cap() {
         .expect("no second attack")
         .time;
     assert!(
-        (second - 7.933 - 0.6).abs() < 0.02,
+        (second - 7.967 - 0.6 - 0.133).abs() < 0.02,
         "the second shot at {second}: {hits:?}"
     );
 }
@@ -1196,11 +1255,11 @@ fn mlasrt_power_attack_is_its_own_cast_after_three_hits() {
         .unwrap();
     let after = attacks.iter().copied().find(|&t| t > skills[0]).unwrap();
     assert!(
-        (skills[0] - before - (5. - 7. / 6. + 1.5)).abs() < 0.04,
+        (skills[0] - before - (5. - 7. / 6. + 1.5 + 1. / 30.)).abs() < 0.04,
         "{attacks:?} {skills:?}"
     );
     assert!(
-        (after - skills[0] - (5. + 7. / 6. - 1.5)).abs() < 0.04,
+        (after - skills[0] - (5. + 7. / 6. - 1.5 + 1. / 30.)).abs() < 0.04,
         "{attacks:?} {skills:?}"
     );
 }
@@ -1271,7 +1330,7 @@ fn jakill_iron_sand_storm_shoots_two_targets_from_its_own_clip() {
 
 // Reborn, the killer's armor piercing (3 SP) stretches its 1.133333 s clip to the 2.5 s interval, 2.206
 // times slower: its two strikes fall 0.809 s into the cast and 0.441 s later. It comes in place of every
-// fourth attack rather than on top of it.
+// fourth attack.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn jakill_armor_piercing_strikes_on_its_own_clip() {
@@ -1496,8 +1555,8 @@ fn mpbarr_carts(pack: &Pack, retreat: f64, seconds: f64) -> (Vec<f64>, Vec<f64>)
 }
 
 // An enemy skill is picked only on a frame the main attack is ready; it takes that attack's place and
-// restarts the attack's full interval. Blocked, the sfden strikes every 3 s, and twice 6 s passes without
-// a strike: the shields (first after 5 s, then every 1.4 + 15 s) each take the place of one attack.
+// restarts the attack's full interval. Blocked, the sfden strikes every 91 frames (3 s and a frame), and twice 182
+// frames pass without a strike: the shields (first after 5 s, then every 1.4 + 15 s) each take the place of one attack.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_skill_waits_for_the_attack_and_restarts_it() {
@@ -1508,11 +1567,11 @@ fn a_skill_waits_for_the_attack_and_restarts_it() {
     let gaps: Vec<f64> = attacks.windows(2).map(|w| w[1] - w[0]).collect();
     assert!(
         gaps.iter()
-            .all(|g| (g - 3.).abs() < 1e-6 || (g - 6.).abs() < 1e-6),
+            .all(|g| (g - 91. / 30.).abs() < 1e-6 || (g - 182. / 30.).abs() < 1e-6),
         "{attacks:?}"
     );
     assert_eq!(
-        gaps.iter().filter(|g| (*g - 6.).abs() < 1e-6).count(),
+        gaps.iter().filter(|g| (*g - 182. / 30.).abs() < 1e-6).count(),
         2,
         "{attacks:?}"
     );
@@ -1521,7 +1580,7 @@ fn a_skill_waits_for_the_attack_and_restarts_it() {
 // Unblocked, mpbarr has only an empty attack that is always ready; blocked, a 2 s melee that strikes
 // 0.667 s in. Its spawn skill (first after 3 s, cooldown 5 s, a 2.5 s cast whose cart appears 0.9 s in)
 // waits for the melee when blocked and starts 2 - 0.667 s after a strike. Released, it waits only for
-// its own timer (5 s from the last cast's end), not for the melee's cooldown.
+// its own timer (5 s from the last cast's end).
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn an_empty_attack_leaves_a_skill_to_its_own_timer() {
@@ -1531,7 +1590,7 @@ fn an_empty_attack_leaves_a_skill_to_its_own_timer() {
         carts.len() >= 2 && strikes.len() >= 4,
         "{strikes:?} {carts:?}"
     );
-    let first = carts[0] - 0.9;
+    let first = carts[0] - 0.9 - 1. / 30.;
     let before = strikes
         .iter()
         .copied()
@@ -1539,11 +1598,11 @@ fn an_empty_attack_leaves_a_skill_to_its_own_timer() {
         .last()
         .expect("no strike before the first cast");
     assert!(
-        (first - before - (2. - 0.667)).abs() < 0.02,
+        (first - before - (2. - 0.667 + 1. / 30.)).abs() < 0.02,
         "cast {first} after the strike at {before}"
     );
     let last = *strikes.last().unwrap();
-    let second = carts[1] - 0.9;
+    let second = carts[1] - 0.9 - 1. / 30.;
     assert!(
         second > last && second >= first + 2.5 + 5. - 1e-6,
         "{strikes:?} {carts:?}"
@@ -1557,8 +1616,8 @@ fn an_empty_attack_leaves_a_skill_to_its_own_timer() {
 const MDROCK: &str = "enemy_1511_mdrock";
 
 // The shield refresh (first after 17 s, cooldown 17 s) is a 1.333 s cast that takes the place of a ready
-// attack, like any other enemy skill. Shielded (attack speed +50), the blocked mdrock strikes every 3 s,
-// and each refresh leaves a 6 s gap: one past the first 17 s, one 1.333 + 17 s after it.
+// attack, like any other enemy skill. Shielded (attack speed +50), the blocked mdrock strikes every 91 frames,
+// and each refresh leaves a gap of 182: one past the first 17 s, one 1.333 + 17 s after it.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn mdrock_refreshes_its_shield_in_place_of_an_attack() {
@@ -1569,12 +1628,12 @@ fn mdrock_refreshes_its_shield_in_place_of_an_attack() {
     let gaps: Vec<f64> = attacks.windows(2).map(|w| w[1] - w[0]).collect();
     assert!(
         gaps.iter()
-            .all(|g| (g - 3.).abs() < 1e-6 || (g - 6.).abs() < 1e-6),
+            .all(|g| (g - 91. / 30.).abs() < 1e-6 || (g - 182. / 30.).abs() < 1e-6),
         "{attacks:?}"
     );
     let refreshed: Vec<f64> = attacks
         .windows(2)
-        .filter(|w| (w[1] - w[0] - 6.).abs() < 1e-6)
+        .filter(|w| (w[1] - w[0] - 182. / 30.).abs() < 1e-6)
         .map(|w| w[0] + 3.)
         .collect();
     assert_eq!(refreshed.len(), 2, "{attacks:?}");
@@ -1590,9 +1649,8 @@ fn buff_on(buffs: &[(f64, String)], key: &str) -> Option<f64> {
 }
 
 // The crowns' blink and the balloon's takeoff are used only while blocked, on the frame the next melee
-// would start, not when their own timers run out. Blink (first after 15 s) waits for the crowns' 2.8 s
-// melee, takeoff (first after 1 s) for the balloon's 2 s one; their strikes come 0.467 s and 0.7 s into
-// the attack clips.
+// would start. Blink (first after 15 s) waits for the crowns' 2.8 s melee, takeoff (first after 1 s) for
+// the balloon's 2 s one; their strikes come 0.467 s and 0.7 s into the attack clips.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_combat_skill_waits_for_the_melee() {
@@ -1985,7 +2043,7 @@ fn dsdivi_splits_as_its_cast_ends_and_not_when_interrupted() {
     let pack = support::pack();
     let born = births(pack, DSDIVI, 8., &[(1., Poke::Hurt(0.6))]);
     assert!(
-        born.len() == 1 && (born[0] - 1. - 1.833333).abs() < 0.05,
+        born.len() == 1 && (born[0] - 1. - 55. / 30.).abs() < 0.05,
         "{born:?}"
     );
     let stun = [
@@ -2091,7 +2149,7 @@ fn shkrbt_blinks_through_a_half_second_blink_state() {
     let first = hits.iter().find(|h| h.attack).map(|h| h.time - at);
     // Attack (`attackTiming` event 0.433333) begun as the state ends.
     assert!(
-        first.is_some_and(|t| (t - 0.5 - 0.433333).abs() < 0.05),
+        first.is_some_and(|t| (t - 0.5 - 13. / 30.).abs() < 0.05),
         "{first:?} {hits:?}"
     );
 }
@@ -2164,7 +2222,7 @@ fn xdpeng_2_switches_as_its_switch_cast_ends_after_the_unbalance() {
     let pack = support::pack();
     let (ends, egg) = xdpeng_switch(pack, None);
     assert!(
-        egg.is_some_and(|t| (t - ends - 1.666667).abs() < 0.1),
+        egg.is_some_and(|t| (t - ends - 50. / 30.).abs() < 0.1),
         "{ends} {egg:?}"
     );
     let (ends, egg) = xdpeng_switch(pack, Some((0.5, 3.)));
@@ -2212,7 +2270,7 @@ fn xdpeng_2_switch_keeps_its_palsy_stacks_and_ignores_silence() {
         }
     }
     assert!(
-        egg.is_some_and(|t| (t - ends - 1.666667).abs() < 0.1),
+        egg.is_some_and(|t| (t - ends - 50. / 30.).abs() < 0.1),
         "{ends} {egg:?}"
     );
     assert!(
@@ -2294,7 +2352,7 @@ fn vtsk_appear_is_a_cast_on_its_own_timer() {
         .expect("no MultiCombat")
         .time;
     assert!(
-        (multi - 91. / 30. - start - 10.).abs() < 0.1,
+        (multi - 92. / 30. - start - 10.).abs() < 0.1,
         "MultiCombat strikes at {multi}: {hits:?}"
     );
     let melee = hits
@@ -2386,7 +2444,7 @@ const HARCHN: &str = "enemy_1133_harchn";
 // after the spawn and every 1 + 5 s after that.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn harchn_summons_at_the_onattack_of_its_cast() {
+fn harchn_summons_at_the_event_of_its_cast() {
     let pack = support::pack();
     let mut seen: Vec<usize> = Vec::new();
     let mut born: Vec<f64> = Vec::new();
@@ -2415,7 +2473,7 @@ fn harchn_summons_at_the_onattack_of_its_cast() {
 const HLCHGR: &str = "enemy_10087_hlchgr";
 
 // The swordsman tries to enhance itself every 6 s from birth. Each 1 s cast disarms it, adds a stack
-// 0.333 s in and takes 1 of its 5 SP, which never recover, so it casts five times, not ten. A stun 0.1 s
+// 0.333 s in and takes 1 of its 5 SP, which never recover, so it casts five times. A stun 0.1 s
 // into the first cast interrupts it before its stack, and the SP stays spent.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
@@ -2536,8 +2594,11 @@ fn aceel_discharge_keeps_the_timing_it_began_with() {
 fn aceel_discharge_strikes_the_units_in_reach_as_it_began() {
     let pack = support::pack();
     let tiles = [(9, 8), (9, 3)];
+    // Too weak for a neural burst, which would stun the blocker and let the eel go before its discharge.
+    let weak = json!({"atk": 10});
     let discharges = |hits: &[Hit]| -> Vec<(f64, usize)> {
-        hits.iter()
+        // Its arts and its neural damage come as two hits.
+        let mut struck: Vec<(f64, usize)> = hits.iter()
             .filter(|h| {
                 !h.attack
                     && !hits
@@ -2545,13 +2606,15 @@ fn aceel_discharge_strikes_the_units_in_reach_as_it_began() {
                         .any(|o| o.attack && (o.time - h.time).abs() < 1e-6)
             })
             .map(|h| (h.time, h.target))
-            .collect()
+            .collect();
+        struck.dedup();
+        struck
     };
-    let plain = discharges(&watch(pack, ACEEL, &tiles, json!({}), 40., |_, _| {}));
+    let plain = discharges(&watch(pack, ACEEL, &tiles, weak.clone(), 40., |_, _| {}));
     let (first, target) = *plain.first().expect("no Discharge");
     assert_eq!(target, 0, "{plain:?}");
     let bring = first - 2.433333 + 1.;
-    let hits = watch(pack, ACEEL, &tiles, json!({}), first + 0.5, |b, i| {
+    let hits = watch(pack, ACEEL, &tiles, weak.clone(), first + 0.5, |b, i| {
         if (b.time() - bring).abs() < 0.5 / 30. {
             let (x, y) = b.actors()[i].position();
             b.actor_mut(1).set_position((x, y - 0.3));
@@ -2564,11 +2627,11 @@ fn aceel_discharge_strikes_the_units_in_reach_as_it_began() {
     assert_eq!(late, vec![(first, 0)], "{hits:?}");
 }
 
-// The operator with the highest attack is picked 0.4 s into the cast, as it takes effect, not as it
-// begins. One that outgrows the first pick 0.2 s in takes the weakening.
+// The operator with the highest attack is picked 0.4 s into the cast, as it takes effect. One that
+// outgrows the first pick 0.2 s in takes the weakening.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn lfkght_weakens_the_strongest_operator_at_its_on_attack() {
+fn lfkght_weakens_the_strongest_operator_as_its_cast_takes_effect() {
     let pack = support::pack();
     let tiles = [(9, 8), (9, 6)];
     let weakened = |b: &Battle| {

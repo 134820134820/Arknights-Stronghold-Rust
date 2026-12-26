@@ -7,9 +7,21 @@ use std::collections::HashSet;
 const ARMOR: &str = "enemy_9027_acfnca";
 const GEAR: &str = "enemy_9028_acfncb";
 /// The squad summon is a 3.466667 s cast with its event at 2.0 s, the same with or without plates.
-/// The leader's attack interval is longer than the clip, so the clip plays unscaled.
-const SQUAD_CAST: f64 = 3.466667;
+const SQUAD_CAST: f64 = 104. / 30.;
 const SQUAD_EVENT: f64 = 2.;
+/// The leader's launch cast and its event, and the cast that brings new plates.
+const LAUNCH_CAST: f64 = 100. / 30.;
+const LAUNCH_EVENT: f64 = 25. / 30.;
+const SUMMON_CAST: f64 = 2.5;
+/// The ordinary leader calls its plates with the same clip, apart from its attacks: nothing but its death stops it.
+const ARMOR_CAST: Cast = Cast::AttackSpeed { clip: SUMMON_CAST, max_scale: Some(1.) };
+/// A plate's own wind-up before it moves.
+const PLATE_LAUNCH: f64 = 25. / 30.;
+/// A falling plate slams at the first time and has landed at the second: it is no longer invincible and slows operators.
+const PLATE_SLAM: f64 = 1.1;
+const PLATE_LAND: f64 = 3.;
+/// Plates look for operators ahead twice a second.
+const PLATE_LOOK: f64 = 0.5;
 // Fallback edges when a plate has no assigned destination.
 const PLATE_LEFT_EDGE: f64 = 0.2;
 const PLATE_RIGHT_EDGE: f64 = simcore_engine::engine::stage::COLS as f64 - 1.2;
@@ -113,16 +125,46 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 #[derive(Debug)]
 struct Leader {
     armor_check: Option<f64>,
+    /// When the ordinary leader's plates come (ARMOR_CAST).
+    armor_at: Option<f64>,
     launch: f64,
     replace: f64,
     squad: f64,
-    cast: Option<SquadCast>,
+    cast: Option<LeaderCast>,
+    /// Its first turn is still to come: a skill ready at birth goes before the basic attack.
+    fresh: bool,
 }
-/// A squad cast in progress: time since it began, the tiles locked when it began, whether the parts are out.
+impl Leader {
+    /// Any attack event of the leader counts as the one ARMOR_CAST waits for: the plates come now.
+    fn armor_strike(&mut self, now: f64) {
+        if let Some(at) = &mut self.armor_at {
+            *at = at.min(now);
+        }
+    }
+}
+/// A skill cast in progress: time since it began and what comes of it.
 #[derive(Debug)]
-struct SquadCast {
+struct LeaderCast {
     clip: super::helpers::AttackClip,
-    targets: [Option<Tile>; 2],
+    kind: CastKind,
+}
+#[derive(Clone, Copy, Debug)]
+enum CastKind {
+    /// The tiles locked when it began.
+    Squad([Option<Tile>; 2]),
+    /// The hidden leader's launch and new plates take the place of an attack like the squad, each on its own clip.
+    Launch,
+    Armor,
+}
+impl CastKind {
+    /// Its clip's event and end. The clip of the new plates has no event, so they come as it ends.
+    fn times(self, frame: Frame) -> (f64, f64) {
+        match self {
+            Self::Squad(_) => (event_delay(frame, SQUAD_EVENT, 1.), SQUAD_CAST),
+            Self::Launch => (event_delay(frame, LAUNCH_EVENT, 1.), LAUNCH_CAST),
+            Self::Armor => (SUMMON_CAST, SUMMON_CAST),
+        }
+    }
 }
 #[derive(Debug)]
 struct Plate {
@@ -130,7 +172,14 @@ struct Plate {
     dir: f64,
     dest: Option<f64>,
     launched: bool,
-    stopped: bool,
+    /// It has seen an operator level with it or ahead, so it comes down past the last one.
+    seen: bool,
+    look: f64,
+    /// The column it comes down at once it gets there.
+    fall_at: Option<f64>,
+    /// Time since it began to come down.
+    falling: Option<f64>,
+    landed: bool,
     launch: f64,
     passed: HashSet<usize>,
     damage: f64,
@@ -278,6 +327,7 @@ fn highest_block(b: &Battle, i: usize, side: i32) -> Option<Tile> {
 }
 
 fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
+    let dt = b.dt();
     let Params::Leader {
         hidden,
         half,
@@ -293,28 +343,19 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
         return;
     };
     let can_cast = castable(b, i) && b.actors()[i].can_cast_enemy_skill(b.time(), false);
-    let has_plates = plates(b, i).next().is_some();
     let armored = plates(b, i).any(|j| b.actors()[j].content().get::<Plate>().is_some_and(|p| !p.launched));
     let low = *half > 0. && b.actors()[i].hp_ratio() <= *half + 1e-9;
     // A ready squad summon is cast in place of the basic attack, at the moment that attack would begin:
     // the frame before its wind-up starts.
-    let (cooldown, wind) = {
-        let a = &b.actors()[i];
-        let wind = if a.attack_cycle() {
-            0.
-        } else {
-            a.attack_swing()
-                .map_or(0., |(wind, _)| wind)
-        };
-        (a.attack_cooldown(), wind)
-    };
-    let attack_due =
-        cooldown <= 1e-9 || (cooldown > wind + 1e-9 && cooldown - DT <= wind + 1e-9);
+    let attack_due = b.actors()[i].attack_due(b.time());
     let rate = b.actors()[i].slow_down();
+    let (now, armor_cast) = (b.time(), ARMOR_CAST.seconds(&b.actors()[i]));
+    let frame = b.frame();
     let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() else {
         return;
     };
-    // Checked at the start and every 0.5 s until the plates are summoned.
+    s.fresh = false;
+    // Checked at the start and every 0.5 s until the plates are called.
     // The hidden leader always starts with plates.
     let mut summon = false;
     if let Some(left) = &mut s.armor_check {
@@ -322,87 +363,121 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
             summon = *hidden || low;
             *left += 0.5;
         }
-        *left -= DT;
+        *left -= dt;
         if summon {
             s.armor_check = None;
         }
     }
-    let mut launch = false;
-    let mut replace = false;
-    let mut squad = false;
+    if summon && !*hidden {
+        summon = false;
+        s.armor_at = Some(now + armor_cast);
+    }
+    let mut start = None;
     // The cooldown is spent as the cast begins and does not recover while it runs. The basic attack's
     // interval restarts when the cast ends.
     let mut fire = None;
     let mut cast_end = false;
+    let running = s.cast.as_ref().map(|cast| cast.kind);
     if let Some(cast) = s.cast.as_mut() {
-        let (on_attack, ended) = cast.clip.advance(DT, can_cast, SQUAD_EVENT, SQUAD_CAST);
+        let (event, end) = cast.kind.times(frame);
+        let (on_attack, ended) = cast.clip.advance(dt, can_cast, event, end);
         if on_attack {
-            fire = Some(cast.targets);
+            fire = Some(cast.kind);
         }
         if ended {
+            match cast.kind {
+                CastKind::Squad(_) => s.squad = *squad_period,
+                CastKind::Launch => s.launch = *armor_repeat,
+                CastKind::Armor => s.replace = *armor_sp,
+            }
             s.cast = None;
-            s.squad = *squad_period;
             cast_end = true;
         }
-    } else if can_cast {
-        s.squad -= DT;
-        squad = s.squad <= 1e-9 && attack_due;
+    }
+    if fire.is_some() {
+        s.armor_strike(now);
+    }
+    // The call is a change of form too: the squad cast under way is lost.
+    let armor_on = s.armor_at.take_if(|at| now >= *at - 1e-9).is_some();
+    if armor_on && s.cast.take().is_some() {
+        s.squad = *squad_period;
+    }
+    if can_cast && running.is_none() {
+        s.squad -= dt;
     }
     // The launch timer runs only while the armor is on, at the slowed rate. A stun or another hold on
     // casting does not stop the timer; only the cast waits.
-    if armored {
-        s.launch -= DT * rate;
+    if armored && !matches!(running, Some(CastKind::Launch)) {
+        s.launch -= dt * rate;
     }
-    if can_cast {
-        s.replace -= DT;
-        launch = s.launch <= 1e-9 && (has_plates || summon);
-        replace = s.replace <= 1e-9;
-        if launch {
-            s.launch = *armor_repeat;
-        }
-        if replace {
-            s.replace = *armor_sp;
-        }
+    // The SP comes back whatever the leader does but cast.
+    if running.is_none() {
+        s.replace -= dt;
     }
-    if summon {
+    if can_cast && attack_due && running.is_none() {
+        // Launch, new plates, squad, in this order.
+        start = if s.launch <= 1e-9 && armored {
+            Some(CastKind::Launch)
+        } else if s.replace <= 1e-9 {
+            Some(CastKind::Armor)
+        } else if s.squad <= 1e-9 {
+            Some(CastKind::Squad([None; 2]))
+        } else {
+            None
+        };
+    }
+    if summon || armor_on {
         armor_pair(b, i);
     }
-    if launch {
-        let ids: Vec<_> = plates(b, i).collect();
-        for j in ids {
-            if let Some(plate) = b.actor_mut(j).content_mut().get_mut::<Plate>() {
-                plate.launched = true;
-            }
-        }
-    }
-    if replace {
-        kill_plates(b, i);
-        armor_pair(b, i);
+    if armor_on {
+        b.actor_mut(i).switch_enemy_mode(1);
     }
     if cast_end {
         // The next basic attack begins one full interval after the cast ends and lands its wind-up later.
         let a = b.actor_mut(i);
-        a.set_attack_timing(a.attack_period() + wind, None);
+        a.restart_attack(true);
     }
+    let squad = matches!(start, Some(CastKind::Squad(_)));
     if squad {
         let targets = [highest_block(b, i, -1), highest_block(b, i, 1)];
-        if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() {
-            if targets.iter().any(Option::is_some) {
-                s.cast = Some(SquadCast { clip: Default::default(), targets });
-            } else if *squad_sp {
-                s.squad = *squad_period;
-            }
+        start = targets.iter().any(Option::is_some).then_some(CastKind::Squad(targets));
+    }
+    if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() {
+        if let Some(kind) = start {
+            s.cast = Some(LeaderCast { clip: Default::default(), kind });
+        } else if squad && *squad_sp {
+            s.squad = *squad_period;
         }
     }
-    // The parts come out at the clip's attack event, around the tiles locked as the cast began.
-    for (r, c) in fire.into_iter().flatten().flatten() {
-        for &(dr, dc) in &AROUND[1..=(*squad_count).min(4)] {
-            gear(b, i, key, (r + dr, c + dc), (r, c));
+    match fire {
+        // The parts come out at the clip's attack event, around the tiles locked as the cast began.
+        Some(CastKind::Squad(targets)) => {
+            for (r, c) in targets.into_iter().flatten() {
+                for &(dr, dc) in &AROUND[1..=(*squad_count).min(4)] {
+                    gear(b, i, key, (r + dr, c + dc), (r, c));
+                }
+            }
         }
+        Some(CastKind::Launch) => {
+            let ids: Vec<_> = plates(b, i).collect();
+            for j in ids {
+                b.after_effect(event_delay(b.frame(), PLATE_LAUNCH, 1.), false, move |b| {
+                    if let Some(plate) = b.actor_mut(j).content_mut().get_mut::<Plate>() {
+                        plate.launched = true;
+                    }
+                });
+            }
+        }
+        Some(CastKind::Armor) => {
+            kill_plates(b, i);
+            armor_pair(b, i);
+        }
+        None => {}
     }
 }
 
-/// Between the two plates, once either has stopped, operators are slowed. The first plate up holds it for both.
+/// Between the two plates, once either has landed, units are slowed, target-free ones too, trap-or-item summons
+/// excepted. The first plate up holds it for both.
 fn hold_bound(b: &mut Battle, i: usize, aspd: f64) {
     let gap = bound_gap(b, i);
     let y = b.actors()[i].y;
@@ -416,8 +491,7 @@ fn hold_bound(b: &mut Battle, i: usize, aspd: f64) {
             let a = &b.actors()[j];
             gap.is_some_and(|(left, right)| {
                 a.alive
-                    && !a.is_enemy()
-                    && !a.is_device()
+                    && a.is_default_ally()
                     && a.x >= left - 1e-6
                     && a.x <= right + 1e-6
                     && (a.y - y).abs() <= BOUND_HALF
@@ -431,13 +505,13 @@ fn bound_gap(b: &Battle, i: usize) -> Option<(f64, f64)> {
     let plate = |j: usize| b.actors()[j].content().get::<Plate>();
     let mut alive = plates(b, plate(i)?.parent?);
     let (first, other) = (alive.next()?, alive.next()?);
-    let stopped = [first, other].iter().any(|&j| plate(j).is_some_and(|p| p.stopped));
+    let landed = [first, other].iter().any(|&j| plate(j).is_some_and(|p| p.landed));
     let (x, ox) = (b.actors()[first].x, b.actors()[other].x);
-    (first == i && stopped).then(|| (x.min(ox), x.max(ox)))
+    (first == i && landed).then(|| (x.min(ox), x.max(ox)))
 }
 
-// Counts the HP actually removed. The quotient is a fixed-point value, not a stack count,
-// and the remainder carries into the next damage calculation.
+// Every `threshold` HP removed adds `step`, in proportion. The remainder carries into the next damage
+// calculation.
 fn plate_damage(b: &mut Battle, j: usize, removed: f64) {
     if b.hook_owner() != Some(j) {
         return;
@@ -459,6 +533,7 @@ fn plate_damage(b: &mut Battle, j: usize, removed: f64) {
 }
 
 fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
+    let dt = b.dt();
     let Params::Armor {
         speed,
         drift,
@@ -472,21 +547,43 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
     let can_cast = castable(b, i);
     let born = b.actors()[i].buffs().iter().any(|buff| buff.key == simcore_engine::engine::BORN_STATE);
     let (x, y) = b.actors()[i].position();
+    let (row, col) = b.actors()[i].tile();
+    // A factor on the plate's own movement speed.
+    let speed = b.actors()[i].movement_speed() * speed * 0.5; // movement speed 1 is 0.5 tiles per second
     let Some(s) = b.actor_mut(i).content_mut().get_mut::<Plate>() else {
         return;
     };
     let parent = s.parent;
     let mut next = x;
+    let mut fell = false;
     let mut slammed = false;
+    let mut landed = false;
+    if let Some(time) = &mut s.falling
+        && !s.landed
+    {
+        let before = *time;
+        *time += dt;
+        slammed = before < PLATE_SLAM - 1e-6 && *time >= PLATE_SLAM - 1e-6;
+        landed = *time >= PLATE_LAND - 1e-6;
+        s.landed = landed;
+    }
     // The end of the fall stops the outward flight and removes invincibility.
     // The separate inverse movement continues afterwards.
     if s.launched && !born && s.pending > 0. {
-        let amount = s.pending.min(drift * DT);
+        let amount = s.pending.min(drift * dt);
         s.pending -= amount;
         next -= s.dir * amount;
     }
-    if s.launched && !s.stopped && !born {
-        next += s.dir * speed * DT;
+    if s.launched && s.falling.is_none() && !born {
+        next += s.dir * speed * dt;
+        // Operators ahead, over the rows the plate covers.
+        let dir = s.dir as i32;
+        s.look -= dt;
+        let look = s.look <= 1e-9;
+        if look {
+            s.look += PLATE_LOOK;
+        }
+        let (seen, waiting) = (s.seen, s.fall_at.is_none());
         let centre = next - s.dir * 0.5;
         let mut passed = std::mem::take(&mut s.passed);
         let edge = s
@@ -497,32 +594,49 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
         if edge && let Some(dest) = s.dest {
             next = dest;
         }
+        let ahead = |from: i32| {
+            b.actors().iter().any(|a| {
+                let (r, c) = a.tile();
+                a.is_operator() && a.is_alive() && (r - row).abs() <= 1 && (c - col) * dir >= from
+            })
+        };
+        let (sees, none_ahead) = (look && !seen && ahead(0), look && seen && waiting && !ahead(1));
+        // A summon passed does not count.
         for (j, a) in b.actors().iter().enumerate() {
-            if a.alive
-                && !a.is_enemy()
-                && !a.is_device()
+            if a.is_operator()
+                && a.alive
                 && (a.x - centre).abs() <= 0.5 + 1e-9
                 && (a.y - y).abs() <= PLATE_HALF
             {
                 passed.insert(j);
             }
         }
-        slammed = edge || passed.len() >= *limit as usize;
+        let full = passed.len() >= *limit as usize;
         if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Plate>() {
             s.passed = passed;
-            s.stopped = slammed;
+            s.seen |= sees;
+            if waiting && (none_ahead || full) {
+                s.fall_at = Some(f64::from(col));
+            }
+            fell = edge || s.fall_at.is_some_and(|at| (next - at) * s.dir >= -1e-9);
+            if fell {
+                s.falling = Some(0.);
+            }
         }
     }
     if next != x {
         b.reposition_enemy(i, (next, y));
     }
-    if slammed {
-        let a = b.actor_mut(i);
-        a.remove("reg:hold");
+    if fell {
         let mut stop = Buff::new("reg:flyhold", Value::Null);
         stop.flags = json!({"noMove":true});
         stop.persist = true;
-        a.put(stop);
+        b.actor_mut(i).put(stop);
+    }
+    if landed {
+        b.actor_mut(i).remove("reg:hold");
+    }
+    if slammed {
         let targets: Vec<_> = area_allies(b, i, next, y, PLATE_HALF + SLAM_HALF)
             .filter(|&j| {
                 (b.actors()[j].x - next).abs() <= SLAM_HALF + 1e-9
@@ -555,7 +669,7 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
     // The launch does not start while the plate is silenced.
     let can_launch = can_cast_skill(&b.actors()[i], b.time(), "Launch");
     if can_cast && let Some(s) = b.actor_mut(i).content_mut().get_mut::<Plate>() {
-        s.launch -= DT;
+        s.launch -= dt;
         if s.launch <= 1e-9 && can_launch {
             s.launched = true;
         }
@@ -577,10 +691,12 @@ pub(super) const HOOKS: Hooks = Hooks {
             b.actor_mut(i).put(bound);
             b.actor_mut(i).content_mut().insert(Leader {
                 armor_check: Some(0.),
+                armor_at: None,
                 launch: *armor_launch,
                 replace: *armor_sp,
                 squad: *squad_clock,
                 cast: None,
+                fresh: true,
             })
         }
         Some(&Params::Armor { ref launch_sp, bound, .. }) => {
@@ -596,7 +712,11 @@ pub(super) const HOOKS: Hooks = Hooks {
                 dir: 1.,
                 dest: None,
                 launched: false,
-                stopped: false,
+                seen: false,
+                look: 0.,
+                fall_at: None,
+                falling: None,
+                landed: false,
                 launch: *launch_sp,
                 passed: HashSet::new(),
                 damage: 0.,
@@ -608,10 +728,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         None => {}
     }),
     attack_profile: Some(|a, ability| EnemyAttackProfile {
-        projectile_speed: matches!(ability.config::<Params>(), Some(Params::Leader { .. })).then_some(4.),
         radius: matches!(ability.config::<Params>(), Some(Params::Leader { .. })).then_some(30.),
         // No basic attack begins while the squad cast runs.
-        suppress: a.content().get::<Leader>().is_some_and(|s| s.cast.is_some()),
+        suppress: a.content().get::<Leader>().is_some_and(|s| s.cast.is_some() || s.fresh),
         ..Default::default()
     }),
     tick: Some(|b, i, ability| match ability.config::<Params>() {
@@ -646,6 +765,12 @@ pub(super) const HOOKS: Hooks = Hooks {
         {
             used.0 = true;
             event.multiplier *= scale;
+        }
+    }),
+    after_attack: Some(|b, i, _, _| {
+        let now = b.time();
+        if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() {
+            s.armor_strike(now);
         }
     }),
     dealt: Some(

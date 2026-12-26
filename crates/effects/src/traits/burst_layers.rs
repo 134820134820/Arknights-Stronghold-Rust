@@ -48,9 +48,9 @@ pub(super) fn install(h: &mut Hooks) {
                 let grant = t.grant.clone();
                 if b.actors()[unit].alive
                     && (if around {
-                        b.inside_range(unit, target, AROUND_8)
+                        b.inside_range(unit, target, X4)
                     } else {
-                        b.in_current_range(unit, target)
+                        b.in_garrison_range(unit, target, true)
                     })
                 {
                     grant.fire(b, unit);

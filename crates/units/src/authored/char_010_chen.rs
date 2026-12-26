@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, SpGainOptions, SpSource};
 
 const S1: &str = "skchr_chen_1";
 const S2: &str = "skchr_chen_2";
@@ -127,6 +127,7 @@ fn slash_target(b: &Battle, i: usize) -> Option<usize> {
 }
 
 fn skill_tick(b: &mut Battle, i: usize) {
+    let dt = b.dt();
     let Some(c) = b.actors()[i].unit_config::<Chen>() else {
         return;
     };
@@ -138,7 +139,7 @@ fn skill_tick(b: &mut Battle, i: usize) {
     else {
         return;
     };
-    slashes.elapsed += DT;
+    slashes.elapsed += dt;
     if slashes.count == c.slashes {
         return;
     }

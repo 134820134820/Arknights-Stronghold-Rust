@@ -86,7 +86,7 @@ mod tests {
     // Each active stack contributes to every bonus from this aura.
     #[test]
     fn stack_aura_apoptosis_rider_multiplies_valid_stacks() {
-        // Real talent: [attr_buff].atk 0.1, max_valid_stack_cnt 5, aura.ep_damage_ratio 0.1; creation ATK 1000.
+        // [attr_buff].atk 0.1, max_valid_stack_cnt 5, aura.ep_damage_ratio 0.1; creation ATK 1000.
         let (ratio, cap, attack) = (0.1, 5., 1000.);
         for (carts, expected) in [(1, 100.), (3, 300.), (5, 500.), (7, 500.)] {
             let stacks = valid_stacks(carts, cap);

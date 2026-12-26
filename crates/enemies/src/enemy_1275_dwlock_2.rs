@@ -45,6 +45,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     // DeathEye takes the place of an attack and locks one target for the whole channel.
     attack_turn: Some(|battle, source, ability, _| {
+        let dt = battle.dt();
         let skill = &ability.config::<Params>()?.skill;
         let actor = &battle.actors()[source];
         let left = skill_timer(actor, "DeathEye").unwrap_or(num(skill, "initCooldown", 0.));
@@ -65,18 +66,17 @@ pub(super) const HOOKS: Hooks = Hooks {
         begin_skill(actor, "DeathEye", cooldown, f64::INFINITY);
         let serial = cast_serial(actor, "DeathEye");
         // If the target dies the line breaks, but the cast still lasts one attack interval from its start. It
-        // then ends
-        // without the burst.
-        let line_end = now + DT + actor.interval();
+        // then ends without the burst.
+        let line_end = now + dt + actor.interval();
         let mut buff = Buff::new(CHANNEL, Value::Null);
         buff.flags = json!({"disarm": true});
         buff.hold_route_movement = true; // stops its walk, while waits on the route keep running
         buff.persist = true;
         actor.put(buff);
-        let throw = now + DT + PRE_DELAY;
+        let throw = now + dt + PRE_DELAY;
         let mut connect = f64::INFINITY;
         let mut pulses = 0.;
-        battle.every_effect(DT, false, move |battle| {
+        battle.every_effect(dt, false, move |battle| {
             let now = battle.time();
             // Silence does not break it: the enemy is immune to silence while casting.
             if !cast_live(&battle.actors()[source], "DeathEye", serial) {

@@ -4,9 +4,9 @@
 // stun do not suppress the passive. The bomb
 // lands after 0.5 s and hits every opposing
 // ground unit within one tile for physical
-// damage equal to twice ATK. The simulation
-// uses ATK at launch and lets a falling bomb
-// land even if its source dies in flight.
+// damage equal to twice ATK at launch. A
+// falling bomb lands even if its source dies
+// in flight.
 use super::*;
 
 const FLIGHT: f64 = 0.5; // Delay between dropping the bomb and impact.
@@ -20,7 +20,7 @@ pub(super) struct Params {
 
 pub(super) fn read(input: AbilityInput<'_>) -> Params {
     Params {
-        interval: input.talent_or("Passive.interval", 2.5).max(DT),
+        interval: input.talent_or("Passive.interval", 2.5).max(CLIP_FRAME),
         radius: input.talent_or("Passive.range_radius", 1.),
         scale: input.talent_or("Passive.atk_scale", 2.),
     }
@@ -46,12 +46,13 @@ pub(super) fn bomb(battle: &mut Battle, source: usize, at: (f64, f64), radius: f
 }
 
 fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
+    let dt = battle.dt();
     let Some(p) = ability.config::<Params>() else {
         return;
     };
     let actor = battle.actor_mut(source);
     let clock = &mut actor.content_mut().get_or_default::<Clock>().0;
-    *clock += DT;
+    *clock += dt;
     if *clock + 1e-9 < p.interval {
         return;
     }

@@ -134,7 +134,7 @@ fn choose_attack(b: &mut Battle, i: usize) -> bool {
         return true;
     }
     let p = a.tile();
-    // At most 70% HP, the lowest first.
+    // Below 70% HP, the lowest first.
     let best = b
         .actors()
         .iter()
@@ -144,7 +144,7 @@ fn choose_attack(b: &mut Battle, i: usize) -> bool {
                 && !v.hidden
                 && !v.device
                 && !v.is_enemy()
-                && v.hp_ratio() <= 0.7 + 1e-9
+                && v.hp_ratio() <= f64::from(0.7_f32)
                 && if *j == i {
                     !v.flag(Flag::HealFree)
                 } else {

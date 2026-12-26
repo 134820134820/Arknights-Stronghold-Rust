@@ -596,7 +596,6 @@ pub fn build_normal_wave(gd: &GameData, rng: &mut Rng, factions: &Value, round: 
         round,
         template,
         gd.combat_time_limit(round),
-        None,
     )
 }
 
@@ -622,42 +621,16 @@ pub fn boss_template<'a>(
     }
 }
 
+/// Every group of a leader round, a lone co-op seat included, fights the level its mode lists for that leader.
 pub fn build_boss_wave(
     gd: &GameData,
     rng: &mut Rng,
     factions: &Value,
     round: i32,
     boss_id: &str,
-    solo: bool,
 ) -> Result<Wave, String> {
     let template = boss_template(gd, round, boss_id)?;
-    let single = template
-        .filter(|s| solo && !s.ends_with("_s"))
-        .map(|s| format!("{s}_s"));
-    let paired = template
-        .filter(|_| !solo)
-        .and_then(|s| s.strip_suffix("_s"));
-    let template = single
-        .as_deref()
-        .filter(|s| gd.wave(s).is_some())
-        .or(paired.filter(|s| gd.wave(s).is_some()))
-        .or(template);
-    // A lone co-op seat uses the solo routes but the co-op overrides.
-    let own = template
-        .filter(|_| !gd.is_solo())
-        .and_then(|s| s.strip_suffix("_s"))
-        .and_then(|s| gd.wave(s))
-        .map(|w| &w["overrides"])
-        .filter(|v| v.is_object() || v.is_array());
-    Ok(make_wave(
-        gd,
-        rng,
-        factions,
-        round,
-        template,
-        f64::INFINITY,
-        own,
-    ))
+    Ok(make_wave(gd, rng, factions, round, template, f64::INFINITY))
 }
 
 fn make_wave(
@@ -667,14 +640,13 @@ fn make_wave(
     round: i32,
     template: Option<&str>,
     time_limit: f64,
-    overrides: Option<&Value>,
 ) -> Wave {
     let tpl = template.and_then(|s| gd.wave(s));
     let pick = tpl.and_then(|_| round_pick(gd, rng, factions, round));
     let tpl = tpl.unwrap_or(&Value::Null);
     let (spawns, actions) = template_spawns(gd, tpl, round, pick.as_ref());
     let entries = entries_view(gd, pick.as_ref());
-    let overrides = overrides.unwrap_or(&tpl["overrides"]);
+    let overrides = &tpl["overrides"];
     Wave {
         template_id: template.map(str::to_owned),
         spawns,
@@ -1130,12 +1102,11 @@ fn a_leader_without_a_template_in_the_round_is_refused() {
     // A round that lists no leader templates has no wave to refuse.
     assert_eq!(boss_template(&gd, 3, "boss_13"), Ok(None));
     let mut rng = Rng::new(1);
-    assert!(build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_13", true).is_err());
-    assert!(build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_8", true).is_err());
-    assert!(build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_8", false).is_err());
-    let none_wave = build_boss_wave(&gd, &mut rng, &json!({}), 3, "boss_13", true).unwrap();
+    assert!(build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_13").is_err());
+    assert!(build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_8").is_err());
+    let none_wave = build_boss_wave(&gd, &mut rng, &json!({}), 3, "boss_13").unwrap();
     assert!(none_wave.template_id.is_none());
-    let wave = build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_16", true).unwrap();
+    let wave = build_boss_wave(&gd, &mut rng, &json!({}), 15, "boss_16").unwrap();
     assert_eq!(wave.template_id.as_deref(), Some("h08_06"));
 }
 
@@ -1159,7 +1130,7 @@ fn an_unreplaced_template_enemy_is_an_invalid_action_that_still_hosts_bounties()
     );
     let wave_with = |pick: Value| {
         let source = json!({"picks": [null, pick]});
-        make_wave(&gd, &mut Rng::new(1), &source, 1, Some("w"), 30., None)
+        make_wave(&gd, &mut Rng::new(1), &source, 1, Some("w"), 30.)
     };
     let invalid = |w: &Wave, i: i32| {
         let a = w

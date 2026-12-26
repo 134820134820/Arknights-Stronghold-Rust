@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealOptions, SkippedDamageFilter,
+    AttackType, Battle, Buff, BuffTicker, DamageEvent, Flag, HealOptions, SkippedDamageFilter,
     StaticEnemy,
 };
 use simcore_model::math::hypot;
@@ -143,7 +143,12 @@ fn dot_tick(battle: &mut Battle, target: usize, buff: &Buff) {
     battle.deal_damage(target, event);
 }
 
-// 萃血: a new hit extends the periodic damage without resetting its clock, and steals max HP.
+fn steal_key(source: usize) -> String {
+    format!("etlchi:steal:{}", source + 1)
+}
+
+// 萃血: a new hit extends the periodic damage without resetting its clock, and steals max HP. What one enemy
+// loses is capped, and so is her own gain, however many enemies it comes from.
 fn steal(battle: &mut Battle, source: usize, target: usize, config: Entlechia) {
     let target_actor = &battle.actors()[target];
     if config.dot > 0. {
@@ -172,25 +177,20 @@ fn steal(battle: &mut Battle, source: usize, target: usize, config: Entlechia) {
         .content()
         .get::<TalentState>()
         .map_or(0., |state| state.stolen);
-    let amount = config
-        .steal
-        .min(config.steal_cap - stolen)
-        .min((target_actor.max_hp() - 1.).floor());
-    if amount <= 0. || target_actor.is_boss() {
-        return;
-    }
-    let key = format!("etlchi:steal:{}", source + 1);
+    let key = steal_key(source);
     let prior = target_actor
         .buffs()
         .iter()
         .find(|buff| buff.key == key)
-        .map_or(0., |buff| -n(buff.mods(), "hpFlat", 0.));
-    let mut loss = Buff::new(&key, json!({"hpFlat": -(prior + amount)}));
-    loss.keep_current_hp = true;
-    battle.actor_mut(target).put(loss);
+        .map_or(0., |buff| -n(buff.mods(), "hpFinal", 0.));
+    let amount = config.steal.min(config.steal_cap - prior);
+    if amount <= 0. {
+        return;
+    }
+    battle.actor_mut(target).put(Buff::new(&key, json!({"hpFinal": -(prior + amount)})));
     let actor = battle.actor_mut(source);
     actor.content_mut().get_or_default::<TalentState>().stolen = stolen + amount;
-    actor.put(Buff::new("etlchi:gain", json!({"hpFlat": stolen + amount})));
+    actor.put(Buff::new("etlchi:gain", json!({"hpFinal": (stolen + amount).min(config.steal_cap)})));
 }
 
 // 重盈: one heal per deployment, on falling to the HP threshold.
@@ -274,6 +274,7 @@ fn start_sickles(b: &mut Battle, owner: usize) {
 }
 
 fn tick_sickles(b: &mut Battle, owner: usize, _: &SkillContent) {
+    let dt = b.dt();
     let Some(config) = b.actors()[owner]
         .unit_config::<Entlechia>()
         .and_then(|c| c.sickle)
@@ -287,11 +288,11 @@ fn tick_sickles(b: &mut Battle, owner: usize, _: &SkillContent) {
     else {
         return;
     };
-    state.elapsed += DT;
+    state.elapsed += dt;
     if state.elapsed < config.interval - 1e-9 {
         return;
     }
-    // The minimum interval exceeds DT, so a tick can emit only one pulse per carrier.
+    // The minimum interval exceeds a frame, so a tick can emit only one pulse per carrier.
     state.elapsed -= config.interval;
     for carrier in [Some(owner), state.other].into_iter().flatten() {
         let a = &b.actors()[carrier];
@@ -329,7 +330,7 @@ fn start(b: &mut Battle, owner: usize, skill: &SkillContent) {
         return;
     };
     let mut targets = b.range_targets_in_index_order(owner, true);
-    targets.retain(|&i| !b.actors()[i].is_boss() && candle(b, i).is_none());
+    targets.retain(|&i| candle(b, i).is_none());
     targets.sort_by(|&i, &j| {
         b.actors()[j]
             .hp()
@@ -434,6 +435,17 @@ pub(super) fn install(hooks: &mut Hooks) {
 
 fn install_entlechia(b: &mut Battle, owner: usize) {
     let hooks = b.hooks_mut();
+    // As she leaves her gain goes, and with it the losses derived from it: every enemy has its own again.
+    hooks.on_death.on_owned(owner, 0, false, |b, unit| {
+        if b.hook_owner() == Some(unit) {
+            let key = steal_key(unit);
+            for j in 0..b.actors().len() {
+                if b.actors()[j].buffs().iter().any(|buff| buff.key == key) {
+                    b.actor_mut(j).remove(&key);
+                }
+            }
+        }
+    });
     hooks.on_deploy.on_owned(owner, 0, false, |b, unit, _| {
         if b.hook_owner() == Some(unit) {
             b.actor_mut(unit)

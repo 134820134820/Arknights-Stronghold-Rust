@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Battle, Buff, DT, DamageEvent, Flag, TileCoverage, hooks::Hooks,
+    Attr, Battle, Buff, DamageEvent, Flag, TileCoverage, hooks::Hooks,
 };
 use simcore_model::grid::Tile;
 use std::collections::BTreeMap;
@@ -228,8 +228,10 @@ struct Current {
 struct Currents(Vec<Current>);
 
 fn launch_currents(b: &mut Battle, i: usize, point: (f64, f64)) {
+    // 0.28 s after each.
+    let gap = b.frame().wait(0.28);
     let deployment = b.actors()[i].deployment();
-    for (index, direction) in ADJACENT.into_iter().enumerate() {
+    for (index, direction) in (0..).zip(ADJACENT) {
         let spawn = move |b: &mut Battle| {
             let a = &b.actors()[i];
             if a.alive && !a.hidden && a.deployment() == deployment {
@@ -246,15 +248,17 @@ fn launch_currents(b: &mut Battle, i: usize, point: (f64, f64)) {
                     });
             }
         };
-        b.after_effect((1 + 8 * index) as f64 * DT, false, spawn);
+        b.after_effect(f64::from(1 + gap * index) * b.dt(), false, spawn);
     }
 }
 
-fn can_hit_again(now: f64, last: f64) -> bool {
-    now - last >= 19. * DT - 1e-9
+/// A current hits the same enemy again after 0.6 s, on the frame after.
+fn can_hit_again(now: f64, last: f64, dt: f64) -> bool {
+    now - last >= 0.6 + dt - 1e-9
 }
 
 fn tick_currents(b: &mut Battle, i: usize, c: Leizi) {
+    let dt = b.dt();
     let Some(currents) = b.actor_mut(i).content_mut().get_mut::<Currents>() else {
         return;
     };
@@ -262,13 +266,13 @@ fn tick_currents(b: &mut Battle, i: usize, c: Leizi) {
     let tile_at = |(x, y): (f64, f64)| ((y + 0.5).floor() as i32, (x + 0.5).floor() as i32);
     currents.retain_mut(|current| {
         let a = &b.actors()[i];
-        current.life -= DT;
+        current.life -= dt;
         if current.life <= 1e-9 || !a.alive || a.hidden || a.deployment() != current.deployment {
             return false;
         }
         let (x, y) = current.point;
         let (dr, dc) = current.direction;
-        let next = (x + f64::from(dc) * DT, y + f64::from(dr) * DT);
+        let next = (x + f64::from(dc) * dt, y + f64::from(dr) * dt);
         let tile = tile_at(next);
         if tile != tile_at(current.point)
             && (!b.battlefield().inside(tile)
@@ -287,7 +291,7 @@ fn tick_currents(b: &mut Battle, i: usize, c: Leizi) {
                 || current
                     .last_hits
                     .get(&j)
-                    .is_some_and(|&last| !can_hit_again(now, last))
+                    .is_some_and(|&last| !can_hit_again(now, last, dt))
             {
                 continue;
             }
@@ -505,7 +509,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.set_dynamic_skill_grid(i, flood_grid);
         }
         if id == Some(S1) {
-            // 充能耗尽前特性不重置: keep the ramp across the trait's reset while a charge remains.
+            // Keep the ramp across the trait's reset while a charge remains.
             keep_s1_ramp(b, i);
         }
         if id == Some(S3) {
@@ -549,9 +553,10 @@ fn keep_s1_ramp(b: &mut Battle, i: usize) {
 
 #[test]
 fn a_stationary_target_can_take_five_hits_per_current() {
+    let dt = simcore_engine::engine::Frame::FIELD.seconds;
     let mut hits = vec![0];
     for frame in 1..93 {
-        if can_hit_again(frame as f64 * DT, *hits.last().unwrap() as f64 * DT) {
+        if can_hit_again(frame as f64 * dt, *hits.last().unwrap() as f64 * dt, dt) {
             hits.push(frame);
         }
     }

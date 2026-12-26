@@ -59,7 +59,7 @@ impl Watch {
             return;
         };
         if cost > self.minimum && self.scale > 0. && self.scale < 1. {
-            // The blackboard integer read floors the float before writing SP.
+            // The discounted cost is rounded down in single precision.
             let discounted = (cost as f32 * self.scale as f32).floor() as f64;
             a.set_sp_cost(discounted.max(self.minimum));
             let unit = self.unit;
@@ -89,8 +89,8 @@ impl Watch {
 mod tests {
     use super::*;
 
-    // The watch multiplies attack speed (aspdPct): with +60 from elsewhere the skill-time speed is
-    // (100 + 60) x 0.75 = 120, not 100 + 60 - 25 = 135.
+    // The watch multiplies attack speed (aspdPct): with +60 from elsewhere the skill-time speed is (100 + 60)
+    // x 0.75 = 120.
     #[test]
     fn watch_slow_is_an_attack_speed_multiplier() {
         let watch = Watch::read(

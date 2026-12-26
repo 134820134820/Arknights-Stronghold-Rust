@@ -61,7 +61,7 @@ pub(super) fn configure(
         }
         S3 => {
             skill.range = grid(&sd["rangeGrid"]);
-            // Season S3 description: two additional targets.
+            // S3 attacks two additional targets.
             skill.max_targets = Some(3);
             attack_bonus(skill, bb);
             skill.attack.enabled = true;
@@ -226,6 +226,9 @@ fn feather(b: &mut Battle, i: usize, j: usize, c: Qiubai) {
     b.actor_mut(j).put(buff);
 }
 
+/// Radius, in tiles, of the burst around the enemy that bears the feather.
+const FEATHER_RADIUS: f64 = 1.7;
+
 fn burst(b: &mut Battle, j: usize, feather: &Buff) {
     let i = feather.source.unwrap();
     let scale = b.actors()[i].unit_config::<Qiubai>().unwrap().feather_scale;
@@ -233,7 +236,7 @@ fn burst(b: &mut Battle, j: usize, feather: &Buff) {
     for target in 0..b.actors().len() {
         let a = &b.actors()[target];
         let (dx, dy) = (a.x - x, a.y - y);
-        if a.is_area_target() && !a.stealthed() && dx * dx + dy * dy <= 1.2 * 1.2 + 1e-9 {
+        if a.is_area_target() && !a.stealthed() && dx * dx + dy * dy <= FEATHER_RADIUS * FEATHER_RADIUS + 1e-9 {
             let kind = if target == j { AttackType::Normal } else { AttackType::Splash };
             damage(b, i, target, DamageType::Arts, scale, vec!["skill"], kind);
         }

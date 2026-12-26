@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, Attr, Battle, Buff, DT, DamageEvent, Flag, SpGainOptions, SpSource, TileCoverage, Grant};
+    Actor, Attr, Battle, Buff, DamageEvent, Flag, SpGainOptions, SpSource, TileCoverage, Grant};
 use simcore_model::math::{atan2, cos, hypot, sin};
 use std::{cell::RefCell, rc::Rc};
 
@@ -165,9 +165,9 @@ fn release(a: &Actor, drones: &mut Vec<Drone>, count: usize) {
 }
 
 impl Drone {
-    fn accelerate(&mut self, flight: Flight) -> f64 {
-        let speed = (self.speed + flight.acceleration * DT).min(flight.maximum);
-        let distance = ((self.speed + speed) / 2.) * DT;
+    fn accelerate(&mut self, dt: f64, flight: Flight) -> f64 {
+        let speed = (self.speed + flight.acceleration * dt).min(flight.maximum);
+        let distance = ((self.speed + speed) / 2.) * dt;
         self.speed = speed;
         distance
     }
@@ -177,13 +177,13 @@ impl Drone {
         self.position.1 += self.heading.1 * distance;
     }
 
-    fn circle(&mut self) {
+    fn circle(&mut self, dt: f64) {
         let (x, y) = self.position;
         let (hx, hy) = self.heading;
         let (cx, cy) = *self
             .orbit
             .get_or_insert((x - hy * ORBIT_RADIUS, y + hx * ORBIT_RADIUS));
-        let angle = atan2(y - cy, x - cx) + (ORBIT_SPEED / ORBIT_RADIUS) * DT;
+        let angle = atan2(y - cy, x - cx) + (ORBIT_SPEED / ORBIT_RADIUS) * dt;
         let (s, c) = (sin(angle), cos(angle));
         self.position = (cx + ORBIT_RADIUS * c, cy + ORBIT_RADIUS * s);
         self.heading = (-s, c);
@@ -213,11 +213,12 @@ fn pick(b: &Battle, i: usize, d: &Drone) -> Option<usize> {
 }
 
 fn fly(b: &mut Battle, i: usize, c: Lappland, d: &mut Drone) {
-    d.cooldown = (d.cooldown - DT).max(0.);
+    let dt = b.dt();
+    d.cooldown = (d.cooldown - dt).max(0.);
     if matches!(d.leg, Leg::Spread) {
-        let distance = d.accelerate(SPREAD);
+        let distance = d.accelerate(dt, SPREAD);
         d.advance(distance);
-        d.age += DT;
+        d.age += dt;
         if d.age + 1e-9 < c.spread_time {
             return;
         }
@@ -242,7 +243,7 @@ fn fly(b: &mut Battle, i: usize, c: Lappland, d: &mut Drone) {
     }
     if matches!(d.leg, Leg::Seek) {
         let Some(j) = pick(b, i, d) else {
-            d.circle();
+            d.circle(dt);
             return;
         };
         d.leg = Leg::Chase(j);
@@ -251,7 +252,7 @@ fn fly(b: &mut Battle, i: usize, c: Lappland, d: &mut Drone) {
     }
     let target = match d.leg {
         Leg::Chase(j) => {
-            let distance = d.accelerate(CHASE);
+            let distance = d.accelerate(dt, CHASE);
             let a = &b.actors()[j];
             if a.body_distance(d.position.0, d.position.1) > distance + 1e-9 {
                 let (x, y) = a.position();
@@ -315,6 +316,7 @@ fn hold_slow(b: &mut Battle, i: usize, c: Lappland) {
 }
 
 fn formation_tick(b: &mut Battle, i: usize, c: Lappland) {
+    let dt = b.dt();
     let Some(formation) = b.actors()[i]
         .content()
         .get::<State>()
@@ -343,7 +345,7 @@ fn formation_tick(b: &mut Battle, i: usize, c: Lappland) {
         return;
     }
     let nearby = near_drones(b, &f.drones, c.radius);
-    f.pulse += DT;
+    f.pulse += dt;
     if f.pulse + 1e-9 < PULSE_INTERVAL {
         return;
     }

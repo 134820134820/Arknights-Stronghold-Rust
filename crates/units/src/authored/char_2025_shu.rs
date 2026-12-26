@@ -363,7 +363,7 @@ fn harvest(b: &mut Battle, i: usize, c: Shu) {
     state.sown = sown_count.min(c.harvest_limit);
     b.actor_mut(i).content_mut().insert(state);
     let a = &b.actors()[i];
-    if a.attack_cooldown() <= 0.
+    if a.attack_ready()
         && a.can_act()
         && !a.flag(Flag::Disarm)
         && b.attack_range_candidates(i).is_empty()

@@ -24,9 +24,9 @@ pub const LEADER_TIME_SCALE: f64 = 1.5;
 /// Countdown seconds a solo leader round spends on its entrance before the battle starts.
 const SOLO_LEADER_ENTRY_SECONDS: f64 = 5.;
 
-/// Rounds whose countdown differs from the season tables: (round, listed, shown in game).
+/// Rounds with their own countdown: (round, seconds in the season tables, countdown seconds).
 const ROUND_CLOCKS: [(i32, f64, f64); 1] = [(7, 85., 70.)];
-/// Countdown of the co-op joint battle, which no table lists: (from round, seconds).
+/// Countdown of the co-op joint battle: (from round, seconds).
 const UNITE_CLOCKS: [(i32, f64); 3] = [(1, 40.), (3, 60.), (6, 80.)];
 
 /// The countdown of round `r`, whose table lists `listed` seconds.
@@ -46,9 +46,7 @@ const ABYSS: &str = "mode_multi_abyss";
 /// as the suffix of `aceffect_enemy_*`. Effects accumulate across rounds. Their values and exclusion
 /// lists come from the season's effects.json.
 ///
-/// Every other level reads its rows from config.json. Levels 9..19 are approximations fitted between the
-/// co-op modes. Level 19 therefore exceeds level 20 in some rounds: attack by up to 3.3% in rounds 7-9,
-/// health by up to 1.1% in 9-12.
+/// Every other level reads its rows from config.json; those of levels 9..19 are estimates.
 const SOLO_SERVER_SCHEDULES: &[(i32, &[&[&str]])] = &[(
     20,
     &[
@@ -377,7 +375,7 @@ impl std::ops::Deref for GameData {
     }
 }
 
-/// A season owns its lazy, immutable mode views. No process-global switches.
+/// A season owns its lazy, immutable mode views.
 pub struct Modes {
     tables: Arc<SeasonTables>,
     views: BTreeMap<String, std::sync::OnceLock<Result<Arc<GameData>, String>>>,
@@ -1468,7 +1466,7 @@ mod mode_tests {
     }
 
     #[test]
-    fn countdowns_follow_the_game_where_the_tables_differ() {
+    fn rounds_with_their_own_countdown_override_the_tables() {
         assert_eq!(
             [(6, 70.), (7, 85.), (8, 85.), (7, 90.)].map(|(r, listed)| round_clock(r, listed)),
             [70., 70., 85., 90.]

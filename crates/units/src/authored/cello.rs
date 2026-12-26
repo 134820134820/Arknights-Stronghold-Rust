@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, DT, DamageEvent, StatusEvent};
+use simcore_engine::engine::{Battle, DamageEvent, StatusEvent};
 
 const S1: &str = "skchr_cello_1";
 const S2: &str = "skchr_cello_2";
@@ -347,12 +347,13 @@ fn install_owned(b: &mut Battle, i: usize) {
         }
     });
     h.on_skill_tick.on_owned(i, 0, false, |b, i, s| {
+        let dt = b.dt();
         if b.hook_owner() != Some(i) {
             return;
         }
         if s.id.as_str() == S2 {
             let m = b.actor_mut(i).content_mut().get_or_default::<Memory>();
-            m.pick -= DT;
+            m.pick -= dt;
             if m.pick <= 0. || !m.partner.is_some_and(|j| live(b, j)) {
                 pick_partner(b, i);
             }

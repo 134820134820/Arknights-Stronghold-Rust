@@ -15,7 +15,7 @@
 //!   for statuses.
 //! - `Battle::hold_aura_on` / `hold_block_aura_on`, and `hold_aura` / `hold_block_aura` of every frame: when a kit runs
 //!   its leases. Every buff that lasts exactly as long as a condition holds (in range, blocking, blocked, the source up,
-//!   the skill on) is a lease run from here: no kit polls on a timer or renews a short duration.
+//!   the skill on) is a lease run from here.
 //!
 //! How one effect from several sources stacks. Either every source's buff counts (`lease_aura` without a group),
 //! or the buffs share a queue of which only the first unfinished one counts, ranked by `Grant`
@@ -196,6 +196,7 @@ impl Battle {
         clock: impl Fn(usize) -> AuraClock,
         state: Option<Revision>,
     ) -> Vec<(usize, usize)> {
+        let dt = self.dt();
         let clocks = self.actors[owner]
             .content_mut()
             .get_or_default::<AuraClocks>();
@@ -210,7 +211,7 @@ impl Battle {
             let c = clock(pair.0);
             let pulse = mine.entry(pair).or_insert(Pulse { next: now + c.first, seen: None });
             // The pulses slept through.
-            while state.is_some() && pulse.next <= now - DT + 1e-9 {
+            while state.is_some() && pulse.next <= now - dt + 1e-9 {
                 pulse.next += c.interval;
             }
             if now + 1e-9 >= pulse.next {
@@ -502,7 +503,7 @@ impl Battle {
     /// One frame of an aura holding a status the core keeps as one buff by key with the longest remaining time
     /// (Sluggish, Silence, ...). Each
     /// target of `candidates` that `wants` it gets the status from `owner` on entering (`apply_status`, so its hooks run
-    /// once), and its time never runs below `LEASE_HOLD` from then on; on the frame the last lease lets go the status
+    /// once), and its time never runs below `lease_hold` from then on; on the frame the last lease lets go the status
     /// goes, unless another grant keeps it longer than the leases did.
     pub fn lease_timed_status(
         &mut self,
@@ -523,7 +524,8 @@ impl Battle {
         mut event: StatusEvent,
         wants: impl Fn(&Battle, usize) -> bool,
     ) {
-        event.duration = LEASE_HOLD;
+        let dt = self.dt();
+        event.duration = lease_hold(self.dt());
         let key = event.status.key();
         let mut held = std::mem::take(
             &mut self.actors[owner]
@@ -548,7 +550,7 @@ impl Battle {
                 let buff = &mut self.actors[j].fields.buffs[at];
                 if held.is_none_or(|k| mine[k].1 != buff.seq) {
                     buff.leases += 1;
-                    buff.left = buff.left.max(LEASE_HOLD);
+                    buff.left = buff.left.max(lease_hold(dt));
                     match held {
                         Some(k) => mine[k].1 = buff.seq,
                         None => mine.push((j, buff.seq)),
@@ -561,7 +563,7 @@ impl Battle {
                 {
                     let buff = &mut self.actors[j].fields.buffs[at];
                     buff.leases -= 1;
-                    if buff.leases == 0 && buff.left <= LEASE_HOLD + 1e-9 {
+                    if buff.leases == 0 && buff.left <= lease_hold(self.dt()) + 1e-9 {
                         self.actors[j].remove_by_seq(seq);
                     }
                 }
@@ -574,8 +576,10 @@ impl Battle {
     }
 }
 
-/// What a status held by `lease_timed_status` always has left at least.
-pub const LEASE_HOLD: f64 = 2. * DT;
+/// What a status held by `lease_timed_status` always has left at least, in a battle of `dt` seconds a frame.
+pub fn lease_hold(dt: f64) -> f64 {
+    2. * dt
+}
 
 /// The targets an owner's `lease_timed_status` holds and the instance (`Buff::seq`) on each, per status key.
 #[derive(Debug, Default)]
@@ -593,12 +597,12 @@ pub struct HeldClock {
 
 impl HeldClock {
     /// Count up to and including frame `tick`, in which the condition is `held`.
-    pub fn run(&mut self, tick: u32, held: bool) -> f64 {
+    pub fn run(&mut self, dt: f64, tick: u32, held: bool) -> f64 {
         if tick >= self.next {
             let slept = if self.held { tick - self.next } else { 0 };
             // Frame by frame: the sum rounds as a count kept every frame does.
             for _ in 0..slept + u32::from(held) {
-                self.seconds += DT;
+                self.seconds += dt;
             }
         }
         (self.held, self.next) = (held, tick + 1);
@@ -606,7 +610,11 @@ impl HeldClock {
     }
 
     /// When it will show `seconds` if the condition goes on as it is.
-    pub fn reaches(&self, seconds: f64) -> f64 {
-        if self.held { f64::from(self.next - 1) * DT + (seconds - self.seconds).max(0.) } else { ON_CHANGE }
+    pub fn reaches(&self, dt: f64, seconds: f64) -> f64 {
+        if self.held {
+            f64::from(self.next - 1) * dt + (seconds - self.seconds).max(0.)
+        } else {
+            ON_CHANGE
+        }
     }
 }

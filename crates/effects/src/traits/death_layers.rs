@@ -59,11 +59,8 @@ fn fire(b: &mut Battle, unit: usize, reason: DeathReason, late: bool) {
 #[derive(Debug, Default)]
 struct DollRebornAt(Option<f64>);
 
-/// A dollkeeper's defeat-triggered garrison also activates
-/// the first time the operator switches to its doll while
-/// alive. The simulation allows one such switch trigger
-/// per deployment, so further switches need a fresh
-/// deployment before they can trigger the garrison again.
+/// A dollkeeper's defeat-triggered garrison also activates the first time in each deployment that the
+/// operator switches to its doll while alive.
 fn doll_swapped(b: &mut Battle, unit: usize, doll: bool) {
     if !doll {
         return;

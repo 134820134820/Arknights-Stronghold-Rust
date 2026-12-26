@@ -28,7 +28,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     spawn: Some(|battle, i, ability| {
         let actor = battle.actor_mut(i);
         let ammo = ability.config::<Params>().unwrap().ammo;
-        actor.set_enemy_mode(headshot_mode(ammo));
+        actor.switch_enemy_mode(headshot_mode(ammo));
         actor.content_mut().insert(Headshot {
             ammo,
             shot: false,
@@ -47,7 +47,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         if shot.shot && !target.is_empty() {
             shot.ammo -= 1.;
             let mode = headshot_mode(shot.ammo);
-            actor.set_enemy_mode(mode);
+            actor.switch_enemy_mode_before_attack(mode);
         }
     }),
     hit_out: Some(|battle, i, _, ability, damage| {

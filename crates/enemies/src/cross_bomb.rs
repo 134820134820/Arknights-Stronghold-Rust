@@ -49,7 +49,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         // Each shell flies along the aimed line (speed 5,
         // lifetime 10 s, 0.3 hit radius) and explodes on the
         // first ally it meets (blast radius 1, atk_scale x
-        // ATK physical). Assumes ATK is sampled at shot time.
+        // ATK physical). ATK is sampled at shot time.
         let shot = move |b: &mut Battle| {
             let amount = b.actors()[i].attack() * scale;
             b.enemy_line_projectile(i, dir, 5., 10., 0.3, move |b, _, x, y| {

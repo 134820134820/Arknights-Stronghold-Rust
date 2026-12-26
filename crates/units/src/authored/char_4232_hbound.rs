@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Calculation, DT, DamageCancellation, DamageEvent,
+    AttackType, Battle, Calculation, DamageCancellation, DamageEvent,
 };
 use std::rc::Rc;
 
@@ -89,6 +89,7 @@ fn enemies(battle: &Battle, zone: Zone) -> Vec<usize> {
 }
 
 fn throw_zone(battle: &mut Battle, i: usize, config: Hbound) {
+    let dt = battle.dt();
     let owner = &battle.actors()[i];
     let attack = owner.attack();
     let (x, y) = battle
@@ -131,7 +132,7 @@ fn throw_zone(battle: &mut Battle, i: usize, config: Hbound) {
         check_mass: f64,
     }
     let mut timers: Vec<Exposure> = Vec::new();
-    battle.every_effect(DT, true, move |battle| {
+    battle.every_effect(dt, true, move |battle| {
         let now = battle.time();
         if now > until + 1e-9 {
             return false;

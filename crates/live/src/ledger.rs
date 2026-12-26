@@ -540,20 +540,7 @@ pub fn read_view(
             return Err("supply either enemyKinds or nextEnemies".into());
         }
         if kind == DecisionKind::Prep {
-            // Whether a partner shares this leader field. Only the right side implies one.
-            let mut paired = field::<Option<bool>>(&view, "paired")?;
-            if seats == 1 {
-                if paired == Some(true) {
-                    return Err("a solo seat has no partner".into());
-                }
-                paired = Some(false);
-            } else if view["self"]["deployField"] == "bossR" {
-                if paired == Some(false) {
-                    return Err("the right side requires a pair".into());
-                }
-                paired = Some(true);
-            }
-            let preview = game.observed_preview(seat, view["boss"].as_str(), &keys, paired);
+            let preview = game.observed_preview(seat, view["boss"].as_str(), &keys);
             project_preview(&mut frame["observation"], preview);
         }
     }

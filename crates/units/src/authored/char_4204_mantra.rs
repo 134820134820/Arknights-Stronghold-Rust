@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::Value;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag};
 use simcore_model::{combat::StatusImmunity, grid::Tile, math::hypot};
 
 const S1: &str = "skchr_mantra_1";
@@ -8,7 +8,7 @@ const S2: &str = "skchr_mantra_2";
 const S3: &str = "skchr_mantra_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
-// Fixed intervals and projectile parameters that the skill data does not carry.
+// Fixed intervals and projectile parameters.
 
 const GRANT_DELAY: f64 = 0.1;
 const JUMP_RADIUS: f64 = 2.;
@@ -347,6 +347,7 @@ fn grant(b: &mut Battle, i: usize) {
 }
 
 fn sync_field(b: &mut Battle, i: usize, c: Mantra) {
+    let dt = b.dt();
     let seen: Vec<_> = (0..b.actors().len())
         .filter(|&j| {
             let e = &b.actors()[j];
@@ -356,7 +357,7 @@ fn sync_field(b: &mut Battle, i: usize, c: Mantra) {
     let now = b.time();
     for &j in &seen {
         if b.actors()[j].flag(Flag::Stealth) {
-            b.status(i, j, Status::Reveal, 2. * DT + 0.05);
+            b.status(i, j, Status::Reveal, 2. * dt + 0.05);
         }
         let field = b.actor_mut(i).content_mut().get_or_default::<Field>();
         if let Some((_, rec)) = field.tracked.iter_mut().find(|(enemy, _)| *enemy == j) {

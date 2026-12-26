@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Battle, Buff, DT, DamageEvent};
+use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent};
 use simcore_model::json::num as numeric;
 use std::collections::BTreeMap;
 
@@ -259,6 +259,7 @@ fn torture(b: &mut Battle, i: usize) {
 }
 
 fn marked_tick(battle: &mut Battle, index: usize, now: f64) {
+    let dt = battle.dt();
     let actor = &battle.actors()[index];
     if !actor.alive {
         return;
@@ -273,7 +274,7 @@ fn marked_tick(battle: &mut Battle, index: usize, now: f64) {
                 && other.unit_config::<MarkedContent>().is_some()
         })
     {
-        battle.add_dp(index, battle.dp_rate() * DT * dp);
+        battle.add_dp(index, battle.dp_rate() * dt * dp);
     }
     let actor = battle.actor_mut(index);
     let has = actor.buffs.iter().any(|b| b.key == REGEN);

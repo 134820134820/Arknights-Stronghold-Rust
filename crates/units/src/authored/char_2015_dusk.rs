@@ -54,7 +54,7 @@ pub(super) fn configure(
         S1 => {
             sk.kind = SkillKind::Charges;
             sk.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
-            // 工笔入化: "溅射范围扩大".
+            // 工笔入化 widens the splash.
             sk.attack.splash_radius = Some(1.7);
         }
         S2 => {
@@ -183,7 +183,7 @@ fn install_dragon(b: &mut Battle, i: usize) {
                 b.actor_mut(i).content_mut().insert(until);
                 b.after_effect(life, false, move |b| expire(b, i, deployment));
             }
-            // This module bonus belongs to the summon, not the caster.
+            // This module bonus belongs to the summon.
             if let Some((interval, sp)) = recovery
                 && let Some(host) = b.actors()[i].summon_owner()
             {

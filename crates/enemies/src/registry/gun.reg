@@ -1,6 +1,6 @@
 abilities 3000 "gun" |e| {
     let mut tags = vec![
-        unblockable(),
+        unblockable_phase(),
         targets_high_def(),
         ramp_up(0., e.t("2.attack_speed") * e.t("2.max_stack_cnt")),
         erosion(e.t("1.ep_damage_ratio")),

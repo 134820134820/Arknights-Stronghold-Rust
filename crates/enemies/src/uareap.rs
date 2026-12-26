@@ -10,7 +10,7 @@
 // unit within 1.1 tiles of where its target stood.
 use super::*;
 
-/// The skill has no range of its own, so it reaches the enemy's range radius (skill_select_radius).
+/// The skill reaches the enemy's range radius (skill_select_radius).
 const SELECTOR: f64 = 1.;
 const BLAST: f64 = 1.1; // projectile collider.
 const DELTA: f64 = 0.2; // Seconds between missiles.
@@ -110,8 +110,9 @@ fn attack_turn(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bo
     let actor = battle.actor_mut(source);
     // The volley's clip stretches when the enemy is slowed.
     let volley = Cast::Clip(CAST);
-    let first = LEAD + volley.at(actor, EVENT);
-    let seconds = LEAD + volley.seconds(actor);
+    let lead = LEAD * actor.dt();
+    let first = lead + volley.at(actor, EVENT);
+    let seconds = lead + volley.seconds(actor);
     begin_skill(actor, "SkyProjectile", p.cooldown, seconds);
     // Each cast starts with an empty exclusion list, even after an interruption.
     actor.content_mut().insert(Shot::default());
@@ -134,7 +135,7 @@ struct Shot(Vec<usize>);
 const CAST: f64 = 67. / 30.;
 const EVENT: f64 = 25. / 30.;
 /// The volley starts three frames after the skill.
-const LEAD: f64 = 3. * DT;
+const LEAD: f64 = 3.;
 
 pub(super) const HOOKS: Hooks = Hooks {
     tick: Some(tick),

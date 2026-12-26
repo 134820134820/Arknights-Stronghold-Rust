@@ -91,8 +91,8 @@ fn board_token(owner: &UnitContent, token: &mut UnitContent, d: &Value) -> Resul
     let mut sk = skill_definition(&d["skill"])?;
     configure_gun(token, d, &mut sk, true)?;
     if sk.id == "sktok_bgsnow_2" {
-        // The typewriter waits for its owner's second skill. The simulation
-        // keeps the ordinary trigger for its other skill variants.
+        // This skill waits for the owner's second skill; the typewriter's other skills use the ordinary
+        // trigger.
         sk.rule = SkillTrigger::Never;
     }
     token.skill = Some(sk);
@@ -161,9 +161,8 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_skill_open.on(0, false, |b, i, k| {
         if k.id == S2 {
             b.actor_mut(i).reset_attack_cooldown();
-            // Activating the owner's second skill asks each
-            // available typewriter to cast. The simulation
-            // applies the owner's opening actions first.
+            // Activating the owner's second skill asks each available typewriter to cast. The owner's opening
+            // actions come first.
             for t in b.ally_indices().collect::<Vec<_>>() {
                 if b.actors()[t].alive
                     && b.actors()[t].summon_owner() == Some(i)

@@ -193,7 +193,7 @@ mod tests {
     // A lent copy can build attack speed. After taking damage,
     // its carrier cannot restart that bonus by redeploying.
     #[test]
-    fn round7_lent_glove_stacks_and_is_not_renewed_by_a_redeployment() {
+    fn lent_glove_stacks_and_is_not_renewed_by_a_redeployment() {
         let mut effects = PlayerEffects::default();
         apply(0, "item:test", "", &json!({"attack_speed": 2, "atk_speed_layer_max": 20}), &mut effects);
         let glove = &mut effects.seat_hooks_mut::<Glove>()[0];

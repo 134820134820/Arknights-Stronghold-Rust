@@ -2,7 +2,7 @@ mod support;
 
 use serde_json::{Value, json};
 use simcore::pack::Pack;
-use simcore_engine::engine::{Battle, Buff, DeathReason, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, DeathReason, SkillActivation, SpGainOptions, SpSource};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -103,6 +103,67 @@ fn prepare_return(b: &mut Battle, unit: usize) {
 
 #[derive(Default, Debug)]
 struct Deployments(Vec<(u32, usize, f64)>);
+
+/// Every return to the deck, a fall or a retreat, makes the next deployment cost half as much
+/// again, up to double.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn an_operator_pays_more_each_time_it_comes_back() {
+    let rosters = [json!([operator(1, "chess_char_1_03_a", 10, 5)])];
+    let mut b = battle(support::pack(), &rosters, 0., |spec, _| {
+        spec["flags"]["dpMax"] = json!(1000);
+        spec["flags"]["dpInit"] = json!(1000);
+    });
+    to(&mut b, 1);
+    let raw = b.actors()[0].raw_deployment_cost();
+    for (turn, scale) in [1.5, 2., 2.].into_iter().enumerate() {
+        if turn == 1 {
+            b.retreat(0, DeathReason::Retreat, false, false);
+        } else {
+            b.knock_out(0);
+        }
+        let dp = b.available_dp(0);
+        let paid = (raw * scale).floor();
+        assert_eq!(b.actors()[0].redeployment_cost(), paid);
+        let tick = b.tick;
+        to(&mut b, tick + 13);
+        assert!(b.actors()[0].is_alive());
+        assert_eq!(b.available_dp(0), dp - paid);
+    }
+    // Short by one point of the raised cost, it waits.
+    b.knock_out(0);
+    b.add_dp(0, 2. * raw - 1. - b.available_dp(0));
+    let tick = b.tick;
+    to(&mut b, tick + 60);
+    assert!(!b.actors()[0].is_alive());
+    b.add_dp(0, 1.);
+    to(&mut b, tick + 73);
+    assert!(b.actors()[0].is_alive());
+}
+
+/// A summon costs the same each time it returns.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_summon_pays_the_same_each_time_it_comes_back() {
+    let units = json!([
+        operator(1, "chess_char_5_23_a", 10, 5),
+        token(2, 1, "token_10026_bgsnow_subbow", 9, 5)
+    ]);
+    let mut b = battle(support::pack(), &[units], 0., |_, _| {});
+    to(&mut b, 1);
+    let raw = b.actors()[1].raw_deployment_cost();
+    assert!(raw > 0.);
+    for _ in 0..3 {
+        b.knock_out(1);
+        assert_eq!(b.actors()[1].redeployment_cost(), raw);
+        b.ready_hand_token(1);
+        let dp = b.available_dp(0);
+        let tick = b.tick;
+        to(&mut b, tick + 13);
+        assert!(b.actors()[1].is_alive());
+        assert_eq!(b.available_dp(0), dp - raw);
+    }
+}
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
@@ -500,4 +561,87 @@ fn failed_deployment_spends_nothing_and_the_next_piece_can_land() {
         });
     to(&mut b, 127);
     assert!(!b.actors()[1].alive);
+}
+
+/// 望 with S3 running on `rounds` rounds and one stone about to land in range. The follower the stone left at the
+/// start holds one of the four tiles beside it, unless a foe has set both off.
+fn wang_s3(pack: &Pack, rounds: usize, foe: bool) -> Battle {
+    let mut host = diy(1, "char_2027_wang", 4);
+    host["skillIndex"] = json!(2);
+    host["diy"]["skillIndex"] = json!(2);
+    let units = json!([host, token(2, 1, STONE, 10, 6)]);
+    let mut b = battle(pack, &[units], 0., |spec, data| {
+        let skill = &mut data["unit"]["units"][0][0]["definition"]["skill"];
+        assert_eq!(skill["bb"]["trigger_time"], 20.);
+        skill["bb"]["trigger_time"] = json!(rounds);
+        // As many as the hand holds: none is left over for the board.
+        skill["bb"]["cnt"] = json!(7);
+        if foe {
+            spec["spawns"][0]["time"] = json!(1);
+            spec["routes"][0]["start"] = json!([9, 7]);
+        }
+    });
+    to(&mut b, 1);
+    if foe {
+        until(&mut b, |b| !b.actors()[1].alive);
+    } else {
+        prepare_return(&mut b, 1);
+    }
+    b.set_summon_deployment_condition(1, |b, _, _| b.actors()[0].active);
+    b.set_device_stock(0, 9., 0.);
+    b.add_dp(0, 50.);
+    b.gain_skill_points(0, 150., SpSource::Init, SpGainOptions::IGNORE_LOCK);
+    assert!(b.activate_ready_skill(0, SkillActivation::StoredCharge));
+    until(&mut b, |b| b.actors()[0].active);
+    assert_eq!(b.actors()[0].skill_rounds(), rounds);
+    b
+}
+
+fn until(b: &mut Battle, done: impl Fn(&Battle) -> bool) {
+    while !done(b) {
+        let next = b.tick + 1;
+        assert!(next < 900);
+        to(b, next);
+    }
+}
+
+/// 望 S3 pays a round for each follower but the free one; the skill ends once the last of them is built.
+/// Followers are built one at a time: the free one 2 s after its stone, then 9 frames each.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn wang_s3_ends_when_its_last_follower_is_built() {
+    let pack = support::pack();
+    for rounds in [1, 2] {
+        let mut b = wang_s3(pack, rounds, false);
+        until(&mut b, |b| b.actors()[1].alive);
+        assert_eq!(b.actors()[0].skill_rounds(), 0);
+        let placed = b.tick;
+        until(&mut b, |b| !b.actors()[0].active);
+        assert_eq!(b.tick - placed, 12 + 9 * rounds as u32);
+    }
+}
+
+/// Four followers where all four tiles are free, for three rounds.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn wang_s3_stone_brings_a_free_follower_and_three_paid_ones() {
+    let mut b = wang_s3(support::pack(), 20, true);
+    until(&mut b, |b| b.actors()[0].skill_rounds() < 20);
+    assert_eq!(b.actors()[0].skill_rounds(), 17);
+}
+
+/// The hand empty and the last follower built, the rounds left come
+/// back as stones and the skill ends.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn wang_s3_ends_without_a_stone_in_hand() {
+    let mut b = wang_s3(support::pack(), 5, false);
+    b.set_device_stock(0, 9., 1.);
+    until(&mut b, |b| b.actors()[1].alive);
+    assert_eq!(b.actors()[0].skill_rounds(), 3);
+    assert_eq!(b.summon_stock(0), 0.);
+    let placed = b.tick;
+    until(&mut b, |b| !b.actors()[0].active);
+    assert_eq!(b.tick - placed, 12 + 9 * 2);
+    assert_eq!(b.summon_stock(0), 3.);
 }

@@ -7,8 +7,7 @@ use simcore_model::combat::DamageType;
 #[derive(Debug, Default)]
 struct Healed(Vec<usize>);
 
-// S1 heals the lowest HP ratio among those who need it, herself included; element injury only breaks
-// ties.
+// S1 heals the heaviest element injury first, then the lowest HP ratio, herself included.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn chnut_s1_heals_the_most_element_injured_then_the_lowest_hp_ratio_and_may_pick_herself() {

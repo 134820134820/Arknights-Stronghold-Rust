@@ -336,7 +336,7 @@ fn move_to(b: &mut Battle, i: usize, dash: &mut Dash, tile: Tile) -> bool {
         return false;
     }
     if tile != dash.home && !dash.bond.is_some_and(|j| b.actors()[j].alive) {
-        // tokens.json: S3 Bond's normalized stats are identical across the season's loadouts.
+        // The stats of S3's bond.
         static BOND_ROW: LazyLock<UnitRow> = LazyLock::new(|| UnitRow::new(json!({
             "type":"token", "id":BOND, "charId":BOND, "name":"牵绊", "profession":"TOKEN",
             "position":"MELEE", "rangeGrid":[[0,0]], "attackKind":"melee", "dmgType":"phys",

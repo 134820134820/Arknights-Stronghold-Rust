@@ -3,14 +3,14 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.88"
 
 [workspace.dependencies]
 simcore-season = { path = "crates/season" }
-# Without its std feature serde_json hashes the keys of an object with foldhash instead of SipHash.
+# Without its std feature serde_json hashes the keys of an object with foldhash.
 serde_json = { version = "1", default-features = false, features = ["alloc", "float_roundtrip", "preserve_order"] }
 sha2 = "0.10"
 mimalloc = { version = "0.1.52", default-features = false }

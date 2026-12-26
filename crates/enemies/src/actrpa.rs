@@ -3,7 +3,10 @@ use super::helpers::projectile_hit;
 use super::skill_sp::{self, SpSkill};
 use super::*;
 use simcore_engine::engine::{AttackType, Calculation, EnemyShotTarget, hooks::AppliedModifier};
-use simcore_model::math::{hypot, powi};
+use simcore_model::{
+    grid::Tile,
+    math::{hypot, powi},
+};
 
 const SHIELD: &str = "boss:springShield";
 const SHARE: &str = "boss:springShare";
@@ -60,10 +63,18 @@ struct ShieldState {
 #[derive(Debug)]
 struct Dash {
     until: f64,
-    speed: f64,
     gun: usize,
-    hit: Vec<usize>,
+    /// Where the leader stood when the spring last set its course, and when it looks again.
+    goal: Tile,
+    look_at: f64,
+    offset: (f64, f64),
+    touching: Vec<usize>,
 }
+
+/// How often a running spring looks where its leader is, and how far off the tile centres it may run. It keeps after the
+/// leader until the time runs out.
+const DASH_LOOK: f64 = 0.25;
+const DASH_OFFSET: f64 = 0.4;
 
 #[derive(Debug, Default)]
 struct DashState(Option<Dash>);
@@ -226,26 +237,37 @@ fn transfer(battle: &mut Battle, amount: f64, credit: Option<usize>, hit: Option
     }
 }
 
+/// Called by the leader, the spring drops what it does and runs over the ground to it, faster, invincible and without its
+/// abilities. One with no way there stays as it is.
 pub(super) fn start_dash(b: &mut Battle, i: usize, gun: usize, duration: f64, speed: f64) {
-    let until = b.time() + duration;
+    let now = b.time();
+    let goal = b.actors()[gun].tile();
+    let offset = (
+        (2. * b.rng_draw() - 1.) * DASH_OFFSET,
+        (2. * b.rng_draw() - 1.) * DASH_OFFSET,
+    );
+    if b.trace_ground_tile(i, goal, offset).is_none() {
+        return;
+    }
     let actor = b.actor_mut(i);
+    interrupt_casts(actor);
+    actor.set_held_turns(0);
     actor.content_mut().get_or_default::<DashState>().0 = Some(Dash {
-        until,
-        speed,
+        until: now + duration,
         gun,
-        hit: Vec::new(),
+        goal,
+        look_at: now + DASH_LOOK,
+        offset,
+        touching: Vec::new(),
     });
-    let mut buff = Buff::new(DASH, Value::Null);
+    let mut buff = Buff::new(DASH, json!({"movePct":speed}));
     buff.left = duration;
-    buff.flags = json!({"invulnerable":true,"noMove":true,"unblockable":true,"disarm":true});
+    buff.flags = json!({"invulnerable":true,"unblockable":true,"disarm":true,"silence":true});
     actor.put(buff);
 }
 
 fn dash(b: &mut Battle, i: usize) {
     let now = b.time();
-    if b.actors()[i].displacement_active(now) {
-        return;
-    }
     let Some(mut dash) = b
         .actor_mut(i)
         .content_mut()
@@ -254,28 +276,27 @@ fn dash(b: &mut Battle, i: usize) {
     else {
         return;
     };
-    let from = b.actors()[i].position();
-    let target = if b.actors()[dash.gun].alive {
-        Some(b.actors()[dash.gun].position())
-    } else {
-        b.actors()
-            .iter()
-            .filter(|a| a.alive && super::gun::is_gun(a))
-            .map(Actor::position)
-            .min_by(|a, c| distance(from, *a).total_cmp(&distance(from, *c)))
-    };
-    if let Some(target) = target {
-        let speed = b.actors()[i].movement_speed() * dash.speed * 0.5 * DT; // 0.5 tiles/s per point of movement speed
-        b.actor_mut(i).step_toward(target, speed);
+    let mut lost = false;
+    if now >= dash.look_at - 1e-9 {
+        dash.look_at += DASH_LOOK;
+        let leader = &b.actors()[dash.gun];
+        lost = !leader.alive;
+        let goal = leader.tile();
+        if !lost && goal != dash.goal {
+            dash.goal = goal;
+            lost = b.trace_ground_tile(i, goal, dash.offset).is_none();
+        }
     }
     let amount = b.actors()[i].attack();
-    super::gun::trample(b, i, &mut dash.hit, amount);
-    let actor = b.actor_mut(i);
-    if now >= dash.until {
+    super::gun::trample(b, i, &mut dash.touching, amount);
+    if lost || now >= dash.until - 1e-9 {
+        b.stop_trace(i);
+        let actor = b.actor_mut(i);
         actor.remove(DASH);
         actor.clear_route();
+        actor.reattach_attacks();
     } else {
-        actor.content_mut().get_or_default::<DashState>().0 = Some(dash);
+        b.actor_mut(i).content_mut().get_or_default::<DashState>().0 = Some(dash);
     }
 }
 

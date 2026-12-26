@@ -84,8 +84,7 @@ fn spread(battle: &mut Battle, target: usize, element: &str) {
             let (y, x) = a.tile();
             (i != target
                 && a.is_alive()
-                && !a.is_enemy()
-                && !a.is_device()
+                && a.is_default_ally()
                 && !a.is_hidden()
                 && (y - r).abs() + (x - c).abs() <= 1)
                 .then_some(i)
@@ -169,12 +168,13 @@ pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     // It checks for a living blocker every 0.2 s.
     tick: Some(|battle, source, ability| {
+        let dt = battle.dt();
         let Some(&params) = ability.config::<Params>() else {
             return;
         };
         let actor = battle.actor_mut(source);
         let state = actor.content_mut().get_or_default::<Parasite>();
-        state.elapsed += DT;
+        state.elapsed += dt;
         if state.elapsed < INTERVAL - 1e-9 {
             return;
         }

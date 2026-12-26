@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealOptions, SkillActivation, WaveTimer,
+    Attr, Battle, Buff, BuffTicker, DamageEvent, Flag, HealOptions, SkillActivation, WaveTimer,
 };
 
 const S1: &str = "skchr_texas2_1";
@@ -184,6 +184,7 @@ fn targets_in_grid(b: &Battle, i: usize, area: &[[i32; 2]]) -> Vec<usize> {
 }
 
 fn cast(b: &mut Battle, i: usize) {
+    let dt = b.dt();
     let Some(cfg) = b.actors()[i].unit_config::<Texas>() else {
         return;
     };
@@ -234,7 +235,7 @@ fn cast(b: &mut Battle, i: usize) {
             deployment.rain += 1;
             let generation = deployment.rain;
             b.schedule_wave(
-                interval - DT,
+                interval - dt,
                 SwordRain {
                     owner: i,
                     generation,

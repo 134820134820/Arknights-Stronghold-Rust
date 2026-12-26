@@ -69,4 +69,10 @@ fn enemy_traits_cover_every_mode_and_use_the_whole_vocabulary() {
     let unused: Vec<_> =
         table["vocabulary"]["traits"].as_array().unwrap().iter().filter(|w| !used.contains(w["name"].as_str().unwrap())).collect();
     assert!(unused.is_empty(), "{unused:?}");
+    // What the lion leaves where it wakes a wand.
+    let echo = &table["enemies"]["trap_185_vtlntw"];
+    assert_eq!((&echo["name"], &echo["hp"], &echo["damage"]), (&json!("黄金回响"), &json!(8000.), &json!("arts")));
+    let brings = table["enemies"]["enemy_9032_aclionk"]["summons"].as_array().unwrap();
+    assert_eq!(brings.len(), 4);
+    assert!(brings.contains(&json!("trap_185_vtlntw")));
 }

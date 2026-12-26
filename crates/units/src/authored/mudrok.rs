@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, Flag, HealOptions, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, Flag, HealOptions, SpGainOptions, SpSource};
 
 const S1: &str = "skcom_def_up[3]";
 const S2: &str = "skchr_mudrok_2";
@@ -283,6 +283,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_tick.on_kit::<Mudrok>(|b, i, s| {
+        let dt = b.dt();
         if s.id != S3 {
             return;
         }
@@ -294,7 +295,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let targets = targets_in_grid(b, i, &c.grid);
         let (stun, sleep, awake) = (c.stun, c.sleep, c.awake.clone());
-        let elapsed = t + DT;
+        let elapsed = t + dt;
         let a = b.actor_mut(i);
         if elapsed + 1e-9 < sleep {
             a.content_mut().get_or_default::<Memory>().asleep = Some(elapsed);

@@ -244,6 +244,27 @@ fn lite_edges_drummer_strike_uses_centres() {
     assert_eq!(b.actors()[2].hp(), before[1]);
 }
 
+// The drummer attacks within a radius of 1.5.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_drummer_attacks_within_its_selector_radius() {
+    for (x, reached) in [(6.6, true), (6.2, false)] {
+        let mut spec = board_spec(vec![defender(4)], "enemy_1376_ltndru", 10, 1);
+        spec["enemyOverrides"]["enemy_1376_ltndru"]["stats"]["atk"] = json!(150);
+        let mut b = build_board(spec);
+        step(&mut b, 16);
+        let j = enemies(&b)[0];
+        b.actor_mut(0).set_position((x, 9.));
+        b.actor_mut(0).set_no_attack(true);
+        let before = b.actors()[0].hp();
+        for _ in 0..90 {
+            b.actor_mut(j).set_position((8., 9.));
+            step(&mut b, 1);
+        }
+        assert_eq!(b.actors()[0].hp() < before, reached, "{x}");
+    }
+}
+
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn lite_edges_beast_trample_uses_centres() {
@@ -267,7 +288,7 @@ fn lite_edges_beast_trample_uses_centres() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn dkmage_bounces_by_projectile_circle_not_blackboard_range() {
+fn dkmage_bounces_within_its_projectile_circle() {
     let key = "enemy_1225_dkmage";
     for (gap, expected) in [(1.5, true), (1.90, true), (1.98, false)] {
         let mut spec = board_spec(vec![defender(6), defender(8)], key, 10, 1);

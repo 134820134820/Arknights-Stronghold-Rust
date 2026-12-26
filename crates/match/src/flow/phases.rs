@@ -636,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn seat_and_account_mistakes_cannot_select_defaults() {
+    fn seat_and_account_mistakes_are_errors() {
         let start = |players| Match::new(data("test"), MatchOptions::default(), players);
         assert!(start(vec![]).is_err());
         assert!(start(vec![seat(1)]).is_err());

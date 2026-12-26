@@ -120,6 +120,8 @@ pub struct FieldValues<'a> {
     pub lead_in: f64,
     pub time_limit: f64,
     pub pool: Option<(f64, f64)>,
+    /// Seats in the first leader group of the match; a field on its own is that group.
+    pub first_group: usize,
 }
 
 impl BattleInput<'_> {
@@ -197,6 +199,7 @@ fn decode_fields<'a>(
         keys(pool, BOSS, "boss")?;
         number(&pool["poolMax"], "boss.poolMax", |x| x >= 1.)?;
         number(&pool["poolHp"], "boss.poolHp", |x| x >= 0.)?;
+        number(&pool["firstGroup"], "boss.firstGroup", |x| x >= 1.)?;
     } else {
         empty(&spec["boss"], "boss")?;
     }
@@ -207,7 +210,7 @@ fn decode_fields<'a>(
     let rect = &spec["rect"];
     keys(rect, &["r0", "r1", "c0", "c1"], "rect")?;
     let rect = FieldRect::parse(rect).map_err(|_| "spec value rect")?;
-    // Null means the default limit; a non-positive number would be coerced to it.
+    // Null means the default limit.
     number(&spec["timeLimit"], "timeLimit", |x| x > 0.)?;
     let flags = &spec["flags"];
     if !flags.is_null() {
@@ -258,7 +261,7 @@ fn decode_fields<'a>(
                 for (k, v) in o["stats"].as_object().into_iter().flatten() {
                     number(v, &format!("enemyOverrides.stats.{k}"), |_| true)?;
                 }
-                // V3 achunt wave overrides preserve both forms of the same radius.
+                // A wave override may carry both forms of the same radius.
                 let stats = &o["stats"];
                 if let Some(raw) = stats.get("rawRangeRadius")
                     && (raw.as_f64().is_none() || raw.as_f64() != stats["rangeRadius"].as_f64())
@@ -532,6 +535,7 @@ fn decode_fields<'a>(
         version: &spec["version"],
         mode: &spec["modeId"],
         wave_id: spec["waveId"].as_str(),
+        first_group: num(&spec["boss"], "firstGroup", players.len() as f64) as usize,
         players,
         spawns,
         routes: simcore_model::json::list(&spec["routes"]),

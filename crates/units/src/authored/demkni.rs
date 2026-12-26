@@ -5,7 +5,6 @@ use simcore_engine::engine::{SpGainOptions, SpSource};
 
 pub(super) const SKILLS: &[&str] = &["skchr_demkni_1", "skchr_demkni_2", "skchr_demkni_3"];
 
-const DT: f64 = 1. / 30.;
 const CALCIFY: &str = "saria:calcify";
 const SUIT: &str = "saria:suit";
 
@@ -134,8 +133,9 @@ fn calcify_aura(b: &mut Battle, i: usize) {
 }
 
 fn calcify(b: &mut Battle, i: usize) {
+    let dt = b.dt();
     let state = b.actor_mut(i).content_mut().get_or_default::<SariaState>();
-    state.heal_elapsed += DT;
+    state.heal_elapsed += dt;
     let heal = state.heal_elapsed >= 1.0 - 1e-9;
     if heal {
         b.actor_mut(i)

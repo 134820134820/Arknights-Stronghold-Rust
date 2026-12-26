@@ -265,8 +265,7 @@ fn prep_end_layers_use_distinct_hand_and_board_inputs() {
             let thorns = acquire(m, "chess_char_5_04_a", golden);
             deploy(m, thorns, 5);
             if heavy {
-                // The stage varies with the seed. Use free legal tiles rather than assuming
-                // every column in row 9 permits ground deployment.
+                // The stage varies with the seed, so use its free legal tiles.
                 for _ in 0..4 {
                     let uid = acquire(m, "chess_char_2_21_a", true);
                     let mut legal = crate::board::legal_tiles(
@@ -718,7 +717,7 @@ fn command_swap_uses_the_current_row_and_resets_a_reselected_chain() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn stale_regulation_defaults_fall_back_to_amiya() {
+fn unavailable_default_band_falls_back_to_amiya() {
     let mut tables = release().raw().clone();
     let config = &mut Arc::make_mut(&mut tables)["config"];
     config["bandDraft"]["timeoutBandId"] = json!("band_bldsk");
@@ -858,9 +857,8 @@ fn worn_by(m: &Match, host: u64) -> Vec<u64> {
         .collect()
 }
 
-// Equipment onto an operator with no free slot: the game asks which worn piece to destroy (the player may cancel).
-// The core takes the player's choice and refuses an equip that names none or names a piece the item would not
-// displace; nothing changes on a refusal.
+// Equipment onto an operator with no free slot needs the worn piece to destroy. An equip that names none or
+// names a piece the item would not displace is refused, and nothing changes.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_full_target_takes_equipment_once_the_player_names_what_to_destroy() {
@@ -890,8 +888,8 @@ fn a_full_target_takes_equipment_once_the_player_names_what_to_destroy() {
     );
 }
 
-// A consumable (盟约之币: destroyed on equip, +1 fund) used on an operator with no free slot: the game asks which worn
-// piece to destroy first, as for equipment. On a free slot it asks nothing.
+// A consumable (盟约之币: destroyed on equip, +1 fund) used on an operator with no free slot destroys the worn
+// piece the player names. On a free slot it needs no name.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_consumable_on_a_full_target_destroys_the_named_equipment() {
@@ -921,8 +919,8 @@ fn a_consumable_on_a_full_target_destroys_the_named_equipment() {
     assert_eq!(worn_by(&m, host), [worn[0]]);
 }
 
-// 规程: the equipment bar's overflow does not block the ready press (the game asks to confirm); what is still there
-// when the battle starts is destroyed.
+// The equipment bar's overflow does not block the ready press; what is still there when the battle starts is
+// destroyed.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn an_overflow_does_not_block_the_ready_and_goes_when_the_battle_starts() {
@@ -1012,8 +1010,8 @@ fn most_bond_skips_the_counting_only_bond_at_prep_start() {
     );
 }
 
-// band_sargon (娜仁图亚) gain_bond_cnt_shop_up_discount {count 3, value 3, bond sargonShip}:
-// 「获得3名【萨尔贡】干员后使当前调度中心升级消耗资金-3，调度中心每个等级至多生效1次」.
+// band_sargon (娜仁图亚) gain_bond_cnt_shop_up_discount {count 3, value 3, bond sargonShip}: every 3 萨尔贡
+// operators gained cut the current shop upgrade by 3, at most once per shop level.
 // 1/3 at shop level I is still 1/3 after the upgrade to II: gains carry across levels until the discount.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
@@ -1196,6 +1194,39 @@ fn mira_can_grant_a_free_refresh_at_round_start_unless_the_shop_was_frozen() {
     // 18% plus 0.25% per layer.
     assert!((140..230).contains(&free[0]), "{free:?}");
     assert_eq!(free[1], 0);
+}
+
+// Slots of a frozen shop filled at the round start do not make the next refresh free.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn filling_the_bought_slots_of_a_frozen_shop_does_not_roll_mira() {
+    let mut base = game(season());
+    start_prep(&mut base, 9);
+    put_board(&mut base, &["chess_char_2_07_a", "chess_char_5_14_a"]);
+    assert!(base.players[0].bonds["miraShip"].active);
+    base.players[0].layers.insert("miraShip".into(), 1000.); // The roll always succeeds.
+    base.players[0].shop.free_refreshes = 0;
+    base.players[0].funds = 100.;
+    for freeze in [true, false] {
+        let mut m = base.clone();
+        if freeze {
+            m.freeze(0).unwrap();
+        }
+        m.buy(0, 0).unwrap();
+        let before = m.players[0].shop.slots.clone();
+        m.end_player_prep(0);
+        assert!(m.players[0].shop.slots[0].is_null());
+        start_prep(&mut m, 10);
+        let shop = &m.players[0].shop;
+        assert!(shop.slots.iter().all(|s| s["id"].is_string() && s["sold"] == false));
+        assert_eq!(shop.free_refreshes, i32::from(!freeze));
+        if freeze {
+            assert!(before.len() > 1);
+            for (old, new) in before.iter().zip(&shop.slots).skip(1) {
+                assert_eq!((&old["kind"], &old["id"]), (&new["kind"], &new["id"]));
+            }
+        }
+    }
 }
 
 #[test]

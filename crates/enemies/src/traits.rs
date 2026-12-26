@@ -133,7 +133,6 @@ vocabulary! {
     sp_drain(ratio: "0-1 of recovery, 0 points taken") "Slows, takes or clears skill points.";
     heal_block(duration: "s") "Prevents healing.";
     fragile(scale: "xdamage", duration: "s, 0 while held") "Makes operators take more damage.";
-    cost_down(ratio: "0-1") "Slows deployment points and redeployment.";
     // Elemental injury
     neural(ratio: "xATK") "Deals neural injury.";
     erosion(ratio: "xATK") "Deals erosion injury.";

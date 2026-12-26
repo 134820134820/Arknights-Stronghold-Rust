@@ -28,7 +28,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
         max: input.talent_or("Passive.enemy_nscola[speed].max_time", 25.),
         interval: input
             .talent_or("Passive.enemy_nscola[speed].interval", 0.5)
-            .max(DT),
+            .max(CLIP_FRAME),
     }
 }
 
@@ -40,6 +40,7 @@ struct Soda {
 }
 
 fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
+    let dt = battle.dt();
     let Some(p) = ability.config::<Params>() else {
         return;
     };
@@ -47,8 +48,8 @@ fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
     let held = actor.flag(Flag::Stun) || actor.flag(Flag::Bind) || actor.flag(Flag::NoMove);
     let blocked = actor.blocker().is_some();
     let s = actor.content_mut().get_or_default::<Soda>();
-    s.drain_clock += DT;
-    s.speed_clock += DT;
+    s.drain_clock += dt;
+    s.speed_clock += dt;
     let drain = s.drain_clock + 1e-9 >= DRAIN_INTERVAL;
     if drain {
         s.drain_clock -= DRAIN_INTERVAL;

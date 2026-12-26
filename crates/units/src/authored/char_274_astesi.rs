@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT};
+use simcore_engine::engine::{Battle, Buff};
 
 pub(super) const SKILLS: &[&str] = &["skchr_astesi_1", "skchr_astesi_2"];
 
@@ -55,6 +55,7 @@ fn install_owned(b: &mut Battle, i: usize) {
             }
         });
         h.on_tick.on_owned(i, 0, false, |b, _| {
+            let dt = b.dt();
             let i = b.hook_owner().unwrap();
             let a = b.actor_mut(i);
             if !a.alive {
@@ -66,7 +67,7 @@ fn install_owned(b: &mut Battle, i: usize) {
             if stack.count >= max {
                 return;
             }
-            stack.elapsed += DT;
+            stack.elapsed += dt;
             let before = stack.count;
             for _ in 0..8 {
                 if stack.elapsed + 1e-9 < interval || stack.count >= max {

@@ -2,6 +2,7 @@
 //! the round and the leader, before any draw; tiles are those of a seat's `deployMap`.
 use crate::enemy_traits::digest;
 use serde_json::{Map, Value, json};
+use simcore_enemies::GOLDEN_ECHO;
 use simcore_match::{
     board::BOARD_ROWS_ABOVE_BOSS,
     waves::{Wave, bounty_spawns, build_boss_wave, build_normal_wave, gate_of},
@@ -11,8 +12,6 @@ use simcore_season::{Season, array, entries, gamedata::GameData};
 
 const ECHO: &str = "enemy_9023_acdums";
 const PLATE: &str = "enemy_9027_acfnca";
-/// The rows of a leader's field, the top ones of the board.
-const FIELD_ROWS: usize = 6;
 
 pub fn table(season: &Season, mode: &str) -> Result<Value, String> {
     let gd = season.modes.get(mode)?;
@@ -26,11 +25,11 @@ pub fn table(season: &Season, mode: &str) -> Result<Value, String> {
             field.flights(&build_normal_wave(&gd, &mut Rng::new(0), &picks, round), &mut flights)?;
         }
         for leader in leaders {
-            // Two co-op seats share a field; the odd one out fights alone on routes of its own.
+            // Two co-op seats share a field; the odd one out has it to itself and brings bounties to the left half only.
             let seats: &[_] = if gd.mode()["type"] == "MULTI" { &[Some(true), Some(false)] } else { &[None] };
             for &paired in seats {
                 let field = Field { season, gd: &gd, round, leader: Some(leader), paired };
-                let wave = build_boss_wave(&gd, &mut Rng::new(0), &picks, round, leader, paired != Some(true))?;
+                let wave = build_boss_wave(&gd, &mut Rng::new(0), &picks, round, leader)?;
                 field.flights(&wave, &mut flights)?;
                 for (list, rows) in [&mut parts, &mut summons].into_iter().zip(field.extras(&wave, &mut flights)?) {
                     if !rows.is_empty() {
@@ -75,7 +74,7 @@ impl Field<'_> {
             let action = &template["spawns"][spawn["actionIndex"].as_u64().ok_or("a spawn without its action")? as usize];
             let enemy = if action["slot"].is_null() { &spawn["enemyKey"] } else { &Value::Null };
             let group = json!({"time": spawn["time"], "slot": action["slot"], "enemy": enemy});
-            let row = self.route(&wave.routes[index(spawn)?], "wave", first, rows)?;
+            let row = self.route(wave, &wave.routes[index(spawn)?], "wave", first, rows)?;
             array_mut(&mut row["groups"]).push(group);
         }
         let bounty = [json!({"card": {"enemyKey": flying_picks(self.gd)?["picks"][0]["key"], "count": 1}})];
@@ -86,19 +85,23 @@ impl Field<'_> {
         };
         for &side in sides {
             for spawn in bounty_spawns(self.gd, self.round, wave, &bounty, "", side) {
-                self.route(&wave.routes[index(&spawn)?], "wave", first, rows)?["bounty"] = json!(true);
+                self.route(wave, &wave.routes[index(&spawn)?], "wave", first, rows)?["bounty"] = json!(true);
             }
         }
         Ok(())
     }
 
-    fn route<'r>(&self, route: &Value, source: &str, first: usize, rows: &'r mut Vec<Value>) -> Result<&'r mut Value, String> {
+    fn route<'r>(
+        &self,
+        wave: &Wave,
+        route: &Value,
+        source: &str,
+        first: usize,
+        rows: &'r mut Vec<Value>,
+    ) -> Result<&'r mut Value, String> {
         let mut stretches = RouteRow::from_record(route).flight()?;
-        if self.leader.is_some()
-            && let Some(&last) = stretches.last().and_then(|tiles| tiles.last())
-            && let Some(more) = self.portal(last)?
-        {
-            stretches.extend(more);
+        if self.leader.is_some() {
+            stretches.extend(self.escaped(wave)?);
         }
         let mut jumps = vec![];
         let mut cells: Vec<Value> = vec![];
@@ -121,24 +124,14 @@ impl Field<'_> {
         Ok(&mut rows[at])
     }
 
-    /// On a leader's field a way that ends on a portal goes on from the farthest exit, straight to the gate nearest to the
-    /// portal. Every map has the same marks there.
-    fn portal(&self, (row, col): Tile) -> Result<Option<Vec<Vec<Tile>>>, String> {
-        let stage = self.gd.mode()["stages"][0].as_str().ok_or("a mode without maps")?;
-        let marks = array(self.season.pack.stage_marks(stage));
-        // The board is 21 tiles wide.
-        let marked = |mark: &str| {
-            let tiles = marks[..FIELD_ROWS * 21].iter().enumerate().filter(move |(_, m)| **m == *mark);
-            tiles.map(|(i, _)| (i as i32 / 21, i as i32 % 21)).collect::<Vec<Tile>>()
-        };
-        if !marked("telin").contains(&(row, col)) {
-            return Ok(None);
+    /// On a leader's field an enemy that reaches its first exit comes back on the level's `boss_escaped_fly` branch, which
+    /// the tutorial level lacks.
+    fn escaped(&self, wave: &Wave) -> Result<Vec<Vec<Tile>>, String> {
+        let branches = self.season.pack.boss_branches(wave.template_id.as_deref().unwrap_or_default());
+        match &branches.ok_or("a leader's wave without branches")?["boss_escaped_fly"][0][0]["route"] {
+            Value::Null => Ok(vec![]),
+            way => RouteRow::from_record(way).flight(),
         }
-        let far = |&(r, c): &Tile| (r - row).pow(2) + (c - col).pow(2);
-        let (exits, gates) = (marked("telout"), marked("end"));
-        let (exit, gate) = exits.iter().max_by_key(|t| far(t)).zip(gates.iter().min_by_key(|t| far(t))).ok_or("a portal to nowhere")?;
-        let (start, end) = ([exit.0, exit.1], [gate.0, gate.1]);
-        RouteRow::from_record(&json!({"motion": "FLY", "start": start, "end": end})).flight().map(Some)
     }
 
     /// The leader's parts, then the enemies it summons; the ways of the flying ones go to `flights`.
@@ -173,7 +166,7 @@ impl Field<'_> {
                 let row = self.site(&drone["enemyKey"], Some(tile(&drone["route"]["start"])?), "timer");
                 summons.push(with(row, &first, period, None));
                 let shown = flights.len();
-                self.route(&drone["route"], "summon", shown, flights)?;
+                self.route(wave, &drone["route"], "summon", shown, flights)?;
             }
             "pipe" => {
                 let site = |trigger| Ok::<_, String>(self.site(&json!(ECHO), Some(tile(&branch("summon_enemy")["route"]["start"])?), trigger));
@@ -200,7 +193,7 @@ impl Field<'_> {
                 summons.push(with(self.site(&skill("SommonSquad")["bbStr"]["enemy_key"], None, "skill"), &Value::Null, None, None));
             }
             "lion" => {
-                for piece in ["enemy_10028_vtswd", "enemy_10029_vtshld", "enemy_10030_vtwand"] {
+                for piece in ["enemy_10028_vtswd", "enemy_10029_vtshld", "enemy_10030_vtwand", GOLDEN_ECHO] {
                     summons.push(with(self.site(&json!(piece), None, "skill"), &Value::Null, None, None));
                 }
             }

@@ -33,7 +33,7 @@ struct Skillful {
 /// Everything the coverage depends on.
 #[derive(Debug, Default, PartialEq)]
 struct Coverage {
-    /// The bond covers all eight tiles around a member, not four.
+    /// Whether the bond covers all eight tiles around a member or only the four adjacent ones.
     wide: bool,
     /// The seat's units on the field and their tiles, in encounter order: for overlapping characters the first counts.
     occupied: Vec<(Tile, usize)>,

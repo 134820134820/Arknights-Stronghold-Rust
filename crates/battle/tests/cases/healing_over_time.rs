@@ -90,11 +90,11 @@ fn phases(pulses: &[u32]) -> Vec<u32> {
     out
 }
 
-// A recast of S2 refreshes the running heal over time instead of adding a second one: one pulse a
-// second on the first cast's phase, lasting a full duration after the recast.
+// A recast of S2 refreshes the running heal over time: one pulse a second on the first cast's phase,
+// lasting a full duration after the recast.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn turdus_recast_refreshes_the_heal_over_time_instead_of_stacking() {
+fn turdus_recast_refreshes_the_heal_over_time() {
     let (single, lands) = turdus_recovery(&[0.5], 24.);
     let span = single.last().unwrap() - lands[0];
     let (pulses, lands) = turdus_recovery(&[0.5, 5.], 24.);
@@ -127,8 +127,8 @@ fn turdus_heal_over_time_pulses_each_second_for_its_duration() {
 }
 
 // A refresh keeps the larger of the new duration and the time left, and the buff ends when its time
-// runs out, not at its last pulse. After an off-phase refresh it outlives its last pulse by part of a
-// second; a third cast landing in that gap still refreshes the same heal, which keeps its phase.
+// runs out. After an off-phase refresh it outlives its last pulse by part of a second; a third cast
+// landing in that gap still refreshes the same heal, which keeps its phase.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn turdus_cast_after_the_last_pulse_but_before_expiry_still_refreshes() {

@@ -1,7 +1,7 @@
 // An entry barrage, then a charged multi-hit melee attack.
 use super::*;
 /// Clip that sets the length of the entry cast. Attack speed can shorten it but never stretch it.
-const APPEAR_CLIP: f64 = 6.033333;
+const APPEAR_CLIP: f64 = 181. / 30.;
 /// The barrage reaches its spot after 0.8 s, then strikes every 0.5333 s, the first time one interval
 /// after arriving.
 const APPEAR_REACH: f64 = 0.8;

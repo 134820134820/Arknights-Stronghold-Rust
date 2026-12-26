@@ -17,7 +17,10 @@ struct BenchSwitch(Vec<String>);
 #[derive(Debug)]
 pub(super) struct TeamField {
     pub players: Vec<FieldPlayer>,
+    /// A leader or hidden field of a co-op mode, whether one or both of its seats fight.
     multi_final: bool,
+    /// Both leaders of a two-leader level come: on every seat's field while the first leader group has two seats.
+    pub second_leader: bool,
 }
 
 #[derive(Debug)]
@@ -141,6 +144,7 @@ impl TeamField {
         Ok(Self {
             players,
             multi_final,
+            second_leader: multi_final && spec.first_group >= 2,
         })
     }
 
@@ -793,10 +797,6 @@ impl Battle {
         self.hooks
             .on_death_context
             .on(i32::MAX, false, |b, unit, reason, killer, _| {
-                if reason == DeathReason::Leak {
-                    b.record_field_leak(unit, false);
-                    return;
-                }
                 if reason != DeathReason::Killed {
                     return;
                 }

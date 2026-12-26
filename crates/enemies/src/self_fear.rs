@@ -94,9 +94,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         if !damage.is_attack || !actor.ammo_skill_running() || actor.skill_rounds() == 0 {
             return;
         }
-        if b.spend_skill_ammo(target, rounds, None) {
-            b.end_skill(target);
-        }
+        b.drain_skill_ammo(target, rounds);
         damage.cancel = true;
     }),
     ..Hooks::EMPTY

@@ -20,11 +20,26 @@ struct Shells {
     shot: bool,
 }
 
+/// A gunner out of shots goes back to its close attack once nobody blocks it and its last shot is over; blocked, only
+/// as its next attack begins.
+pub(super) fn put_the_gun_away(actor: &mut Actor, now: f64) {
+    if actor.blocker().is_none() && !actor.in_attack_state(now) {
+        actor.switch_enemy_mode(0);
+    }
+}
+
 pub(super) const HOOKS: Hooks = Hooks {
+    tick: Some(|battle, i, _| {
+        let now = battle.time();
+        let actor = battle.actor_mut(i);
+        if actor.content().get::<Shells>().is_some_and(|shells| shells.ammo <= 0.) {
+            put_the_gun_away(actor, now);
+        }
+    }),
     spawn: Some(|battle, i, ability| {
         let actor = battle.actor_mut(i);
         let ammo = ability.config::<Params>().unwrap().ammo;
-        actor.set_enemy_mode(headshot_mode(ammo));
+        actor.switch_enemy_mode(headshot_mode(ammo));
         actor.content_mut().insert(Shells {
             ammo,
             shot: false,
@@ -47,7 +62,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         if shells.shot {
             shells.ammo -= 1.;
             let mode = headshot_mode(shells.ammo);
-            actor.set_enemy_mode(mode);
+            actor.switch_enemy_mode_before_attack(mode);
         }
     }),
     hit_out: Some(|battle, i, target, ability, damage| {
@@ -65,8 +80,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             .filter_map(|(j, ally)| {
                 let (row, col) = ally.tile();
                 (j != target
-                    && !ally.is_enemy()
-                    && !ally.is_device()
+                    && ally.is_default_ally()
                     && ally.is_alive()
                     && !ally.is_hidden()
                     && !ally.flag(Flag::Untargetable)

@@ -24,7 +24,7 @@ struct Brood(usize);
 
 pub(super) const HOOKS: Hooks = Hooks {
     requires_child: true,
-    // The child type is drawn once on entry, so the order of deaths cannot change it.
+    // The child type is drawn once on entry.
     spawn: Some(|battle, source, ability| {
         let Some(p) = ability.config::<Params>() else {
             return;

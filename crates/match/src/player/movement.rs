@@ -1,5 +1,5 @@
 //! Single drags share their checks with placement and full-layout execution.
-//! One mask per piece, indexed like deployMap. No match clone per candidate.
+//! One mask per piece, indexed like deployMap.
 use super::{
     layout_moves::MoveStep,
     placement::{MoveError, MoveResult, OwnerAt, Reach},
@@ -130,7 +130,7 @@ impl<'a> Drag<'a> {
     }
 
     /// The observation already prepared the other piece's footprint on this
-    /// board. Validate a swap with that footprint instead of reloading its kit.
+    /// board. Validate a swap with that footprint.
     pub fn mask_against(&self, cell: (Tile, Position), other: Option<&Self>) -> u8 {
         self.mask_inner(cell, other.map(|d| d.piece), other)
     }

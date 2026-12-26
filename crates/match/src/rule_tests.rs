@@ -15,8 +15,10 @@ use std::{
 mod account_skills;
 mod bench;
 mod layout_moves;
+mod lineup_reads;
 mod movement;
 mod regulation_v3_meta_traits;
+mod team_share;
 mod temp_layers;
 
 fn release_dir() -> PathBuf {
@@ -59,7 +61,7 @@ fn put_board(m: &mut Match, ids: &[&str]) {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn regulation_v3_changed_shop_garrisons() {
+fn regulation_v3_shop_garrisons() {
     let gd = season();
     for (golden, multiplier) in [(false, 1), (true, 2)] {
         let mut m = game(gd.clone());
@@ -141,9 +143,8 @@ fn no_stack_class_bonds_never_hold_layers() {
     assert_eq!(m.players[0].layers["ursusShip"], 7.);
 }
 
-// 夏栎 garrison_130_a 「<休整期结束时>使当前已激活且层数最多的盟约层数+1（此干员在整备区也生效）」: with 调和 and 乌萨斯 both
-// active, the layer goes to 乌萨斯 even after a grant aimed at 调和 (调和 is noStack: the grant is lost and it is not a
-// candidate). Before, 调和 kept the 3 hidden layers and took the +1 as well.
+// 夏栎 garrison_130_a: with 调和 and 乌萨斯 both active, the layer goes to 乌萨斯. 调和 is noStack, so a grant to it
+// is lost and it is not a candidate.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn no_stack_class_most_layer_grant_skips_no_stack_bonds() {
@@ -174,8 +175,7 @@ fn no_stack_class_most_layer_grant_skips_no_stack_bonds() {
 }
 
 // Elite 酒神 chess_char_6_07_b carries garrison_158_b and garrison_159_b, both SERVER_GAIN_RANDOM_EQUIP
-// with an empty blackboard and one shared text 「<进入休整期时>获得两件随机装备」 (the normal form has one
-// row, 「一件」). The text describes the two rows together: one item per row, two in all.
+// with an empty blackboard: one item per row, two in all.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn split_text_class_elite_dionysus_gains_two_items_a_prep() {
@@ -226,9 +226,8 @@ fn tile_target_class_fear_tile_excludes_the_gates() {
     assert!(keys.contains("tile_road"), "{keys:?}");
 }
 
-// 紧急调度券 chess_item_2_02_e_a 「装备时销毁，随机获取当前调度中心内的1名干员（调度中心中对应干员消失）」:
-// the ticket gives one of the displayed operators and that slot empties. A displayed operator with no
-// copy left cannot be gained: its slot stays and another is drawn.
+// 紧急调度券 chess_item_2_02_e_a gives one of the displayed operators and that slot empties. A displayed
+// operator with no copy left cannot be gained: its slot stays and another is drawn.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn shop_ticket_class_emergency_ticket_grants_before_clearing() {
@@ -362,9 +361,8 @@ fn an_item_reward_lapses_with_the_prep_it_can_be_picked_in() {
     }
 }
 
-// 「晋级的特殊奖励无法被刷新、冻结，也不会保留至下一回合」: the reward of a promotion (three copies merged
-// into an elite) lapses at the end of the prep it came in if the player leaves it unpicked.
-// One queued after Ready waits for the next prep and lapses at its end.
+// The reward of a promotion (three copies merged into an elite) lapses at the end of the prep it came in if
+// the player leaves it unpicked. One queued after Ready waits for the next prep and lapses at its end.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn offer_lapse_class_promotion_reward_does_not_outlive_its_prep() {
@@ -712,7 +710,7 @@ fn regulation_v3_difficulty_and_encounters() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn regulation_v3_uses_revised_strategy_and_passbook_values() {
+fn regulation_v3_strategy_and_passbook_values() {
     // 耶拉 cannot be granted while her bond is banned.
     let gd = regulation_v3_meta_traits::season();
     assert_eq!(gd.start_lp("band_bonus"), 18);

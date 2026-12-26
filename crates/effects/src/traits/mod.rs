@@ -52,12 +52,13 @@ fn register_damage_garrisons(
     }
 }
 
-/// 周围八格: range x-4 without the carrier's own tile.
-const AROUND_8: &[[i32; 2]] = &[
+/// 周围八格 (range x-4), the carrier's own tile included: enemies stand on it, and the carrier itself counts too.
+const X4: &[[i32; 2]] = &[
     [-1, -1],
     [-1, 0],
     [-1, 1],
     [0, -1],
+    [0, 0],
     [0, 1],
     [1, -1],
     [1, 0],

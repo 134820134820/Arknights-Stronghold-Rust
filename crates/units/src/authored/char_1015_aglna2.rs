@@ -130,6 +130,7 @@ pub(super) fn configure(
 }
 
 fn glide(b: &mut Battle, unit: usize, levitate: f64, groundbind: f64) {
+    let dt = b.dt();
     // The sweep advances at 6 tiles per second for 4 tiles, with a 3 × 1.3 head.
     let a = &b.actors()[unit];
     let (r, c) = a.tile();
@@ -168,7 +169,7 @@ fn glide(b: &mut Battle, unit: usize, levitate: f64, groundbind: f64) {
         lead < 4.
     };
     if sweep(b) {
-        b.every_effect(simcore_engine::engine::DT, false, sweep);
+        b.every_effect(dt, false, sweep);
     }
 }
 
@@ -187,7 +188,8 @@ fn play_clip(b: &mut Battle, unit: usize) {
     a.reset_attack_cooldown();
     let mut f = Buff::new(CLIP, Value::Null);
     f.left = CLIP_TIME;
-    f.flags = json!({"disarm":true});
+    // She stays in the air, and blocks as a flier, until she has landed.
+    f.flags = json!({"disarm":true,"liftoff":true,"blockFly":true});
     a.put(f);
 }
 
@@ -508,6 +510,7 @@ pub(super) fn install(h: &mut Hooks) {
             });
         }
         b.hooks_mut().on_tick.on_owned(unit, 0, false, |b, _| {
+            let dt = b.dt();
             let Some(unit) = b.hook_owner() else { return };
             tick_weightless(b, unit);
             play_clip(b, unit);
@@ -522,11 +525,11 @@ pub(super) fn install(h: &mut Hooks) {
             {
                 let (levitate, groundbind) = (c.levitate, c.groundbind);
                 let mut f = Buff::new(CHANT, Value::Null);
-                f.left = a.skill_begin_left() + simcore_engine::engine::DT;
+                f.left = a.skill_begin_left() + dt;
                 f.flags = json!({"disarm":true,"invulnerable":true});
                 b.actor_mut(unit).put(f);
                 // Take off (10 frames), then emit the sweep during the chant.
-                b.after_effect(10. * simcore_engine::engine::DT, false, move |b| {
+                b.after_effect(10. * simcore_engine::engine::CLIP_FRAME, false, move |b| {
                     let a = &b.actors()[unit];
                     if a.alive && !a.hidden && a.skill_begin_left() > 0. {
                         glide(b, unit, levitate, groundbind);

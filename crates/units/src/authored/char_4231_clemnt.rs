@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, AttackType, Attr, Battle, Buff, DT, DamageEvent, Flag, RadiusOrder, UnitImpact,
+    Actor, AttackType, Attr, Battle, Buff, DamageEvent, Flag, RadiusOrder, UnitImpact,
     hooks::Hooks,
 };
 use simcore_model::{combat::StatusImmunity, grid::rotate_offset, math::hypot};
@@ -258,8 +258,8 @@ fn free_passengers(b: &mut Battle, i: usize, cabin: &mut Cabin) {
 // The next tick starts the vortex's pulse clock.
 fn finish_cabin(b: &mut Battle, i: usize, cabin: &mut Cabin) {
     cabin.stopped = true;
-    // Forty frames from stopping to first damage, then thirty between hits.
-    cabin.pulse = -10. * DT;
+    // It looks for enemies every ten frames, then hurts them every second.
+    cabin.pulse = -10. * b.dt();
     free_passengers(b, i, cabin);
 }
 
@@ -310,6 +310,7 @@ fn giant(actor: &Actor) -> bool {
 
 // Boarding and ejection use the same strict ground path check.
 fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
+    let dt = b.dt();
     if skill.id != S2 || !b.actors()[i].alive || b.actors()[i].hidden {
         return;
     }
@@ -326,7 +327,7 @@ fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
         return;
     };
     if !cabin.stopped {
-        cabin.moved = (cabin.moved + CABIN_SPEED * DT).min(cabin.distance);
+        cabin.moved = (cabin.moved + CABIN_SPEED * dt).min(cabin.distance);
         let (x, y) = cabin.position();
         let tile = ((y + 0.5).floor() as i32, (x + 0.5).floor() as i32);
         let key = format!("clemnt:carry:{}", i + 1);
@@ -405,7 +406,7 @@ fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
         let mut foes =
             b.ordered_overlapping_foes(cabin.position(), VORTEX_RADIUS, &[], RadiusOrder::Body);
         foes.sort_unstable();
-        cabin.pulse += DT;
+        cabin.pulse += dt;
         if cabin.pulse >= 1. - 1e-9 {
             cabin.pulse -= 1.;
             for enemy in foes {
@@ -459,9 +460,10 @@ fn bombard(b: &mut Battle, i: usize, (r, c): (i32, i32), cfg: Bomb) {
     let keys =
         [(r, c), (r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1)].map(|(r, c)| (r * 21 + c) as u16);
     let atk = b.actors()[i].attack();
-    // Every shot, the first included, waits a full period of 31 frames.
+    // Every shot, the first included, waits a full period: one frame more than a second.
+    let period = 1. + b.dt();
     for shot in 1..=3 {
-        b.after_projectile("projectile_chr_clemnt_s3", i, f64::from(shot) * 31. * DT, true, move |b| {
+        b.after_projectile("projectile_chr_clemnt_s3", i, f64::from(shot) * period, true, move |b| {
             for j in 0.. {
                 if j >= b.actors().len() {
                     break;
@@ -493,7 +495,7 @@ fn tick_bombs(b: &mut Battle, i: usize, skill: &SkillContent) {
     let Some(cfg) = actor.unit_config::<Clemnt>().and_then(|c| c.bomb) else {
         return;
     };
-    if !actor.alive || actor.hidden || actor.flag(Flag::Stun) {
+    if !actor.alive || actor.hidden || actor.flag(Flag::Stun) || actor.skill_rounds() == 0 {
         return;
     }
     let (x, y) = actor.position();
@@ -531,7 +533,8 @@ fn tick_bombs(b: &mut Battle, i: usize, skill: &SkillContent) {
     if let Some((_, tile)) = next {
         bombard(b, i, tile, cfg);
         if b.spend_skill_ammo(i, 1, Some(skill)) {
-            b.end_skill(i);
+            // The rocket has no clip and no cooldown: its cast ends the frame after the launch.
+            b.close_after_last_round(i, 1);
         }
     }
 }

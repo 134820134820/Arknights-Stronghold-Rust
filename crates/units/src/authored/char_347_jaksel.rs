@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Actor, Battle, Buff, DT, DamageEvent, Flag};
+use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag};
 use simcore_model::{clip::playback_scale, wave_content::event_steps_from};
 
 const S1: &str = "skchr_jaksel_1";
@@ -15,8 +15,8 @@ struct Jack {
 }
 
 /// The counter: its clip over the attack interval, and its strike.
-const COUNTER_CLIP: f64 = 0.666667;
-const COUNTER_EVENT: f32 = 0.333333;
+const COUNTER_CLIP: f64 = 20. / 30.;
+const COUNTER_EVENT: f32 = 10. / 30.;
 
 /// When the counter's cooldown is over and until when its clip plays.
 #[derive(Debug, Default)]
@@ -96,6 +96,7 @@ fn install_jaksel(b: &mut Battle, owner: usize) {
         });
     h.on_dodge
         .on_owned(owner, 0, false, |b, i, damage, cancelled| {
+            let (dt, frame) = (b.dt(), b.frame());
             if b.hook_owner() != Some(i) || !cancelled || damage.kind != DamageType::Phys {
                 return;
             }
@@ -119,14 +120,14 @@ fn install_jaksel(b: &mut Battle, owner: usize) {
                 return;
             };
             let scale = playback_scale(COUNTER_CLIP, None, None, a.interval(), a.slow_down());
-            let hit_at = now + f64::from(event_steps_from(COUNTER_EVENT, 0., 1. / scale as f32)) * DT;
+            let hit_at = now + f64::from(event_steps_from(frame, COUNTER_EVENT, 0., 1. / scale as f32)) * dt;
             let deployment = a.deployment();
             let counter = Counter {
                 ready: now + c.interval.max(0.) * a.interval(),
-                busy: now + (COUNTER_CLIP * scale / DT).round() * DT,
+                busy: now + (COUNTER_CLIP * scale / dt).round() * dt,
             };
             b.actor_mut(i).content_mut().insert(counter);
-            b.every_owned_effect(i, DT, false, move |b| {
+            b.every_owned_effect(i, dt, false, move |b| {
                 let a = b.actor_mut(i);
                 if !can_counter(a) || a.deployment() != deployment {
                     a.content_mut().get_or_default::<Counter>().busy = 0.;

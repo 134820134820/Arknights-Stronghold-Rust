@@ -161,6 +161,7 @@ impl Movement {
 
 impl Battle {
     pub(super) fn move_feared(&mut self, i: usize) {
+        let dt = self.dt();
         let a = &mut self.actors[i];
         let mut m = a.fear_move.take().unwrap_or_else(|| Movement {
             tiles: reachable_tiles(&self.grid, a),
@@ -176,7 +177,7 @@ impl Battle {
         let route = &mut a.route;
         if let Some(Leg::Wait(time)) = route.legs.get(route.leg) {
             let left = route.wait.get_or_insert(*time);
-            *left -= DT;
+            *left -= dt;
             if *left <= 1e-9 {
                 route.wait = None;
                 route.leg += 1;
@@ -184,7 +185,7 @@ impl Battle {
         }
         route.path.clear();
         a.moving = false;
-        let mut dist = (a.s.speed * 0.5) * DT; // 0.5 tiles per second for each point of move speed
+        let mut dist = (a.s.speed * 0.5) * dt; // 0.5 tiles per second for each point of move speed
         for _ in 0..8 {
             if dist <= 1e-9 {
                 break;

@@ -3,6 +3,12 @@ use super::*;
 #[derive(Debug, Default)]
 struct DeploymentDiscount(f64);
 
+/// Every return of the card to the deck raises its cost by half of the original, up to double, rounded down. A summon
+/// always costs the original, so only operators count returns.
+pub(super) fn raised_card_cost(raw: f64, recycles: u32) -> f64 {
+    (raw * (1. + 0.5 * f64::from(recycles)).min(2.) + 1e-9).floor()
+}
+
 #[derive(Debug)]
 struct CardDeploymentCost {
     raw: f64,
@@ -50,7 +56,24 @@ impl CardDeploymentCost {
 
 #[cfg(test)]
 mod card_deployment_cost_tests {
-    use super::CardDeploymentCost;
+    use super::{CardDeploymentCost, raised_card_cost};
+
+    /// Half the base cost more each time, rounded down: 24 then 36, 19 then 28, 13 then 19,
+    /// and 9 then 13 then 18.
+    #[test]
+    fn each_return_to_the_deck_raises_the_cost_by_half_up_to_double() {
+        for (raw, recycles, paid) in [
+            (24., 1, 36.),
+            (19., 1, 28.),
+            (13., 1, 19.),
+            (9., 0, 9.),
+            (9., 1, 13.),
+            (9., 2, 18.),
+            (9., 5, 18.),
+        ] {
+            assert_eq!(raised_card_cost(raw, recycles), paid, "{raw} after {recycles}");
+        }
+    }
 
     #[test]
     fn retry_only_on_the_failed_card_holders_finish() {
@@ -259,10 +282,12 @@ impl Actor {
                 .and_then(|u| u.skill.as_ref())
                 .is_some_and(|k| k.kind == SkillKind::Ammo)
         {
-            if count > 0
-                && self.ammo == 0
-                && self.skill_definition().is_some_and(|k| k.finish_ammo_cycle)
-            {
+            if count > 0 && self.last_round {
+                // nothing to refill once the magazine is about to close
+                if self.time_left <= self.dt() + 1e-9 {
+                    return;
+                }
+                self.last_round = false;
                 self.set_skill_time_left(None);
             }
             self.ammo = self.ammo.saturating_add(count);
@@ -379,6 +404,13 @@ impl Actor {
             .set_override(cost);
     }
 
+    /// Raw card cost after an override, before the card's ordinary cost modifiers.
+    pub fn card_base_deployment_cost(&self) -> f64 {
+        self.content.get::<CardDeploymentCost>().map_or_else(
+            || self.base_deployment_cost(),
+            |card| card.override_cost.unwrap_or(card.raw),
+        )
+    }
     pub fn is_waiting_operator(&self) -> bool {
         self.is_down_card() && !self.benched
     }
@@ -412,18 +444,15 @@ impl Actor {
             self.respawn = now + (self.respawn - now).max(0.) * factor;
         }
     }
+    /// What the card costs now: the raised
+    /// cost times the scales, rounded down, then the flat changes.
     pub fn redeployment_cost(&self) -> f64 {
         let discount = self.content.get::<DeploymentDiscount>().map_or(0., |d| d.0);
-        let override_delta = self
-            .content
-            .get::<CardDeploymentCost>()
-            .and_then(|card| card.override_cost.map(|cost| cost - card.raw))
-            .unwrap_or(0.);
+        let delta = self.base_deployment_cost() - self.raw_deployment_cost() - discount;
         // A revive card scales the cost by its cost_scale 0.
         let card = if self.has_reborn_card() { 0. } else { 1. };
-        (self.base_deployment_cost() + override_delta - discount).max(0.)
-            * self.mul(Attr::CostMul)
-            * card
+        let raised = raised_card_cost(self.card_base_deployment_cost(), self.recycles);
+        ((raised * self.mul(Attr::CostMul) * card + 1e-9).floor() + delta).max(0.)
     }
 
     /// Store one unit of attack energy when below the cap; true when stored.
@@ -545,8 +574,8 @@ impl Battle {
     // Select at least one target, up to block count.
     // Prefer the operator's own blocked enemies, then
     // other units in range by taunt. At equal taunt
-    // allies precede unblocked enemies. The simulation
-    // breaks ally ties by most recent deployment.
+    // allies precede unblocked enemies. Ally ties go
+    // to the most recent deployment.
     fn friendly_attack_cap(&self, i: usize) -> usize {
         (self.actors[i].s.block.max(0.0) as usize).max(1)
     }
@@ -608,7 +637,7 @@ impl Battle {
         if !self.unit_attacks_allies(i)
             || !actor.alive
             || actor.hidden
-            || actor.cd != 0.0
+            || !actor.attack_ready()
             || actor.flag(Flag::Stun)
             || actor.flag(Flag::Disarm)
         {
@@ -758,11 +787,12 @@ impl Battle {
         let Some(periodic) = &skill.periodic_damage_to_bound else {
             return;
         };
+        let dt = self.dt();
         self.actors[i]
             .fields
             .content
             .get_or_default::<UnitRuntime>()
-            .periodic_progress += DT;
+            .periodic_progress += dt;
         for _ in 0..8 {
             let progress = &mut self.actors[i]
                 .fields
@@ -805,11 +835,12 @@ impl Battle {
         else {
             return;
         };
+        let dt = self.dt();
         // The drone follows the body's attack target. When
         // that target disappears, recall the drone and send
         // it again on the body's next attack during the skill.
         {
-            state.cooldown -= DT;
+            state.cooldown -= dt;
             if state.target.is_some_and(|j| !self.actors[j].alive) {
                 state.target = None;
             } else {
@@ -840,7 +871,7 @@ impl Battle {
 
     /// During a drone skill, a body attack sends an idle drone to its
     /// main target. The first drone hit follows one attack interval
-    /// later. The simulation omits drone projectile travel time.
+    /// later.
     pub(super) fn unit_dispatch_released_funnel(&mut self, i: usize, target: Option<usize>) {
         let Some(j) = target else { return };
         if !self.actors[i].fields.active {
@@ -891,7 +922,7 @@ impl Battle {
                 .and_then(|k| k.attack.splash_radius)
                 .unwrap_or(c.profile.splash_radius),
             live_splash: false,
-            splash_hits_fly: !c.profile.ground_only
+            splash_hits_fly: !(c.profile.ground_only || c.profile.splash_ground_only)
                 && (self.attack_aim(i).can_hit_fly
                     || skill.is_some_and(|k| k.attack.splash_hits_fly)),
             energy: 0,

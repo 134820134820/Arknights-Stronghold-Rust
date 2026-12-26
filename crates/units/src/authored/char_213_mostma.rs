@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, DT, DamageEvent, PushDirection, Grant};
+use simcore_engine::engine::{Battle, DamageEvent, PushDirection, Grant};
 use std::collections::HashSet;
 
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", "skchr_mostma_2", "skchr_mostma_3"];
@@ -132,6 +132,7 @@ fn slow_aura(b: &mut Battle, i: usize, c: Mostima) {
 /// S2: nothing before the strike; from it on the stun, and the damage on the strike itself and every second
 /// after, as long as the cast has more than 1 s left.
 fn time_lock_tick(b: &mut Battle, i: usize, scale: f64) {
+    let dt = b.dt();
     if b.actors()[i].spell_pending() {
         return;
     }
@@ -147,7 +148,7 @@ fn time_lock_tick(b: &mut Battle, i: usize, scale: f64) {
         }
     }
     let clock = b.actor_mut(i).content_mut().get_or_default::<TimeLock>();
-    clock.wait -= DT;
+    clock.wait -= dt;
     if clock.done || clock.wait > 1e-9 {
         return;
     }

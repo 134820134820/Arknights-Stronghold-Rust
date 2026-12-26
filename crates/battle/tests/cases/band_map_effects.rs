@@ -88,7 +88,7 @@ fn steadfast_reaches_map_medics_on_their_own_field() {
             {
                 let seat = b.field_slot(i);
                 seen[seat] = true;
-                // 86-04 has 1,632 HP on the reserve medic, including nine Steadfast stacks.
+                // Nine Steadfast layers give the seat's own medic 35.8% more HP.
                 let expected = if seat == 0 { base * 1.358 } else { base };
                 assert!(
                     (a.max_hp() - expected).abs() < 0.01,

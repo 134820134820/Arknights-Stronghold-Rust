@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Battle, Buff, DT, DeathReason, HealOptions, SpGainOptions, SpSource,
+    Attr, Battle, Buff, DeathReason, HealOptions, SpGainOptions, SpSource,
     hooks::Hooks,
 };
 
@@ -75,7 +75,7 @@ pub(super) fn configure(
     }
     unit.kit_config = Some(std::sync::Arc::new(Surtr {
         ember_wait: n(&talents[1]["bb"], "surtr_t_2[withdraw].interval", 8.),
-        // uniequip_003_surtr level 3 talent 1: "期间攻击速度+30". Absent without the module.
+        // Attack speed during the ember, given by uniequip_003_surtr at level 3.
         ember_aspd: n(&talents[1]["bb"], "surtr_t_2[withdraw].attack_speed", 0.),
         module_aspd: n(trait_bb, "attack_speed", 0.),
         module_fragile: n(trait_bb, "damage_scale", 1.) - 1.,
@@ -91,12 +91,13 @@ pub(super) fn configure(
 }
 
 fn twilight_tick(b: &mut Battle, i: usize, twilight: Twilight) {
+    let dt = b.dt();
     if twilight.peak <= 0. {
         return;
     }
     let state = b.actor_mut(i).content_mut().get_or_default::<State>();
-    state.twilight_elapsed += DT;
-    state.twilight_acc += DT;
+    state.twilight_elapsed += dt;
+    state.twilight_acc += dt;
     let rate = twilight.peak * (state.twilight_elapsed / twilight.ramp).min(1.);
     while b.actors()[i].is_alive() {
         let state = b.actor_mut(i).content_mut().get_or_default::<State>();

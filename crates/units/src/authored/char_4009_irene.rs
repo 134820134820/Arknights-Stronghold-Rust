@@ -2,7 +2,7 @@ use super::*;
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DT, DamageEvent, DeathReason, hooks::Hooks,
+    Battle, Buff, DamageEvent, DeathReason, hooks::Hooks,
 };
 
 const S1: &str = "skchr_irene_1";
@@ -381,6 +381,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         }
     });
     hooks.on_skill_tick.on_kit::<Irene>(|b, unit, skill| {
+        let dt = b.dt();
         if skill.id != S3 {
             return;
         }
@@ -397,7 +398,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             .actor_mut(unit)
             .content_mut()
             .get_or_default::<Deployment>();
-        state.cast_elapsed += DT;
+        state.cast_elapsed += dt;
         let due = (((state.cast_elapsed + 1e-9) / interval).floor() as usize).min(count);
         let pending = due.saturating_sub(state.bombards);
         state.bombards = due;

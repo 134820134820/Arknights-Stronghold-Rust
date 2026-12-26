@@ -5,11 +5,11 @@
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B_(Edition_2024)-b7410e?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Season](https://img.shields.io/badge/Season-act3autochess%40V3__1__1_(2.8.01)-0f766e?style=flat-square)](#数据与运行)
-[![Release](https://img.shields.io/badge/Release-v0.3.2-4f46e5?style=flat-square)](../../releases/tag/v0.3.2)
+[![Release](https://img.shields.io/badge/Release-v0.3.3-4f46e5?style=flat-square)](../../releases/tag/v0.3.3)
 
 <p>
   <a href="#背景">背景</a> ·
-  <a href="#v032-更新">v0.3.2 更新</a> ·
+  <a href="#v033-更新">v0.3.3 更新</a> ·
   <a href="#性能">性能</a> ·
   <a href="#数据与运行">数据与运行</a> ·
   <a href="#整局接口json-lines">接口</a> ·
@@ -26,35 +26,35 @@
 
 ## 背景
 
-自己在做《明日方舟》卫戍协议 AI 相关的项目，原本基于 JS 的网页模拟器很适合玩，但拿来跑批量对局推演、站位搜索或强化学习训练时速度很快会成为瓶颈。因此把底层的战斗引擎和完整 1–4 席对局状态机用 Rust 重写并做了性能优化，再把这套纯粹的模拟器核心开源出来，方便有同样需求的同行直接使用。对局支持单场战斗（30 帧/秒确定性推演）、1–4 席完整对局（含单人规程与四人同盟）、合法动作生成与校验以及内存快照分叉，到需要决策时停下等待外部输入，外面可以自由接规则策略、搜索或 RL 框架。
+自己在做《明日方舟》卫戍协议 AI 相关的项目，原本基于 JS 的网页模拟器很适合玩，但拿来跑批量对局推演、站位搜索或强化学习训练时速度很快会成为瓶颈。因此把底层的战斗引擎和完整 1–4 席对局状态机用 Rust 重写并做了性能优化，再把这套纯粹的模拟器核心开源出来，方便有同样需求的同行直接使用。对局支持单场战斗（30 帧/秒（首领战 20 帧/秒）确定性推演）、1–4 席完整对局（含单人规程与四人同盟）、合法动作生成与校验以及内存快照分叉，到需要决策时停下等待外部输入，外面可以自由接规则策略、搜索或 RL 框架。
 
 项目最初期从 [sganggs/Stronghold-Protocol](https://github.com/sganggs/Stronghold-Protocol) 获得了很大启发与起步参考——上游能把如此庞杂的卫戍协议玩法完整复刻出来本身非常厉害。不过在后续面向 AI 训练与实机对齐的过程中，我们结合实机对局表现对机制与边界做了大量独立核对和修正，整体口径更偏向实机，因此在部分细节和结算上会与原版 JS 模拟器存在刻意差异，属于正常现象。
 
-## v0.3.2 更新
+## v0.3.3 更新
 
-在 v0.3.1 上集中修正战斗细节，战斗更快，并跟进 2026-12-23 的游戏更新。需配 [`v0.3.2` 附带的新数据包](../../releases/tag/v0.3.2)。
+在 v0.3.2 上集中修正首领战和攻击的计时。数据包换成 r6，需要重新下载。
 
-- **性能**　战斗速度是 v0.3.1 的 1.5 倍、原版 JS 模拟器的 15 倍，见[性能](#性能)。
-- **新特性**　敌人特征表、航线与部件表，见[外部对局接口](#外部对局接口)。
-- **修复**（贴近真机）　登场动作、阻挡、光环、补位干员、敌人攻击动作、蓄力技能、投掷物、领奖时的操作，以及一批干员的单项修正；联机终极模拟的敌人强度跟进 2026-12-23 更新。
+- **性能**　战斗速度是原版 JS 模拟器的 15 倍，见[性能](#性能)。
+- **修复**（贴近真机）　再部署费用，首领战的帧长和小怪漏怪规则，10 个首领（含隐藏形态）的技能，攻击间隔和出手时刻，联机首领战落单一席的关卡，以及一批干员、召唤物和敌人的单项修正。
+- **接口**　观测新增 `lineupReads`；联机模式只开 1 席时，`reset` 可以用 `teamShare` 指定这一席顶几分之几支队伍；`enemy_traits`、`wave_sites` 两张表的内容有更新，存过的程序需要重新取一次。
 
-逐条说明见 [v0.3.2 发布说明](../../releases/tag/v0.3.2)，更早的更新见 [Releases](../../releases)。
+逐条说明见 [v0.3.3 发布说明](../../releases/tag/v0.3.3)，更早的更新见 [Releases](../../releases)。
 
 ## 性能
 
 以原版 JS 模拟器的速度为 1。打同样的 600 场战斗（单人 20 级，第 1–15 回合各 40 场，含首领战），只计战斗模拟本身：
 
-| | [原版 JS 模拟器](https://github.com/sganggs/Stronghold-Protocol) | **本项目 v0.3.2** | 本项目 v0.3.1 | [AlphaArk](https://github.com/Archettto/alpha-ark) |
+| | [原版 JS 模拟器](https://github.com/sganggs/Stronghold-Protocol) | **本项目 v0.3.3** | 本项目 v0.3.1 | [AlphaArk](https://github.com/Archettto/alpha-ark) |
 | --- | ---: | ---: | ---: | ---: |
-| 单线程 | 1×（66.4 ms/场） | **14.9×** | 10.0× | 6.7× |
-| 12 线程 | 1×（83 场/秒） | **16.4×** | 10.8× | 7.9× |
+| 单线程 | 1×（67.3 ms/场） | **14.9×** | 10.0× | 6.8× |
+| 12 线程 | 1×（81 场/秒） | **16.9×** | 10.8× | 8.1× |
 
 ## 数据与运行
 
-需要 **Rust 1.88+** 和 C 编译器。源码不含游戏数据，请下载 [`v0.3.2`](../../releases/tag/v0.3.2) 附带的 `act3autochess-v3_1_1-data-r5.tar.gz`，在仓库根目录解压得到 `./data/`：
+需要 **Rust 1.88+** 和 C 编译器。源码不含游戏数据，请下载 [`v0.3.3`](../../releases/tag/v0.3.3) 附带的 `act3autochess-v3_1_1-data-r6.tar.gz`，在仓库根目录解压得到 `./data/`：
 
 ```bash
-tar -xzf act3autochess-v3_1_1-data-r5.tar.gz
+tar -xzf act3autochess-v3_1_1-data-r6.tar.gz
 cargo build --release --locked
 ```
 
@@ -104,7 +104,7 @@ SIMCORE_DATA="$PWD/data" cargo test --release --workspace -- --include-ignored
 
 | 请求 | 作用 |
 | --- | --- |
-| `{"op":"reset","mode":…,"seed":…,"seats":…,"players":[…]}` | 开一局。单人 `mode_single_1`–`mode_single_20`，联机 `mode_multi_funny` / `normal` / `hard` / `abyss`（标准 / 险境 / 绝境 / 终极），1–4 席 |
+| `{"op":"reset","mode":…,"seed":…,"seats":…,"players":[…]}` | 开一局。单人 `mode_single_1`–`mode_single_20`，联机 `mode_multi_funny` / `normal` / `hard` / `abyss`（标准 / 险境 / 绝境 / 终极），1–4 席。联机只开 1 席时可加 `"teamShare":0.25`，表示这一席顶四分之一支队伍，隐藏关要求的层数和首领战超时扣的命按比例算 |
 | `{"op":"step","id":1,"action":["buy",0]}` | 回答编号为 `id` 的决策。被拒绝时返回 `{"error":…}`，对局不变 |
 | `{"op":"step","id":1,"layout":{"pieces":[…],"summons":[…]}}` | 整备时一次摆好整个阵型，字段见下，摆完仍在整备，直到提交 `["end"]` |
 | `{"op":"observe"}` | 重看当前决策 |
@@ -120,6 +120,7 @@ SIMCORE_DATA="$PWD/data" cargo test --release --workspace -- --include-ignored
 
 - `observation` 是该席此刻能看到的全部：商店、手牌、棋盘、盟约、下一波敌人、队友公开信息。看不到的东西不会出现在里面。
 - `legal` 是可以直接提交的动作。
+- `observation.self.lineupReads` 是本次休整里游戏看过几次场上阵容或已激活的盟约，休整开始时为 0，只增不减。比较动作前后的值，没变就说明这一步的结果与当时谁在场无关。
 - 摆位动作数量太多，不放进 `legal`，用 `observation.self.moves` 表示，每个能摆的棋子一项：
   - `mask[i]` 对应 `deployMap[i]` 这一格，第 `j` 位为 1 就能朝 `directions[j]` 摆放。手牌里的用 `["deploy",uid,行,列,朝向]`，场上的换格用 `["move",uid,行,列,朝向]`，原地转向用 `["turn",uid,行,列,朝向]`。
   - `withdraw` 为 `true` 时可以用 `["withdraw",uid]` 撤回手牌。
@@ -160,7 +161,7 @@ SIMCORE_DATA="$PWD/data" cargo test --release --workspace -- --include-ignored
 
 另有两张只和模式有关的表，`open` 之后随时可查，不需要局号：
 
-- `{"op":"enemy_traits","mode":"mode_single_20"}`　每个敌人的面板数值、攻击方式、免疫、召唤物和机制标签，另附标签释义、逐回合倍率和首领名单。
+- `{"op":"enemy_traits","mode":"mode_single_20"}`　每个敌人的面板数值、攻击方式、免疫、召唤物和机制标签，另附标签释义、逐回合倍率和首领名单。首领生命和 `trap_185_vtlntw`「黄金回响」不乘回合倍率。
 - `{"op":"wave_sites","mode":"mode_single_20"}`　`flights` 是各回合飞行敌人依次经过的格，`parts` 和 `summons` 是首领的部件和召唤物出现的格与时刻。格子与 `deployMap` 同一坐标；首领场按左席给出，右席的列换成 `20 - 列`。
 
 出错、`waiting` 和 `conflict` 不修改已记录的状态。无法观察到的字段为 `null`，并列入 `unknown`，不以 0 或推测值填充。联机轮选中途接入时，`choice.order` 里已选完的位置可以传 `null`。

@@ -28,7 +28,7 @@ pub(super) fn mods(m: &[(&str, f64)]) -> Value {
     Value::Object(o)
 }
 
-/// Module PRI-X: damage of `source` on an enemy in an element burst ×mul ('hit' listener body).
+/// Module PRI-X: damage of `source` on an enemy in an element burst ×mul.
 pub(super) fn burst_damage_up(battle: &Battle, target: usize, d: &mut DamageEvent, mul: f64) {
     let t = &battle.actors()[target];
     if mul > 1.0 && t.is_enemy() && d.kind != DamageType::Element && t.flag(Flag::BurstLock) {

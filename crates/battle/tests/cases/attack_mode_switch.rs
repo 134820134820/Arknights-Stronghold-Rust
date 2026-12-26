@@ -8,11 +8,11 @@ use simcore_model::combat::DamageType;
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn switched_modes_wait_before_attacking() {
     for (chess, k, evt) in [
-        ("char_4080_lin", 2, 0.333333),
-        ("chess_char_3_02_a", 1, 0.333333),
-        ("chess_char_3_02_a", 2, 0.333333),
+        ("char_4080_lin", 2, 10. / 30.),
+        ("chess_char_3_02_a", 1, 10. / 30.),
+        ("chess_char_3_02_a", 2, 10. / 30.),
         ("chess_char_6_04_a", 1, 0.4),
-        ("chess_char_6_04_a", 2, 0.433333),
+        ("chess_char_6_04_a", 2, 13. / 30.),
     ] {
         assert_eq!(
             skill_timing(chess, k).and_then(|x| x.event),
@@ -20,8 +20,8 @@ fn switched_modes_wait_before_attacking() {
             "{chess}"
         );
     }
-    assert_eq!(impacts("char_4080_lin", 2, true)[0], 99);
-    assert_eq!(impacts("chess_char_3_02_a", 1, true)[0], 90);
+    assert_eq!(impacts("char_4080_lin", 2, true)[0], 100);
+    assert_eq!(impacts("chess_char_3_02_a", 1, true)[0], 91);
     assert_eq!(impacts("chess_char_6_04_a", 0, false)[0], 15);
 }
 
@@ -63,7 +63,7 @@ fn additional_swings_are_exported_for_skill_attacks_and_replacements() {
     // gaps of the first swing (a hit lands on the first frame past its time):
     // Bagpipe S3 0.467/0.567/0.667 at k 1 -> 3, 3; Chen S1 0.433/0.667 at
     // k 0.865 -> 6; Chen S3 (after its opening hit) 0.533/0.6/0.667 -> 2, 2;
-    // Swire the Elegant Wit S3 0.233/0.5 at k 1 -> 9 (frames 8 and 16).
+    // Swire the Elegant Wit S3 0.233/0.5 at k 1 -> 8 (frames 8 and 16).
     let gaps = |t: &[u32], from: usize, n: usize| {
         t[from..=from + n]
             .windows(2)
@@ -73,7 +73,7 @@ fn additional_swings_are_exported_for_skill_attacks_and_replacements() {
     assert_eq!(gaps(&times[0], 0, 2), [3, 3], "{times:?}");
     assert_eq!(gaps(&times[1], 0, 1), [6], "{times:?}");
     assert_eq!(gaps(&times[2], 1, 2), [2, 2], "{times:?}");
-    assert_eq!(gaps(&times[3], 0, 1), [9], "{times:?}");
+    assert_eq!(gaps(&times[3], 0, 1), [8], "{times:?}");
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn replacement_attacks_reselect_only_when_their_ability_requires_it() {
 fn lin_toggle_waits_for_the_new_attack_after_the_switch() {
     // Force after step 80. At F11 we switch, then play 0.4s before damage.
     assert_eq!(impacts("char_4080_lin", 0, true), [104]);
-    assert_eq!(impacts("char_4080_lin", 2, true)[0], 99);
+    assert_eq!(impacts("char_4080_lin", 2, true)[0], 100);
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn final_slash_does_not_release_sp_until_the_following_animation_ends() {
     let at = (b.time() * 30.).round() as u32;
     assert!(b.actors()[0].active);
     step(&mut b, 121);
-    // The tenth slash and finisher still occur on the original clocks.
+    // The finisher lands 89 frames after the skill opens.
     let hits = &b.content().get::<Landings>().unwrap().0;
     assert_eq!(hits.last(), Some(&(at + 89)));
     assert!(b.actors()[0].in_skill_state());
@@ -183,7 +183,7 @@ fn toggles_choose_combat_and_boomerang_modes_instead_of_normal_attacks() {
     assert_eq!(impacts(narant, 0, false), [21, 51, 81]);
     assert_eq!(
         [impacts(silver, 1, true)[0], impacts(narant, 0, true)[0]],
-        [104, 106]
+        [105, 107]
     );
 }
 

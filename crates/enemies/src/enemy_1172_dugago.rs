@@ -51,7 +51,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         if key == "ab:stone" && actor.is_alive() {
             actor.start_enemy_flight();
             actor.set_enemy_attack_form(DamageType::Arts, false);
-            actor.restart_in_enemy_mode(2); // it flies
+            actor.switch_enemy_mode(2); // it flies
             let mut buff = Buff::new("ab:flight", Value::Null);
             buff.flags = json!({"noDisplace": true});
             buff.persist = true;

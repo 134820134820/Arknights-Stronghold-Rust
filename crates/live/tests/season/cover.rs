@@ -37,7 +37,7 @@ pub const MODES: &[(&str, &str, u8, u32)] = &[
     ("coop abyss", "mode_multi_abyss", 4, 2),
 ];
 /// What a leader fight is cut at: its pool would otherwise outlast these boards for an hour.
-const LEADER_CAP: u32 = 150 * 30;
+const LEADER_CAP: u32 = 150 * 20;
 const FULL_CAP: u32 = 3700 * 30;
 
 pub fn name(kind: &str, id: &Value) -> String {

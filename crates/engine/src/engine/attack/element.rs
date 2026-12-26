@@ -149,6 +149,7 @@ impl Battle {
     }
 
     fn apoptosis_burst(&mut self, target: usize, credit: Option<usize>) {
+        let dt = self.dt();
         let enemy = self.actors[target].is_enemy_entity();
         let mut lock = Buff::new(
             "apoptosisBurst",
@@ -168,30 +169,24 @@ impl Battle {
             .fields
             .content
             .insert(BurstCredit(credit));
-        let mut ticker = BuffTicker {
-            interval: 1.,
-            acc: 0.,
-            data: 0.,
-            tick: Self::apoptosis_tick,
-        };
-        if enemy {
-            // A burst can precede this frame's buff pass. Arm only the original
-            // lock on the next frame, before that pass advances it by DT.
-            let seq = self.actors[target].assign_buff_seq(&mut lock);
-            ticker.acc = 1. - DT;
-            self.after_effect(DT, false, move |b| {
-                if let Some(lock) = b.actors[target]
-                    .fields
-                    .buffs
-                    .iter_mut()
-                    .find(|f| f.seq == seq)
-                {
-                    lock.ticker = Some(ticker);
-                }
-            });
-        } else {
-            lock.ticker = Some(ticker);
-        }
+        // The periodic damage and SP loss first come on the next frame. A burst can precede this frame's buff pass: arm
+        // only this lock on the next frame, before that pass advances it.
+        let seq = self.actors[target].assign_buff_seq(&mut lock);
+        self.after_effect(self.dt(), false, move |b| {
+            if let Some(lock) = b.actors[target]
+                .fields
+                .buffs
+                .iter_mut()
+                .find(|f| f.seq == seq)
+            {
+                lock.ticker = Some(BuffTicker {
+                    interval: 1.,
+                    acc: 1. - dt,
+                    data: 0.,
+                    tick: Self::apoptosis_tick,
+                });
+            }
+        });
         self.actors[target].put(lock);
     }
 

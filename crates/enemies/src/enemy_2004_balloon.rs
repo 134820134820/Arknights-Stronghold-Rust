@@ -35,6 +35,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         flight.left = num(bb, "duration", 0.);
         flight.flags = json!({"unblockable": true, "float": true, "noDisplace": true});
         actor.put(flight);
+        actor.switch_enemy_mode(1); // aloft, without an attack
         let mut brake = Buff::new("ab:takeoffBrake", json!({"moveMul": 0.1})); // moves at 10% speed while rising
         brake.left = 1.5;
         actor.put(brake);
@@ -44,6 +45,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     buff_expired: Some(|battle, source, _, key| {
         let actor = battle.actor_mut(source);
         if key == TAKEOFF && actor.is_alive() {
+            switch_mode(actor, 0);
             let mut brake = Buff::new("ab:landing", json!({"moveMul": 0.1})); // moves at 10% speed while landing
             brake.left = 40. / 30.;
             brake.flags = json!({"unblockable": true});

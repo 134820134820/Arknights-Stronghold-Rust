@@ -1,9 +1,11 @@
 use super::*;
 use simcore_engine::engine::hooks::Subscription;
 
-const SHELL_CLIP: f64 = 70. / 30.; // Cast length of skill 1.
-// The shell leaves 1.2333 s into the cast, not when the cast starts.
-const SHELL_EVENT: f64 = 1.2333;
+/// Skill 1 fires at the clip's event, at the target chosen then.
+const SHELL_CAST: Cast = Cast::AttackSpeed { clip: 70. / 30., max_scale: Some(1.) };
+const SHELL_EVENT: f64 = 37. / 30.;
+// The shell starts at the gun's mouth, 1.31 tiles behind the leader and 2.09 up the map.
+const SHELL_MUZZLE: (f64, f64) = (1.31, 2.09);
 
 #[derive(Clone, Debug)]
 pub(super) struct Params {
@@ -46,7 +48,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 
 #[derive(Debug)]
 struct Helm {
-    shell: f64,
     low: bool,
 }
 #[derive(Debug)]
@@ -106,22 +107,30 @@ fn drone_death(b: &mut Battle, victim: usize, reason: DeathReason, credit: Optio
     }
 }
 
-// Skill 1 strikes. The cast is lost if the leader cannot finish it, and the
-// skill fires nothing once its target is gone.
-fn launch(b: &mut Battle, i: usize, target: usize, started: f64) {
-    let now = b.time();
-    if !super::helpers::attack_event_pending(&b.actors()[i], now, started)
-        || !b.actors()[target].is_alive()
-    {
+/// The operator with the most attack in reach: skill 1's target.
+fn shell_target(b: &mut Battle, i: usize) -> Option<usize> {
+    let mut targets = candidates(b, i);
+    targets.retain(|&j| b.actors()[j].is_operator());
+    b.sort_enemy_attack_targets(i, &mut targets);
+    targets.sort_by(|&j, &k| b.actors()[k].attack().total_cmp(&b.actors()[j].attack()));
+    targets.first().copied()
+}
+
+// Skill 1 fires. With nobody in reach by then it fires nothing.
+fn launch(b: &mut Battle, i: usize) {
+    let Some(target) = shell_target(b, i) else {
         return;
-    }
+    };
     let (y, x) = b.actors()[i].tile();
     let (row, col) = b.actors()[target].tile();
     let (px, py) = b.actors()[i].position();
+    // The leader faces its target, and its gun points the other way.
+    let back = if b.actors()[target].position().0 > px { -1. } else { 1. };
+    let muzzle = (px + back * SHELL_MUZZLE.0, py + SHELL_MUZZLE.1);
     let mods = b.boss_summon_mods_for(i, 1.);
     let spawn = json!({"enemyKey":"enemy_9016_acstmr","tag":"part","countInTotal":false,"mods":mods,
         "route":{"start":[y,x],"end":[row,col],"checkpoints":[{"type":"WAIT","time":99999}]}});
-    if let Some(shell) = b.spawn_boss_enemy(spawn, Some((px, py))) {
+    if let Some(shell) = b.spawn_boss_enemy(spawn, Some(muzzle)) {
         b.actor_mut(shell)
             .content_mut()
             .insert(super::helm_shell::Target { row, col, boss: i });
@@ -134,28 +143,17 @@ fn guard_turn(low: bool, hp: f64, ratio: f64) -> (bool, bool) {
 }
 
 fn cast_shell(b: &mut Battle, i: usize, p: &Params) -> Option<f64> {
-    let (_, cooldown) = p.shell?;
+    let (initial, cooldown) = p.shell?;
     let a = &b.actors()[i];
-    let Some(state) = a.content().get::<Helm>() else {
-        b.record_missing_field(i, "content.helm");
-        return None;
-    };
-    if state.shell > 1e-9 || !can_cast_skill(a, b.time(), "1") {
+    if !skill_timer_out(a, "1", initial) || !can_cast_skill(a, b.time(), "1") {
         return None;
     }
-    let mut targets = candidates(b, i);
-    targets.retain(|&j| b.actors()[j].is_operator());
-    b.sort_enemy_attack_targets(i, &mut targets);
-    targets.sort_by(|&j, &k| b.actors()[k].attack().total_cmp(&b.actors()[j].attack()));
-    let target = *targets.first()?;
-    let Some(state) = b.actor_mut(i).content_mut().get_mut::<Helm>() else {
-        b.record_missing_field(i, "content.helm");
-        return None;
-    };
-    state.shell = (cooldown + SHELL_CLIP).max(DT);
-    let started = b.time();
-    b.after_effect(SHELL_EVENT, false, move |b| launch(b, i, target, started));
-    Some(SHELL_CLIP)
+    shell_target(b, i)?;
+    let a = &b.actors()[i];
+    let (duration, event) = (SHELL_CAST.seconds(a), SHELL_CAST.at(a, SHELL_EVENT));
+    begin_skill(b.actor_mut(i), "1", cooldown, duration);
+    on_skill_event(b, i, "1", event, move |b| launch(b, i));
+    Some(duration)
 }
 
 // Summons the drones at the clip's event; the cooldown starts only after the cast has recovered.
@@ -165,9 +163,9 @@ fn cast_drones(b: &mut Battle, i: usize, p: &Params) -> Option<f64> {
     if !skill_timer_out(a, "2", *initial) || !can_cast_skill(a, b.time(), "2") {
         return None;
     }
-    let cast = Cast::Clip(115. * DT);
+    let cast = Cast::Clip(115. * CLIP_FRAME);
     let duration = cast.seconds(a);
-    let event = cast.at(a, 64. * DT);
+    let event = cast.at(a, 64. * CLIP_FRAME);
     let (ratio, hp_ratio, branch, key) = (*ratio, *hp_ratio, branch.clone(), key.clone());
     begin_skill(b.actor_mut(i), "2", *cooldown, duration);
     on_skill_event(b, i, "2", event, move |b| {
@@ -203,28 +201,22 @@ fn summon_drones(b: &mut Battle, i: usize, ratio: f64, hp_ratio: f64, branch: &s
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    spawn: Some(|b, i, ability| {
-        let Some(p) = ability.config::<Params>() else {
-            b.record_missing_field(i, "ability.helm.params");
-            return;
-        };
+    spawn: Some(|b, i, _| {
         let actor = b.actor_mut(i);
         actor.set_enemy_attack_form(DamageType::Arts, false);
         super::helpers::bound_leader(actor);
-        actor.content_mut().insert(Helm {
-            shell: p.shell.map_or(f64::INFINITY, |(init, _)| init),
-            low: false,
-        });
+        actor.content_mut().insert(Helm { low: false });
     }),
     tick: Some(|b, i, ability| {
         let Some(p) = ability.config::<Params>() else {
             b.record_missing_field(i, "ability.helm.params");
             return;
         };
-        let now = b.time();
         let a = b.actor_mut(i);
         let hp = a.effective_hp_ratio();
-        super::helpers::observe_attack_state(a, now);
+        if let Some((init, _)) = p.shell {
+            tick_skill(a, "1", init);
+        }
         if let Some((init, ..)) = &p.drones {
             tick_skill(a, "2", *init);
         }
@@ -245,7 +237,6 @@ pub(super) const HOOKS: Hooks = Hooks {
         if unguard {
             state.low = false;
         }
-        state.shell -= DT;
         if guard {
             let mut buff = Buff::new(
                 "boss:helmGuard",
@@ -282,7 +273,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             return None;
         }
         // The revive animation only takes time: no damage or heal.
-        let duration = Cast::Clip(133. * DT).seconds(a);
+        let duration = Cast::Clip(133. * CLIP_FRAME).seconds(a);
         begin_skill(b.actor_mut(i), "3", cooldown, duration);
         Some(duration)
     }),

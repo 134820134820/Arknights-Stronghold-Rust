@@ -22,6 +22,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     tick_hidden: true,
     tick: Some(|b, i, a| {
+        let dt = b.dt();
         let &(r, scale, ratio) = a.config::<(f64, f64, f64)>().unwrap();
         let e = b.actor_mut(i);
         let mut iv = e.enemy_definition().unwrap().bat;
@@ -29,7 +30,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             iv = 1.;
         }
         let elapsed = &mut e.content_mut().get_or_default::<Elapsed>().0;
-        *elapsed += DT;
+        *elapsed += dt;
         if *elapsed < iv - 1e-9 {
             return;
         }

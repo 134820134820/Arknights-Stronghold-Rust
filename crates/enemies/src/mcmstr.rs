@@ -112,6 +112,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
     }),
     buff_tick: Some(|b, i, a, key| {
+        let dt = b.dt();
         if key != "ab:pilot" {
             return;
         }
@@ -120,7 +121,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             .content_mut()
             .get_or_default::<PilotClock>()
             .0;
-        *elapsed += DT;
+        *elapsed += dt;
         if *elapsed < 1. - 1e-9 {
             return;
         }

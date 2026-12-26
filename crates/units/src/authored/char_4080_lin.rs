@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
-use simcore_engine::engine::{SpGainOptions, SpSource, Battle, Buff, DT, DamageEvent, Flag};
+use simcore_engine::engine::{SpGainOptions, SpSource, Battle, Buff, DamageEvent, Flag};
 
 const S1: &str = "skchr_lin_1";
 const S2: &str = "skchr_lin_2";
@@ -322,11 +322,12 @@ pub(super) fn install(hooks: &mut Hooks) {
         }
     });
     hooks.on_skill_tick.on_kit::<Lin>(|b, i, skill| {
+        let dt = b.dt();
         if skill.id == S2
             && let Some(c) = b.actors()[i].unit_config::<Lin>().copied()
         {
             let state = b.actor_mut(i).content_mut().get_or_default::<Shelter>();
-            state.elapsed += DT;
+            state.elapsed += dt;
             if state.elapsed + 1e-9 >= 0.1 {
                 state.elapsed = 0.;
                 shelter_tick(b, i, c);

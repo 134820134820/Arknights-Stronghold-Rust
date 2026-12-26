@@ -10,7 +10,7 @@ pub(super) enum Params {
 
 pub(super) fn read(a: AbilityInput<'_>) -> Params {
     if a.key == "enemy_1067_snslime" {
-        // Older battle inputs used death_blast for the base snow slime.
+        // The base snow slime bursts like its upgraded form.
         return Params::Snow(enemy_1067_snslime_2::read(a));
     }
     Params::Blast {

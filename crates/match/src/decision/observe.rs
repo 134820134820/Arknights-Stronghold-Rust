@@ -300,6 +300,7 @@ pub(super) fn public<'a>(
         .map(Bond::into_json)
         .collect();
     me["deployCap"] = json!(ps.deploy_cap(&game.gd));
+    me["lineupReads"] = json!(ps.lineup_reads);
     me["deployField"] = json!(state.deploy_field_of(ps));
     me["canArrange"] = json!(can_arrange);
     me["moves"] = Value::Array(if can_arrange {
@@ -372,6 +373,9 @@ pub(super) fn public<'a>(
     };
     let mut out = json!({"round":state.round,"modeId":state.mode_id,"seatCount":game.players.len(),
         "map":state.stage_id,"boss":boss,"factions":state.factions,"disabledBonds":disabled});
+    if let Some(share) = game.team_share {
+        out["teamShare"] = json!(share);
+    }
     out["nextEnemies"] = Value::Array(next_enemies(game, ps)?);
     out["activeBounties"] = Value::Array(active);
     out["lastBattle"] = last.unwrap_or(Value::Null);

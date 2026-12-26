@@ -14,8 +14,8 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     }
 
     let key = format!("band:{}", ctx.id);
-    // The historical first period used one persistent reduction; the current
-    // season stacks the blackboard's respawn_time on each native deploy event.
+    // In act1autochess the strategy is one persistent reduction. Elsewhere respawn_time stacks on each
+    // deployment.
     if ctx.data["season"] == "act1autochess" {
         let mut mods = Map::new();
         put(&mut mods, "redeployMul", mul);

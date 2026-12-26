@@ -7,7 +7,7 @@ use simcore_model::combat::Status;
 /// StunAttack's 1.6 s clip speeds up with attack speed but never slows below normal; it strikes at 0.566667 s.
 const CLIP: f64 = 1.6;
 const ON_ATTACK: f64 = 17. / 30.;
-/// StunAttack's target radius. The pack gives this enemy's range as 0, so the radius is fixed here.
+/// StunAttack's target radius.
 const RADIUS: f64 = 1.;
 
 pub(super) fn read(a: AbilityInput<'_>) -> SpSkill {

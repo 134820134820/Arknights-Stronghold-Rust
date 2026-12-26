@@ -3,6 +3,6 @@ abilities 3000 "echo" |e| vec![
     phase_change(2.),
     retaliate(),
     ramp_up(e.t("2.atk"), e.t("1.attack_speed")),
-    skill_attack(1., 0., 0., 1.6, num(e.skill("Skill"), "cooldown", 0.)),
+    skill_attack(1., 0., 0., 1.6, e.cd("Skill")),
     apoptosis(e.t("3.ep_damage_ratio")),
 ]

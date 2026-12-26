@@ -23,7 +23,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
-// The bounce radius is fixed: neither range scaling nor the skill data changes it.
+// The bounce radius, unaffected by range scaling.
 const BOUNCE_RADIUS: f64 = 1.7;
 fn nearest_ally(
     battle: &Battle,

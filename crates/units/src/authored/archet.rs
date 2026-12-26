@@ -173,7 +173,7 @@ fn install_archet(b: &mut Battle, i: usize) {
             b.actor_mut(i).put(shield);
         }
     });
-    // S2 is aimed and fired when its spell lands, not at the cast's start.
+    // S2 is aimed and fired when its spell lands.
     hooks.on_skill_spell.on_owned(i, 0, false, |b, i, sk| {
         if b.hook_owner() != Some(i) || sk.id != "skchr_archet_2" {
             return;

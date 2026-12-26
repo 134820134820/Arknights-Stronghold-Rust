@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, hooks::Hooks};
+use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, hooks::Hooks};
 
 const S1: &str = "skchr_judge_1";
 const S2: &str = "skchr_judge_2";
@@ -182,12 +182,13 @@ fn protect(battle: &mut Battle, unit: usize) {
 }
 
 fn atonement(battle: &mut Battle, unit: usize) {
+    let dt = battle.dt();
     protect(battle, unit);
     let state = battle
         .actor_mut(unit)
         .content_mut()
         .get_or_default::<State>();
-    state.next_pulse -= DT;
+    state.next_pulse -= dt;
     if state.next_pulse > 1e-9 || !battle.actors()[unit].is_alive() {
         return;
     }

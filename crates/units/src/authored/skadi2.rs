@@ -270,7 +270,7 @@ fn predator(b: &mut Battle, i: usize, c: Bard) {
 }
 
 fn return_seaborn(b: &mut Battle, i: usize, tile: Tile, cost: f64, tries: usize) {
-    // far-relative's callback retries at one second, at most 301 times.
+    // Retries every second, at most 301 times.
     if tries > 300 {
         return;
     }

@@ -135,7 +135,7 @@ fn an_attack_changed_by_a_skill_waits_for_its_own_event() {
         ("chess_char_5_15_a", 2), // Rosmontis S3: a pre-delay of 0.17 s
         ("chess_char_6_08_a", 1), // Logos S2: 0.466 s
         ("chess_char_6_07_a", 2), // 0.2 s
-        ("chess_char_1_08_a", 0), // Indigo S1: 0.4 s, not the default clip's event
+        ("chess_char_1_08_a", 0), // Indigo S1: 0.4 s
         ("chess_char_4_02_a", 2), // Eyjafjalla S3: no event at all, so one interval of 0.5 s
     ] {
         let mut w = skill_waits(unit, skill, 200);
@@ -198,7 +198,7 @@ fn attacks_under_a_channel_take_the_events_of_its_loop() {
     let w = waits(&mut b, 200);
     // 0.264 s between attacks, 0.467 s between events: an attack that meets no event takes effect after the
     // interval.
-    assert_eq!(w[..8], [8, 8, 4, 8, 2, 8, 8, 4]);
+    assert_eq!(w[..8], [8, 8, 5, 8, 2, 8, 8, 4]);
 }
 
 // Each hit of a multi-hit attack takes the next event of the clip, or a fixed delay.
@@ -208,7 +208,7 @@ fn the_spells_of_one_attack_land_apart() {
     let gaps = |times: &[u32]| times.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
     for (unit, skill, spells, expected) in [
         ("char_222_bpipe", 1, 2, vec![5]),      // Bagpipe S2
-        ("chess_char_3_24_a", 1, 2, vec![7]),   // S2, on three enemies
+        ("chess_char_3_24_a", 1, 2, vec![6]),   // S2, on three enemies
         ("char_4194_rmixer", 0, 3, vec![6, 6]), // S1
         ("char_222_bpipe", 0, 1, vec![]), // one hit
     ] {
@@ -305,7 +305,7 @@ fn every_strike_of_the_mode_that_strikes_most_has_its_own_tick() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn an_attack_that_strikes_twice_by_chance_plays_its_own_clip() {
-    for (chance, wait, landings) in [(0., 15, vec![18, 56]), (1., 12, vec![15, 23, 53, 61])] {
+    for (chance, wait, landings) in [(0., 15, vec![18, 56]), (1., 12, vec![15, 23, 54, 62])] {
         let field = || {
             setup(
                 support::pack(),
@@ -391,7 +391,13 @@ fn a_healer_waits_for_the_event_of_the_skill_too() {
         got.push(waits(&mut b, 60).first().copied());
     }
     assert_eq!(got, [Some(21), Some(6), Some(5)]);
-    let ticks = |unit, skill| skill_timing(unit, skill).unwrap().strike_ticks(2.85, 1.);
+    let ticks = |unit, skill| {
+        skill_timing(unit, skill).unwrap().strike_ticks(
+            simcore_engine::engine::Frame::FIELD,
+            2.85,
+            1.,
+        )
+    };
     assert_eq!(ticks("chess_char_2_04_a", 1), 20); // Papyrus S2: a pre-delay of 0.66 s
     assert_eq!(ticks("chess_char_5_20_a", 2), 21); // Mon3tr S3: the event of its loop, 0.6667 s
 }
@@ -420,7 +426,7 @@ fn a_shield_comes_with_the_event_of_the_clip() {
                 start = Some(tick);
             }
             if bubble(&b) {
-                assert_eq!(start.map(|start| tick - start), Some(10), "{hurt}");
+                assert_eq!(start.map(|start| tick - start), Some(11), "{hurt}");
                 break;
             }
         }

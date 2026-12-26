@@ -3,10 +3,10 @@
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use simcore_enemies::{
-    REGISTRY,
+    GOLDEN_ECHO, REGISTRY, golden_echo_record,
     traits::{self, ELEMENTS, Trait, VOCABULARY},
 };
-use simcore_model::wave_content::{EnemyDef, ROUND_EFFECT_EXCLUDED};
+use simcore_model::wave_content::{EnemyDef, EnemyTable, ROUND_EFFECT_EXCLUDED};
 use simcore_season::{Season, gamedata::GameData};
 use std::collections::BTreeSet;
 
@@ -21,7 +21,8 @@ const IMMUNITIES: [&str; 12] = [
 
 pub fn table(season: &Season, mode: &str) -> Result<Value, String> {
     let gd = season.modes.get(mode)?;
-    let records = season.pack.enemies().records().as_object().ok_or("the season pack has no enemies")?;
+    let table = season.pack.enemies();
+    let records = table.records().as_object().ok_or("the season pack has no enemies")?;
     let mut leaders = Map::new();
     let mut enemies = Map::new();
     let bosses = gd.raw()["bosses"].as_object().ok_or("the season has no leaders")?;
@@ -31,14 +32,14 @@ pub fn table(season: &Season, mode: &str) -> Result<Value, String> {
         };
         let key = boss["enemyKey"].as_str().ok_or("a leader has no enemy")?;
         let overrides = &gd.wave(template).ok_or("a leader's wave is missing")?["overrides"];
-        let mut row = row(season, &gd, key, overrides)?;
+        let mut row = row(table, &gd, key, overrides)?;
         if let Some(pool) = boss["bloodByMode"][mode].as_f64() {
             row["hp"] = json!(pool);
         }
         enemies.insert(key.into(), row);
         let mut changed = Map::new();
         for other in overrides.as_object().into_iter().flat_map(Map::keys).filter(|k| *k != key) {
-            changed.insert(other.clone(), self::row(season, &gd, other, overrides)?);
+            changed.insert(other.clone(), self::row(table, &gd, other, overrides)?);
         }
         leaders.insert(
             id.clone(),
@@ -49,9 +50,12 @@ pub fn table(season: &Season, mode: &str) -> Result<Value, String> {
         // An enemy whose hooks the core does not have never takes the field.
         let fielded = record["ability"].is_object() || record["hooks"].as_array().is_none_or(Vec::is_empty);
         if fielded && !enemies.contains_key(key) {
-            enemies.insert(key.clone(), row(season, &gd, key, &Value::Null)?);
+            enemies.insert(key.clone(), row(table, &gd, key, &Value::Null)?);
         }
     }
+    // 黄金回响 is a device and has its own record.
+    let echo = EnemyTable::new(json!({ GOLDEN_ECHO: golden_echo_record() }));
+    enemies.insert(GOLDEN_ECHO.into(), row(&echo, &gd, GOLDEN_ECHO, &Value::Null)?);
     enemies.sort_keys();
     let rounds = gd.mode()["rounds"].as_object().ok_or("the mode has no rounds")?;
     let scale: Map<_, _> = rounds
@@ -91,8 +95,7 @@ pub(crate) fn digest(value: &Value) -> String {
     Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn row(season: &Season, gd: &GameData, key: &str, overrides: &Value) -> Result<Value, String> {
-    let table = season.pack.enemies();
+fn row(table: &EnemyTable, gd: &GameData, key: &str, overrides: &Value) -> Result<Value, String> {
     let def = table.enemy(key, overrides, &Value::Null, REGISTRY.read_ability)?;
     let record = &table.records()[key];
     let fielded = traits::fielded(key, &record["ability"], &overrides[key]);
@@ -104,6 +107,9 @@ fn row(season: &Season, gd: &GameData, key: &str, overrides: &Value) -> Result<V
     mentioned(&record["ability"], table.records(), &mut summons);
     mentioned(&overrides[key]["skills"], table.records(), &mut summons);
     summons.remove(key);
+    if record["ability"]["kind"] == "lion" {
+        summons.insert(GOLDEN_ECHO.into());
+    }
     let mut named = Map::new();
     for tag in tags {
         let word = VOCABULARY.iter().find(|word| word.name == tag.name).expect("a tag is made from its word");
@@ -113,7 +119,7 @@ fn row(season: &Season, gd: &GameData, key: &str, overrides: &Value) -> Result<V
         }
     }
     Ok(json!({
-        "name": gd.enemy(key).map_or(&Value::Null, |enemy| &enemy["name"]),
+        "name": gd.enemy(key).map_or(&record["name"], |enemy| &enemy["name"]),
         "rank": def.rank,
         // Units of the player's side and the treasure, which the season keeps in the enemy table.
         "friendly": ROUND_EFFECT_EXCLUDED.contains(&key),

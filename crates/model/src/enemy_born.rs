@@ -2,7 +2,7 @@
 //!
 //! On appearing, the enemy plays its entrance and counts the delay down in fight seconds; only then does
 //! it walk and attack. It can be blocked, targeted and hit meanwhile, and its ability cooldowns run.
-//! Enemies whose delay depends on the tile they appear on are left out: none is in a season pack.
+//! Enemies whose delay depends on the tile they appear on are left out.
 
 /// (enemy id, seconds), sorted by id.
 pub const ENEMY_BORN_DELAY: [(&str, f64); 12] = [

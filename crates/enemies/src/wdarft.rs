@@ -24,22 +24,22 @@ pub(super) const HOOKS: Hooks = Hooks {
         // The cast stretches to the whole attack interval.
         let cast = Cast::AttackSpeed { clip: 25. / 30., max_scale: None }.seconds(e);
         begin_skill(e, "BornBugs", num(s, "cooldown", 0.), cast);
-        // The bugs appear 0.7 s after the cast starts, even if the drone dies or its cast is cut meanwhile.
+        // The bugs appear 0.7 s after the cast starts, one tile to each side and one on the spot, even if the drone dies or
+        // its cast is cut meanwhile. The wave does not end before they do.
         let (x, y) = e.position();
-        b.after_effect(SUMMON_DELAY, false, move |b| {
-            for n in 0..3 {
-                b.spawn_child_at(
-                    i,
-                    x + (f64::from(n) - 1.) * 0.2,
-                    y,
-                    WaveChildSpawn {
-                        counted: true,
-                        ..Default::default()
-                    },
-                );
-            }
-        });
+        for offset in [1., 0., -1.] {
+            b.schedule_wave(SUMMON_DELAY, Bug(i, x + offset, y), true);
+        }
         Some(cast)
     }),
     ..Hooks::EMPTY
 };
+
+#[derive(Debug)]
+struct Bug(usize, f64, f64);
+impl WaveTimer for Bug {
+    fn fire(&mut self, battle: &mut Battle) -> Option<f64> {
+        battle.spawn_child_at(self.0, self.1, self.2, WaveChildSpawn { counted: true, ..Default::default() });
+        None
+    }
+}

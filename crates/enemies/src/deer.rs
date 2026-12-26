@@ -1,9 +1,13 @@
-use super::helpers::fair_order;
+use super::helpers::most_hated;
 use super::*;
 use simcore_engine::engine::BuffTicker;
 
 const DOOM_CLIP: f64 = 80. / 30.;
 const DOOM_EVENT: f64 = 2.0;
+/// The lasso is a channelled cast: the lassos leave at its clip's event, the deer stands channelling while one of them
+/// holds, and a closing clip ends the cast.
+const LASSO_EVENT: f64 = 1.;
+const LASSO_END: f64 = 20. / 30.;
 #[derive(Clone, Debug)]
 pub(super) struct Params {
     lasso: Value,
@@ -28,8 +32,15 @@ struct Deer {
     acc: f64,
     held: f64,
     lasso: f64,
+    channel: Option<Channel>,
     doom: f64,
-    turn: usize,
+}
+/// A lasso cast in progress: the operators it holds, when they are caught and when it lets go of them.
+#[derive(Debug)]
+struct Channel {
+    targets: Vec<usize>,
+    caught: f64,
+    until: f64,
 }
 #[derive(Debug)]
 struct Surge(usize);
@@ -45,8 +56,15 @@ fn start_lasso(b: &mut Battle, i: usize, mut targets: Vec<usize>, p: &Params, lo
     let scale = num(bb, "atk_scale", 0.);
     // Targets lock at cast start, but the lasso reaches them only one second in.
     targets.truncate(n);
-    let now = b.time();
-    b.after_effect(1., false, move |b| {
+    let (now, event) = (b.time(), event_delay(b.frame(), LASSO_EVENT, 1.));
+    if let Some(st) = b.actor_mut(i).content_mut().get_mut::<Deer>() {
+        st.channel = Some(Channel {
+            targets: targets.clone(),
+            caught: now + event,
+            until: now + event + duration,
+        });
+    }
+    b.after_effect(event, false, move |b| {
         if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), now) {
             return;
         }
@@ -105,14 +123,7 @@ fn start_attack(b: &mut Battle, i: usize, n: usize) {
         if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), now) {
             return;
         }
-        let Some(state) = b.actors()[i].content().get::<Deer>() else {
-            return;
-        };
-        let mut turn = state.turn;
-        let targets = fair_order(b, i, &mut turn);
-        if let Some(st) = b.actor_mut(i).content_mut().get_mut::<Deer>() {
-            st.turn = turn;
-        }
+        let targets = most_hated(b, i);
         sweep(b, i, &targets, n);
     });
 }
@@ -174,8 +185,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             acc: f64::INFINITY,
             held: 0.,
             lasso: num(&p.lasso, "initCooldown", 0.),
+            channel: None,
             doom: num(&p.doom, "initCooldown", 0.),
-            turn: 0,
         });
     }),
     tick_hidden: true,
@@ -184,16 +195,22 @@ pub(super) const HOOKS: Hooks = Hooks {
         ..Default::default()
     }),
     tick: Some(|b, i, ability| {
+        let dt = b.dt();
         let Some(p) = ability.config::<Params>() else {
             b.record_missing_field(i, "ability.deer.params");
             return;
         };
         let now = b.time();
+        let held_any = b.actors()[i].content().get::<Deer>().and_then(|st| st.channel.as_ref()).is_some_and(|c| {
+            now < c.until - 1e-9
+                && (now < c.caught - 1e-9
+                    || c.targets.iter().any(|&j| b.actors()[j].is_alive() && !b.actors()[j].is_hidden()))
+        });
         let a = b.actor_mut(i);
         let ratio = a.effective_hp_ratio();
         let can_cast = super::helpers::observe_attack_state(a, now);
         let silenced = a.flag(Flag::Silence);
-        let interval = a.attack_period();
+        let interval = a.free_attack_spacing(a.content().get::<Deer>().map_or(0., |s| s.acc) + dt);
         let Some(st) = a.content_mut().get_mut::<Deer>() else {
             b.record_missing_field(i, "content.deer");
             return;
@@ -207,14 +224,19 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         let entering = !st.low && ratio <= 0.5 + 1e-9;
         st.low |= entering;
-        if can_cast {
-            st.acc += DT;
+        // The skill's cooldown starts as its cast ends, cut short or not.
+        if st.channel.is_some() && !(can_cast && held_any) {
+            st.channel = None;
+            st.held = if can_cast { now + LASSO_END } else { now };
+            st.lasso = num(&p.lasso, "cooldown", 0.).max(CLIP_FRAME) + st.held - now;
         }
-        let ready = can_cast && st.acc + 1e-9 >= interval && now >= st.held;
+        if can_cast {
+            st.acc += dt;
+        }
+        let ready = can_cast && st.acc + 1e-9 >= interval && now >= st.held && st.channel.is_none();
         let may_lasso = !silenced && !p.lasso.is_null() && st.lasso <= 1e-9;
         let may_doom = !p.doom.is_null() && st.doom <= 1e-9;
         let low = st.low;
-        let mut turn = st.turn;
         if entering {
             let mut buff = Buff::new(
                 "boss:madness",
@@ -225,7 +247,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         if ready && (0..b.actors().len()).any(|j| b.enemy_can_target(i, j, true)) {
             if may_lasso || may_doom {
-                let targets = fair_order(b, i, &mut turn);
+                let targets = most_hated(b, i);
                 let use_lasso = may_lasso
                     && (!may_doom
                         || match num(&p.lasso, "priority", 0.)
@@ -239,19 +261,15 @@ pub(super) const HOOKS: Hooks = Hooks {
                     return;
                 };
                 st.acc = 0.;
-                st.turn = turn;
                 if use_lasso {
-                    st.held = now;
-                    st.lasso = num(&p.lasso, "cooldown", 0.).max(DT);
                     start_lasso(b, i, targets, p, low);
                 } else {
                     st.held = now + DOOM_CLIP;
                     st.suicide = Some((now + DOOM_CLIP, num(&p.doom["bb"], "value", 0.).abs()));
-                    st.doom = (num(&p.doom, "cooldown", 0.) + DOOM_CLIP).max(DT);
+                    st.doom = (num(&p.doom, "cooldown", 0.) + DOOM_CLIP).max(CLIP_FRAME);
                     let scale = num(&p.doom["bb"], "atk_scale", 0.);
-                    // Doom's hit lands DOOM_EVENT seconds into the clip, not as the cast begins,
-                    // and is lost if the deer cannot finish the cast.
-                    b.after_effect(DOOM_EVENT, false, move |b| {
+                    // Doom's hit lands DOOM_EVENT seconds into the clip and is lost if the deer cannot finish the cast.
+                    b.after_effect(event_delay(b.frame(), DOOM_EVENT, 1.), false, move |b| {
                         if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), now) {
                             return;
                         }
@@ -281,8 +299,10 @@ pub(super) const HOOKS: Hooks = Hooks {
             b.record_missing_field(i, "content.deer");
             return;
         };
-        st.lasso -= DT;
-        st.doom -= DT;
+        if st.channel.is_none() {
+            st.lasso -= dt;
+        }
+        st.doom -= dt;
     }),
     ..Hooks::EMPTY
 };

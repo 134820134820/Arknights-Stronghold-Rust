@@ -77,12 +77,12 @@ fn frames(wind: f64) -> u64 {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn bigbo_strikes_at_its_attack2_event_stretched_by_1_1() {
     let timing =
-        json!({"T":1.9,"s":1,"event":0.733333,"wait":1,"mas":1.1,"preDelay":0,"clip":"Attack2"});
+        json!({"T":1.9,"s":1,"event":22. / 30.,"wait":1,"mas":1.1,"preDelay":0,"clip":"Attack2"});
     let (wind, ticks, iv) = first_swing("enemy_1001_bigbo", timing);
     assert!((iv - 6.).abs() < 1e-12, "{iv}");
-    assert!((wind - 0.8066663).abs() < 1e-9, "{wind}");
+    assert!((wind - 1.1 * 22. / 30.).abs() < 1e-9, "{wind}");
     assert_eq!(ticks, 25);
-    assert_eq!(ticks, frames(1.1 * 0.733333));
+    assert_eq!(ticks, frames(1.1 * 22. / 30.));
     let (old, old_ticks, _) = first_swing("enemy_1001_bigbo", Value::Null);
     assert!((old - 0.167).abs() < 1e-12, "{old}");
     assert_eq!(old_ticks, 6);
@@ -96,10 +96,10 @@ fn bigbo_strikes_at_its_attack2_event_stretched_by_1_1() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn cbgpro_uncapped_clip_stretches_to_its_interval() {
     let timing =
-        json!({"T":1.066667,"s":1,"event":0.466667,"wait":1,"mas":-1,"preDelay":0,"clip":"Attack"});
+        json!({"T":32. / 30.,"s":1,"event":14. / 30.,"wait":1,"mas":-1,"preDelay":0,"clip":"Attack"});
     let (wind, ticks, iv) = first_swing("enemy_1325_cbgpro", timing);
     assert!((iv - 1.5).abs() < 1e-12, "{iv}");
-    assert!((wind - 1.5 * 0.466667 / 1.066667).abs() < 1e-12, "{wind}");
+    assert!((wind - 1.5 * 14. / 32.).abs() < 1e-12, "{wind}");
     assert!((wind - 0.65625).abs() < 1e-6, "{wind}");
     assert_eq!(ticks, 20);
 }
@@ -111,10 +111,10 @@ fn cbgpro_uncapped_clip_stretches_to_its_interval() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn duskls_strike_follows_its_animator_speed() {
-    let timing = json!({"T":1.5,"s":1.399999976158142,"event":0.533333,"wait":1,"mas":1,"preDelay":0,"clip":"Attack"});
+    let timing = json!({"T":1.5,"s":1.399999976158142,"event":16. / 30.,"wait":1,"mas":1,"preDelay":0,"clip":"Attack"});
     let (wind, ticks, _) = first_swing("enemy_1288_duskls", timing);
     assert!(
-        (wind - 0.533333 / 1.399999976158142).abs() < 1e-12,
+        (wind - 16. / 30. / 1.399999976158142).abs() < 1e-12,
         "{wind}"
     );
     assert!((wind - 0.380952).abs() < 1e-6, "{wind}");
@@ -122,7 +122,7 @@ fn duskls_strike_follows_its_animator_speed() {
     let t = simcore_engine::wave_content::AttackTiming {
         t: 1.5,
         s: 1.399999976158142,
-        event: Some(0.533333),
+        event: Some(16. / 30.),
         follow: [None; 2],
         trigger_delta: None,
         mode_volley: None,
@@ -133,6 +133,7 @@ fn duskls_strike_follows_its_animator_speed() {
         pre_delay: 0.,
         min_post_delay: 0.,
         cycle: false,
+        group: false,
         interrupt: false,
         back: None,
         down: None,
@@ -156,10 +157,10 @@ fn duskls_strike_follows_its_animator_speed() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn bslime_clip_longer_than_its_interval_plays_faster() {
     let timing =
-        json!({"T":2.5,"s":1,"event":0.466667,"wait":1,"mas":1,"preDelay":0,"clip":"Attack"});
+        json!({"T":2.5,"s":1,"event":14. / 30.,"wait":1,"mas":1,"preDelay":0,"clip":"Attack"});
     let (wind, ticks, iv) = first_swing("enemy_1021_bslime", timing);
     assert!((iv - 1.7).abs() < 1e-12, "{iv}");
-    assert!((wind - 0.68 * 0.466667).abs() < 1e-12, "{wind}");
+    assert!((wind - 0.68 * 14. / 30.).abs() < 1e-12, "{wind}");
     assert_eq!(ticks, 10);
 }
 
@@ -171,7 +172,7 @@ fn bslime_clip_longer_than_its_interval_plays_faster() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn balloon_timer_strike_at_its_pre_delay() {
     let timing =
-        json!({"T":1.333333,"s":1,"event":0.7,"wait":0,"mas":1,"preDelay":0.63,"clip":"Attack"});
+        json!({"T":40. / 30.,"s":1,"event":0.7,"wait":0,"mas":1,"preDelay":0.63,"clip":"Attack"});
     let (wind, ticks, _) = first_swing("enemy_2004_balloon", timing);
     assert!((wind - 0.63).abs() < 1e-12, "{wind}");
     assert_eq!(ticks, 19);
@@ -182,7 +183,7 @@ fn balloon_timer_strike_at_its_pre_delay() {
 // the opener shares the timing scale with the strike
 // segment and is skipped on subsequent attacks.
 #[test]
-fn three_part_attacks_strike_on_the_rule_table_frames() {
+fn three_part_attacks_open_only_the_first_strike() {
     let rec = |a: f64, tb: f64, to: f64, e: f64| {
         simcore_engine::wave_content::attack_timing_record(&json!({"T": to, "s": 1, "event": e, "wait": 1, "mas": -1,
             "preDelay": 0, "interrupt": 0, "model": 2, "three": {"begin": tb, "first": 1, "end": 0, "min": -1, "fix": 0}}))
@@ -190,15 +191,24 @@ fn three_part_attacks_strike_on_the_rule_table_frames() {
         .unwrap()
     };
     for (name, (a, t), first, later) in [
-        ("angel2", rec(1.3, 0.133333, 1.333333, 0.266667), 12, 8),
-        ("kalts2", rec(2.85, 0.333333, 3., 0.6), 25, 18),
+        ("angel2", rec(1.3, 4. / 30., 40. / 30., 8. / 30.), 12, 8),
+        ("kalts2", rec(2.85, 10. / 30., 3., 0.6), 25, 18),
         ("nian", rec(1.5, 0.5, 1.5, 0.1), 14, 4),
-        ("bpipe", rec(1., 0.166667, 0.833333, 0.266667), 14, 10),
-        ("saga", rec(1.05, 0.133333, 1., 0.133333), 8, 5),
-        ("ray Attack", rec(1.6, 0.2, 1.6, 0.366667), 15, 12),
+        ("bpipe", rec(1., 5. / 30., 25. / 30., 8. / 30.), 14, 10),
+        ("saga", rec(1.05, 4. / 30., 1., 4. / 30.), 8, 5),
+        ("ray Attack", rec(1.6, 0.2, 1.6, 11. / 30.), 15, 12),
     ] {
-        assert_eq!(t.strike_ticks(a, 1.), first, "{name} first");
-        assert_eq!(t.continued().strike_ticks(a, 1.), later, "{name} later");
+        assert_eq!(
+            t.strike_ticks(simcore_engine::engine::Frame::FIELD, a, 1.),
+            first,
+            "{name} first"
+        );
+        assert_eq!(
+            t.continued()
+                .strike_ticks(simcore_engine::engine::Frame::FIELD, a, 1.),
+            later,
+            "{name} later"
+        );
         // one cast = the interval
         assert_eq!(t.swing(a, 1.).1, a, "{name} cast");
     }
@@ -210,10 +220,13 @@ fn three_part_attacks_strike_on_the_rule_table_frames() {
 // times base speed and hits on the fourth step.
 #[test]
 fn closur_s3_attacks_on_its_mode_2_clip() {
-    let t = simcore_engine::wave_content::attack_timing_record(&json!({"T": 0.5, "s": 1, "event": 0.133333, "wait": 1,
+    let t = simcore_engine::wave_content::attack_timing_record(&json!({"T": 0.5, "s": 1, "event": 4. / 30., "wait": 1,
         "mas": 1, "preDelay": 0, "interrupt": 0, "model": 2, "three": {"begin": 0, "first": 0, "end": 0, "min": -1, "fix": 1}}))
     .unwrap();
-    assert_eq!(t.strike_ticks(0.462963, 1.), 4);
+    assert_eq!(
+        t.strike_ticks(simcore_engine::engine::Frame::FIELD, 0.462963, 1.),
+        4
+    );
 }
 
 #[derive(Debug, Default)]
@@ -426,4 +439,85 @@ fn haruka_s2_waits_for_heal_event() {
 fn haruka_normal_attack_waits_for_event() {
     let delay = release_delay(late_target("chess_char_6_11_b", 1, false));
     assert_eq!(delay, 16);
+}
+
+/// Frames between the attacks of an enemy whose clip lasts `clip` seconds, at an interval of `interval`; `free`: it
+/// shoots past an operator who cannot block it.
+fn spacing(clip: f64, interval: f64, group: bool, free: bool) -> u32 {
+    const KEY: &str = "enemy_1158_divman";
+    let mut spec = board_spec(vec![defender(3)], KEY, 5, 1);
+    spec["enemyOverrides"][KEY]["stats"]["atk"] = json!(1);
+    let mut data = crate::resolve(&spec);
+    data["wave"][KEY]["attackTiming"] = json!({"T": clip, "s": 1., "event": 0.2, "wait": 1, "mas": 1., "preDelay": 0.,
+        "interrupt": 0, "model": 2, "group": u8::from(group)});
+    let mut b = support::build(&spec, &data).unwrap();
+    let mut starts = vec![];
+    let mut enemy = None;
+    let mut last = 0.;
+    for tick in 0..60 * 30 {
+        support::step(&mut b).unwrap();
+        if enemy.is_none() {
+            let Some(i) = b.actors().iter().position(|a| a.is_enemy()) else { continue };
+            b.actor_mut(i).replace_base_attack_interval(interval);
+            let mut hold = simcore_engine::engine::Buff::new("test:hold", Value::Null);
+            hold.persist = true;
+            hold.flags = json!({"noMove": free, "unblockable": free, "silence": true});
+            b.actor_mut(i).put(hold);
+            let (x, y) = b.actors()[0].position();
+            b.actor_mut(i).set_position((x + 0.3, y));
+            enemy = Some(i);
+        }
+        let i = enemy.unwrap();
+        let a = &b.actors()[i];
+        let cd = a.attack_cooldown();
+        if cd > last {
+            assert!(starts.is_empty() || a.blocker().is_none() == free, "{tick} {:?}", a.position());
+            starts.push(tick);
+        }
+        last = cd;
+        if starts.len() == 4 {
+            break;
+        }
+    }
+    assert!(starts.windows(2).skip(1).all(|w| w[1] - w[0] == starts[2] - starts[1]), "{starts:?}");
+    starts[2] - starts[1]
+}
+
+// The next attack comes on the frame after the cooldown runs out, or on the frame the clip ends if it fills the
+// interval, to the nearest frame. A group of attacks keeps a remainder below half a frame.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_next_attack_waits_for_the_cooldown_and_a_frame_unless_the_clip_fills_the_interval() {
+    let blocked = |clip, interval, group| spacing(clip, interval, group, false);
+    assert_eq!(blocked(0.8, 1., false), 31);
+    assert_eq!(blocked(0.8, 1.01, false), 32);
+    assert_eq!(blocked(2., 1., false), 30);
+    assert_eq!(blocked(2., 1.01, false), 30);
+    assert_eq!(blocked(2., 1.02, false), 31);
+    assert_eq!(blocked(2., 1., true), 30);
+    assert_eq!(blocked(2., 1.01, true), 32);
+    assert_eq!(blocked(2., 1.02, true), 31);
+}
+
+// An enemy that nobody blocks looks for its next target two frames after its clip at the earliest.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn an_unblocked_enemy_goes_through_move_between_attacks() {
+    let free = |clip, interval| spacing(clip, interval, false, true);
+    assert_eq!(free(0.8, 1.), 31);
+    assert_eq!(free(29. / 30., 1.), 31);
+    assert_eq!(free(2., 1.), 32);
+    assert_eq!(free(2., 1.02), 33);
+}
+
+// Clips at their own speed that strike on a whole frame: ten steps of a thirtieth reach a third of a second in 32-bit
+// floats, and the eleventh passes it.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn an_event_on_a_whole_frame_is_passed_on_the_next() {
+    for (id, frame) in [("char_017_huang", 11), ("char_136_hsguma", 11), ("char_134_ifrit", 11), ("chess_char_5_09_a", 18)] {
+        let b = operator_field(vec![op(id, 0, 6)], 14, 1);
+        let timing = b.actors()[0].unit_content().unwrap().attack_windup.as_ref().unwrap().default.unwrap();
+        assert_eq!(timing.strike_ticks(simcore_engine::engine::Frame::FIELD, timing.t, 1.), frame, "{id}");
+    }
 }

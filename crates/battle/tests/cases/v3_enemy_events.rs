@@ -1,12 +1,13 @@
 use crate::support;
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, Buff};
-use simcore_model::combat::Status;
+use simcore_engine::engine::{Battle, Buff, DamageEvent};
+use simcore_model::combat::{DamageType, Status};
 
+/// A leader fight of 入门协议, which keeps the ordinary 1/30 s frame that these cases count in.
 fn field(key: &str) -> Value {
     let hidden = key.ends_with("_2");
     json!({
-        "version":"act3autochess@V3_1_1", "stageId":"act3autochess_m01", "seed":267030,
+        "version":"act3autochess@V3_1_1", "stageId":"act3autochess_m01", "seed":267030, "modeId":"mode_training_2",
         "kind":if hidden {"hidden"} else {"boss"}, "round":if hidden {15} else {14},
         "rect":{"r0":0,"r1":5,"c0":0,"c1":20},
         "boss":{"poolMax":996000,"poolHp":996000},
@@ -74,18 +75,50 @@ fn spider_waits_for_attack_event_before_damage_and_poison() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn spider_retains_75_frame_attack_cycle() {
+fn spider_attacks_every_76_frames() {
     for key in SPIDERS {
         let mut b = build(&field(key));
         step(&mut b, 200);
         let frames = hits(&b);
         assert_eq!(frames.len(), 3, "{key} {frames:?}");
         assert!(
-            frames.windows(2).all(|w| w[1] - w[0] == 75),
+            frames.windows(2).all(|w| w[1] - w[0] == 76),
             "{key} {frames:?}"
         );
     }
 }
+
+/// Leader fights run at 0.05 s a frame, and clips and intervals round to those frames.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn leader_fights_run_on_twentieths_of_a_second() {
+    let times = |spec: &Value| {
+        let mut b = build(spec);
+        b.hooks_mut().on_damage_taken.on(0, false, |b, j, d, _| {
+            if j == 0 && d.is_attack {
+                let ms = (b.time() * 1000.).round() as i32;
+                b.content_mut().get_or_default::<Times>().0.push(ms);
+            }
+        });
+        let frame = b.frame();
+        step(&mut b, frame.wait(12.) as usize);
+        assert!((b.time() - 12.).abs() < 1e-3);
+        (frame.seconds, b.content().get::<Times>().unwrap().0.clone())
+    };
+    for (key, tutorial, leader) in [
+        ("enemy_9035_acspider", [667, 3200, 5733, 8267, 10800].as_slice(), [700, 3250, 5800, 8350, 10900].as_slice()),
+        // Its first hit lands 0.8 s after it enters, the next 3.5 s and a frame later.
+        ("enemy_1521_dslily", &[800, 4333, 7867, 11400], &[800, 4350, 7900, 11450]),
+    ] {
+        let mut spec = field(key);
+        assert_eq!(times(&spec), (1. / 30., tutorial.to_vec()), "{key} in 入门协议");
+        spec["modeId"] = json!("mode_single_20");
+        assert_eq!(times(&spec), (0.05, leader.to_vec()), "{key}");
+    }
+}
+
+#[derive(Debug, Default)]
+struct Times(Vec<i32>);
 
 const WEB: &str = "enemy_9036_acweb";
 
@@ -109,11 +142,11 @@ fn spider_net_replaces_attack_and_recharges_after_recovery() {
             }
         }
         // At one tile's range. The skill takes 63 frames then recharges for
-        // 750 frames, so the next eligible attack turn is 11 periods later.
-        assert_eq!(frames, [485, 485 + 11 * 75], "{key}");
-        assert!(hits(&b).contains(&(525 + 20)), "{key} {:?}", hits(&b));
+        // 750 frames, so the next eligible attack turn is 11 cycles of 76 later.
+        assert_eq!(frames, [492, 492 + 11 * 76], "{key}");
+        assert!(hits(&b).contains(&(532 + 20)), "{key} {:?}", hits(&b));
         assert!(
-            !hits(&b).iter().any(|&f| (450..513).contains(&f)),
+            !hits(&b).iter().any(|&f| (456..519).contains(&f)),
             "{key} {:?}",
             hits(&b)
         );
@@ -240,15 +273,15 @@ const REVIVE_TURN: i32 = 133 + 2;
 fn hidden_helm_opens_with_revive_instead_of_an_attack() {
     let mut b = build(&field(HELMS[1]));
     step(&mut b, 300);
-    assert_eq!(hits(&b), [REVIVE_TURN + 23, REVIVE_TURN + 120 + 23]);
+    assert_eq!(hits(&b), [REVIVE_TURN + 23, REVIVE_TURN + 121 + 23]);
 }
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn ordinary_helm_still_opens_with_drones() {
     let mut b = build(&field(HELMS[0]));
-    assert_eq!(summon_frames(&mut b, "enemy_1005_yokai", 160), [65]);
-    assert_eq!(hits(&b), [143]);
+    assert_eq!(summon_frames(&mut b, "enemy_1005_yokai", 160), [66]);
+    assert_eq!(hits(&b), [144]);
 }
 
 fn summon_frames(b: &mut Battle, key: &str, end: i32) -> Vec<i32> {
@@ -269,32 +302,55 @@ fn helm_drones_replace_an_attack_and_wait_for_skill_3_event() {
     for key in HELMS {
         let mut b = build(&field(key));
         let frames = summon_frames(&mut b, "enemy_1005_yokai", 2200);
-        // Skill 2 has a 0 / 10 s initial cooldown, checked on 120-frame attack turns.
-        // Skill 3 releases at +64 and ends at +115, followed by 1500 frames of cooldown.
+        // Skill 2 has a 0 / 10 s initial cooldown, checked on 121-frame attack turns.
+        // Skill 3 releases at +65 and ends at +115, followed by 1500 frames of cooldown.
         let turn = if key.ends_with("_2") {
-            REVIVE_TURN + 2 * 120
+            REVIVE_TURN + 2 * 121
         } else {
             0
         };
-        assert_eq!(frames, [1 + turn + 64, 1 + turn + 14 * 120 + 64], "{key}");
+        assert_eq!(frames, [1 + turn + 65, 1 + turn + 14 * 121 + 65], "{key}");
         assert!(!hits(&b).contains(&(turn + 23)), "{key} {:?}", hits(&b));
     }
 }
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn helm_shell_keeps_its_separate_37_frame_windup() {
+fn helm_shell_keeps_its_separate_windup() {
     for key in HELMS {
         let mut b = build(&field(key));
         assert_eq!(
             summon_frames(&mut b, "enemy_9016_acstmr", 700),
             [1 + if key.ends_with("_2") {
-                REVIVE_TURN + 4 * 120
+                REVIVE_TURN + 4 * 121
             } else {
-                600
-            } + 37],
+                5 * 121
+            } + 38],
             "{key}"
         );
+    }
+}
+
+// The leader stands on column 10 and aims at column 9. The shell leaves the muzzle behind it, 2.31 columns and 2.09 rows
+// from its mark, at 0.45 tiles a second; it goes off where it falls, ten times a second apart.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn helm_shell_flies_from_the_muzzle_and_goes_off_on_its_mark() {
+    for key in HELMS {
+        let mut b = build(&field(key));
+        let launched = summon_frames(&mut b, "enemy_9016_acstmr", 700)[0];
+        let shell = b.actors().iter().position(|a| a.key() == "enemy_9016_acstmr").unwrap();
+        let (x, y) = b.actors()[shell].position();
+        let flown = f64::from(700 - launched) / 30. * 0.45;
+        let left = (x - 9.).hypot(y - 3.);
+        assert!((left + flown - 2.31_f64.hypot(2.09)).abs() < 0.04, "{key} {left} {flown}");
+        step(&mut b, 550);
+        let blasts: Vec<i32> = b.content().get::<Hits>().unwrap().0.iter()
+            .filter_map(|&(f, j, attack)| (j == 0 && !attack && f > launched).then_some(f)).collect();
+        assert_eq!(blasts.len(), 10, "{key} {blasts:?}");
+        assert!((blasts[0] - launched - 208).abs() <= 2, "{key} {launched} {blasts:?}");
+        assert!(blasts.windows(2).all(|w| w[1] - w[0] == 30), "{key} {blasts:?}");
+        assert!(!b.actors()[shell].is_alive());
     }
 }
 
@@ -312,9 +368,9 @@ fn helm_drones_use_solo_and_coop_branch_starts() {
         spec["rect"]["r1"] = json!(8);
         let mut b = build(&spec);
         let f = if hidden {
-            1 + REVIVE_TURN + 2 * 120 + 64
+            1 + REVIVE_TURN + 2 * 121 + 65
         } else {
-            65
+            66
         };
         assert_eq!(summon_frames(&mut b, "enemy_1005_yokai", f), [f], "{wave}");
         let (x, y) = b.actors()[enemy_index(&b, "enemy_1005_yokai")].position();
@@ -327,15 +383,17 @@ fn helm_drones_use_solo_and_coop_branch_starts() {
 
 // First stun (post-step frame) or damage on the other defender (callback
 // frame), followed by the interval between attacks for that enemy.
+// The two band enemies' blocked attack has a cooldown of its own: it follows the free shot they
+// begin with as soon as that one ends.
 const CHARGED: [(&str, i32, i32); 8] = [
-    ("enemy_1045_hammer", 241, 105),
-    ("enemy_1045_hammer_2", 241, 105),
-    ("enemy_1160_hvyslr", 338, 105),
-    ("enemy_1160_hvyslr_2", 338, 105),
-    ("enemy_1376_ltndru", 131, 54),
-    ("enemy_1376_ltndru_2", 131, 54),
-    ("enemy_1373_ltnhor", 201, 90),
-    ("enemy_1373_ltnhor_2", 201, 90),
+    ("enemy_1045_hammer", 243, 106),
+    ("enemy_1045_hammer_2", 243, 106),
+    ("enemy_1160_hvyslr", 341, 106),
+    ("enemy_1160_hvyslr_2", 341, 106),
+    ("enemy_1376_ltndru", 125, 55),
+    ("enemy_1376_ltndru_2", 125, 55),
+    ("enemy_1373_ltnhor", 167, 91),
+    ("enemy_1373_ltnhor_2", 167, 91),
 ];
 
 fn first_enhanced(key: &str, silence: Option<(usize, usize)>) -> i32 {
@@ -409,7 +467,7 @@ fn charged_strikes_hold_full_charge_until_an_unsilenced_turn() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn charged_strikes_check_silence_at_selection_not_impact() {
+fn charged_strikes_check_silence_at_selection() {
     for (key, first, period) in CHARGED {
         // Silence applied 10 ticks before the hit is too late to cancel a chosen skill.
         assert_eq!(
@@ -434,7 +492,7 @@ fn deer_sweep_waits_for_attack_event_before_traversing_rows() {
     let mut b = build(&field(DEER));
     step(&mut b, 430);
     // Attack's event at 30, then two tiles at 5 tiles/s from row 5.
-    assert_eq!(hits(&b), [42, 222, 402]);
+    assert_eq!(hits(&b), [42, 223, 404]);
     for row in [5, 4] {
         let mut spec = field(DEER);
         spec["players"][0]["units"][0]["row"] = json!(row);
@@ -484,7 +542,7 @@ fn deer_keeps_six_frames_per_row_and_lasso_turn() {
             .iter()
             .any(|a| a.buffs().iter().any(|v| v.key == "boss:surge"))
     };
-    step(&mut b, 1170);
+    step(&mut b, 1178);
     assert!(!lasso(&b));
     step(&mut b, 30);
     assert!(!lasso(&b));
@@ -605,7 +663,7 @@ fn acid_on(b: &Battle) -> bool {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn spider_rain_slows_on_cast_and_waits_one_period_for_damage() {
     let mut b = rain_field(SPIDERS[1]);
-    step(&mut b, 750);
+    step(&mut b, 760);
     assert!(!acid_on(&b));
     let before = b.actors()[0].interval();
     step(&mut b, 1);
@@ -614,27 +672,27 @@ fn spider_rain_slows_on_cast_and_waits_one_period_for_damage() {
     step(&mut b, 14);
     assert!(b.content().get::<RainHits>().is_none());
     step(&mut b, 16);
-    assert_eq!(b.content().get::<RainHits>().unwrap().0, [765, 780]);
-    assert!(!hits(&b).contains(&770));
+    assert_eq!(b.content().get::<RainHits>().unwrap().0, [775, 790]);
+    assert!(!hits(&b).contains(&780));
 }
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn spider_rain_recharges_after_the_clip_and_alternates_sides() {
     let mut b = rain_field(SPIDERS[1]);
-    step(&mut b, 1499);
+    step(&mut b, 1509);
     assert!(acid_on(&b));
     step(&mut b, 4);
     assert!(!acid_on(&b));
     b.actor_mut(0).set_position((11., 3.));
     // The 55-frame clip and 900-frame CD make the next eligible turn
-    // 13 attack periods after the first, on the other side.
-    step(&mut b, 1725 - 1503);
+    // 13 attack cycles after the first, on the other side.
+    step(&mut b, 1748 - 1513);
     assert!(!acid_on(&b));
     step(&mut b, 1);
     assert!(acid_on(&b));
     step(&mut b, 15);
-    assert_eq!(b.content().get::<RainHits>().unwrap().0.last(), Some(&1740));
+    assert_eq!(b.content().get::<RainHits>().unwrap().0.last(), Some(&1763));
 }
 
 #[test]
@@ -644,14 +702,14 @@ fn ordinary_spider_keeps_attacking_without_acid_rain() {
     step(&mut b, 810);
     assert!(!acid_on(&b));
     assert!(b.content().get::<RainHits>().is_none());
-    assert!(hits(&b).contains(&770));
+    assert!(hits(&b).contains(&780));
 }
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn spider_rain_starts_a_new_damage_period_for_late_entrants() {
     let mut b = rain_field(SPIDERS[1]);
-    step(&mut b, 740);
+    step(&mut b, 750);
     b.actor_mut(0).set_position((11., 3.));
     step(&mut b, 16);
     assert_eq!(b.actors()[0].tile().1, 11);
@@ -660,7 +718,7 @@ fn spider_rain_starts_a_new_damage_period_for_late_entrants() {
     step(&mut b, 1);
     assert!(acid_on(&b));
     step(&mut b, 15);
-    assert_eq!(b.content().get::<RainHits>().unwrap().0, [771]);
+    assert_eq!(b.content().get::<RainHits>().unwrap().0, [781]);
     let i = enemy_index(&b, SPIDERS[1]);
     b.kill_wave_actor(i, None);
     assert!(!acid_on(&b));
@@ -744,7 +802,7 @@ fn mech_armor_only_protects_across_a_live_plate() {
             // Normal armor samples HP every 0.5 s. Crossing between samples
             // must not spawn plates immediately, unlike the hidden opener.
             assert!(!b.actors().iter().any(|a| a.key() == "enemy_9027_acfnca"));
-            step(&mut b, 13);
+            step(&mut b, 13 + 75);
         }
         let j = enemy_index(&b, "enemy_9027_acfnca");
         assert_eq!(b.actors()[j].position().0, 8.);
@@ -810,7 +868,7 @@ fn beast_delays_block_stomp_not_passive_pulses() {
         .filter(|h| h.1 == 0)
         .map(|h| h.0)
         .collect();
-    assert_eq!(frames, [74, 123, 149]);
+    assert_eq!(frames, [74, 124, 149]);
 }
 
 #[test]
@@ -839,9 +897,9 @@ fn beast_stomps_again_on_every_new_block() {
     };
     // Released once the stomp is over, but within its two-second cooldown.
     // Back in contact on frame 142, it is held at the operator's next search, on 144.
-    assert_eq!(run(50), [123, 177]);
+    assert_eq!(run(50), [124, 178]);
     // Released before the stomp's attack event: the new block starts it over.
-    assert_eq!(run(10), [135]);
+    assert_eq!(run(10), [136]);
 }
 
 #[test]
@@ -872,15 +930,15 @@ fn beast_interrupt_before_but_not_after_attack_event() {
 fn deer_lasso_stuns_at_release_then_waits_for_first_tick() {
     let mut b = build(&field(DEER));
     use simcore_engine::engine::Flag;
-    step(&mut b, 1289);
+    step(&mut b, 1296);
     assert!(!b.actors()[0].flag(Flag::Stun));
     step(&mut b, 3);
     assert!(b.actors()[0].flag(Flag::Stun));
     step(&mut b, 32);
     let h = &b.content().get::<Hits>().unwrap().0;
-    let ticks: Vec<_> = h.iter().filter(|t| t.0 >= 1260).map(|t| t.0).collect();
+    let ticks: Vec<_> = h.iter().filter(|t| t.0 >= 1267).map(|t| t.0).collect();
     // The attachment frame may also be the first buff update.
-    assert!(matches!(ticks.as_slice(), [1319..=1320]), "{ticks:?}");
+    assert!(matches!(ticks.as_slice(), [1326..=1327]), "{ticks:?}");
 }
 
 #[test]
@@ -931,8 +989,8 @@ fn gun_link_requires_continuous_exposure() {
         }
         b.content().get::<Links>().unwrap().0.clone()
     };
-    // The first spring spawns 0.05 s after the hunter, on field tick 2.
-    assert_eq!(run(false), [31, 61, 91]);
+    // The first spring spawns one frame after the hunter.
+    assert_eq!(run(false), [30, 60, 90]);
     assert_eq!(run(true), [76, 106]);
 }
 
@@ -1096,7 +1154,7 @@ fn skip_event_plate_retreats_after_impact_for_both_damage_paths() {
     use simcore_engine::engine::DamageEvent;
     use simcore_model::combat::DamageType;
     let mut b = build(&field("enemy_9029_acfnc_2"));
-    step(&mut b, 360);
+    step(&mut b, 780);
     let j = enemy_index(&b, "enemy_9027_acfnca");
     let k = b
         .actors()
@@ -1128,7 +1186,7 @@ fn skip_event_plate_returns_on_normal_hits_and_breaks_both_at_the_hidden_mech() 
     use simcore_engine::engine::DamageEvent;
     use simcore_model::combat::DamageType;
     let mut b = build(&field("enemy_9029_acfnc_2"));
-    step(&mut b, 360);
+    step(&mut b, 780);
     let j = enemy_index(&b, "enemy_9027_acfnca");
     let hit = |n| DamageEvent::new(None, DamageType::True, n);
     assert_eq!(b.deal_damage(j, hit(250.)), 250.);
@@ -1161,7 +1219,7 @@ fn skip_event_normal_mech_lacks_the_hidden_armor_kill_aura() {
     let mut b = build(&field("enemy_9029_acfnc"));
     step(&mut b, 2);
     b.set_match_pool_hp(400000.).unwrap();
-    step(&mut b, 18);
+    step(&mut b, 18 + 75);
     let j = enemy_index(&b, "enemy_9027_acfnca");
     b.reposition_enemy(j, (8.1, 4.));
     step(&mut b, 4);
@@ -1449,7 +1507,7 @@ fn cold_on_a_frozen_operator_extends_freeze_without_cold() {
             .iter()
             .any(|f| f.key == "freeze" && f.left == 10.)
     );
-    // c2e_freeze uses its own rule on enemies.
+    // An enemy under two colds is frozen for the longer one.
     assert!(b.status(0, i, Status::Cold, 10.));
     assert!(b.status(0, i, Status::Cold, 5.));
     assert!(
@@ -1573,6 +1631,24 @@ fn duskls_ember_returns_through_a_protected_rebirth() {
     }
 }
 
+// Its blocker lets go as it falls, before the ember is invisible: nobody can pick it out from the moment the rebirth is
+// over.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn duskls_ember_of_a_blocked_enemy_is_unseen_at_once() {
+    let (mut b, i, _) = duskls_field("enemy_1288_duskls");
+    // Back on its feet, held by the operator, and down again.
+    step(&mut b, 370);
+    let (x, y) = b.actors()[0].position();
+    b.actor_mut(i).set_position((x + 0.4, y));
+    step(&mut b, 5);
+    assert_eq!(b.actors()[i].blocker(), Some(0));
+    duskls_hit(&mut b, i);
+    b.kill_wave_actor(0, None);
+    step(&mut b, 32);
+    assert!(b.actors()[i].is_alive() && b.actors()[i].stealthed());
+}
+
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn duskls_destroyed_ember_cannot_return() {
@@ -1586,4 +1662,62 @@ fn duskls_destroyed_ember_cannot_return() {
     assert!(!b.actors()[i].is_alive());
     step(&mut b, 305);
     assert!(!b.actors()[i].is_alive());
+}
+
+// The leader starts at (8, 3) and its mark stands at (6, 3), with a pit between them: the charge walks round it at the
+// mode's speed and ends within 0.4 of the mark's tile, all in a few seconds.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn gun_charges_round_a_pit_to_its_mark() {
+    for seed in 1..9 {
+        let mut spec = field("enemy_9017_achunt");
+        spec["seed"] = json!(seed);
+        spec["stageId"] = json!("act3autochess_m10");
+        spec["players"][0]["units"][0]["col"] = json!(6);
+        for end in ["start", "end"] {
+            spec["routes"][0][end] = json!([3, 8]);
+        }
+        let mut b = build(&spec);
+        assert!(!b.ground_at(7., 3.) && b.ground_at(8., 3.) && b.ground_at(6., 3.));
+        step(&mut b, 1);
+        let boss = enemy_index(&b, "enemy_9017_achunt");
+        let charging = |b: &Battle| b.actors()[boss].buffs().iter().any(|v| v.key == "boss:charge");
+        while !charging(&b) {
+            step(&mut b, 1);
+        }
+        // At its first attack turn from 10 s on.
+        assert!((10. ..14.).contains(&b.time()), "{}", b.time());
+        let started = b.time();
+        while charging(&b) {
+            step(&mut b, 1);
+            let (x, y) = b.actors()[boss].position();
+            assert!(b.ground_at(x, y), "{seed} {x} {y}");
+        }
+        let (x, y) = b.actors()[boss].position();
+        assert!((x - 6.).hypot(y - 3.) <= 0.4 + 0.05, "{seed} {x} {y}");
+        assert!((2. ..5.).contains(&(b.time() - started)), "{seed} {}", b.time() - started);
+    }
+}
+
+// The chalice does not share an execution, such as that of 逻各斯's first skill.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_chalice_takes_no_share_of_an_execution() {
+    let mut spec = crate::damage_field::field(&["4_02"]);
+    let mut chalice = spec["spawns"][0].clone();
+    chalice["enemyKey"] = json!("enemy_1430_lrrook");
+    spec["spawns"].as_array_mut().unwrap().push(chalice);
+    let (mut b, _) = crate::damage_field::start(&spec);
+    let find = |b: &Battle, key: &str| b.actors().iter().position(|a| a.key() == key).unwrap();
+    let (slime, chalice) = (find(&b, "enemy_1007_slime"), find(&b, "enemy_1430_lrrook"));
+    let mut lost = |tags: Vec<&'static str>| {
+        let before = [slime, chalice].map(|i| b.actors()[i].hp());
+        let mut hit = DamageEvent::sourceless(DamageType::True, 1000., Some(0), Some(0));
+        hit.tags = tags;
+        b.deal_damage(slime, hit);
+        [before[0] - b.actors()[slime].hp(), before[1] - b.actors()[chalice].hp()]
+    };
+    let shared = lost(vec!["skill"]);
+    assert!(shared[0] < 1000. && shared[1] > 0., "{shared:?}");
+    assert_eq!(lost(vec!["skill", "execute"]), [1000., 0.]);
 }

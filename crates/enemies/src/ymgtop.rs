@@ -24,7 +24,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 }
 /// Clips played when the spin begins and ends. The top cannot attack during either.
 const BEGIN: &str = "spin_begin";
-const BEGIN_CLIP: f64 = 0.466667;
+const BEGIN_CLIP: f64 = 14. / 30.;
 const END: &str = "spin_end";
 const END_CLIP: f64 = 0.5;
 
@@ -67,7 +67,9 @@ fn switch_mode(b: &mut Battle, i: usize, p: &Params) -> Option<f64> {
     spin.elapsed = 0.;
     spin.m1 = true;
     spin.suppress = true;
-    mode_anim(e, now, BEGIN, BEGIN_CLIP);
+    e.switch_enemy_mode(1);
+    // Begun in the attack turn: this frame's tick takes its step from it too.
+    mode_anim(e, now, BEGIN, BEGIN_CLIP + e.dt());
     Some(0.)
 }
 
@@ -79,6 +81,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         ..Default::default()
     }),
     tick: Some(|b, i, a| {
+        let dt = b.dt();
         let p = a.config::<Params>().unwrap();
         let now = b.time();
         let e = b.actor_mut(i);
@@ -96,7 +99,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let begun_now = spin.m1 && (spin.until - p.duration - now).abs() < 1e-9;
         if pulse && !begun_now {
             if p.interval > 0. {
-                spin.elapsed += DT;
+                spin.elapsed += dt;
                 while spin.elapsed >= p.interval - 1e-9 && count < 4 {
                     count += 1;
                     spin.elapsed -= p.interval;
@@ -139,6 +142,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         if spin.m1 && spin.until <= now {
             spin.m1 = false;
             if e.is_alive() {
+                super::skill_slots::switch_mode(e, 0);
                 mode_anim(e, now, END, END_CLIP);
             }
         }

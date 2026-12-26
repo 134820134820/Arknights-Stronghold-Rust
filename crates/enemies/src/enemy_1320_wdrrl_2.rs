@@ -1,3 +1,4 @@
+use super::helpers::area_allies_in_cross;
 use super::*;
 
 #[derive(Debug, Default)]
@@ -30,18 +31,10 @@ pub(super) const HOOKS: Hooks = Hooks {
         ) {
             return;
         }
-        let (x, y) = battle.actors()[target].position();
         let scale = *ability.config::<f64>().unwrap();
-        let targets: Vec<_> = (0..battle.actors().len())
-            .filter(|&j| {
-                let a = &battle.actors()[j];
-                j != target
-                    && !a.is_enemy()
-                    && a.is_alive()
-                    && !a.is_hidden()
-                    && !a.is_device()
-                    && a.body_near(x, y, 1.)
-            })
+        // The splash covers the struck unit's tile and the four beside it, ground units only.
+        let targets: Vec<_> = area_allies_in_cross(battle, enemy, battle.actors()[target].tile())
+            .filter(|&j| j != target && !battle.actors()[j].is_flying())
             .collect();
         for j in targets {
             // A reaction to one splash hit can change the attack before the next.

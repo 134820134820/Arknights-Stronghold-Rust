@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::{Map, json};
-use simcore_engine::engine::{AttackType, Attr, Battle, Buff, DT, DamageEvent, Flag, HealFilter, hooks::Hooks, Grant};
+use simcore_engine::engine::{AttackType, Attr, Battle, Buff, DamageEvent, Flag, HealFilter, hooks::Hooks, Grant};
 use simcore_model::{
     grid::{Grid, Tile},
     math::hypot,
@@ -230,6 +230,7 @@ fn vision(b: &mut Battle, i: usize) {
 }
 
 fn start(b: &mut Battle, i: usize, skill: &str) {
+    let dt = b.dt();
     let a = &b.actors()[i];
     let Some(c) = a.unit_config::<Thorn>() else {
         return;
@@ -303,7 +304,7 @@ fn start(b: &mut Battle, i: usize, skill: &str) {
         anchors.truncate(c.anchors);
         if !anchors.is_empty() {
             let tiles = anchors.iter().map(|&j| b.actors()[j].tile()).collect();
-            pending.push((Kind::Sea(sea_area(tiles)), a.x, a.y, c.interval - DT));
+            pending.push((Kind::Sea(sea_area(tiles)), a.x, a.y, c.interval - dt));
         }
     }
     let state = b.actor_mut(i).content_mut().get_or_default::<Zones>();
@@ -371,8 +372,9 @@ fn sea_area(mut tiles: Vec<Tile>) -> Vec<(f64, f64)> {
 // S2 creates a separate damage effect, which others do not replace, per
 // enemy and alchemy unit. In this mode each entry draws its own delay.
 fn tide_damage(b: &mut Battle, i: usize, seq: u32) {
+    let dt = b.dt();
     let mut timers: Vec<(usize, f64)> = Vec::new();
-    b.every_owned_effect(i, DT, false, move |b| {
+    b.every_owned_effect(i, dt, false, move |b| {
         let a = &b.actors()[i];
         let Some(zone) = a.content().get::<Zones>().and_then(|state| {
             state
@@ -430,6 +432,7 @@ fn tick(b: &mut Battle, i: usize) {
 }
 
 fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
+    let dt = b.dt();
     if state.zones.is_empty() {
         return;
     }
@@ -439,8 +442,8 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
     let mut burns = vec![];
     let mut standing = false;
     for z in &mut state.zones {
-        z.elapsed += DT;
-        z.acc += DT;
+        z.elapsed += dt;
+        z.acc += dt;
         // an ending zone, or one whose caster is gone for good, holds nobody
         let holds = z.elapsed < z.duration - 1e-9 && !b.actors()[i].is_removed();
         standing |= holds;
@@ -464,7 +467,7 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
                                 b,
                                 j,
                                 &format!("thorn2:guard:{}:{}", i + 1, seq),
-                                1. + 2. * DT,
+                                1. + 2. * dt,
                                 json!({"hpRegen":regen}),
                                 Some(i),
                             );
@@ -473,8 +476,8 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
                 }
             }
             &Kind::Tide(dx, dy, seq) => {
-                z.x = (z.x + dx * DT).clamp(c0, c1);
-                z.y = (z.y + dy * DT).clamp(r0, r1);
+                z.x = (z.x + dx * dt).clamp(c0, c1);
+                z.y = (z.y + dy * dt).clamp(r0, r1);
                 let r = c.radius + c.growth * z.elapsed;
                 let targets: Vec<_> = tide_foes(b, z.x, z.y, r)
                     .filter(|&j| !b.actors()[j].is_flying())
@@ -503,7 +506,7 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
                                 b,
                                 j,
                                 &format!("thorn2:{}:{}:regen", i + 1, seq),
-                                1. + 2. * DT,
+                                1. + 2. * dt,
                                 json!({"hpRegen":regen}),
                                 Some(i),
                             );
@@ -512,7 +515,7 @@ fn zone_pulse(b: &mut Battle, i: usize, state: &mut Zones) {
                 }
             }
             Kind::Sea(area) => {
-                let n = c.steps.min(((z.elapsed - DT + 1e-9) / c.interval).floor());
+                let n = c.steps.min(((z.elapsed - dt + 1e-9) / c.interval).floor());
                 let targets: Vec<_> = b.actors().iter().enumerate()
                     .filter(|(_, a)| a.is_area_target() && !a.stealthed() && a.overlaps_polygon(area))
                     .map(|(j, _)| j)

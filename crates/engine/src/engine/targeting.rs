@@ -262,9 +262,8 @@ fn ordered_range(
     (keys, mask)
 }
 
-/// Only membership matters here. Transform one world tile back into the
-/// facing-right grid instead of allocating and deduplicating every tile for
-/// each target. Keep range_keys for callers that need traversal order.
+/// Transform one world tile back into the facing-right grid and test its
+/// membership. range_keys gives the tiles in traversal order.
 fn grid_contains(grid: &[[i32; 2]], origin: Tile, dir: &str, (r, c): Tile) -> bool {
     if !(0..ROWS).contains(&r) || !(0..COLS).contains(&c) {
         return false;
@@ -414,8 +413,14 @@ impl Actor {
         self.flag(Flag::Isolated)
     }
 
+    /// A unit the enemies' selectors can take: an operator or a summon on the player's side, devices and trap-or-item
+    /// summons excepted. A skill that ignores `Flag::Untargetable` still asks for it. It never changes on the field.
+    pub fn is_default_ally(&self) -> bool {
+        !self.is_enemy() && !self.device && !self.trap_or_item
+    }
+
     pub fn is_ally_aura_target(&self) -> bool {
-        if self.is_enemy() || !self.alive || self.hidden || self.device {
+        if !self.is_default_ally() || !self.alive || self.hidden {
             return false;
         }
         !self.flag(Flag::Stealth) && !self.flag(Flag::Untargetable) && !self.flag(Flag::Sleep)
@@ -474,7 +479,6 @@ impl Actor {
     }
 
     /// Whether a circle overlaps the target's body.
-    /// Keep body_near for selectors which measure distance rather than overlap.
     pub fn overlaps_circle(&self, x: f64, y: f64, radius: f64) -> bool {
         if radius < 0. {
             return false;
@@ -493,7 +497,7 @@ impl Actor {
     }
 
     /// Whether an axis-aligned box, given by its half extents, overlaps the body. A circle touching
-    /// a corner uses its distance to the corner, not two independent margins.
+    /// a corner uses its distance to the corner.
     pub fn overlaps_box(&self, x: f64, y: f64, half_w: f64, half_h: f64) -> bool {
         if let Some(area) = self.trigger_box() {
             let [x0, x1, y0, y1] = area.bounds(self.x, self.y);
@@ -927,13 +931,14 @@ impl Battle {
             .collect()
     }
 
-    /// Garrison attack range before the holder's first deployment has built its cached keys.
-    pub fn in_current_or_base_range(&self, source: usize, target: usize) -> bool {
-        if self.actors[source].range_keys.is_empty() {
-            self.inside_range(source, target, &self.unit_range(source))
-        } else {
-            self.in_current_range(source, target)
-        }
+    /// Whether `target` is in the 攻击范围 of a garrison aura on `source`, which takes no range extension and no extra
+    /// tiles. A trait with `at_root` keeps the unit's default range; any other takes the skill's own range, if it has
+    /// one, while the skill is on.
+    pub fn in_garrison_range(&self, source: usize, target: usize, at_root: bool) -> bool {
+        let a = &self.actors[source];
+        let skill = a.op.as_ref().and_then(|c| c.skill.as_ref()).filter(|_| a.active && !at_root);
+        let grid = skill.and_then(|k| k.mode_range.as_deref());
+        self.inside_range(source, target, grid.unwrap_or_else(|| self.unextended_attack_grid(source)))
     }
 
     pub fn inside_range(&self, source: usize, target: usize, grid: &[[i32; 2]]) -> bool {

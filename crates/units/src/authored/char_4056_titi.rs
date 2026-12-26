@@ -4,7 +4,7 @@ use super::{
 };
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, AttackType, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealFilter, StatusEvent, stage::COLS,
+    Actor, AttackType, Battle, Buff, BuffTicker, DamageEvent, Flag, HealFilter, StatusEvent, stage::COLS,
 };
 use simcore_model::math::hypot;
 
@@ -14,7 +14,7 @@ const S3: &str = "skchr_titi_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const WARD: &str = "titi:ward";
 const ALLY_SLEEP: &str = "titi:allySleep";
-const RING1: f64 = 1.5; // "周围", in tiles
+const RING1: f64 = 1.5; // S2's reach around a ward, in tiles
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
@@ -110,7 +110,7 @@ fn on(a: &Actor) -> bool {
     a.is_alive() && !a.is_hidden()
 }
 
-/// S2 封护 "第一天赋效果提升至N倍" while it runs.
+/// S2 封护 multiplies the first talent's effect while it runs.
 fn talent_scale(a: &Actor, c: Titi) -> f64 {
     if c.mode == Mode::S2 && a.active {
         c.talent_scale
@@ -119,7 +119,7 @@ fn talent_scale(a: &Actor, c: Titi) -> f64 {
     }
 }
 
-/// `(b.status ?? b.key) === 'sleep'`: the catalogue sleep and this kit's two sleep buffs.
+/// The catalogue sleep and this kit's two sleep buffs.
 fn holds_sleep(a: &Actor) -> bool {
     a.buffs.iter().any(|b| b.status_key() == "sleep")
 }
@@ -170,7 +170,7 @@ fn vigor(b: &mut Battle, i: usize, c: Titi) {
     );
 }
 
-// skchr_titi_2 ward(): 沉睡 until the skill ends; a status-'sleep' buff that other content observes as a sleep entry.
+// S2: 沉睡 until the skill ends. Other content observes it as a sleep entry.
 fn ward(b: &mut Battle, i: usize, a: usize) -> u64 {
     let entered = !holds_sleep(&b.actors()[a]);
     let mut buff = Buff::new_status_as(WARD, "sleep", Value::Null);
@@ -203,17 +203,18 @@ fn start_ward(b: &mut Battle, i: usize) {
     });
 }
 
-/// S2's ward really pulses: a sleep of its own each time (AURA_IV, AURA_DUR).
+/// S2's ward: seconds between pulses, and the length of the sleep each pulse gives.
 const AURA_IV: f64 = 0.25;
 const AURA_DUR: f64 = 0.5;
 
 // S2: every AURA_IV the enemies around a ward sleep AURA_DUR. Each pulse counts as falling asleep
 // anew, once per enemy and pulse, unless a longer sleep from elsewhere holds it.
 fn pulse_ward(b: &mut Battle, i: usize) {
+    let dt = b.dt();
     let Some(state) = b.actor_mut(i).content_mut().get_mut::<Ward>() else {
         return;
     };
-    state.acc += DT;
+    state.acc += dt;
     if state.acc < AURA_IV - 1e-9 {
         return;
     }
@@ -287,8 +288,7 @@ fn ally_sleep_tick(b: &mut Battle, j: usize, buff: &Buff) {
     }
 }
 
-// S3: "向1.5半径内除该单位外仇恨值最高的敌方单位施加沉睡" — highest taunt, then the nearest, then
-// spawn order.
+// S3: sleeps enemies around `from`, highest taunt first, then the nearest, then spawn order.
 fn sleep_others(b: &mut Battle, i: usize, from: usize, c: Titi) {
     let (x, y) = b.actors()[from].position();
     let distance = |a: &Actor| hypot(a.x - x, a.y - y);

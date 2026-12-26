@@ -35,10 +35,11 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     tick_hidden: true,
     tick: Some(|b, i, a| {
+        let dt = b.dt();
         let wet = b.in_deep_water(i);
         let e = b.actor_mut(i);
         let water = e.content_mut().get_or_default::<Water>();
-        water.elapsed += DT;
+        water.elapsed += dt;
         if water.elapsed < 0.25 - 1e-9 {
             return;
         }
@@ -51,10 +52,10 @@ pub(super) const HOOKS: Hooks = Hooks {
                     f.flags = json!({"stealth":true});
                     e.put(f);
                     // It swims while in the sea.
-                    e.restart_in_enemy_mode(1);
+                    e.switch_enemy_mode(1);
                 } else if old && !wet {
                     e.remove("ab:swim");
-                    e.restart_in_enemy_mode(0);
+                    e.switch_enemy_mode(0);
                 }
                 if wet {
                     e.remove("terrain:deepsea");

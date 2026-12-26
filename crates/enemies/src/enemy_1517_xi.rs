@@ -17,7 +17,7 @@ const CROSS: usize = 2;
 /// Length of the cross attack's animation in seconds.
 const CROSS_CLIP: f64 = 40. / 30.;
 /// The burst comes this long before the channel ends.
-const BURST_BEFORE_END: f64 = 0.666667 - 0.366667;
+const BURST_BEFORE_END: f64 = 20. / 30. - 11. / 30.;
 /// The shield layers in the order they take damage; the last one's break interrupts the cast.
 const SHIELDS: [&str; 3] = ["ab:xiShield:a", "ab:xiShield:b", "ab:xiShield:c"];
 const UNBALANCE_IMMUNE: &str = "ab:xiUnbalanceImmune";
@@ -187,8 +187,9 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     tick_hidden: true,
     tick: Some(|battle, i, _| {
+        let dt = battle.dt();
         let actor = battle.actor_mut(i);
-        actor.content_mut().get_mut::<Xi>().unwrap().cross_left -= DT;
+        actor.content_mut().get_mut::<Xi>().unwrap().cross_left -= dt;
         tick_skill(actor, SHIELD, 0.);
         if actor.content().get::<Xi>().unwrap().shield_cast.is_some_and(|serial| !casting(actor, SHIELD, serial)) {
             drop_shields(actor);
@@ -251,7 +252,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let clip = CROSS_CLIP;
         let bb = &skill["bb"];
         let actor = battle.actor_mut(i);
-        actor.content_mut().get_mut::<Xi>().unwrap().cross_left = (num(skill, "cooldown", 0.) + clip).max(DT);
+        actor.content_mut().get_mut::<Xi>().unwrap().cross_left = (num(skill, "cooldown", 0.) + clip).max(CLIP_FRAME);
         targets.sort_by(|&a, &b| {
             let left = &battle.actors()[a];
             let right = &battle.actors()[b];

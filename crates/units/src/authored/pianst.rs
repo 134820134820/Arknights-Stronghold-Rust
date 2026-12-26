@@ -159,6 +159,13 @@ fn burst(battle: &mut Battle, source: usize) {
 #[derive(Default, Debug)]
 struct Activation(u64);
 
+const FINAL_PRE_DELAY: f64 = 0.5;
+
+fn under_way(b: &Battle, i: usize, activation: u64) -> bool {
+    let a = &b.actors()[i];
+    a.alive && a.active && a.content.get::<Activation>().is_some_and(|s| s.0 == activation)
+}
+
 pub(super) fn install(hooks: &mut Hooks) {
     hooks.install_unit.on(0, false, |b, i| {
         let Some(cfg) = echo(b, i) else { return };
@@ -187,12 +194,20 @@ pub(super) fn install(hooks: &mut Hooks) {
         seq.0 += 1;
         let seq = seq.0;
         b.after_effect(delay, false, move |b| {
-            let a = &b.actors()[i];
-            if a.alive && a.active && a.content.get::<Activation>().is_some_and(|s| s.0 == seq) {
-                // Mode 3 never attacks, so no regular attack can follow the final burst.
-                b.switch_attack_mode(i, 3);
-                burst(b, i);
+            if !under_way(b, i, seq) {
+                return;
             }
+            // Mode 3 never attacks, so no regular attack can follow the final burst.
+            b.switch_attack_mode(i, 3);
+            // She has to be able to attack at this moment. From then on only her exit stops the burst.
+            if cannot_attack(b, i) {
+                return;
+            }
+            b.after_effect(FINAL_PRE_DELAY, false, move |b| {
+                if under_way(b, i, seq) {
+                    burst(b, i);
+                }
+            });
         });
     });
     hooks.on_before_skill_cleanup.on(0, false, |b, i| {

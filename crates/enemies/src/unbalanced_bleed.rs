@@ -16,7 +16,7 @@ pub(super) fn read(a: AbilityInput<'_>) -> Params {
     let ice = matches!(a.key, "enemy_1191_krgrg" | "enemy_1191_krgrg_2");
     let mut period = a.talent_or("unbalanced_bleed.interval", if ice { 0.066 } else { 0. });
     if !ice && period > 0. {
-        period = period.max(DT);
+        period = period.max(CLIP_FRAME);
     }
     Params {
         ice,
@@ -29,6 +29,7 @@ pub(super) fn read(a: AbilityInput<'_>) -> Params {
 pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     tick: Some(|b, i, a| {
+        let dt = b.dt();
         let Some(p) = a.config::<Params>() else {
             return;
         };
@@ -39,7 +40,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             }
             return;
         }
-        b.actor_mut(i).content_mut().get_or_default::<Elapsed>().0 += DT;
+        b.actor_mut(i).content_mut().get_or_default::<Elapsed>().0 += dt;
         for _ in 0..if p.ice { 4 } else { 8 } {
             if !b.actors()[i].is_alive() {
                 break;

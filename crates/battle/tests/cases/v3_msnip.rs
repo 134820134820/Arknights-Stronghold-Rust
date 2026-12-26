@@ -98,14 +98,14 @@ fn run(pack: &Pack, key: &'static str, tiles: &[(i64, i64)]) -> (Vec<(f64, usize
 // The cross covers the shooter's whole tile row and column, with no distance cap.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn msnip_aims_along_its_row_beyond_six_tiles() {
+fn msnip_aims_along_its_whole_row() {
     let pack = support::pack();
     let hits = bolt_targets(pack, &[(9, 1)]);
     assert!(!hits.is_empty() && hits.iter().all(|&t| t == 0), "{hits:?}");
 }
 
-// At equal taunt the shot goes to the latest-deployed ally, not the nearest one: the later operator
-// down the column is aimed at instead of the nearer one along the row.
+// At equal taunt the shot goes to the latest-deployed ally: here the later operator down the column,
+// though the other one along the row is nearer.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn msnip_aims_at_the_latest_deployed_ally_on_its_cross() {
@@ -126,8 +126,7 @@ fn assert_volley(hits: &[(f64, usize)], per_cast: usize, gap: f64) {
     assert!(hits[per_cast].0 - hits[per_cast - 1].0 > 1., "{hits:?}");
 }
 
-// gunsho_2 targets like the msnip: one target on its whole row, with no six-tile cap. It fires three
-// bolts 0.1 s apart.
+// gunsho_2 targets like the msnip: one target on its whole row. It fires three bolts 0.1 s apart.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn gunsho_2_shoots_three_bolts_along_its_whole_row() {
@@ -137,8 +136,7 @@ fn gunsho_2_shoots_three_bolts_along_its_whole_row() {
     assert_volley(&hits, 3, 0.1);
 }
 
-// The shot goes to the latest-deployed ally on the cross, not the nearest one; off the cross nobody is
-// shot.
+// The shot goes to the latest-deployed ally on the cross; off the cross nobody is shot.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn gunsho_2_aims_at_the_latest_deployed_ally_on_its_cross() {
@@ -188,7 +186,7 @@ fn blocked_attack_family_shooters_do_not_shoot() {
 
 // An enemy skill's cooldown holds while it casts and restarts in full at the cast's end. The guard's
 // 3.033333 s clip fits its 4 s attack interval and plays at full length, so the second volley comes
-// 15 + 3.033333 s after the first, not 15 s.
+// 15 + 3.033333 s after the first.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn bdguad_2_cross_bomb_cooldown_counts_from_its_cast_end() {

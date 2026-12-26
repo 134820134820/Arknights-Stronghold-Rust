@@ -71,7 +71,7 @@ fn ursus_deferred_loss_ends_on_departure() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn ursus_hellagur_keeps_four_independent_bleed_snapshots() {
-    // 49-10, upper Hellagur. Hold the live tier at the value of the four hits.
+    // Hold the live tier at the value of the four hits.
     let mut spec = field(&["4_03"]);
     spec["players"][0]["units"][0]["skillIndex"] = json!(1);
     spec["players"][0]["bonds"] =
@@ -108,7 +108,7 @@ fn ursus_hellagur_keeps_four_independent_bleed_snapshots() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn ursus_history_belongs_to_the_member_not_the_attacker_or_timer() {
+fn ursus_history_belongs_to_the_member() {
     let mut spec = field(&["1_16", "1_16"]);
     spec["flags"]["layerGainsEnabled"] = json!(false);
     spec["players"][0]["bonds"] =
@@ -126,7 +126,7 @@ fn ursus_history_belongs_to_the_member_not_the_attacker_or_timer() {
         .0;
     let hit = |source, amount| DamageEvent::new(Some(source), DamageType::Arts, amount);
     check(b.deal_damage(0, hit(first, 200.)), 153.);
-    // A dead source ends its pulses, not the member's damage_delta.
+    // A dead source ends its pulses. The member's damage_delta stays.
     b.lose_hp(first, 10000000., None, &[]);
     assert!(!b.actors()[first].alive);
     check(loss(&mut b, 0, 31), 0.);

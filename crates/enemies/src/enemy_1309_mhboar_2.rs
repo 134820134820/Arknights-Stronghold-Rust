@@ -37,8 +37,9 @@ fn listen(actor: &mut Actor, p: &Params) {
         .iter()
         .any(|key| actor.has_catalogue_status(key));
     let blocked = actor.blocker().is_some();
+    let dt = actor.dt();
     let s = actor.content_mut().get_or_default::<Rush>();
-    s.listen += DT;
+    s.listen += dt;
     if s.listen < 0.1 - 1e-9 {
         return;
     }

@@ -58,9 +58,9 @@ fn melee_follow_events_keep_one_attack_but_separate_damage() {
             vec![16, 24, 55, 63],
             vec![15, 18, 47, 50, 79, 82],
             vec![99, 107, 144, 152],
-            vec![113, 118],
+            vec![124, 129],
             vec![99, 101, 135, 137],
-            vec![17, 65], // single-hit control
+            vec![17, 66], // single-hit control
         ]
     );
     let mut b = field("chess_char_6_14_a", 1);
@@ -91,7 +91,7 @@ fn selectable_groups_use_the_child_attack_timestamp() {
                 .and_then(|t| t.event),
         );
     }
-    assert_eq!(actual, [Some(0.366667), Some(0.6), Some(0.3)]);
+    assert_eq!(actual, [Some(11. / 30.), Some(0.6), Some(0.3)]);
     let times = impacts("chess_char_6_16_a", 1, false);
     assert_eq!(times, [15, 51]);
     let times = impacts("chess_char_5_24_a", 0, false);
@@ -111,7 +111,7 @@ fn selectable_groups_use_the_child_attack_timestamp() {
             .1
             .unwrap()
             .event,
-        Some(0.533333)
+        Some(16. / 30.)
     );
     assert_eq!(w.default.unwrap().event, Some(0.6));
 }
@@ -178,7 +178,7 @@ fn flight_uses_the_attack_phase_and_keeps_the_ground_windup() {
         step(&mut b, 60);
         assert_eq!(b.content().get::<First>().unwrap().0, Some(expected));
     }
-    for (index, event) in [(0, 0.5), (1, 0.333333), (2, 0.5)] {
+    for (index, event) in [(0, 0.5), (1, 10. / 30.), (2, 0.5)] {
         let atk = skill_timing(unit, index).unwrap();
         assert_eq!(atk.event, Some(event));
         assert_eq!(atk.select, 1);
@@ -193,7 +193,7 @@ fn hoshiguma_second_skill_separates_three_contacts_from_the_shield_pulse() {
     step(&mut b, 465);
     let hits = &b.content().get::<Landings>().unwrap().0;
     // Previous basic attack, first strike plus shield, two later strikes, next pulse.
-    assert_eq!(&hits[hits.len() - 6..], &[397, 458, 458, 464, 469, 473]);
+    assert_eq!(&hits[hits.len() - 6..], &[398, 460, 460, 465, 470, 475]);
 }
 
 #[test]
@@ -225,10 +225,10 @@ fn horn_plays_the_selected_child_before_firing() {
         if k > 0 {
             cast(&mut b);
         }
-        step(&mut b, 213);
+        step(&mut b, 214);
         times.push(b.content().get::<Landings>().unwrap().0.clone());
     }
-    assert_eq!(times, [vec![194, 280], vec![194, 278], vec![194, 242, 290]]);
+    assert_eq!(times, [vec![194, 281], vec![195, 280], vec![195, 244, 293]]);
     let b = field("char_4039_horn", 0);
     let w = b.actors()[0]
         .unit_content()
@@ -241,17 +241,23 @@ fn horn_plays_the_selected_child_before_firing() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn ifrit_uses_fixed_pre_delay_instead_of_the_attack_marker() {
+fn ifrit_strikes_after_a_fixed_pre_delay() {
     let mut b = field("char_134_ifrit", 1);
     watch(&mut b);
     step(&mut b, 300);
     assert_eq!(
         &b.content().get::<Landings>().unwrap().0[..3],
-        &[100, 187, 302]
+        &[14, 102, 217]
     );
     let t = skill_timing("char_134_ifrit", 1).unwrap();
-    assert_eq!(t.strike_ticks(0.9, 1.), 38);
-    assert_eq!(t.strike_ticks(2.9, 1.), 38);
+    assert_eq!(
+        t.strike_ticks(simcore_engine::engine::Frame::FIELD, 0.9, 1.),
+        38
+    );
+    assert_eq!(
+        t.strike_ticks(simcore_engine::engine::Frame::FIELD, 2.9, 1.),
+        38
+    );
 }
 
 #[test]
@@ -288,7 +294,7 @@ fn leizi_third_skill_splashes_only_within_the_attack_selector() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn leizi_landing_finishes_before_the_loop_starts() {
     let unit = "char_1043_leizi2";
-    for (index, event) in [(2, 0.4), (1, 0.433333)] {
+    for (index, event) in [(2, 0.4), (1, 13. / 30.)] {
         let mut b = field(unit, index);
         #[derive(Default, Debug)]
         struct Releases(Vec<u32>);
@@ -311,9 +317,14 @@ fn leizi_landing_finishes_before_the_loop_starts() {
         );
         assert_eq!(
             releases[0],
-            14 + 15 + t.strike_ticks(b.actors()[0].interval(), 1.)
+            14 + 15
+                + t.strike_ticks(
+                    simcore_engine::engine::Frame::FIELD,
+                    b.actors()[0].interval(),
+                    1.
+                )
         );
-        assert_eq!(releases[1] - releases[0], if index == 2 { 87 } else { 36 });
+        assert_eq!(releases[1] - releases[0], if index == 2 { 88 } else { 36 });
     }
 }
 
@@ -336,8 +347,8 @@ fn thumpy_push_mode_waits_for_its_own_melee_event() {
     assert_eq!(b.content().get::<Landings>().unwrap().0, [13, 61, 94, 94]);
 }
 
-/// These skills do not strike on the cast frame:
-/// each waits for the wind-up of the attack its buff switches to.
+/// Each of these skills waits for the wind-up of the attack its buff
+/// switches to.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn null_skill_attacks_wait_for_their_mode_event() {
@@ -351,7 +362,7 @@ fn null_skill_attacks_wait_for_their_mode_event() {
     assert_eq!(hits("chess_char_3_20_a", 1, false), [19, 49, 79]); // Fang the Fire-sharpened S2
     assert_eq!(hits("char_250_phatom", 1, false), [16, 44, 72]); // Phantom S2
     // Neighbouring loadouts keep their normal attacks.
-    assert_eq!(hits("chess_char_3_20_a", 0, false), [13, 43, 73]);
+    assert_eq!(hits("chess_char_3_20_a", 0, false), [14, 44, 74]);
     assert_eq!(hits("char_250_phatom", 0, false), [12, 40, 68]);
     assert_eq!(hits("chess_char_2_09_a", 0, false), [19, 67]);
     assert_eq!(hits("chess_char_4_10_a", 0, false), [16, 52]);
@@ -395,7 +406,7 @@ fn summoned_wolves_and_cart_wait_for_their_attack_event() {
     let wolves = token_hits("chess_char_3_14_b", 1, "token_10028_vigil_wolf");
     assert_eq!(&wolves[..4], [17, 17, 55, 55]);
     let cart = token_hits("chess_char_2_17_b", 0, "token_10037_mitm_trshrb");
-    assert_eq!(&cart[..3], [18, 56, 94]);
+    assert_eq!(&cart[..3], [18, 57, 96]);
     // The owner's own attacks keep their timing.
     // The slime comes out on a crate, is held a step past its centre and pushed towards her: a frame less in flight.
     assert_eq!(impacts("chess_char_3_14_b", 1, false), [13, 43, 73]);

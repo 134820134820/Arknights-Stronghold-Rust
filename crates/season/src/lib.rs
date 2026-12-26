@@ -62,7 +62,7 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|err| format!("{}: {err}", path.display()))
 }
 
-/// The Beast of the final assault. Older data packages lack the block volume its levels write.
+/// The Beast of the final assault. Its levels' overrides write its block volume.
 const BEAST: &str = "enemy_2124_dyjsfg";
 
 impl Season {
@@ -152,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_directory_does_not_fall_back_to_another_release() {
+    fn missing_directory_is_an_error() {
         let err = Season::open(Path::new("missing-release"))
             .err()
             .expect("must reject missing data");

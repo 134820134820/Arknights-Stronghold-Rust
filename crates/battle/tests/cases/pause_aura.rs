@@ -67,6 +67,33 @@ fn skgoat_s2_pauses_each_enemy_on_its_own_period() {
     assert!(left.is_none_or(|l| l <= 0.8 + 1e-9));
 }
 
+// The pauses last her trait's seconds (1.2 with the module) plus her talent's (0.13 at E2).
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn skgoat_s2_pauses_last_as_long_as_her_trait_and_talent_say() {
+    use simcore_model::combat::Status;
+    for (chess, expected) in [("chess_char_1_19_a", 0.8), ("chess_char_1_19_b", 1.33)] {
+        let mut spec = spec(json!([unit(1, chess, 10, 7, 1)]), json!({}));
+        spec["routes"][0]["start"] = json!([10, 9]);
+        spec["spawns"][0]["count"] = json!(1);
+        slime_speed(&mut spec, 0.01, 0.);
+        let mut b = build(support::pack(), &spec);
+        let e = wait_enemies(&mut b, 1)[0];
+        b.actor_mut(e).set_position((8., 10.));
+        support::step(&mut b).unwrap();
+        b.hooks_mut().on_status_applied.on(-1000, false, |b, source, j, event, _| {
+            if source == Some(0) && event.status == Status::Sluggish {
+                let duration = event.duration;
+                b.content_mut().get_or_default::<Slugs>().0.push((j, duration));
+            }
+        });
+        cast(&mut b, 0);
+        advance(&mut b, 4.);
+        let slugs = &b.content().get::<Slugs>().unwrap().0;
+        assert!(slugs.len() >= 2 && slugs.iter().all(|s| (s.1 - expected).abs() < 1e-9), "{chess}: {slugs:?}");
+    }
+}
+
 // An untargetable enemy in range gets no pause and loses the one it had; it pauses at once when it
 // becomes targetable again.
 #[test]

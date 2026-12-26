@@ -26,8 +26,9 @@ fn charge(actor: &mut Actor, ability: &EnemyAbility, blocked: bool) {
     let Some(boost) = ability.config::<Boost>() else {
         return;
     };
+    let dt = actor.dt();
     let state = actor.content_mut().get_or_default::<Charge>();
-    state.elapsed += DT;
+    state.elapsed += dt;
     if state.elapsed + 1e-9 < 0.5 {
         return;
     }

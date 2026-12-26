@@ -100,7 +100,7 @@ fn split_damage_still_waits_for_the_second_event() {
         let hits = impacts("chess_char_2_06_a", index, false);
         assert_eq!(&hits[..4], &[15, 21, 43, 49]);
     }
-    assert_eq!(impacts("chess_char_1_20_a", 1, false)[..2], [17, 65]);
+    assert_eq!(impacts("chess_char_1_20_a", 1, false)[..2], [17, 66]);
 }
 
 #[test]
@@ -134,7 +134,7 @@ fn aphris_last_bullet_does_not_end_the_skill_on_contact() {
 /// but SP stays locked until the fixed 1.6 s skill clip ends.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn morphs_s1_recovers_sp_after_the_clip_not_on_the_hit() {
+fn morphs_s1_recovers_sp_after_the_clip() {
     let mut b = field("char_4152_morphs", 0);
     let j = enemy(&b);
     for _ in 0..1000 {
@@ -156,5 +156,5 @@ fn morphs_s1_recovers_sp_after_the_clip_not_on_the_hit() {
             sp.get_or_insert(tick);
         }
     }
-    assert_eq!((hit, sp), (Some(16), Some(49)));
+    assert_eq!((hit, sp), (Some(17), Some(49)));
 }

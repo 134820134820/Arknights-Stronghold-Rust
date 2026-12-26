@@ -1,8 +1,9 @@
 use super::*;
 use simcore_engine::{
-    engine::{Battle, DT},
+    engine::{Battle, Flag},
     math::hypot,
 };
+use simcore_model::unit_content::{CastHit, CastHold};
 
 pub(super) const SKILLS: &[&str] = &["skchr_glady_1", "skchr_glady_2", "skchr_glady_3"];
 
@@ -22,15 +23,26 @@ struct Gladiia {
     tornado_scale: f64,
     slow: f64,
     tornado: bool,
+    /// Seconds the skill lasts at least: two base attack intervals and its duration.
+    lasts: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Tornado {
     position: (f64, f64),
-    started: f64,
     elapsed: f64,
     pulls: usize,
 }
+
+/// Length of the opening clip.
+const CHANT: f64 = 0.5;
+/// The net's clips: its throw, the length of the closing clip, and that of both together.
+const NET_THROW: f64 = 11. / 30.;
+const NET_END: f64 = 35. / 30.;
+const NET_CLIPS: f64 = 1.8;
+/// Seconds after the throw at which the net closes and is gone.
+const NET_CLOSES: f64 = 0.3;
+const NET_LIVES: f64 = 1.3;
 
 #[derive(Debug, Default)]
 struct Cast(Option<Tornado>);
@@ -94,6 +106,7 @@ pub(super) fn configure(
         tornado_scale: n(bb, "atk_scale", 0.85),
         slow: (1.0 + n(bb, "move_speed", -0.5)).max(0.0),
         tornado,
+        lasts: 2.0 * unit.stats.bat + skill.duration,
     }));
     unit.install_owned_hooks = Some(install_gladiia);
     Ok(())
@@ -123,6 +136,7 @@ fn pull_self(battle: &mut Battle, unit: usize, target: usize, config: Gladiia) {
 }
 
 fn tornado_tick(battle: &mut Battle, unit: usize, config: Gladiia) {
+    let dt = battle.dt();
     let Some(mut tornado) = battle.actors()[unit]
         .content
         .get::<Cast>()
@@ -131,7 +145,7 @@ fn tornado_tick(battle: &mut Battle, unit: usize, config: Gladiia) {
         return;
     };
     let targets = battle.foes_overlapping_circle(tornado.position, 1.5);
-    tornado.elapsed += DT;
+    tornado.elapsed += dt;
     if tornado.elapsed + 1e-9 >= config.interval {
         tornado.elapsed -= config.interval;
         tornado.pulls += 1;
@@ -156,6 +170,53 @@ fn tornado_tick(battle: &mut Battle, unit: usize, config: Gladiia) {
         .content_mut()
         .get_or_default::<Cast>()
         .0 = (tornado.pulls < config.pulls).then_some(tornado);
+}
+
+/// Throws the net at the tornado's place, if she can attack at this moment. No control interrupts the cast. A stun
+/// before the throw stops the clip, which plays anew once the stun is over; after one attack interval the net leaves
+/// in any case.
+fn cast_net(battle: &mut Battle, unit: usize, position: (f64, f64), config: Gladiia) {
+    if cannot_attack(battle, unit) {
+        return;
+    }
+    let throw = CastHit::Channel {
+        t: NET_THROW,
+        ends: NET_CLIPS,
+        timeout: CastHold::Time(None),
+    };
+    let dt = battle.dt();
+    let frame = battle.frame();
+    let interval = battle.actors()[unit].interval();
+    let mut left = interval;
+    let mut frames = throw.delay(frame, left);
+    let deployment = battle.actors()[unit].deployment();
+    battle.every_owned_effect(unit, dt, false, move |battle| {
+        let actor = &battle.actors()[unit];
+        if !actor.alive || actor.deployment() != deployment {
+            return false;
+        }
+        left -= dt;
+        if actor.flag(Flag::Stun) && left > 1e-9 {
+            frames = throw.delay(frame, left);
+            return true;
+        }
+        frames -= 1;
+        if frames > 0 {
+            return true;
+        }
+        // Once the net is gone the skill waits for the closing clip, at most for the rest of the interval or 1 s.
+        let end = NET_END * (interval / NET_CLIPS).min(1.);
+        battle.hold_active_skill_time(unit, NET_LIVES + end.min((left - NET_LIVES).max(1.)));
+        battle.after_effect(NET_CLOSES, false, move |battle| {
+            let actor = &battle.actors()[unit];
+            if actor.alive && actor.deployment() == deployment {
+                for target in battle.foes_overlapping_circle(position, 1.0) {
+                    pull_self(battle, unit, target, config);
+                }
+            }
+        });
+        false
+    });
 }
 
 /// The tornado slows the enemies on it.
@@ -248,9 +309,11 @@ fn install_gladiia(battle: &mut Battle, unit: usize) {
                 }
             }
         });
+    // The tornado comes as the skill starts.
     hooks
-        .on_skill_open
+        .on_skill_spell
         .on_owned(unit, 0, false, |battle, unit, skill| {
+            let dt = battle.dt();
             if battle.hook_owner() != Some(unit) {
                 return;
             }
@@ -271,8 +334,7 @@ fn install_gladiia(battle: &mut Battle, unit: usize) {
             });
             let tornado = furthest.map(|target| Tornado {
                 position: battle.actors()[target].position(),
-                started: battle.time(),
-                elapsed: config.interval - DT,
+                elapsed: config.interval - dt,
                 pulls: 0,
             });
             battle
@@ -282,6 +344,16 @@ fn install_gladiia(battle: &mut Battle, unit: usize) {
                 .0 = tornado;
             if let Some(target) = furthest {
                 battle.status(unit, target, Status::Bind, skill.duration);
+            }
+            battle.hold_active_skill_time(unit, config.lasts);
+            if let Some(Tornado { position, .. }) = tornado {
+                let deployment = battle.actors()[unit].deployment();
+                battle.after_effect(CHANT + dt + skill.duration, false, move |battle| {
+                    let actor = &battle.actors()[unit];
+                    if actor.alive && actor.deployment() == deployment {
+                        cast_net(battle, unit, position, config);
+                    }
+                });
             }
         });
     hooks
@@ -297,46 +369,5 @@ fn install_gladiia(battle: &mut Battle, unit: usize) {
             {
                 tornado_tick(battle, unit, config);
             }
-        });
-    hooks
-        .on_before_skill_cleanup
-        .on_owned(unit, 0, false, |battle, unit| {
-            if battle.hook_owner() != Some(unit) {
-                return;
-            }
-            let actor = &battle.actors()[unit];
-            let Some(config) = actor
-                .unit_config::<Gladiia>()
-                .filter(|c| c.tornado)
-                .copied()
-            else {
-                return;
-            };
-            let Some(tornado) = actor.content.get::<Cast>().and_then(|c| c.0) else {
-                return;
-            };
-            if !actor.alive {
-                return;
-            }
-            let deployment = actor.deployment();
-            for target in battle.foes_overlapping_circle(tornado.position, 1.0) {
-                pull_self(battle, unit, target, config);
-            }
-            // The last tornado pulse can occur after the skill has ended.
-            battle.every_owned_effect(unit, DT, false, move |battle| {
-                let actor = &battle.actors()[unit];
-                if !actor.alive
-                    || actor.deployment() != deployment
-                    || !actor
-                        .content
-                        .get::<Cast>()
-                        .and_then(|c| c.0)
-                        .is_some_and(|t| t.started == tornado.started)
-                {
-                    return false;
-                }
-                tornado_tick(battle, unit, config);
-                true
-            });
         });
 }

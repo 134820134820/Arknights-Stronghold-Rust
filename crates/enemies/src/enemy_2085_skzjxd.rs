@@ -8,7 +8,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> f64 {
 
 /// Show is a 3.833333 s animation with no effect: the enemy just stands through it.
 const SHOW: &str = "Show";
-const SHOW_CLIP: f64 = 3.833333;
+const SHOW_CLIP: f64 = 115. / 30.;
 /// Seconds between Show casts while the shield is on its back.
 const SHOW_INTERVAL: f64 = 30.;
 /// Seconds between checks of the facing.
@@ -34,6 +34,7 @@ struct Facing {
 /// timers and ends a Show in progress. Otherwise the enemy turns toward the side with more operators; walking
 /// never turns it.
 fn listen(battle: &mut Battle, i: usize) {
+    let dt = battle.dt();
     let actor = &mut battle.actors_mut()[i];
     let (x, y) = actor.position();
     let facing = actor.content_mut().get_mut::<Facing>().unwrap();
@@ -43,7 +44,7 @@ fn listen(battle: &mut Battle, i: usize) {
         facing.move_x = (dy.abs() / moved <= 0.992).then_some(dx.signum());
         facing.last = (x, y);
     }
-    facing.elapsed += DT;
+    facing.elapsed += dt;
     if facing.elapsed < LISTENER - 1e-9 {
         return;
     }
@@ -74,6 +75,7 @@ fn listen(battle: &mut Battle, i: usize) {
 /// current ability. Silence and the skill's cooldown do not matter, but it cannot cast while stunned, frozen or
 /// pushed.
 fn show(battle: &mut Battle, i: usize) {
+    let dt = battle.dt();
     let now = battle.time();
     let actor = battle.actor_mut(i);
     tick_skill(actor, SHOW, 0.);
@@ -81,7 +83,7 @@ fn show(battle: &mut Battle, i: usize) {
     if !facing.back {
         return;
     }
-    facing.show += DT;
+    facing.show += dt;
     if facing.show < SHOW_INTERVAL - 1e-9 {
         return;
     }

@@ -236,7 +236,6 @@ impl PlayerState {
             kept.insert(base.clone(), json!(pick));
         }
         // An invalid slot, duplicate character or unsupported skill is an input error.
-        // Never silently play a subset of the submitted roster.
         if kept.len() != picks.len() {
             return false;
         }

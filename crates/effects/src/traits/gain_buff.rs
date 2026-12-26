@@ -345,7 +345,8 @@ struct DollSp {
     harmony: bool,
 }
 
-const AROUND_EIGHT: &[[i32; 2]] = &[
+/// 周围八格 for operators: the carrier's own tile holds nobody else.
+pub(super) const AROUND_EIGHT: &[[i32; 2]] = &[
     [1, -1],
     [1, 0],
     [1, 1],
@@ -459,6 +460,7 @@ pub(super) fn register_slow(b: &mut Battle, rules: Vec<(usize, usize, BondSlow)>
 }
 
 fn garrison_tick(b: &mut Battle, _: f64) {
+    let dt = b.dt();
     let mut pulses = Vec::new();
     for (seat, (effects, roster)) in b.player_effect_rosters().enumerate() {
         for (index, effect) in effects.seat_hooks::<DollSp>().iter().enumerate() {
@@ -517,7 +519,7 @@ fn garrison_tick(b: &mut Battle, _: f64) {
             };
             let rates = enemy.content_mut().get_or_default::<ErosionBreakRate>();
             let rate = *rates.0.entry((carrier, lock.seq)).or_insert(rate_now);
-            let cut = simcore_engine::engine::DT * rate;
+            let cut = dt * rate;
             if cut > 0. {
                 lock.left -= cut;
                 enemy.put(lock);
@@ -626,8 +628,7 @@ mod tests {
     use super::*;
     use simcore_engine::engine::{Actor, Attr};
 
-    // 60 egir layers (3 steps of 20), ten hits within 3 s: the slows multiply, 0.97^10 ~ 0.737,
-    // instead of one replaced 0.97.
+    // 60 egir layers (3 steps of 20), ten hits within 3 s: the slows multiply, 0.97^10 ~ 0.737.
     #[test]
     fn each_hit_adds_its_own_slow() {
         let slow = BondSlow {

@@ -28,6 +28,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             return;
         }
         actor.content_mut().insert(Crawl);
+        actor.switch_enemy_mode(1);
         set_float(actor, false);
         battle.apply_status(None, source, StatusEvent::new(Status::Stun, CRAWL_STUN));
     }),

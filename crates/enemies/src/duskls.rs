@@ -76,11 +76,13 @@ fn prevent_death(battle: &mut Battle, i: usize, ability: &EnemyAbility) -> bool 
     hit_count.flags = json!({"hitCount":true});
     hit_count.persist = true;
     actor.put(hit_count);
+    // The enemy lets go of its blocker as it falls. The ember is already unblocked as its invisibility comes on, so it
+    // is invisible at once.
+    enter_rebirth(battle, i);
     let mut ember = Buff::new(EMBER, Value::Null);
     ember.flags = json!({"disarm":true,"stealth":true});
     ember.persist = true;
-    actor.put(ember);
-    enter_rebirth(battle, i);
+    battle.actor_mut(i).put(ember);
     battle.schedule_wave(REBIRTH + delay, Revive(i), false);
     true
 }

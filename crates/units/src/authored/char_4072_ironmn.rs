@@ -155,7 +155,7 @@ fn device_kit(owner: &UnitContent, dev: &mut UnitContent, raw: &Value) -> Result
     let flags = if mode == 2 {
         json!({"untargetable":true,"noHeal":true,"isolated":true,"noDisplace":true})
     } else {
-        json!({"untargetable":true,"noHeal":true,"invulnerable":true})
+        json!({"noHeal":true,"invulnerable":true})
     };
     dev.initial_token_flags.after.push(("ironmn:device", flags));
     dev.kit_config = Some(std::sync::Arc::new(Device {

@@ -1,7 +1,5 @@
-// Clip lengths and event times are whole frames at 30 fps. Written as three-decimal seconds (1.567 for
-// 47 frames) they land past the frame, and a cast's ceil(seconds / DT) takes one frame more, so they
-// are written as frames over 30. This test flags any literal within 0.03 frame of a whole frame but
-// not on it.
+// Clip lengths and event times are whole frames at 30 fps, written as frames over 30. This test flags any
+// literal within 0.03 frame of a whole frame but not on it.
 
 fn scan(dir: &std::path::Path, bad: &mut Vec<String>) {
     for entry in std::fs::read_dir(dir).unwrap() {

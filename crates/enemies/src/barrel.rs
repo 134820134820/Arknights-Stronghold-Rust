@@ -37,8 +37,9 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     after_attack: Some(|b, i, a, _| {
         let e = b.actor_mut(i);
-        // The first blow is thrown at 0.7 s of its clip; the attacks after it are the second mode's.
-        e.set_enemy_mode(1);
+        // The first blow is thrown at 0.7 s of its clip and starts the second mode's cooldown in full; the attacks after
+        // it are that mode's.
+        e.switch_enemy_mode_before_attack(1);
         if e.flag(Flag::Silence) || e.content().get::<Spent>().is_some() {
             return;
         }

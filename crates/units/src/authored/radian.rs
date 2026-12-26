@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Attr, AuraClock, Battle, Buff, DT, DamageEvent, DeathReason, Flag, LEASE_HOLD, StatusEvent};
+use simcore_engine::engine::{Attr, AuraClock, Battle, Buff, DamageEvent, DeathReason, Flag, lease_hold, StatusEvent};
 use simcore_model::math::hypot;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,7 +45,7 @@ struct Battery {
     cd: f64,
     bullets: Vec<Bullet>,
 }
-/// A 鼓舞 buff's own `data: {src, val}` (by the buff's seq), shared by every kit that grants `inspire*`.
+/// The value of each 鼓舞 buff, with that buff's seq, shared by every kit that grants `inspire*`.
 #[derive(Debug, Default)]
 pub(super) struct Grants(pub(super) BTreeMap<&'static str, (u64, f64)>);
 
@@ -202,7 +202,7 @@ pub(super) fn encourage(
     for j in 0..b.actors().len() {
         if let Some(amounts) = held.get(&j).cloned() {
             for (&(stat, ratio, _), amount) in grants.iter().zip(amounts) {
-                inspire(b, j, ratio, amount, o, stat, LEASE_HOLD);
+                inspire(b, j, ratio, amount, o, stat, lease_hold(b.dt()));
             }
         } else {
             for &(stat, _, _) in grants {
@@ -344,6 +344,7 @@ fn bullet_hit(b: &mut Battle, j: usize, shot: &Bullet) -> bool {
     }
 }
 fn fly_bullets(b: &mut Battle, j: usize) {
+    let dt = b.dt();
     let mut shots = std::mem::take(
         &mut b
             .actor_mut(j)
@@ -355,7 +356,7 @@ fn fly_bullets(b: &mut Battle, j: usize) {
         if bullet_hit(b, j, s) {
             return false;
         }
-        let dt = DT.min(s.life);
+        let dt = dt.min(s.life);
         s.x += s.vx * dt;
         s.y += s.vy * dt;
         s.life -= dt;
@@ -369,6 +370,7 @@ fn fly_bullets(b: &mut Battle, j: usize) {
 // The tower 赛柯 owns this tick listener, which is installed along with it.
 fn install_battery(b: &mut Battle, tower: usize) {
     b.hooks_mut().on_tick.on_owned(tower, 0, false, |b, _| {
+        let dt = b.dt();
         let j = b.hook_owner().unwrap();
         let Some(t) = b.actors()[j]
             .unit_config::<Tower>()
@@ -386,7 +388,7 @@ fn install_battery(b: &mut Battle, tower: usize) {
         let disarmed = a.flag(Flag::Disarm);
         let cd = a.attack_period();
         let battery = b.actor_mut(j).content_mut().get_or_default::<Battery>();
-        battery.cd = (battery.cd - DT).max(0.);
+        battery.cd = (battery.cd - dt).max(0.);
         if !disarmed && battery.cd <= 1e-9 {
             battery.cd = cd;
             fire_volley(b, j, b.actors()[o].active, t);

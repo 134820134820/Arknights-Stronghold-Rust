@@ -1,4 +1,5 @@
 use super::*;
+use simcore_engine::engine::StatusEvent;
 
 // Losing control during an attack interrupts it even if control returns before the attack event.
 // Silence is tested only when a skill is chosen, not during its cast.
@@ -56,15 +57,18 @@ mod attack_clip_tests {
 
     #[test]
     fn interrupting_the_mech_or_eel_clip_loses_only_attacks_that_have_not_fired() {
-        for (attack, end) in [(2., 3.466667), (2.433333, 2.933333)] {
+        for (attack, end) in [(2., 104. / 30.), (73. / 30., 88. / 30.)] {
             let mut cast = AttackClip::default();
-            assert_eq!(cast.advance(attack - DT, true, attack, end), (false, false));
-            assert_eq!(cast.advance(DT, false, attack, end), (false, true));
+            assert_eq!(
+                cast.advance(attack - CLIP_FRAME, true, attack, end),
+                (false, false)
+            );
+            assert_eq!(cast.advance(CLIP_FRAME, false, attack, end), (false, true));
 
             let mut cast = AttackClip::default();
             assert_eq!(cast.advance(attack, true, attack, end), (true, false));
-            assert_eq!(cast.advance(DT, true, attack, end), (false, false));
-            assert_eq!(cast.advance(DT, false, attack, end), (false, true));
+            assert_eq!(cast.advance(CLIP_FRAME, true, attack, end), (false, false));
+            assert_eq!(cast.advance(CLIP_FRAME, false, attack, end), (false, true));
 
             let mut cast = AttackClip::default();
             assert_eq!(cast.advance(end, true, attack, end), (true, true));
@@ -72,42 +76,12 @@ mod attack_clip_tests {
     }
 }
 
-// Alternates between the players' units, but only within the highest blocker/taunt tier.
-pub(super) fn fair_order(battle: &Battle, source: usize, turn: &mut usize) -> Vec<usize> {
+/// Every operator the enemy can target, the highest taunt first, then the latest deployed.
+pub(super) fn most_hated(battle: &Battle, source: usize) -> Vec<usize> {
     let mut targets: Vec<_> = (0..battle.actors().len())
         .filter(|&target| battle.enemy_can_target(source, target, true))
         .collect();
     battle.sort_enemy_attack_targets(source, &mut targets);
-    let seats = battle.player_effect_rosters().count();
-    if seats < 2 || targets.len() < 2 {
-        return targets;
-    }
-    let blocker = battle.actors()[source].blocker();
-    let priority = |target: usize| {
-        let (taunt, (is_regular, _)) = battle.actors()[target].enemy_target_priority();
-        (blocker == Some(target), taunt, is_regular)
-    };
-    let top = priority(targets[0]);
-    let end = targets
-        .iter()
-        .take_while(|&&target| priority(target) == top)
-        .count();
-    let mut seat = *turn;
-    *turn = (seat + 1) % seats;
-    let mut per_seat = vec![std::collections::VecDeque::new(); seats];
-    for &target in &targets[..end] {
-        per_seat[battle.field_slot(target)].push_back(target);
-    }
-    for output in &mut targets[..end] {
-        for _ in 0..seats {
-            let pick = per_seat[seat].pop_front();
-            seat = (seat + 1) % seats;
-            if let Some(target) = pick {
-                *output = target;
-                break;
-            }
-        }
-    }
     targets
 }
 
@@ -182,19 +156,11 @@ pub(super) fn cross_direction(b: &Battle, i: usize, target: usize) -> (i32, i32)
     (direction(tx - x), direction(ty - y))
 }
 
-// Makes the target take `scale` times damage for `duration`; reapplying it extends the running buff.
-pub(super) fn expose(actor: &mut Actor, duration: f64, scale: f64) {
-    if !actor.is_alive() || duration <= 0. {
-        return;
-    }
-    let mut buff = Buff::new("ab:exposed", json!({"dmgTakenMul": scale}));
-    buff.left = duration;
-    if let Some(old) = actor.buffs().iter().find(|old| old.key == buff.key) {
-        // An extend during nested damage keeps the instance in the outer injury snapshot.
-        buff.seq = old.seq;
-        buff.left = old.left.max(duration);
-    }
-    actor.put(buff);
+/// 脆弱 for `duration`: the target takes `scale` times damage. A unit holds one, the strongest.
+pub(super) fn expose(battle: &mut Battle, source: usize, target: usize, duration: f64, scale: f64) {
+    let mut event = StatusEvent::new(Status::Fragile, duration);
+    event.value = Some(scale - 1.);
+    battle.apply_status(Some(source), target, event);
 }
 
 pub(super) fn hurt(
@@ -282,6 +248,13 @@ pub(super) fn low_hp_buff(
     });
 }
 
+/// Mode 1 at or below `threshold` of its life, mode 0 above.
+pub(super) fn low_hp_mode(b: &mut Battle, i: usize, threshold: f64) {
+    b.hooks_mut().on_hp_tick(i, move |b, i, ratio| {
+        switch_mode(b.actor_mut(i), usize::from(ratio <= threshold + 1e-9));
+    });
+}
+
 pub(super) fn elem(
     battle: &mut Battle,
     source: usize,
@@ -322,10 +295,7 @@ fn apply_elem(
 
 // Clamp raw attack speed to at least 20 before
 // adding bonuses. A raw speed of zero with an
-// 80-point bonus therefore reaches 100. Older
-// packs may already include a base of 100.
-// Subtract the excess before applying the ramp
-// so both pack formats produce the same speed.
+// 80-point bonus therefore reaches 100.
 const ASPD_MIN: f64 = 20.; // Lower bound for base attack speed.
 pub(super) fn aspd_floor(actor: &mut Actor, raw_zero_aspd: bool, extra_aspd: f64) {
     if !raw_zero_aspd {
@@ -476,10 +446,9 @@ pub(super) fn ignore_route_waits(battle: &mut Battle, unit: usize) {
 /// Who a straight enemy projectile's arrival blast can hit (the same rule as the engine's path selector,
 /// Battle::enemy_line_projectile).
 fn projectile_selectable(a: &Actor) -> bool {
-    !a.is_enemy()
+    a.is_default_ally()
         && a.is_alive()
         && !a.is_hidden()
-        && !a.is_device()
         && !a.flag(Flag::Untargetable)
         && !a.flag(Flag::Invulnerable)
         && !a.flag(Flag::Sleep)

@@ -106,13 +106,13 @@ fn titi_wards_see_a_gap_inside_a_thousandth() {
     assert_eq!(first([0.5002, 0.5008]), Some(1));
 }
 
-// 琳琅诗怀雅 S1 takes an ally at exactly 70% too.
+// 琳琅诗怀雅 S1 leaves an ally at exactly 70% alone.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn swire_heals_an_ally_at_exactly_seventy_percent() {
+fn swire_leaves_an_ally_at_exactly_seventy_percent() {
     let first = |ratio| patient("char_1033_swire2", 0, [1., ratio], |_, _| false);
-    assert_eq!(first(0.7), Some(2));
-    assert_eq!(first(0.71), None);
+    assert_eq!(first(0.7), None);
+    assert_eq!(first(0.6999), Some(2));
 }
 
 // S2's fireball ignores HP: ground units first, the latest deployed of them.

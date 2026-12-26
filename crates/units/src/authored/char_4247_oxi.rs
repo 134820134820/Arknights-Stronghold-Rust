@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, AttackPath, AttackType, Battle, Buff, Calculation, DT, DamageEvent, Flag, HealOptions,
+    Actor, AttackPath, AttackType, Battle, Buff, Calculation, CLIP_FRAME, DamageEvent, Flag, HealOptions,
     InjuryReaction, InjurySettled, SkillActivation, TileCoverage,
 };
 use std::{
@@ -69,7 +69,7 @@ struct Footprints {
 #[derive(Debug, Clone, Copy)]
 struct Heatwave {
     width: [i32; 2],
-    interval: [usize; 2],
+    interval: [f64; 2],
     delay: f64,
     speed: f64,
     reach: f64,
@@ -217,20 +217,21 @@ fn explode(b: &mut Battle, i: usize, c: Heatwave, shot: &Cinder, target: usize) 
 }
 
 fn fly_cinders(b: &mut Battle, i: usize, c: Heatwave) {
+    let dt = b.dt();
     let Some(shots) = b.actor_mut(i).content_mut().get_mut::<Cinders>() else {
         return;
     };
     let mut shots = std::mem::take(&mut shots.0);
     shots.retain_mut(|shot| {
         if shot.wait > 0. {
-            shot.wait -= DT;
+            shot.wait -= dt;
             return true;
         }
-        let step = (c.speed * DT).min(shot.left);
+        let step = (c.speed * dt).min(shot.left);
         shot.x += shot.dx * step;
         shot.y += shot.dy * step;
         shot.left -= step;
-        shot.age += DT;
+        shot.age += dt;
         let candidates = b
             .foes_in_collider_radius((shot.x, shot.y), c.reach)
             .into_iter()
@@ -258,7 +259,7 @@ pub(super) fn configure(
     let fear = if skill.id == S1 {
         // The S1 cast lasts 37 frames; the hit has its own, earlier timing.
         skill.cast.as_mut().map_err(|e| e.clone())?.hold =
-            simcore_model::unit_content::CastHold::Time(Some(37. * DT));
+            simcore_model::unit_content::CastHold::Time(Some(37. * CLIP_FRAME));
         skill.kind = SkillKind::Instant;
         skill.attack.enabled = true;
         skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
@@ -270,11 +271,10 @@ pub(super) fn configure(
         skill.kind = SkillKind::Duration;
         skill.attack.no_attack = true;
         attack_bonus(skill, bb);
-        let ticks = |key| (n(bb, key, 0.) / DT).round().max(1.) as usize;
         let width = |key| n(bb, key, 0.).floor().max(0.) as i32;
         Some(Heatwave {
             width: [width("normal_half_width"), width("overload_half_width")],
-            interval: [ticks("normal_interval"), ticks("overload_interval")],
+            interval: [n(bb, "normal_interval", 0.), n(bb, "overload_interval", 0.)],
             delay: n(bb, "random_birth_delay", 0.),
             speed: n(bb, "wave_speed", 0.),
             reach: n(bb, "projectile_range", 0.),
@@ -352,18 +352,24 @@ fn set_stack(b: &mut Battle, i: usize, layers: usize, c: Tallulah) {
     b.actor_mut(i).put(buff);
 }
 
+/// Whole frames of `seconds`, at least one.
+fn frames(dt: f64, seconds: f64) -> usize {
+    (seconds / dt).round().max(1.) as usize
+}
+
 // Full protection for `shelter_duration`, then an even decrease every tick until the window ends.
 fn shelter(b: &mut Battle, i: usize, c: Tallulah) {
-    let total = (c.window / DT).round() as usize;
+    let dt = b.dt();
+    let total = (c.window / dt).round() as usize;
     if total == 0 || c.shelter <= 0. {
         return;
     }
-    let hold = ((c.shelter_duration / DT).round() as usize).min(total);
+    let hold = ((c.shelter_duration / dt).round() as usize).min(total);
     let mut protect = |level: f64, tick: usize| {
         b.apply_strongest(
             i,
             "protect",
-            (tick as f64 + 0.5) * DT,
+            (tick as f64 + 0.5) * dt,
             level,
             json!({"physTakenMul":1.-level,"artsTakenMul":1.-level}),
             Some(i),
@@ -441,11 +447,8 @@ fn retaliate(b: &mut Battle, i: usize) {
     }
 }
 
-// Physical, arts, true and elemental HP damage
-// can trigger the guard. Exclude periodic damage,
-// environmental damage and damage from allies.
-// Dodged hits still count. The simulation treats
-// hits with no identified source as eligible.
+// Physical, arts, true and elemental HP damage can trigger the guard. Exclude periodic damage, environmental
+// damage and damage from allies. Dodged hits and hits with no identified source also count.
 fn guard_ready(b: &Battle, i: usize, hit: &DamageEvent) -> bool {
     let a = &b.actors()[i];
     matches!(
@@ -691,6 +694,7 @@ pub(super) fn install(h: &mut Hooks) {
         });
     });
     h.on_skill_open.on(0, false, |b, i, skill| {
+        let dt = b.dt();
         let Some(c) = b.actors()[i]
             .unit_config::<Tallulah>()
             .and_then(|c| c.heatwave)
@@ -699,14 +703,15 @@ pub(super) fn install(h: &mut Hooks) {
         };
         b.actor_mut(i).content_mut().insert(Rain {
             tick: 0,
-            next: c.interval[0],
-            half: (skill.duration / 2. / DT).round() as usize,
-            total: (skill.duration / DT).round() as usize,
+            next: frames(dt, c.interval[0]),
+            half: (skill.duration / 2. / dt).round() as usize,
+            total: (skill.duration / dt).round() as usize,
             holds_slot: false,
         });
         volley(b, i, c, 0);
     });
     h.on_skill_tick.on_kit::<Tallulah>(|b, i, _| {
+        let dt = b.dt();
         let Some(c) = b.actors()[i]
             .unit_config::<Tallulah>()
             .and_then(|c| c.heatwave)
@@ -719,7 +724,7 @@ pub(super) fn install(h: &mut Hooks) {
         rain.tick += 1;
         let mode = usize::from(rain.tick >= rain.half);
         if (rain.tick >= rain.next || rain.tick == rain.half) && rain.tick < rain.total {
-            rain.next = rain.tick + c.interval[mode];
+            rain.next = rain.tick + frames(dt, c.interval[mode]);
             volley(b, i, c, mode);
         }
     });

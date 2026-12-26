@@ -42,6 +42,7 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
         splash_scale: 1.0,
         aftershocks: None,
         splash_others_only: false,
+        splash_ground_only: false,
         splash_dynamic: false,
         fly_scale: 1.0,
         blocked_scale: 1.0,

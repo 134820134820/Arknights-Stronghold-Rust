@@ -27,7 +27,7 @@ struct Bleeding {
 impl Bleeding {
     fn from_enemy(record: &Value) -> Self {
         let talents = &record["talents"]["bb"];
-        // Old packs did not carry the two summon definitions.
+        // The defaults cover packs without the two summon definitions.
         Self {
             interval: number(&talents["Bleeding.interval"]).unwrap_or(1.),
             ratio: number(&talents["Bleeding.hp_ratio"]).unwrap_or(0.1),
@@ -93,7 +93,7 @@ fn passive(b: &mut Battle, i: usize, key: &str, mods: Value, flags: Value) {
     b.actor_mut(i).put(buff);
 }
 
-// The summoner and summoned templates read the highest active bond layers in the area.
+// Summoners and summons read the highest active bond layers in the area.
 fn summon_layers(b: &Battle) -> f64 {
     b.player_effect_rosters()
         .filter(|(effects, _)| effects.layers.is_active(BOND))
@@ -201,10 +201,9 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
     if center_tile(&b.actors()[victim]).is_none() {
         return;
     }
-    // Summon on the walkable tile nearest the fallen enemy's position.
-    // The simulation measures straight-line distance and breaks ties by row
-    // then column. A ground enemy usually leaves its summon on its own tile,
-    // while a flier above high ground can leave one on an adjacent tile.
+    // Summon on the walkable tile nearest the fallen enemy's position in a straight line, ties broken by row
+    // then column. A ground enemy usually leaves its summon on its own tile, while a flier above high ground
+    // can leave one on an adjacent tile.
     let (x, y) = b.actors()[victim].position();
     let [r0, r1, c0, c1] = b.battlefield().rect;
     let grid = b.battlefield();
@@ -231,8 +230,7 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
     };
     let (radius, speed) = if chorus { (2.4, 0.5) } else { (0.5, 0.7) };
     let _ = b.start_pursuit(i, radius, speed, chorus, !chorus);
-    // Both summons walk to the tile of the enemy nearest its route's end (the leader in a leader fight),
-    // not merely into range.
+    // Both summons walk to the tile of the enemy nearest its route's end (the leader in a leader fight).
     let _ = b.trace_front_enemy(i);
     passive(
         b,

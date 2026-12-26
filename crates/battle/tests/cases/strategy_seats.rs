@@ -1,4 +1,4 @@
-//! 2.8.01 regulation strategy runes are scoped to the participating owner's field roster.
+//! Regulation strategy runes are scoped to the participating owner's field roster.
 use serde_json::{Value, json};
 use simcore::{pack::Pack, spec_check};
 use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent};

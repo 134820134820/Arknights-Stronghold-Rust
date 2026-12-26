@@ -380,8 +380,7 @@ fn regulation_v3_kjerag_storm_and_gnosis_cold_freeze_until_the_later_cold_ends()
     assert!((storm - 36.).abs() < 0.1, "storm cold {storm}");
     assert!(runs.is_empty());
 
-    // Gnosis S2 five seconds later: frozen for the storm cold's remaining time, not S2's 3 s; no cold
-    // left.
+    // Gnosis S2 five seconds later: frozen for the storm cold's remaining time; no cold left.
     record_freezes(&mut battle, enemy, gust + 5., &mut runs);
     cast_cold(&mut battle);
     let frozen = battle.time();

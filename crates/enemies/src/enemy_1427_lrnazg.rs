@@ -5,6 +5,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> f64 {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
+    tick: Some(super::enemy_1422_lrsldr::follow_the_ground),
     lock_targets: Some(|battle, enemy, ability, targets| {
         let radius = *ability.config::<f64>().unwrap();
         let (x, y) = battle.actors()[enemy].position();

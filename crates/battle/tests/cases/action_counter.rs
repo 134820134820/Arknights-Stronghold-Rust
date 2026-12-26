@@ -14,7 +14,7 @@ fn accelerator_speed(b: &Battle) -> f64 {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn accelerator_counts_actions_not_drain_ticks() {
+fn accelerator_counts_attacks() {
     let item = "chess_item_6_07_e_a";
     for items in [vec![item], vec![item, "chess_item_4_14_e_a"]] {
         let mut b = start(&setup("chess_char_1_07_a", &items));
@@ -88,7 +88,7 @@ fn accelerator_counts_one_healing_spell_before_it_reaches_two_patients() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn accelerator_does_not_count_the_chain_spell_again_at_launch() {
+fn accelerator_counts_the_chain_spell_only_at_its_cast() {
     let mut spec = setup("chess_char_3_03_b", &["chess_item_6_07_e_a"]);
     spec["players"][0]["units"][0]["skillIndex"] = json!(1);
     let mut b = start(&spec);

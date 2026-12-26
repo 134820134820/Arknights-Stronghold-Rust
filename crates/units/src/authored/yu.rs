@@ -336,8 +336,9 @@ fn install_yu(b: &mut Battle, i: usize) {
             b.deal_damage(target, hit);
         }
         // The targets and the destination stay as they were at the spell; survival and teleport immunity are checked
-        // now. Only walking enemies that are not under 自缚 and can reach the destination are moved.
-        b.after_effect(4. * simcore_engine::engine::DT, false, move |b| {
+        // now, 0.13 s after the hit. Only walking enemies that are not under 自缚 and can reach the destination are
+        // moved.
+        b.after_effect(0.13, false, move |b| {
             for target in targets {
                 if b.actors()[target].alive
                     && !b.actors()[target].enemy_immune(simcore_model::combat::StatusImmunity::Teleport)

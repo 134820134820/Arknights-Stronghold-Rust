@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent};
+use simcore_engine::engine::{Battle, Buff, DamageEvent};
 
 const S2: &str = "skchr_kjera_2";
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", S2];
@@ -63,6 +63,7 @@ fn cold(b: &mut Battle, i: usize, j: usize, chance: f64, duration: f64) {
 }
 
 fn tick(b: &mut Battle, i: usize) {
+    let dt = b.dt();
     let Some(mut rel) = b
         .actor_mut(i)
         .content_mut()
@@ -78,7 +79,7 @@ fn tick(b: &mut Battle, i: usize) {
             *scale = None;
         }
     }
-    rel.cd = (rel.cd - DT).max(0.);
+    rel.cd = (rel.cd - dt).max(0.);
     if rel.cd <= 1e-9
         && rel.drones.iter().any(|(lock, _)| lock.is_none())
         && let Some(target) = idle_funnel_target(b, i, false)

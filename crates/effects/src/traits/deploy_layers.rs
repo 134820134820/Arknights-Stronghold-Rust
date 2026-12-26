@@ -100,7 +100,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn updated_deploy_layer_traits_register_the_normal_deploy_hook() {
+    fn deploy_layer_traits_register_the_deploy_hook() {
         for (id, bond_type, bond_id, amount, cap) in [
             ("garrison_117_a", "bond_by_id", "raidShip,indomShip", 4, 16),
             ("garrison_240_b", "bond_self", "", 16, 48),

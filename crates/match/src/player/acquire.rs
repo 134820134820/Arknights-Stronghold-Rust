@@ -338,9 +338,8 @@ impl Match {
         )
     }
 
-    /// 「晋级的特殊奖励无法被刷新、冻结，也不会保留至下一回合」: the promotion reward just queued lapses at the
-    /// end of the prep the player can still act in: this one if not ready yet, otherwise the next
-    /// (the same due rule as the temporary bench, `temp_due_now`).
+    /// The promotion reward just queued lapses at the end of the prep the player can still act in: this one if
+    /// not ready yet, otherwise the next (the same due rule as the temporary bench, `temp_due_now`).
     pub(crate) fn mark_promotion_offer(&mut self, player: usize) {
         let prep = self.state.is_prep();
         let ps = &mut self.players[player];

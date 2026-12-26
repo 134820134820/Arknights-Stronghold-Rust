@@ -1,10 +1,11 @@
 // The skill state of a cast. Only skills that switch to it play the begin animation; the skill then holds the
 // caster for its clip, scaled by the playback speed, plus the escape time.
+use simcore_model::wave_content::Frame;
 use crate::support;
 
 use serde_json::{Value, json};
 use simcore::pack::Pack;
-use simcore_engine::engine::{Battle, Flag, SkillActivation, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, Flag, SkillActivation, SpGainOptions, SpSource};
 use simcore_model::unit_content::{CastHit, CastHold, HoldEnd, SkillCast, SpellTargets};
 
 fn cast(skill: &str) -> Result<SkillCast, String> {
@@ -35,7 +36,7 @@ fn turdus_s2_holds_its_clip_at_the_attack_interval() {
 fn acpion_s3_holds_its_first_child_and_its_escape_time() {
     let c = cast("skchr_acpion_3").unwrap();
     assert!(c.switch);
-    assert!((c.hold.end(1.0).seconds - 1.566667).abs() < 1e-9);
+    assert!((c.hold.end(1.0).seconds - 47. / 30.).abs() < 1e-6);
     assert!((c.escape - 0.233).abs() < 1e-6);
 }
 
@@ -45,7 +46,7 @@ fn acpion_s3_holds_its_first_child_and_its_escape_time() {
 fn chen_s3_keeps_its_minimum_post_delay_after_the_last_hit() {
     let c = cast("skchr_chen_3").unwrap();
     assert!(
-        (c.hold.end(1.0).seconds - 3.133333).abs() < 1e-6,
+        (c.hold.end(1.0).seconds - 94. / 30.).abs() < 1e-6,
         "{:?}",
         c.hold
     );
@@ -127,8 +128,8 @@ fn the_spell_waits_the_root_abilitys_pre_delay() {
     let turdus = cast("skchr_turdus_2").unwrap();
     let hit = turdus.hit.unwrap();
     assert!(matches!(hit, CastHit::Event { .. }));
-    assert!((hit.delay(2.85) - 0.6).abs() < 1e-9);
-    assert!((hit.delay(0.9) - 0.36).abs() < 1e-9);
+    // The event is passed on the frame after it: 18 frames at 0.6 s, 10.8 at 0.36 s.
+    assert_eq!([2.85, 0.9].map(|interval| hit.delay(Frame::FIELD, interval)), [19, 11]);
     assert_eq!(turdus.targets, SpellTargets::AtSpell);
     assert_eq!(
         cast("skchr_meteo_2").unwrap().targets,
@@ -257,7 +258,7 @@ fn turdus_s2_pays_at_the_start_and_heals_on_the_attack_event() {
         support::step(&mut b).unwrap();
     }
     let spell = b.time() - cast;
-    assert!((spell - 0.6).abs() < 0.05, "spell at {spell}");
+    assert!((spell - 19. / 30.).abs() < 0.05, "spell at {spell}");
 }
 
 /// Times at which unit 0 releases an attack.
@@ -361,6 +362,35 @@ fn judge_s1_strikes_faster_with_every_charge_stored() {
     let (single, _) = judge_hammer(1);
     assert!(stunned);
     assert_eq!((full, single), (9, 17));
+}
+
+// With every charge stored she plays the shorter clip, also while silence keeps the skill from replacing the attack.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn judge_attacks_faster_with_every_charge_stored() {
+    let wait = |full: bool| {
+        let mut b = crate::spell_field::field("chess_char_4_16_a", 0);
+        let mut silence = Buff::new("test:silence", serde_json::Value::Null);
+        silence.flags = serde_json::json!({"silence":true});
+        b.actor_mut(0).put(silence);
+        let k = b.actors()[0].skill_definition().unwrap().clone();
+        if full {
+            for _ in b.actors()[0].charges()..k.charges {
+                b.add_skill_charge(0);
+            }
+        }
+        let casts = b.actors()[0].skill_casts();
+        watch_strikes(&mut b);
+        let start = b.time();
+        // the attack under way began before the charges
+        while strikes_since(&b, start).len() < 2 {
+            support::step(&mut b).unwrap();
+            assert!(b.time() < start + 5.);
+        }
+        assert_eq!(b.actors()[0].skill_casts(), casts);
+        strikes_since(&b, start)[1]
+    };
+    assert_eq!(wait(false) - wait(true), 8);
 }
 
 // 30 frames of the skill's opening, 10 of the takeoff, the 23-frame glide, 30 of the takeoff's end.

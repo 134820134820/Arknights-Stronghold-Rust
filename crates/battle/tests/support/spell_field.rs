@@ -11,6 +11,10 @@ pub(crate) fn setup(
     spawn_col: i32,
     edit: impl FnOnce(&mut Value),
 ) -> Battle {
+    build(pack, spec(unit, enemies, spawn_col), edit)
+}
+
+pub(crate) fn spec(unit: Option<(&str, usize)>, enemies: &[&str], spawn_col: i32) -> Value {
     let mut spec = crate::base_spec();
     if let Some((chess, skill)) = unit {
         spec["players"][0]["units"] = json!([{
@@ -36,6 +40,14 @@ pub(crate) fn setup(
         overrides[*key] = json!({"stats": {"maxHp": 10_000_000, "atk": 0, "moveSpeed": 0.0001}});
     }
     spec["enemyOverrides"] = overrides;
+    spec
+}
+
+pub(crate) fn build(
+    pack: &simcore::pack::Pack,
+    spec: Value,
+    edit: impl FnOnce(&mut Value),
+) -> Battle {
     let mut data = pack.resolve(&spec).unwrap();
     data["effect"] = pack.effects().clone();
     edit(&mut data);

@@ -67,8 +67,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         // Fire three straight bolts 0.1 s apart.
         // Each travels at five tiles per second and deals
         // 100% ATK physical damage to the first ally within
-        // 0.3 tiles of its path. The simulation cancels
-        // unlaunched bolts on stun, silence or death.
+        // 0.3 tiles of its path. Stun, silence or death
+        // cancels the bolts not yet launched.
         for n in 0..3 {
             // The 0.1 s between bolts scales with the animation.
             let at = clip.at(&battle.actors()[source], FIRST_BOLT + f64::from(n) * 0.1);

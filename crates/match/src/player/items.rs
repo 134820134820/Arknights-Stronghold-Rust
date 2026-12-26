@@ -38,8 +38,8 @@ impl Match {
         if self.has_free_equip_slot(holder) {
             return None;
         }
-        // Player actions are checked before entry. Only forced effects can attach
-        // to a full target without a replacement, in the game's original order.
+        // A forced effect can attach to a full target without a named
+        // replacement; it displaces the earliest item.
         let idx = match replace {
             Some(uid) => items.iter().position(|p| p.uid == uid)?,
             None => 0,

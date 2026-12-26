@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Actor, AttackType, Battle, Buff, DT, DamageEvent, HealOptions, StatusEvent,
+    Attr, Actor, AttackType, Battle, Buff, DamageEvent, HealOptions, StatusEvent,
 };
 
 const QUICK: &str = "skcom_quickattack[3]";
@@ -101,7 +101,7 @@ pub(super) fn configure(
         incantation,
         corner: n(&d["moduleTalents"], "damage_scale", 1.),
         targets,
-        cooldown: n(bb, "cooldown", 1.5).max(0.1) + 2. * DT,
+        cooldown: n(bb, "cooldown", 1.5).max(0.1),
         fireball: n(bb, "atk_scale", 1.),
     }));
     Ok(())
@@ -141,6 +141,7 @@ fn scorch(b: &mut Battle, i: usize, j: usize, c: Reed) {
 }
 
 fn start_fireballs(b: &mut Battle, i: usize, c: Reed) {
+    let dt = b.dt();
     // Allies whose centre tile is in the grid and who can be selected. Reading another ally's isolated
     // flag also brings its current HP up to date, so the syncing read is used.
     let mut carriers = b
@@ -169,12 +170,13 @@ fn start_fireballs(b: &mut Battle, i: usize, c: Reed) {
         carrier,
         deployment: b.actors()[carrier].deployment(),
         start,
-        ready: [start + DT; 3],
+        ready: [start + dt; 3],
     }).collect();
     b.actor_mut(i).content_mut().get_or_default::<ReedState>().carriers = balls;
 }
 
 fn tick_fireballs(b: &mut Battle, i: usize, c: Reed) {
+    let dt = b.dt();
     let mut carriers = std::mem::take(
         &mut b.actor_mut(i).content_mut().get_or_default::<ReedState>().carriers,
     );
@@ -195,7 +197,7 @@ fn tick_fireballs(b: &mut Battle, i: usize, c: Reed) {
             let Some(j) = orbit_contact(b, b.actors()[ally].position(), 0.5, angle, 0.6, true) else {
                 continue;
             };
-            *ready = now + c.cooldown;
+            *ready = now + c.cooldown + 2. * dt;
             let mut damage =
                 DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].s.atk * c.fireball);
             damage.is_skill = true;
@@ -210,12 +212,13 @@ fn tick_fireballs(b: &mut Battle, i: usize, c: Reed) {
 }
 
 fn tick_scorch(b: &mut Battle, i: usize, c: Reed) {
+    let dt = b.dt();
     let elapsed = &mut b
         .actor_mut(i)
         .content_mut()
         .get_or_default::<ReedState>()
         .elapsed;
-    *elapsed += DT;
+    *elapsed += dt;
     // S3 deals one pulse per second.
     if *elapsed + 1e-9 < 1. {
         return;
@@ -263,7 +266,7 @@ pub(super) fn install(h: &mut Hooks) {
                 .elapsed = 0.
         }
     });
-    // S2 picks its allies and hands out the fireballs when its spell lands, not at the cast's start.
+    // S2 picks its allies and hands out the fireballs when its spell lands.
     h.on_skill_spell.on(0, false, |b, i, skill| {
         if skill.id == S2
             && let Some(c) = b.actors()[i].unit_config::<Reed>().copied()

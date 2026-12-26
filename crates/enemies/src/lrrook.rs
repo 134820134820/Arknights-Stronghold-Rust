@@ -42,6 +42,8 @@ fn chalice_share(battle: &mut Battle, target: usize, damage: &DamageEvent, hp: &
         || damage.cancel
         || damage.kind == DamageType::Element
         || damage.tags.contains(&SHARE_TAG)
+        // Executions are not shared.
+        || damage.tags.contains(&"execute")
     {
         return;
     }

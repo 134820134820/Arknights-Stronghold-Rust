@@ -1,8 +1,7 @@
 use super::*;
 use simcore_engine::engine::AttackType;
 
-// Tiles per second. The shell rides a homing projectile, so the enemy's own move speed plays no part
-// in the flight.
+// Tiles per second of the homing projectile the shell rides.
 const FLIGHT_SPEED: f64 = 0.45;
 
 #[derive(Clone, Copy, Debug)]
@@ -65,18 +64,19 @@ pub(super) const HOOKS: Hooks = Hooks {
         let p = ability.config::<Params>().unwrap();
         super::helpers::set_token_hits(a, p.supply_exempt);
         let mut guard = Buff::new("boss:shellGuard", Value::Null);
-        // The shell cancels every hit it counts.
-        guard.flags = json!({"noDisplace":true,"hitCancel":true});
+        // The shell cancels every hit it counts, and stays on the tile it falls on.
+        guard.flags = json!({"noDisplace":true,"noMove":true,"hitCancel":true});
         guard.persist = true;
         a.put(guard);
     }),
     tick: Some(|b, i, ability| {
+        let dt = b.dt();
         let a = b.actor_mut(i);
         let Some(&aim) = a.content().get::<Target>() else {
             return;
         };
         // The flight advances after the enemy movement phase.
-        let step = FLIGHT_SPEED * DT;
+        let step = FLIGHT_SPEED * dt;
         if !a.step_toward((f64::from(aim.col), f64::from(aim.row)), step) {
             return;
         }

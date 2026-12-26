@@ -1,4 +1,4 @@
-//! Rebuild the open choice page. Earlier picks of other players come from the view, never from a simulated draft.
+//! Rebuild the open choice page. Earlier picks of other players come from the view.
 use super::field;
 use serde_json::{Map, Value, json};
 use simcore_match::{

@@ -31,7 +31,7 @@ fn chyue_awakens_after_the_sixth_cast() {
         rounds.push(hits.len());
         for t in hits {
             // the hook sees the tick's opening time, one frame before `start`
-            assert_eq!(((t - start) * 30.).round(), 9.);
+            assert_eq!(((t - start) * 30.).round(), 10.);
         }
     }
     assert_eq!(rounds, [1, 1, 1, 1, 1, 1, 2, 2]);
@@ -229,7 +229,7 @@ fn aosta_bleed_outlives_him() {
     assert_eq!(landed(&mut b, "bleed").len(), 2);
 }
 
-/// Ch'en S3 looks for an enemy at each slash, not between them.
+/// Ch'en S3 looks for an enemy at each slash.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn chen_goes_on_when_the_next_enemy_arrives_before_the_next_slash() {
@@ -248,7 +248,7 @@ fn chen_goes_on_when_the_next_enemy_arrives_before_the_next_slash() {
     assert_eq!(hits, [&[foes[0]][..], &[foes[1]; 9]].concat());
 }
 
-/// Qiubai S1's burst comes when its bearer dies, and does not ask whether she still stands.
+/// Qiubai S1's burst comes when its bearer dies, whether or not she still stands.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn qiubai_feather_bursts_when_its_bearer_dies() {
@@ -279,6 +279,32 @@ fn qiubai_feather_bursts_when_its_bearer_dies() {
         let bursts: Vec<_> = landed(&mut b, "skill").into_iter().filter(|hit| hit.0 == other).collect();
         assert_eq!(bursts.len(), 1, "{kill} {leave}");
         assert_eq!(bursts[0].1 - start > 60, !kill, "{kill} {leave} {bursts:?} {start}");
+    }
+}
+
+/// The feather on a defeated enemy strikes the others within 1.7 tiles of it.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn qiubai_feather_bursts_within_its_radius() {
+    for (away, hits) in [(1.6, 1), (1.8, 0)] {
+        let mut b = lane(vec![op("chess_char_4_23_b", 0, 4)], 6, 2);
+        lane_step(&mut b, 5);
+        cast(&mut b);
+        let bound = |b: &Battle, j: usize| b.actors()[j].buffs().iter().any(|f| f.key == "bind");
+        let mut left = 60;
+        while !enemies(&b).into_iter().any(|j| bound(&b, j)) {
+            lane_step(&mut b, 1);
+            left -= 1;
+            assert!(left > 0);
+        }
+        let (bearer, other): (Vec<_>, Vec<_>) = enemies(&b).into_iter().partition(|&j| bound(&b, j));
+        let (x, y) = b.actors()[bearer[0]].position();
+        b.reposition_enemy(other[0], (x + away, y));
+        watch_landed(&mut b);
+        b.lose_hp(bearer[0], 1e9, None, &[]);
+        lane_step(&mut b, 1);
+        let bursts = landed(&mut b, "skill").into_iter().filter(|hit| hit.0 == other[0]).count();
+        assert_eq!(bursts, hits, "{away}");
     }
 }
 

@@ -1,7 +1,7 @@
 // 号角.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Attr, Battle, Buff, DT, DamageEvent, HealOptions, UnitImpact};
+use simcore_engine::engine::{AttackType, Attr, Battle, Buff, DamageEvent, HealOptions, UnitImpact};
 
 const S1: &str = "skchr_horn_1";
 const S2: &str = "skchr_horn_2";
@@ -138,9 +138,10 @@ fn reveal(b: &mut Battle, i: usize, radius: f64) {
 }
 
 fn burn(b: &mut Battle, i: usize, c: Horn) {
+    let dt = b.dt();
     let a = b.actor_mut(i);
     let state = a.content_mut().get_or_default::<State>();
-    state.elapsed += DT;
+    state.elapsed += dt;
     if !state.overload && state.elapsed >= c.overload_start - 1e-9 {
         state.overload = true;
         let mods = if c.overload_atk == 0. {
@@ -157,7 +158,7 @@ fn burn(b: &mut Battle, i: usize, c: Horn) {
     if !state.overload {
         return;
     }
-    state.accumulated += DT;
+    state.accumulated += dt;
     while b.actors()[i].is_alive() {
         let a = b.actor_mut(i);
         let state = a.content_mut().get_or_default::<State>();

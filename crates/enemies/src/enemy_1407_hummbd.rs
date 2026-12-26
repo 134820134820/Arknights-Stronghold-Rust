@@ -23,7 +23,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             return;
         }
         let (x, y) = battle.actors()[source].position();
-        for a in battle.actors_mut() {
+        for j in 0..battle.actors().len() {
+            let a = &battle.actors()[j];
             if a.is_enemy()
                 || a.is_device()
                 || !a.is_alive()
@@ -32,7 +33,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             {
                 continue;
             }
-            expose(a, p.duration, p.scale);
+            expose(battle, source, j, p.duration, p.scale);
         }
     }),
     ..Hooks::EMPTY

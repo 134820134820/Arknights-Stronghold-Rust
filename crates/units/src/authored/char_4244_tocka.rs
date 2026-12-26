@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, AttackType, Attr, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealFilter, SkillActivation,
+    Actor, AttackType, Attr, Battle, Buff, BuffTicker, CLIP_FRAME, DamageEvent, Flag, HealFilter, SkillActivation,
     SpGainOptions, SpSource, StatusEvent,
 };
 use std::collections::{HashMap, VecDeque};
@@ -154,7 +154,7 @@ const S2_AUTO: &str = "tocka:s2:auto_skill";
 const S2_SHOT: &str = "tocka:s2:shot";
 // The S2 cast lasts 2.1667 s and fires at 0.8 s. During all of it she neither attacks nor gains SP.
 // The effect flies to the selected ally at S2_SPEED tiles per second from the moment the cast fires.
-const S2_CLIP: f64 = 2.166667;
+const S2_CLIP: f64 = 65. / 30.;
 const S2_SPEED: f64 = 10.;
 
 /// S2 picks: allies anywhere on the field (no tokens) with a non-passive skill and neither S2 effect
@@ -183,6 +183,7 @@ fn s2_picks(b: &Battle, i: usize) -> Vec<usize> {
 
 /// S2 picks its allies when the cast fires, and a projectile flies to each.
 fn s2_release(b: &mut Battle, i: usize) {
+    let dt = b.dt();
     let Some(s2) = b.actors()[i].unit_config::<Tocka>().and_then(|c| c.s2) else { return };
     if !up(&b.actors()[i]) {
         return;
@@ -196,10 +197,10 @@ fn s2_release(b: &mut Battle, i: usize) {
     }
     for holder in picks.into_iter().take(s2.targets) {
         let (hx, hy) = b.actors()[holder].position();
-        let flight = (simcore_model::math::hypot(hx - x, hy - y) / S2_SPEED).max(DT);
+        let flight = (simcore_model::math::hypot(hx - x, hy - y) / S2_SPEED).max(CLIP_FRAME);
         let mut shot = Buff::new(&format!("{S2_SHOT}:{}", i + 1), Value::Null);
         shot.source = Some(i);
-        shot.left = flight + DT;
+        shot.left = flight + dt;
         shot.ticker = Some(BuffTicker { interval: flight, acc: 0., data: 0., tick: s2_land });
         b.actor_mut(holder).put(shot);
     }
@@ -660,11 +661,12 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_tick.on_kit::<Tocka>(|b, i, _| {
+        let dt = b.dt();
         let Some(c) = b.actors()[i].unit_config::<Tocka>().copied() else {
             return;
         };
         let state = b.actor_mut(i).content_mut().get_or_default::<State>();
-        state.elapsed += DT;
+        state.elapsed += dt;
         if state.elapsed >= 1. - 1e-9 {
             state.elapsed -= 1.;
             if let Some(holder) = held_effect(b, i) {

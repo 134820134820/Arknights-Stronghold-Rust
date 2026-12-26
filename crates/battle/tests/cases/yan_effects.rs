@@ -7,7 +7,7 @@ use simcore_model::combat::DamageType;
 #[derive(Debug, Default)]
 struct Elements(Vec<&'static str>);
 
-// The 炎 power tier draws one of five elements; the fifth is rampage, never necrosis.
+// The 炎 power tier draws one of five elements; the fifth is rampage.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn yan_six_rider_fifth_element_is_rampage() {

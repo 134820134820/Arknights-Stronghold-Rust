@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, Calculation, DT, DamageEvent, EnemyShotTarget,
+    AttackType, Battle, Buff, Calculation, DamageEvent, EnemyShotTarget,
 };
 use simcore_model::math::hypot;
 use std::collections::BTreeMap;
@@ -149,9 +149,10 @@ fn weaken(b: &mut Battle, i: usize, c: Tinman) {
 // 0 to 1 s, then one every 1 s. Leaving ends it, and entering again draws anew. Draws come from the
 // battle's random stream at the entry tick, in actor order.
 fn zone_damage(b: &mut Battle, i: usize, x: f64, y: f64, c: Tinman, attack: f64) {
+    let dt = b.dt();
     let until = b.time() + c.duration;
     let mut timers: Vec<(usize, f64)> = Vec::new();
-    b.every_effect(DT, true, move |b| {
+    b.every_effect(dt, true, move |b| {
         let now = b.time();
         if now > until + 1e-9 {
             return false;

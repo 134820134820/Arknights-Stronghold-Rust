@@ -38,8 +38,8 @@
 //! Optional next to `self`: `boss`, `factions`, `disabledBonds`, `activeBounties: [{id, roundsLeft}]`, `bountyKeys`
 //! (the possible enemy types of each listed bounty), `commandMarks`, `allies: [{seat, alive, lp}]`, and either
 //! `nextEnemies` or `enemyKinds`, every ordinary enemy type shown for the round. Types that fit exactly one wave are completed to
-//! its preview (`previewSource` is then `uniqueKinds`, otherwise `unresolved`); `paired` tells whether a partner
-//! shares a leader field.
+//! its preview (`previewSource` is then `uniqueKinds`, otherwise `unresolved`). A co-op leader field is previewed
+//! whole, both halves of it, whether two seats share it or one has it alone.
 //!
 //! Choice pages go into `choice`:
 //! - round 0: `{kind:"bond", groups}`, `{kind:"info"}`, `{kind:"band", order, idx, skipsLeft, picks:[{seat, strategy}],
@@ -87,8 +87,8 @@
 //! `false` for one alone, and `null` in every other round.
 //!
 //! - `flights`: one row per way to fly, for a `round` (and `leader`). `cells` are the tiles passed in order; at each
-//!   index in `jumps` the enemy reappears there about 3 s after leaving the field. `source` is `wave` or `summon`,
-//!   `gate` `upper` or `lower`, and `bounty` tells whether flying bounties take it too. `groups` lists who comes
+//!   index in `jumps` the enemy reappears there, at once or about 3 s after leaving the field. `source` is `wave` or
+//!   `summon`, `gate` `upper` or `lower`, and `bounty` tells whether flying bounties take it too. `groups` lists who comes
 //!   (`{time, slot, enemy}`): a fixed `enemy` comes in every match, a `slot` only when the round has drawn a flying
 //!   enemy for it.
 //! - `parts` and `summons`: per leader, rows of `enemy`, `cells` (empty with `fixed: false`, when the place depends on
@@ -486,7 +486,7 @@ fn observed_game(
     Ok(game)
 }
 
-// Teammates, enemy preview and shop come from the view, never from the new match behind it.
+// Teammates, enemy preview and shop come from the view.
 fn project_visible(
     frame: &mut Value,
     view: &Value,

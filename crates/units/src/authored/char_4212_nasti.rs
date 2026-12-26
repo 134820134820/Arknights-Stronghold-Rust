@@ -574,7 +574,7 @@ pub(super) fn install(h: &mut Hooks) {
         match d.kind {
             DeviceKind::Platform { .. } => {
                 workshop(b, o).platform = Some(i);
-                // The 小工程师's "不会受到攻击" (the token text) is not the 高台's; its own flags came with the spawn.
+                // The 高台 drops this trait and keeps the flags it spawned with.
                 b.actor_mut(i).remove("trait:untargetable");
             }
             DeviceKind::Inspector { hp, .. } => {
@@ -592,7 +592,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    // When the device dies its aura drops at once, not at the next tick.
+    // When the device dies its aura drops at once.
     h.on_death.on(10, false, |b, i| {
         if let Some(Device {
             kind: DeviceKind::Quality { .. },

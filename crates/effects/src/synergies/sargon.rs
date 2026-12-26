@@ -236,11 +236,8 @@ fn boosted(b: &Battle, seat: usize, start: usize, enemy: usize) -> bool {
 fn slow(b: &mut Battle, enemy: usize, value: f64, boosted: bool) {
     let value = if boosted { value + value } else { value };
     if value > 0. {
-        // The tile slow reduces movement and
-        // attack speed by the same percentage.
-        // It has at most one stack and adds to
-        // other percentage modifiers for each stat.
-        // It leaves the base attack interval unchanged.
+        // The tile slow reduces movement and attack speed by the same percentage. It has at most one stack
+        // and adds to other percentage modifiers for each stat.
         b.apply_strongest(
             enemy,
             "slowdown",

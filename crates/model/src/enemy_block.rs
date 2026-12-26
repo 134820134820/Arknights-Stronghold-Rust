@@ -1,8 +1,8 @@
 //! Block volumes of the enemies that take more than one block.
 //!
 //! A unit blocks an enemy only while the volumes it already blocks plus this one stay within its block
-//! count. So an enemy of volume 2 ("only blocked by units that block two or more") passes a unit that
-//! blocks one. A volume written by the level comes first, see `wave_content.rs`.
+//! count. So an enemy of volume 2 passes a unit that blocks one. A volume written by
+//! the level comes first, see `wave_content.rs`.
 
 /// (enemy id, block volume), sorted by id.
 pub const ENEMY_BLOCK_VOLUME: [(&str, f64); 7] = [
@@ -29,7 +29,7 @@ mod tests {
     #[test]
     fn the_table_is_sorted_and_reads_the_volumes() {
         assert!(ENEMY_BLOCK_VOLUME.windows(2).all(|w| w[0].0 < w[1].0));
-        // enemy_9023_acdums: "only blocked by units that block two or more".
+        // Blocked only by units that block two or more.
         assert_eq!(enemy_block_volume("enemy_9023_acdums"), 2.);
         assert_eq!(enemy_block_volume("enemy_1111_ucommd_2"), 2.);
         assert_eq!(enemy_block_volume("enemy_10123_uareap"), 3.);

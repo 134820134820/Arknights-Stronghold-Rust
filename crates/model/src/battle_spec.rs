@@ -166,7 +166,7 @@ pub const MARK: &[&str] = &[
 ];
 
 /// Nested records consumed by the boss and cross-field implementations.
-pub const BOSS: &[&str] = &["poolHp", "poolMax"];
+pub const BOSS: &[&str] = &["poolHp", "poolMax", "firstGroup"];
 const CARRY_STATE: &[&str] = &["down", "hpPct", "sp"];
 
 /// One unit's state carried from one battle phase to the next.

@@ -193,7 +193,7 @@ pub(super) fn injury(
     can_dodge: bool,
 ) -> (bool, bool, Vec<InjuryCleanup>) {
     // Ordinary stat modifiers have no damage-order work. Shields may be
-    // replenished in place, so inspect current storage rather than a stale count.
+    // replenished in place, so inspect current storage.
     if !battle.actors[target].buffs.iter().any(|b| {
         b.reactions.is_some()
             || b.compiled.injury_mod
@@ -337,7 +337,7 @@ pub(super) fn injury(
         {
             *damage *= multiplier;
         }
-        // A scripted barrier absorbs here, in buff order, rather than as an ordinary block.
+        // A scripted barrier absorbs here, in buff order.
         if *damage > 0. && absorbs && buff.injury.scripted_barrier && buff.absorption() > 0. {
             let capacity = buff.absorption();
             let absorbed = capacity.min(*damage);

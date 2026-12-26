@@ -68,6 +68,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     tick_hidden: true,
     tick: Some(|battle, i, ability| {
+        let dt = battle.dt();
         let p = ability.config::<Params>().unwrap();
         let actor = battle.actor_mut(i);
         let blocked = actor.blocker().is_some();
@@ -80,7 +81,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         if !can_act {
             return;
         }
-        state.held += DT;
+        state.held += dt;
         if state.held + 1e-9 < p.blast_interval {
             return;
         }

@@ -61,7 +61,7 @@ fn enemy(b: &Battle) -> Option<usize> {
 /// duration, allowing for floating-point precision at the boundary.
 fn begin_ticks(seconds: f64) -> u32 {
     if seconds > 0. {
-        (seconds / simcore_engine::engine::DT - 1e-9).ceil() as u32
+        (seconds / simcore_engine::engine::Frame::FIELD.seconds - 1e-9).ceil() as u32
     } else {
         0
     }
@@ -183,7 +183,7 @@ fn v3_default_skills_use_their_exported_ordered_triggers() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn v3_every_manual_skill_follows_its_record() {
     // Every manually cast skill has its own auto-cast rule. 塞雷娅 S3, for one, starts 钙质化 once an enemy
-    // is in its range, not only when she takes damage.
+    // is in its range.
     let pack = support::pack();
     let field = |id: &str, skill: usize| {
         let mut spec = crate::base_spec();
@@ -247,8 +247,8 @@ fn v3_every_manual_skill_follows_its_record() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn v3_skill_range_enemy_counts_the_enemy_grid_position() {
-    // An enemy is on a range tile by its rounded grid position, not by its collider. One blocked by a
-    // neighbour 0.6 tiles away, on the next tile, does not trigger the skill.
+    // An enemy is on a range tile by its rounded grid position. One blocked by a neighbour 0.6 tiles away, on
+    // the next tile, does not trigger the skill.
     let pack = support::pack();
     let mut spec = crate::base_spec();
     spec["players"][0]["units"][0]["chessId"] = json!("chess_char_1_01_a");

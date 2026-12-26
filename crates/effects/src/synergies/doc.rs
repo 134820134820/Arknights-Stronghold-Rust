@@ -120,9 +120,10 @@ fn trigger(b: &mut Battle, seat: usize, i: usize, j: usize) -> f64 {
 /// rate times the frame duration. The regular regeneration
 /// step already accounts for HP recovery over the same frame.
 fn recover(b: &mut Battle, pairs: &[(usize, usize, f64, f64)]) {
+    let dt = b.dt();
     for &(_, j, _, ep) in pairs {
         if ep > 0. {
-            b.heal_element(j, ep * simcore_engine::engine::DT, None);
+            b.heal_element(j, ep * dt, None);
         }
     }
 }
@@ -239,6 +240,7 @@ fn aura_tick(b: &mut Battle, seat: usize, start: usize) -> bool {
 
 pub(super) fn install_hooks(h: &mut Hooks) {
     h.on_effect_setup.on(0, true, |b| {
+        let dt = b.dt();
         let members: Vec<_> = b
             .player_effect_rosters()
             .enumerate()
@@ -247,7 +249,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
             .collect();
         for (seat, start) in members {
             // A per-frame timer: timers run at the start of each frame, before the passive recovery.
-            b.every_effect(simcore_engine::engine::DT, true, move |b| aura_tick(b, seat, start));
+            b.every_effect(dt, true, move |b| aura_tick(b, seat, start));
         }
     });
 }

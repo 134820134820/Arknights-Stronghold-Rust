@@ -5,7 +5,7 @@ use serde_json::json;
 
 /// W S1 takes its targets at the cast's start and does not look again at the spell. If its target dies
 /// before the strike the spell finds nobody, the clip still plays out and the skill ends with its SP
-/// spent; it does not wait for a later normal attack.
+/// spent.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn start_targeted_spell_ends_with_its_clip_when_the_target_dies_first() {
@@ -128,7 +128,7 @@ fn hoolheyak_cannot_start_a_second_cast_during_the_first_volley() {
         // still needs 15 pre-delay frames and eight two-frame waits.
         assert!(fired[1] - fired[0] >= 31, "{aspd}: {fired:?}");
         if aspd == 0. {
-            assert_eq!(fired[1] - fired[0], 48);
+            assert_eq!(fired[1] - fired[0], 49);
         }
     }
 }

@@ -75,7 +75,6 @@ impl Match {
                     &factions,
                     round,
                     boss_id,
-                    self.state.is_solo || g.len() == 1,
                 )
                 .ok()?;
                 Some(json!({"players":g,"wave":wave}))
@@ -169,7 +168,7 @@ impl Match {
                 "fieldId":field_id,"kind":kind,"seed":seed,"rect":{"r0":0,"r1":5,"c0":0,"c1":20},
                 "routes":wave.routes,
                 "flags":flags,"enemyOverrides":wave.overrides,"waveId":wave.template_id,"bossId":boss,
-                "boss":{"poolHp":self.state.boss_pool["hp"],"poolMax":max_hp}
+                "boss":{"poolHp":self.state.boss_pool["hp"],"poolMax":max_hp,"firstGroup":self.first_leader_group(array(&groups[0]["players"]).len())}
             }));
             specs.push(self.field(header, seed, players, self.sanitize_spawns(spawns, None)));
         }
@@ -316,7 +315,6 @@ impl Flow {
                 )
             })
             .collect();
-        let overtime = Some(m.gd.boss_overtime_start(m.state.round));
         let results = runner.run_boss(&mut pool, |pool, event, time| {
             if let Some(event) = event {
                 match event[0].as_str() {
@@ -335,7 +333,7 @@ impl Flow {
                 }
                 return false;
             }
-            let due = m.gd.boss_overtime_due(time, overtime);
+            let due = m.overtime_lives(time);
             team_lp = (team_lp - (due - overtime_applied).max(0.)).max(0.);
             overtime_applied = due;
             team_lp <= 0. && pool.hp > 0.
@@ -377,7 +375,7 @@ impl Flow {
         m.state.phase == Phase::FinalAssault
             && resolution.hp <= 0.
             && m.state.hidden_boss_id.is_some()
-            && hidden_eligible(&m.gd, m.state.hidden_layer_sum, resolution.team_lp)
+            && hidden_eligible(&m.gd, m.hidden_limits(), m.state.hidden_layer_sum, resolution.team_lp)
     }
 
     pub(crate) fn after_boss(&mut self, hidden: bool, victory: bool, eligible: bool) {

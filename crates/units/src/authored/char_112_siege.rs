@@ -61,8 +61,8 @@ pub(super) fn configure(
     let block_def = n(tr, "def", 0.);
     let self_module = block_atk != 0. && unit.tier == 6 && yes(d, "golden");
     let (aura_atk, aura_def) = if self_module {
-        // The SOL-X stage 3 blackboard replaces both base keys. Restore the
-        // backups.json values for the selected potential, and keep the replacement as self bonus.
+        // At SOL-X stage 3 the blackboard values are her self bonus, and the aura keeps the base value of the
+        // selected potential.
         let base = if n(&d["loadout"], "potential", 6.) >= 4. {
             0.1
         } else {

@@ -124,7 +124,6 @@ impl Battle {
             }
         }
         let kind = event.kind;
-        let mut amount = event.amount;
         let mut outgoing = event.multiplier;
         let a = source.map(|i| &self.actors[i]);
         let t = &self.actors[j];
@@ -132,13 +131,14 @@ impl Battle {
             if let Some(unit) = a.and_then(|actor| actor.op.as_ref()) {
                 for talent in &unit.talents {
                     if let Talent::BurstDamageScale { scale } = talent {
-                        amount *= scale;
+                        event.amount *= scale;
                     }
                 }
             }
         }
         // Apply the faction attack bonus before the
         // target's defence or resistance reduces the damage.
+        // `event.amount` is then the hit's final attack.
         if event.calculation != Calculation::Resolved
             && t.enemy.is_some()
             && matches!(
@@ -151,13 +151,14 @@ impl Battle {
                 .content
                 .get_or_default::<NationBonuses>()
                 .strongest(&self.actors, a.field_owner);
-            amount *= Talent::nation_attack_multiplier(
+            event.amount *= Talent::nation_attack_multiplier(
                 best,
                 &c.nation,
                 t.hp.get() / t.s.hp,
                 a.hp.get() / a.s.hp,
             );
         }
+        let amount = event.amount;
         let mut damage = match kind {
             DamageType::Phys => event.physical_damage(a, t, amount),
             DamageType::Arts => event.arts_damage(a, t, amount, true),

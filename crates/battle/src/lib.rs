@@ -75,6 +75,10 @@ pub mod engine {
         pub fn tick(&self) -> u32 {
             self.0.tick
         }
+        /// What one tick passes: 1/30 s, or 0.05 s in a leader fight.
+        pub fn frame(&self) -> simcore_engine::engine::Frame {
+            self.0.frame()
+        }
         /// Whether to check the battle for work wrongly skipped. See `simcore_engine::engine::Battle::audit`.
         pub fn audit(&mut self, on: bool) {
             self.0.audit(on);

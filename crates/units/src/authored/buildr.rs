@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::{Map, json};
-use simcore_engine::engine::{Battle, Buff, DT, hooks::Hooks};
+use simcore_engine::engine::{Battle, Buff, hooks::Hooks};
 
 const S1: &str = "skcom_charge_cost[3]";
 const S2: &str = "skchr_buildr_2";
@@ -105,6 +105,7 @@ fn start_engineering(battle: &mut Battle, i: usize, skill: &SkillContent) {
 }
 
 fn tick_engineering(battle: &mut Battle, i: usize, skill: &SkillContent) {
+    let dt = battle.dt();
     if skill.id != S2 {
         return;
     }
@@ -117,7 +118,7 @@ fn tick_engineering(battle: &mut Battle, i: usize, skill: &SkillContent) {
     if !state.periodic || interval <= 0.0 || packet <= 0.0 {
         return;
     }
-    state.elapsed += DT;
+    state.elapsed += dt;
     let mut packets = 0;
     while state.elapsed + 1e-9 >= interval && packets < 8 {
         state.elapsed -= interval;

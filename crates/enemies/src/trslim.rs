@@ -12,7 +12,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             return;
         }
         let a = b.actor_mut(i);
-        // Running is permanent and has no skills of its own, so the run starts only once.
+        // The run starts once and is permanent.
         let running = running(a);
         tick_mode_skill(a, "StartRun", num(skill, "initCooldown", 0.), !running, true);
     }),
@@ -41,6 +41,7 @@ pub(super) const HOOKS: Hooks = Hooks {
                 let mut run = Buff::new(RUN, json!({"moveMul": helpers::final_scaler(speed)}));
                 run.persist = true;
                 b.actor_mut(i).put(run);
+                b.actor_mut(i).switch_enemy_mode(1);
                 // Starting the run releases the slime from its blocker and keeps it unblockable for `block_free_time`.
                 let mut free_buff = Buff::new("ab:run:free", Value::Null);
                 free_buff.left = free;

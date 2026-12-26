@@ -10,12 +10,13 @@ pub(super) fn read(input: AbilityInput<'_>) -> f64 {
 pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     tick: Some(|battle, source, ability| {
+        let dt = battle.dt();
         let elapsed = &mut battle
             .actor_mut(source)
             .content_mut()
             .get_or_default::<Elapsed>()
             .0;
-        *elapsed += DT;
+        *elapsed += dt;
         if *elapsed + 1e-9 < 1. {
             return;
         }

@@ -691,8 +691,7 @@ fn pegasus(b: &mut Battle, target: usize, hit: &DamageEvent, amount: f64) {
     let Some(unit) = hit.source else { return };
     if hit.kind == DamageType::Element
         || hit.tags.contains(&"item")
-        // Extra damage (bond riders, module riders) does not proc it: they proc on its damage in turn,
-        // and without this the pair loops until the target dies or the hook depth guard faults the game.
+        // Extra damage (bond riders, module riders) does not trigger it.
         || hit.attack_type == simcore_engine::engine::AttackType::Addition
         || hit.tags.contains(&"hpLoss")
         || amount <= 0.

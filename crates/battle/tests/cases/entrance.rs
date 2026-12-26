@@ -315,7 +315,7 @@ fn mcnist_summon_charges_after_its_entrance() {
 }
 
 /// A skill that opens on deployment has to be in the table: one that is not stops the battle, whatever its owner
-/// waits for, instead of staying shut.
+/// waits for.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn an_unknown_skill_that_opens_by_itself_is_an_error() {

@@ -5,7 +5,7 @@ use crate::summon_field::enemies;
 use crate::support;
 
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, Buff, DamageEvent};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, RedeployCost};
 use simcore_model::combat::DamageType;
 
 /// One enemy walking up to the crate that stands on its route and blocks it, with the operator out of its reach.
@@ -106,6 +106,60 @@ fn a_blocked_enemy_strikes_with_its_close_attack_and_a_free_one_with_its_ranged_
     assert_eq!(found, expected);
 }
 
+/// Frames from an attack's strike to its first hit: on a blocker half a tile away, or `free` on the operator a tile away.
+fn flight(key: &str, free: bool) -> u32 {
+    let (mut b, i) = field(key, free);
+    b.hooks_mut().on_damage_taken.on(0, false, move |b, j, d, _| {
+        if d.source == Some(i) && d.is_attack {
+            let tick = b.tick;
+            b.content_mut().get_or_default::<Vec<(usize, u32)>>().push((j, tick));
+        }
+    });
+    let mut struck = None;
+    for _ in 0..60 * 30 {
+        let (made, blocker) = (row(&b, i).1, b.actors()[i].blocker());
+        if let Some(blocker) = blocker {
+            let (x, y) = b.actors()[blocker].position();
+            b.actor_mut(i).set_position((x + 0.5, y));
+        }
+        support::step(&mut b).unwrap();
+        if row(&b, i).1 > made && struck.is_none() && free == blocker.is_none() {
+            let now = b.tick - 1;
+            b.content_mut().get_or_default::<Vec<(usize, u32)>>().retain(|&(_, tick)| tick == now);
+            struck = Some(now);
+        }
+        if let (Some(tick), Some(&(_, hit))) = (struck, b.content().get::<Vec<(usize, u32)>>().and_then(|v| v.first())) {
+            return hit - tick;
+        }
+    }
+    panic!("{key}: nothing hit");
+}
+
+// An enemy that shoots while blocked throws its projectile at a blocker it touches as well, at the projectile's own
+// speed; one with a melee attack for its blocker, or only a melee attack with a range, strikes on the event.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_ranged_attack_flies_to_a_blocker_too() {
+    let expected = [
+        ("enemy_1305_mhslim", 6, 3),
+        ("enemy_1168_dumage", 2, 1),
+        ("enemy_1019_jshoot", 2, 0),
+        ("enemy_2008_flking", 6, 0),
+        ("enemy_1501_demonk", 0, 0),
+    ];
+    let found = expected.map(|(key, ..)| (key, flight(key, true), flight(key, false)));
+    assert_eq!(found, expected);
+}
+
+// The two slugs strike 0.667 s into their clip.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_burning_slugs_strike_at_their_own_event() {
+    for key in ["enemy_1305_mhslim", "enemy_1305_mhslim_2"] {
+        assert_eq!((strikes(key, true, 1)[0], strikes(key, false, 1)[0]), (21, 21), "{key}");
+    }
+}
+
 // Every mode of an enemy has attacks of its own. The snipers begin with their head shots (one, two and one), the
 // snowball thrower with its snowball, the barrel carrier with its barrel, and go on with their ordinary attacks.
 #[test]
@@ -186,6 +240,10 @@ fn the_greatsword_opens_with_a_wind_up_and_goes_on_without_it() {
 /// Frames from the enemy's first cast to its first strike, when its first choice of target leaves three frames in.
 /// Two operators stand in its reach.
 fn strike_after_the_first_target_left(key: &str, extra_targets: u32) -> u32 {
+    strike_after_a_change(key, extra_targets, |b, j| b.knock_out(j))
+}
+
+fn strike_after_a_change(key: &str, extra_targets: u32, change: fn(&mut Battle, usize)) -> u32 {
     let mut spec = crate::base_spec();
     spec["spawns"] =
         json!([{"time": 0, "enemyKey": key, "count": 1, "interval": 0.5, "routeIndex": 0}]);
@@ -225,21 +283,47 @@ fn strike_after_the_first_target_left(key: &str, extra_targets: u32) -> u32 {
         if cast.is_some_and(|cast| b.tick == cast + 3) {
             let mut choice = vec![0, 1];
             b.sort_enemy_attack_targets(i, &mut choice);
-            b.knock_out(choice[0]);
+            change(&mut b, choice[0]);
         }
     }
     panic!("{key}: no attack");
 }
 
 // The event is at 0.466667 s: the strike is the 15th frame. The target locked at the cast has left, so it hits
-// nobody; the next frame the enemy casts again, at the operator who stayed, and strikes 15 frames later.
+// nobody; two frames later, walking again, the enemy casts at the operator who stayed and strikes 15 frames later.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn an_attack_whose_target_left_hits_nobody_and_starts_again() {
     assert_eq!(
         strike_after_the_first_target_left("enemy_1158_divman", 0),
-        31
+        32
     );
+}
+
+// A target nobody could choose any more is still struck by the attack that has locked it.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_locked_target_is_struck_though_it_can_no_longer_be_chosen() {
+    let vanish = |b: &mut Battle, j: usize| {
+        let mut buff = Buff::new("test:vanish", Value::Null);
+        buff.persist = true;
+        buff.flags = json!({"untargetable": true});
+        b.actor_mut(j).put(buff);
+        let gone = 1 - j;
+        b.knock_out(gone);
+    };
+    assert_eq!(strike_after_a_change("enemy_1158_divman", 0, vanish), 15);
+}
+
+// One knocked out and deployed again before the strike is no longer the target the attack locked.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_locked_target_deployed_again_is_not_struck() {
+    let again = |b: &mut Battle, j: usize| {
+        b.knock_out(j);
+        assert!(b.redeploy_home(j, RedeployCost::Free));
+    };
+    assert_eq!(strike_after_a_change("enemy_1158_divman", 0, again), 32);
 }
 
 // Neighbours: an attack at two targets still strikes the one who stayed, and the artillery spotter takes its
@@ -253,7 +337,7 @@ fn an_attack_with_a_target_left_strikes_on_time() {
     );
     assert_eq!(
         strike_after_the_first_target_left("enemy_1112_emppnt", 0),
-        10
+        11
     );
 }
 

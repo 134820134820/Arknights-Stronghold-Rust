@@ -155,7 +155,7 @@ fn install_mountain(b: &mut Battle, owner: usize) {
             }
         });
     if speed != 0. {
-        // The module bonus follows HP: on at 50% or above, off below. It is not a timed buff.
+        // The module bonus follows HP: on at 50% or above, off below.
         h.on_hp_tick(owner, move |b, i, ratio| {
             const KEY: &str = "f12yin:module";
             let held = b.actors()[i].buffs().iter().any(|buff| buff.key == KEY);

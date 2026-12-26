@@ -37,27 +37,48 @@ fn flying_picks(gd: &GameData) -> Value {
     json!({"picks": vec![pick; 256]})
 }
 
-/// Where an enemy was, frame by frame, in tiles of the deployment map, and when the fight first showed it.
+/// Where an enemy was, frame by frame, in tiles of the deployment map, and when the fight first showed it. One that comes
+/// back from its first exit of a leader's field is a new unit there and stays the same track here.
 struct Track {
     key: String,
     from: f64,
     points: Vec<(f64, f64)>,
 }
 
-fn tracks(season: &Season, spec: &Value, seconds: u32) -> Vec<Track> {
+fn tracks(season: &Season, spec: &Value, seconds: f32) -> Vec<Track> {
     let up = if spec["bossId"].is_null() { 0. } else { f64::from(BOARD_ROWS_ABOVE_BOSS) };
     let mut battle = Battle::prepare(spec, &season.pack).and_then(|b| b.build()).unwrap();
     let mut found = BTreeMap::new();
-    while battle.result().is_none() && battle.tick() < seconds * 30 {
+    // The unit each returned one carries on, and where every unit stood a frame ago.
+    let mut same = BTreeMap::new();
+    let mut last: BTreeMap<usize, (String, (f64, f64))> = BTreeMap::new();
+    let exits = [(1. + up, 3.), (1. + up, 17.)];
+    let frame = battle.frame();
+    while battle.result().is_none() && battle.tick() < frame.wait(seconds) {
         battle.step().unwrap();
+        let mut now = BTreeMap::new();
         for unit in battle.units().into_iter().filter(|unit| unit.enemy) {
-            let track = found.entry(unit.id).or_insert_with(|| Track {
-                key: unit.key.into(),
-                from: f64::from(battle.tick()) / 30.,
+            now.insert(unit.id, (unit.key.to_owned(), (unit.y + up, unit.x)));
+        }
+        let mut gone: Vec<_> = last.iter().filter(|(id, _)| up > 0. && !now.contains_key(id)).collect();
+        for (&id, (key, at)) in &now {
+            if !last.contains_key(&id) && !same.contains_key(&id) && !found.contains_key(&id) {
+                let left = |(_, (k, p)): &(&usize, &(String, (f64, f64)))| {
+                    k == key && exits.iter().any(|e| (p.0 - e.0).hypot(p.1 - e.1) < 0.5)
+                };
+                if let Some(i) = gone.iter().position(left).filter(|_| (at.0 - up - 5.).hypot(at.1 - 10.) < 0.5) {
+                    let old = *gone.remove(i).0;
+                    same.insert(id, *same.get(&old).unwrap_or(&old));
+                }
+            }
+            let track = found.entry(*same.get(&id).unwrap_or(&id)).or_insert_with(|| Track {
+                key: key.clone(),
+                from: f64::from(battle.tick()) * frame.seconds,
                 points: vec![],
             });
-            track.points.push((unit.y + up, unit.x));
+            track.points.push(*at);
         }
+        last = now;
     }
     found.into_values().collect()
 }
@@ -127,7 +148,7 @@ fn check(season: &Season, (mode, seats): (&str, u8)) {
         let (round, leader, paired) = place;
         let wave = match leader {
             None => build_normal_wave(&gd, &mut Rng::new(0), &picks, *round),
-            Some(id) => build_boss_wave(&gd, &mut Rng::new(0), &picks, *round, id, *paired != Some(true)).unwrap(),
+            Some(id) => build_boss_wave(&gd, &mut Rng::new(0), &picks, *round, id).unwrap(),
         };
         let mut spec = spec.clone();
         assert_eq!(json!(wave.template_id), spec["waveId"]);
@@ -149,7 +170,7 @@ fn check(season: &Season, (mode, seats): (&str, u8)) {
         }
         let rows = flights(place);
         let mut whole = BTreeSet::new();
-        for track in tracks(season, &spec, 400).iter().filter(|t| flies(&json!(t.key))) {
+        for track in tracks(season, &spec, 400.).iter().filter(|t| flies(&json!(t.key))) {
             let row = rows.iter().position(|row| covered(track, array(&row["cells"])) == Some(array(&row["cells"]).len()));
             whole.insert(row.unwrap_or_else(|| panic!("{mode} {place:?}: {} flies off the table", track.key)));
             flown += 1;
@@ -168,7 +189,7 @@ fn check(season: &Season, (mode, seats): (&str, u8)) {
         if rows.iter().any(|row| row["source"] == "summon") {
             keys.insert("enemy_1005_yokai");
         }
-        for track in tracks(season, spec, 130).iter().filter(|t| keys.contains(t.key.as_str())) {
+        for track in tracks(season, spec, 130.).iter().filter(|t| keys.contains(t.key.as_str())) {
             let along = |row: &&Value| track.points.iter().all(|&p| array(&row["cells"]).iter().any(|cell| on(cell, p)));
             assert!(rows.iter().any(along), "{mode} {place:?}: {} leaves its way", track.key);
             met += 1;
@@ -190,7 +211,7 @@ fn check(season: &Season, (mode, seats): (&str, u8)) {
         for share in [1., 0.4] {
             let mut spec = spec.clone();
             spec["boss"]["poolHp"] = json!((spec["boss"]["poolMax"].as_f64().unwrap() * share).round());
-            let tracks = tracks(season, &spec, 130);
+            let tracks = tracks(season, &spec, 130.);
             let first = tracks.iter().find(|t| boss["enemyKey"] == t.key).unwrap().from;
             // The clock of the table: the schedule's.
             let at = |track: &Track| track.from - first + boss["time"].as_f64().unwrap();
@@ -208,7 +229,9 @@ fn check(season: &Season, (mode, seats): (&str, u8)) {
             for row in rows.iter().filter(|row| row["trigger"] == "start" || row["trigger"] == "leader_hp" && parts.contains(row)) {
                 let time = row["time"].as_f64().unwrap_or(0.);
                 // A schedule runs a second behind its own times after a hundred of them.
-                let here = |t: &Track| row["enemy"] == t.key && on(&row["cells"][0], t.points[0]) && (at(t) - time).abs() < 1.5;
+                // The ordinary mech's plates take up to 0.5 s to be looked for and 2.5 s to be cast.
+                let late = if row["trigger"] == "leader_hp" { 3.1 } else { 1.5 };
+                let here = |t: &Track| row["enemy"] == t.key && on(&row["cells"][0], t.points[0]) && (at(t) - time).abs() < late;
                 assert!(tracks.iter().any(here), "{mode} {place:?}: no {row}");
             }
         }

@@ -1,7 +1,9 @@
 use crate::support;
 
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, DT};
+use simcore_engine::engine::{Battle, Frame};
+
+const DT: f64 = Frame::FIELD.seconds;
 
 fn fixture(kind: &str, egir: bool, start_dead: bool, lead_in: bool) -> Value {
     let mut spec = crate::base_spec();

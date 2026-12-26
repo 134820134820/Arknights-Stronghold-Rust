@@ -73,7 +73,6 @@ pub(super) fn configure(
             .unwrap_or(2);
         u.profile.no_attack = true;
         u.skill = None;
-        u.initial_token_flags.after.push(("trait:untargetable",json!({"untargetable":true})));
         u.install_owned_hooks = Some(install_device);
         u.kit_config = Some(std::sync::Arc::new(Device {
             def: n(&t["bb"], "def", 0.),

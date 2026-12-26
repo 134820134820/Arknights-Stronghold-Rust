@@ -1,6 +1,6 @@
 use super::*;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DT, DamageEvent, PushDirection, UnitImpact, hooks::Hooks,
+    Battle, Buff, BuffTicker, DamageEvent, PushDirection, UnitImpact, hooks::Hooks,
 };
 use std::rc::Rc;
 #[path = "weedy_cannon.rs"]
@@ -160,12 +160,13 @@ fn flush(battle: &mut Battle, e: usize) {
 }
 
 fn rupture_tick(battle: &mut Battle, e: usize, _: &Buff) {
+    let dt = battle.dt();
     step(battle, e);
     let r = battle
         .actor_mut(e)
         .content_mut()
         .get_or_default::<Rupture>();
-    r.acc += DT;
+    r.acc += dt;
     if r.acc + 1e-9 >= r.interval {
         r.acc -= r.interval;
         flush(battle, e);
@@ -182,6 +183,7 @@ fn rupture(battle: &mut Battle, src: usize, e: usize, duration: f64, mut r: Rupt
         return;
     }
     let a = battle.actor_mut(e);
+    let dt = a.dt();
     if let Some(mut b) = a.buffs().iter().find(|b| b.key == RUPTURE_KEY).cloned() {
         b.left = b.left.max(duration);
         a.put(b);
@@ -194,7 +196,7 @@ fn rupture(battle: &mut Battle, src: usize, e: usize, duration: f64, mut r: Rupt
     b.left = duration;
     b.source = Some(src);
     b.ticker = Some(BuffTicker {
-        interval: DT,
+        interval: dt,
         acc: 0.0,
         data: 0.0,
         tick: rupture_tick,

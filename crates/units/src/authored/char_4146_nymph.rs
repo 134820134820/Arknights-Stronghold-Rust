@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Attr, Battle, Buff, BuffTicker, DT, DamageEvent, Flag};
+use simcore_engine::engine::{AttackType, Attr, Battle, Buff, BuffTicker, CLIP_FRAME, DamageEvent, Flag};
 
 const S1: &str = "skchr_nymph_1";
 const S2: &str = "skchr_nymph_2";
@@ -97,7 +97,7 @@ pub(super) fn configure(
         attack_speed: n(t1, "attack_speed", 0.),
         burst_sp: n(&d["moduleTalents"], "sp_recovery_per_sec", 0.),
         burst_scale: n(&d["traitBb"], "damage_scale", 1.),
-        soul_interval: n(t0, "nymph_t_1[ep_damage].interval", 1.).max(DT),
+        soul_interval: n(t0, "nymph_t_1[ep_damage].interval", 1.).max(CLIP_FRAME),
         burst_extra,
         burst_element,
     }));
@@ -251,8 +251,8 @@ fn install_nymph(b: &mut Battle, owner: usize) {
         });
     }
     if cfg.burst_element.is_some() {
-        // skchr_nymph_3 "若目标处于凋亡损伤爆发期间，攻击造成元素伤害": attack@magic_atk_scale 0 drops the arts part
-        // and attack@split_atk_scale puts that share on element damage instead.
+        // S3 against a target in apoptosis burst: attack@magic_atk_scale 0 drops the arts part and
+        // attack@split_atk_scale puts that share on element damage.
         h.on_damage_hit.on_owned(owner, 100, false, |b, j, d| {
             let Some(i) = d.source.filter(|&i| b.hook_owner() == Some(i)) else {
                 return;

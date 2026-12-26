@@ -48,13 +48,14 @@ pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     // Idleness is checked only every 0.5 s.
     tick: Some(|battle, source, ability| {
+        let dt = battle.dt();
         let Some(p) = ability.config::<Params>() else {
             return;
         };
         let now = battle.time();
         let actor = battle.actor_mut(source);
         let axe = actor.content_mut().get_or_default::<Axe>();
-        axe.elapsed += DT;
+        axe.elapsed += dt;
         if axe.elapsed >= CHECK_PERIOD - 1e-9 {
             axe.elapsed -= CHECK_PERIOD;
             if axe.last.is_some_and(|last| now - last >= p.idle) {

@@ -94,6 +94,11 @@ fn roll_same_bond(
 }
 
 fn most_bond_mate(m: &mut Match, seat: usize, bonds: &[String]) -> Option<usize> {
+    for i in 0..m.players.len() {
+        if i != seat && m.players[i].alive {
+            m.lineup(i);
+        }
+    }
     let scores: Vec<_> = m
         .players
         .iter()
@@ -175,8 +180,8 @@ fn item_event(
                 for b in bonds_of(m,p) { m.add_layers(seat,&b,f64::from(default("layer",3)),false,"item"); }
             },
             ("use_equip_take_shop","onEquip") => {
-                // 「随机获取当前调度中心内的N名干员（调度中心中对应干员消失）」: the slot empties when its operator is gained;
-                // one that cannot be gained (no copy left) stays and another slot is drawn.
+                // The slot empties when its operator is gained; one that cannot be gained (no copy left) stays and
+                // another slot is drawn.
                 let mut tried = std::collections::BTreeSet::new();
                 let mut gained = 0;
                 while gained < count(1).max(1) {
@@ -530,23 +535,25 @@ fn set_counter(m: &mut Match, seat: usize, id: &str, n: f64) {
     m.players[seat].counters.insert(id.into(), json!(n));
 }
 
-fn active_bonds(m: &Match, seat: usize) -> Vec<String> {
-    m.gd.bond_ids
+fn active_bonds(m: &mut Match, seat: usize) -> Vec<String> {
+    let gd = m.gd.clone();
+    let ps = m.lineup(seat);
+    gd.bond_ids
         .iter()
-        .filter(|&id| m.players[seat].bonds.get(id).is_some_and(|b| b.active))
+        .filter(|&id| ps.bonds.get(id).is_some_and(|b| b.active))
         .cloned()
         .collect()
 }
 
-fn piece_tile(m: &Match, seat: usize, uid: u64) -> Option<(i32, i32)> {
-    m.players[seat]
+fn piece_tile(m: &mut Match, seat: usize, uid: u64) -> Option<(i32, i32)> {
+    m.lineup(seat)
         .board
         .iter()
         .find(|(_, p)| p.uid == uid)
         .and_then(|(k, _)| crate::board::parse_key(k))
 }
 
-fn offset_piece(m: &Match, seat: usize, p: &Piece, steps: i32) -> Option<Piece> {
+fn offset_piece(m: &mut Match, seat: usize, p: &Piece, steps: i32) -> Option<Piece> {
     let (r, c) = piece_tile(m, seat, p.uid)?;
     let (dr, dc) = simcore_model::grid::rotate_offset((0, steps), p.dir());
     let k = crate::board::tile_key((r + dr, c + dc));
@@ -590,7 +597,6 @@ fn garrison_event(
     let p = map_piece(&m.players[seat], piece.uid)
         .cloned()
         .unwrap_or_else(|| piece.clone());
-    let on_board = piece_tile(m, seat, p.uid);
     let bonds = |m: &Match, p: &Piece| piece_bonds(&gd, &m.players[seat], p);
     let add = |m: &mut Match, bonds: &[&str], amount: f64, active| {
         for b in bonds {
@@ -598,8 +604,8 @@ fn garrison_event(
         }
     };
     let listed: Vec<_> = strings(&bs["bond"]).collect();
-    let row_count = || {
-        on_board.map_or(0., |(r, _)| {
+    let same_row = if bs["conditionkey"] == "character_same_row" || bs["add_method"] == "same_row" {
+        piece_tile(m, seat, p.uid).map_or(0., |(r, _)| {
             m.players[seat]
                 .board
                 .iter()
@@ -609,8 +615,9 @@ fn garrison_event(
                 })
                 .count() as f64
         })
+    } else {
+        0.
     };
-    let same_row = row_count();
     let bypass = copied_from.is_some_and(|from| {
         g["eventType"] == "SERVER_PREP_START"
             && gd
@@ -659,11 +666,13 @@ fn garrison_event(
                 Some("same_row") => same_row,
                 Some("same_bond_diff_lv") => {
                     for &b in &listed {
-                        let tiers: std::collections::BTreeSet<_> = m.players[seat]
+                        let ps = m.lineup(seat);
+                        let tiers: std::collections::BTreeSet<_> = ps
                             .board
                             .iter()
                             .filter(|(_, p)| {
-                                p.kind == PieceKind::Chess && bonds(m, p).iter().any(|id| id == b)
+                                p.kind == PieceKind::Chess
+                                    && piece_bonds(&gd, ps, p).iter().any(|id| id == b)
                             })
                             .map(|(_, p)| gd.tier_of(&p.id))
                             .collect();
@@ -676,9 +685,10 @@ fn garrison_event(
             add(m, &listed, cap(amount * multi), require);
         }
         "SERVER_ADD_BOND_ACTIVATED_MOST_LAYER" => {
+            let active = active_bonds(m, seat);
             let ps = &m.players[seat];
-            // noStack bonds are not candidates for 「层数最高的已激活盟约」.
-            let best = active_bonds(m, seat)
+            // noStack bonds never count as the active bond with the most layers.
+            let best = active
                 .into_iter()
                 .filter(|id| !gd.no_stack(id))
                 .rev()
@@ -708,7 +718,7 @@ fn garrison_event(
             }
         }
         "SERVER_ADD_BOND_POSITION" | "SERVER_ADD_BOND_POSITION_COUNT_SELL_PRICE" => {
-            if on_board.is_some() {
+            if piece_tile(m, seat, p.uid).is_some() {
                 let other = offset_piece(m, seat, &p, if bs["dir"] == "behind" { -1 } else { 1 });
                 for p in std::iter::once(&p).chain(other.as_ref()) {
                     let amount = if key == "SERVER_ADD_BOND_POSITION" {
@@ -783,8 +793,7 @@ fn garrison_event(
             }
         }
         "SERVER_GAIN_RANDOM_EQUIP" | "SERVER_POOL_EQUIP" => {
-            // One item per row when the blackboard has no count. The elite 酒神 garrison_158_b and 159_b rows both
-            // carry the shared text 「获得两件随机装备」 (two rows, one item each), the normal 158_a 「一件」.
+            // One item per row when the blackboard has no count.
             for _ in 0..n("count", 1.).clamp(0., 10.) as i32 {
                 let id = if key == "SERVER_POOL_EQUIP" {
                     roll_garrison_equip(
@@ -817,6 +826,7 @@ fn garrison_event(
         }
         "SERVER_MOST_BOND" => {
             if row_ok {
+                let ps = m.lineup(seat);
                 let mut best = vec![];
                 let mut count = 0;
                 for id in &gd.bond_ids {
@@ -827,7 +837,7 @@ fn garrison_event(
                     {
                         continue;
                     }
-                    let n = m.players[seat].bonds.get(id).map_or(0, |b| b.count);
+                    let n = ps.bonds.get(id).map_or(0, |b| b.count);
                     if n > count {
                         best.clear();
                         count = n;
@@ -896,7 +906,7 @@ fn garrison_event(
                 let target = if bs["scope"] == "front" {
                     offset_piece(m, seat, &p, 1)
                 } else {
-                    let ps = &m.players[seat];
+                    let ps = m.lineup(seat);
                     ps.board
                         .iter()
                         .filter(|(_, q)| {
@@ -936,7 +946,7 @@ fn garrison_event(
         }
         "SERVER_SELF_SELL_PRICE_DELTA" | "SERVER_SELF_SELL_PRICE_FIXED" => {
             let fixed = key == "SERVER_SELF_SELL_PRICE_FIXED";
-            if (fixed || on_board.is_some())
+            if (fixed || piece_tile(m, seat, p.uid).is_some())
                 && let Some(loc) = m.players[seat].find(p.uid)
             {
                 let p = m.players[seat].piece_at_mut(loc).unwrap();
@@ -987,7 +997,7 @@ fn garrison_event(
             }
         }
         "SERVER_UPGRADE_SELF_EQUIP" => {
-            if on_board.is_some() {
+            if piece_tile(m, seat, p.uid).is_some() {
                 for it in p.items.iter().flatten() {
                     let Some(rec) = gd.item(&it.id).filter(|r| !truthy(&r["isGolden"])) else {
                         continue;
@@ -1086,7 +1096,7 @@ fn garrison_event(
             }
         }
         "SERVER_ADD_BOND_BOARD_SELL_PRICE" => {
-            let ps = &m.players[seat];
+            let ps = m.lineup(seat);
             let sum = ps
                 .board
                 .iter()
@@ -1096,7 +1106,8 @@ fn garrison_event(
             add(m, &listed, cap(sum * multi), require);
         }
         "SERVER_ADD_BOND_BOARD_EQUIP_CHAR" => {
-            let pieces = m.players[seat]
+            let pieces = m
+                .lineup(seat)
                 .board
                 .iter()
                 .filter(|(_, p)| {
@@ -1198,8 +1209,8 @@ fn band_price(key: &str) -> bool {
     key == "round_buy_bond_char_price"
 }
 
-// Mirror the dispatch sources, not the pricing formulas. Any potential effect
-// must still go through price_of on the isolated scratch match.
+// Whether anything may change this slot's price; price_of then works it out
+// on the isolated scratch match.
 pub(crate) fn needs_price_hook(m: &Match, seat: usize, slot: &Value) -> bool {
     let ps = &m.players[seat];
     let gd = &m.gd;
@@ -1452,10 +1463,24 @@ fn layer_reward(gd: &GameData, id: &str) -> Option<(&'static str, Value)> {
     (number(&p["layer"]) >= 1.).then_some((key, p))
 }
 
+/// 维多利亚 and 谢拉格 owe one piece of gear per layer step, paid while they are active.
+fn gear_steps(m: &Match, seat: usize, id: &str) -> Option<(&'static str, Value, f64)> {
+    if !matches!(id, "victoriaShip" | "kjeragShip") {
+        return None;
+    }
+    let (key, p) = layer_reward(&m.gd, id)?;
+    let layers = m.players[seat].layers.get(id).copied().unwrap_or(0.);
+    let due = (layers / number(&p["layer"]).floor()).floor();
+    Some((key, p, due))
+}
+
+pub(crate) fn gear_due(m: &Match, seat: usize, id: &str) -> f64 {
+    gear_steps(m, seat, id).map_or(0., |(_, _, due)| due)
+}
+
 impl Match {
     /// An active bond pays a layer step the moment it is reached, so the layers in a view are already paid for. In
-    /// the first view of a match `inactive` bonds count too: nearly all layers come from a time when the bond was
-    /// active.
+    /// the first view of a match `inactive` bonds count too.
     pub fn settle_observed_layer_rewards(&mut self, seat: usize, inactive: bool) {
         let gd = self.gd.clone();
         for id in ["visiShip", "miraShip", "victoriaShip", "kjeragShip"] {
@@ -1582,10 +1607,12 @@ fn bond_event(m: &mut Match, seat: usize, hook: &str, id: &str, ev: &mut Value) 
             }
         }
         ("victoriaShip" | "kjeragShip", _) if catch_up && active.is_some() => {
-            let Some((key, p)) = layer_reward(&gd, id) else {
+            let Some((key, p, due)) = gear_steps(m, seat, id) else {
                 return false;
             };
-            let due = (layers / number(&p["layer"]).floor()).floor();
+            if counter(m, seat, key) < due {
+                m.lineup(seat);
+            }
             let source = format!("bond:{id}");
             let count = int(&p["count"]).unwrap_or(1).clamp(0, 32);
             for _ in 0..100 {

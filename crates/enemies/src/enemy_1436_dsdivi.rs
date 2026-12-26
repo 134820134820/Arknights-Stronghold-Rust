@@ -5,7 +5,7 @@
 use super::*;
 
 /// Length of the split cast in seconds; the copy appears as it ends.
-const SPLIT_CLIP: f64 = 1.833333;
+const SPLIT_CLIP: f64 = 55. / 30.;
 
 /// The listener has fired: the split cast began.
 #[derive(Debug)]

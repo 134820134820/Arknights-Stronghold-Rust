@@ -84,8 +84,9 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let a = b.actor_mut(i);
+        let dt = a.dt();
         let ice = a.content_mut().get_or_default::<Ice>();
-        ice.cd = (ice.cd - 1. / 30.).max(0.);
+        ice.cd = (ice.cd - dt).max(0.);
         if ice.cd > 1e-9 {
             return;
         }
@@ -100,7 +101,8 @@ pub(super) fn install(h: &mut Hooks) {
         }
         let a = &b.actors()[i];
         let (r, c) = a.tile();
-        let interval = a.attack_period();
+        // The attack picks one of several abilities at random, none with a clip.
+        let interval = a.attack_spacing(a.interval(), true);
         b.actor_mut(i).content_mut().get_or_default::<Ice>().cd = interval;
         for offset in 0..3 {
             let line = (row + offset) % 3;

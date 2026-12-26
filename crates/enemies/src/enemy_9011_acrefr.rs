@@ -25,6 +25,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let silent = actor.flag(Flag::Silence);
         let mirror = actor.content_mut().get_or_default::<Mirror>();
         mirror.lost_hp_bonus |= silent;
+        let mode = usize::from(mirror.lost_hp_bonus);
         if let Some(enabled) = refraction::refraction_changed(&mut mirror.enabled, silent) {
             if enabled {
                 let mods = if config.hp != 0. && !mirror.lost_hp_bonus {
@@ -39,6 +40,7 @@ pub(super) const HOOKS: Hooks = Hooks {
                 actor.remove(refraction::REFRACTION_BUFF);
             }
         }
+        actor.switch_enemy_mode(mode); // the first silence, for good
     }),
     ..Hooks::EMPTY
 };

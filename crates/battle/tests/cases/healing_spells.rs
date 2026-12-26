@@ -27,21 +27,21 @@ fn cello_skips_recovering_target() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn lumen_and_chestnut_wait_for_the_selected_healing_animation() {
-    assert_eq!(healing_times("chess_char_4_06_a", 2, false), [13, 99]);
-    assert_eq!(healing_times("chess_char_1_15_a", 1, false), [26, 112]);
+    assert_eq!(healing_times("chess_char_4_06_a", 2, false), [13, 100]);
+    assert_eq!(healing_times("chess_char_1_15_a", 1, false), [26, 113]);
     let lumen = healing_times("chess_char_4_06_a", 2, true);
     let chestnut = healing_times("chess_char_1_15_a", 1, true);
-    assert_eq!((lumen, chestnut), (vec![12, 83], vec![20, 65, 110]));
+    assert_eq!((lumen, chestnut), (vec![12, 85], vec![20, 66, 112]));
 }
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn eyja_repeats_heals_at_the_multi_heal_interval() {
     let unit = "chess_char_5_01_a";
-    assert_eq!(healing_times(unit, 2, false), [13, 99]);
+    assert_eq!(healing_times(unit, 2, false), [13, 100]);
     let heals = healing_times(unit, 2, true);
     assert_eq!(&heals[..5], &[9, 15, 21, 27, 33]);
-    assert_eq!(heals[5], 95);
+    assert_eq!(heals[5], 96);
 }
 
 #[test]

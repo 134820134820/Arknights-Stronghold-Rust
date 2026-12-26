@@ -3,8 +3,7 @@
 //! An aura's targets follow from who stands where, who is up, shown, casting or blocked, and the buffs everyone holds.
 //! Those facts are written only through the setters here (`Presence` can be read but not assigned), and each real change
 //! moves the battle's `revision` on. `Battle::hold_aura_on` compares one number per frame and runs its refresh only when
-//! something moved; most frames nothing does. Half of the rest only have an enemy crossing into another tile, so what
-//! happens on the allied side is also counted by itself (`Watch::ALLIES`).
+//! something moved. What happens on the allied side is also counted by itself (`Watch::ALLIES`).
 use super::*;
 
 /// A `Battle::revision` a kit remembers. It does not compare: see `Battle::unmoved`.
@@ -26,6 +25,8 @@ pub struct Shared {
     pub(super) indexed: Cell<bool>,
     /// See `Battle::audit`.
     pub(super) audited: Cell<bool>,
+    /// How far the battle moves in one frame.
+    pub(super) frame: Cell<Frame>,
 }
 
 impl Shared {
@@ -194,6 +195,15 @@ impl Actor {
         if self.tile() != before || self.is_enemy() && self.buff_seq.indexed.get() {
             self.buff_seq.bump(self.is_enemy());
         }
+    }
+
+    pub fn frame(&self) -> Frame {
+        self.buff_seq.frame.get()
+    }
+
+    /// Seconds of one frame of the battle.
+    pub fn dt(&self) -> f64 {
+        self.frame().seconds
     }
 
     /// Write the HP.

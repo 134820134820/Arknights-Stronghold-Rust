@@ -706,15 +706,22 @@ impl Battle {
             self.leaked += 1;
         }
         if !timeout {
-            self.actors[i].fields.presence.set_alive(false);
-            self.actors[i].enemy_list_exit = Some(self.tick);
-            self.release(i);
-            self.notify_enemy_departure(i, DeathReason::Leak);
-            self.dispatch_death(i, DeathReason::Leak, None, false);
+            if self.field.players.len() > 1 {
+                self.record_field_leak(i, false);
+            }
+            self.exit_field(i);
             if let Some(events) = &mut self.match_events {
                 events.push(json!(["enemyLeak", lpr]));
             }
         }
+    }
+    /// Take an enemy that reached an exit off the field.
+    pub(super) fn exit_field(&mut self, i: usize) {
+        self.actors[i].fields.presence.set_alive(false);
+        self.actors[i].enemy_list_exit = Some(self.tick);
+        self.release(i);
+        self.notify_enemy_departure(i, DeathReason::Leak);
+        self.dispatch_death(i, DeathReason::Leak, None, false);
     }
     /// Refresh the safe next node from the tile under the enemy. The route's endpoint
     /// is a separate target so its offset and reach radius never affect flow nodes.
@@ -797,6 +804,55 @@ impl Battle {
         true
     }
 
+    /// Has an enemy walk to `tile`, or to the nearest of its four neighbours it can reach, instead of along its route
+    /// (the target tile first). `offset` shifts
+    /// every tile it heads for on the way. Returns the tile it goes to, None (and back on its route) when it reaches none.
+    pub fn trace_ground_tile(&mut self, i: usize, (row, col): Tile, offset: (f64, f64)) -> Option<Tile> {
+        let start = self.actors[i].tile();
+        let steps = |tile: Tile| self.grid.flow_node(start, tile, false).map(|(cost, _)| cost);
+        let tile = if steps((row, col)).is_some() {
+            Some((row, col))
+        } else {
+            [(row + 1, col), (row, col + 1), (row - 1, col), (row, col - 1)]
+                .into_iter()
+                .filter_map(|tile| Some((steps(tile)?, tile)))
+                .min_by_key(|&(cost, _)| cost)
+                .map(|(_, tile)| tile)
+        };
+        let route = &mut self.actors[i].route;
+        route.trace = tile.map(|tile| MoveCheckpoint::new(tile, offset, 0.));
+        route.path.clear();
+        tile
+    }
+
+    pub fn stop_trace(&mut self, i: usize) {
+        self.actors[i].route.trace = None;
+    }
+
+    // Straight at the flow map's safe next tile, that tile and the last
+    // one both shifted by the reached offset.
+    fn move_traced(&mut self, i: usize, trace: MoveCheckpoint) {
+        let dt = self.dt();
+        let a = &self.actors[i];
+        let speed = a.s.speed * 0.5;
+        let position = a.position();
+        let tile = position_tile(position);
+        let direction = if !self.grid.inside(tile) {
+            return_direction(&self.grid, position)
+        } else {
+            let next = self.grid.flow_node(tile, trace.tile, false).and_then(|(_, next)| next).unwrap_or(trace.tile);
+            let dx = trace.target.0 + f64::from(next.1 - trace.tile.1) - position.0;
+            let dy = trace.target.1 + f64::from(next.0 - trace.tile.0) - position.1;
+            let distance = hypot(dx, dy);
+            if distance > 1e-5 { (dx / distance, dy / distance) } else { (0., 0.) }
+        };
+        let velocity = self.steering_velocity(i, tile, direction, speed, dt);
+        let (dx, dy) = passable_delta(&self.grid, tile, position, (velocity.0 * dt, velocity.1 * dt));
+        let a = &mut self.actors[i];
+        a.place(a.x + dx, a.y + dy);
+        a.moving = dx != 0. || dy != 0.;
+    }
+
     fn steering_velocity(
         &mut self,
         i: usize,
@@ -870,9 +926,17 @@ impl Battle {
             }
             return;
         }
+        if !self.actors[i].hidden && let Some(trace) = self.actors[i].route.trace {
+            if standing {
+                self.actors[i].moving = false;
+            } else {
+                self.move_traced(i, trace);
+            }
+            return;
+        }
         // Final-stage leaders follow waits and patrols even on their route's exit tile.
         let can_exit = self.final_phase.is_none() || !self.actors[i].is_boss();
-        let mut budget = DT;
+        let mut budget = self.dt();
         for _ in 0..16 {
             if budget <= 1e-9 {
                 return;
@@ -880,7 +944,7 @@ impl Battle {
             let a = &self.actors[i];
             let Some(leg) = a.route.legs.get(a.route.leg).cloned() else {
                 if can_exit {
-                    self.leak(i, false);
+                    self.reach_exit(i);
                 }
                 return;
             };
@@ -897,9 +961,8 @@ impl Battle {
                 && !a.route.visit_every_checkpoint
                 && !matches!(leg, Leg::Move(_, true))
                 && self.reached_gate(i, gate)
-                && !self.pick_up_boss_portal(i)
             {
-                self.leak(i, false);
+                self.reach_exit(i);
                 return;
             }
             let a = &self.actors[i];
@@ -1000,11 +1063,11 @@ impl Battle {
                             return;
                         }
                     }
-                    if last && !self.pick_up_boss_portal(i) {
-                        if can_exit {
-                            self.leak(i, false);
-                        } else {
+                    if last {
+                        if !can_exit {
                             self.actors[i].moving = false;
+                        } else {
+                            self.reach_exit(i);
                         }
                         return;
                     }
@@ -1183,7 +1246,7 @@ mod tests {
     #[test]
     fn predict_reached_snaps_a_stationary_cursor_and_includes_equality() {
         assert_eq!(
-            predicted_position((0., 0.), (0.08, 0.), (0., 0.), 3. * DT),
+            predicted_position((0., 0.), (0.08, 0.), (0., 0.), 3. * Frame::FIELD.seconds),
             (0.08, Some((0.08, 0.)))
         );
         assert_eq!(
@@ -1191,7 +1254,7 @@ mod tests {
             (0.125, Some((0.125, 0.)))
         );
         assert_eq!(
-            predicted_position((0., 0.), (0.101, 0.), (0., 0.), 3. * DT),
+            predicted_position((0., 0.), (0.101, 0.), (0., 0.), 3. * Frame::FIELD.seconds),
             (0.101, None)
         );
     }

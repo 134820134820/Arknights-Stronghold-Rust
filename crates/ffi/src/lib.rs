@@ -12,9 +12,8 @@ use std::{
     ptr,
 };
 
-// Battles run about a tenth faster than on the system allocator. A program that links this crate and brings its own
-// allocator turns the default features off. On macOS mimalloc uses fixed TLS slots, which two such libraries in one
-// process would share.
+// A program that links this crate and brings its own allocator turns the default features off. On macOS
+// mimalloc uses fixed TLS slots, which two such libraries in one process would share.
 #[cfg(all(feature = "mimalloc", not(target_os = "macos")))]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

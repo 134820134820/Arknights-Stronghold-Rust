@@ -1,5 +1,5 @@
-// 斯卡蒂's talent 深海掠食者 (编入队伍时，所有【深海猎人】干员攻击力提升) applies to each piece when its unit is
-// made, so a hand piece that joins mid-battle takes it too.
+// 斯卡蒂's talent 深海掠食者 raises the ATK of every abyssal hunter in the squad. It applies to each piece when
+// its unit is made, so a hand piece that joins mid-battle takes it too.
 use crate::support;
 
 use serde_json::json;

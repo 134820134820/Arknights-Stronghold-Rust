@@ -1,31 +1,16 @@
 use super::*;
 use simcore_engine::engine::Battle;
 const ENEMY_KILLED_IN_RANGE: &str = "act1autochess_gar_event_enemykilled_inrange";
-/// 周围12格: range x-1 without the carrier's own tile.
-const AROUND_12: &[[i32; 2]] = &[
-    [2, 0],
-    [1, -1],
-    [1, 0],
-    [1, 1],
-    [0, -2],
-    [0, -1],
-    [0, 1],
-    [0, 2],
-    [-1, -1],
-    [-1, 0],
-    [-1, 1],
-    [-2, 0],
-];
 
 /// Traits whose text says 我方干员: kills by allied operators count, not only the carrier's.
-/// Listed by id because the pack carries no trait text.
 const ALLY_KILLS: &[&str] = &["garrison_66_a", "garrison_66_b"];
 
 #[derive(Debug, Clone, Copy)]
 enum Watch {
-    /// The carrier's current attack range (use_attack_range / bond_use_char_range / at_root).
-    Attack,
-    Around,
+    /// The carrier's attack range as its aura has it (`Battle::in_garrison_range`).
+    Attack {
+        at_root: bool,
+    },
     Killer {
         allies: bool,
     },
@@ -71,22 +56,10 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     }
     let key = s(&p["key"]);
     let watch = if key == ENEMY_KILLED_IN_RANGE {
-        // Choose the watched area. A global range is not supported.
-        if n(&p["use_global_range"]) == 1.0 {
+        if n(&p["use_global_range"]) == 1.0 || !s(&p["range_id"]).is_empty() {
             return false;
         }
-        if n(&p["use_attack_range"]) == 1.0 || n(&p["bond_use_char_range"]) == 1.0 {
-            Watch::Attack
-        } else if !s(&p["range_id"]).is_empty() {
-            if s(&p["range_id"]) != "x-1" {
-                return false;
-            }
-            Watch::Around
-        } else if n(&p["at_root"]) == 1.0 || matches!(id, "garrison_70_a" | "garrison_70_b") {
-            Watch::Attack
-        } else {
-            return false;
-        }
+        Watch::Attack { at_root: n(&p["at_root"]) == 1.0 }
     } else {
         Watch::Killer {
             allies: ALLY_KILLS.contains(&id),
@@ -186,9 +159,8 @@ fn watch_kill(
         }
         let enemy = b.actors()[victim].is_enemy();
         let hit = match t.watch {
-            Watch::Attack => enemy && b.actors()[unit].alive && b.in_current_range(unit, victim),
-            Watch::Around => {
-                enemy && b.actors()[unit].alive && b.inside_range(unit, victim, AROUND_12)
+            Watch::Attack { at_root } => {
+                enemy && b.actors()[unit].alive && b.in_garrison_range(unit, victim, at_root)
             }
             Watch::Killer { allies } => {
                 killer == Some(unit) && (enemy || (allies && b.actors()[victim].is_operator()))

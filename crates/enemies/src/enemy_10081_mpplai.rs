@@ -54,7 +54,7 @@ fn change(actor: &mut Actor, form: Form) {
     // 2 s after the start.
     const CLIP: f64 = 2.;
     const PRE_DELAY: f64 = 2.;
-    actor.hold_turns(cast_turns(Cast::Clip(CLIP).seconds(actor)));
+    actor.hold_turns(cast_turns(actor.frame(), Cast::Clip(CLIP).seconds(actor)));
     let mut buff = Buff::new("ab:change", Value::Null);
     buff.left = PRE_DELAY;
     buff.persist = true;
@@ -130,7 +130,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         state.complete = true;
         actor.remove("ab:origin");
         // The modes of its later forms.
-        actor.set_enemy_mode(match form {
+        actor.switch_enemy_mode(match form {
             Form::Avenger => 1,
             Form::Ghost => 2,
             Form::Caster => 3,
@@ -154,7 +154,6 @@ pub(super) const HOOKS: Hooks = Hooks {
                 },
                 melee,
             );
-            actor.reset_attack_cooldown();
         }
         actor.put(buff);
         actor.clear_route();

@@ -5,6 +5,7 @@
 //!   wave preview and pending `choice`. An empty slot stays null. Array indices
 //!   are zero-based. Piece UIDs stay stable while a piece moves between slots.
 //!   `self.overflowWarning` reports the ready confirmation (null if unknown).
+//!   `self.lineupReads` grows when an effect looked at the board or its active bonds.
 //!   Hidden overflow never adds usable item IDs or a count to the observation.
 //! - `legal` contains menu actions for `Flow::step`. Submit one array verbatim.
 //!   The order carries no priority. A new view supersedes all previous choices.

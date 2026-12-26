@@ -4,9 +4,8 @@ use simcore::{engine::Battle, field::FieldInput, pack::Pack};
 
 pub use simcore::result::{BattleResult, FieldSettlement, count_leaks};
 
-// A battle is cut off after 3700 s, at 30 ticks per second.
+// A battle is cut off after 3700 s, counted in frames of an ordinary fight.
 const HARD_CAP_TICKS: u32 = 3700 * 30;
-pub(crate) const TICK: f64 = 1. / 30.;
 
 pub fn empty_per_player() -> Value {
     json!({"killed":0,"total":0,"resolved":0,"leaked":[],"perfect":true,"layerGains":{},
@@ -55,8 +54,9 @@ impl FieldRunner {
         pool: &mut SharedBossPool,
         mut on_event: impl FnMut(&mut SharedBossPool, Option<&Value>, f64) -> bool,
     ) -> Result<Vec<FieldSettlement>, String> {
+        let dt = self.fields[0].battle.as_ref().unwrap().frame().seconds;
         while !self.done() && self.ticks < HARD_CAP_TICKS {
-            let time = f64::from(self.ticks + 1) * TICK;
+            let time = f64::from(self.ticks + 1) * dt;
             self.tick(Some(pool), |pool, event| {
                 on_event(pool, Some(event), time);
             })?;

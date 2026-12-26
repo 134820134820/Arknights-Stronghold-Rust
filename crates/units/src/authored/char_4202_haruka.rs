@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealFilter, RadiusOrder, SpGainOptions, SpSource,
+    Battle, Buff, BuffTicker, DamageEvent, Flag, HealFilter, RadiusOrder, SpGainOptions, SpSource,
     StatusEvent,
 };
 use std::collections::HashMap;
@@ -246,7 +246,7 @@ fn levitate(b: &mut Battle, i: usize, enemy: usize, c: Haruka) {
     f.source = Some(i);
     f.left = c.float + 0.05;
     f.ticker = Some(BuffTicker {
-        interval: DT,
+        interval: b.dt(),
         acc: 0.,
         data: b.time() + 0.5,
         tick: float_tick,
@@ -289,7 +289,7 @@ fn install_haruka(b: &mut Battle, unit: usize) {
         if config(b, i).is_some_and(|_| {
             a.can_act()
                 && !a.flag(Flag::Disarm)
-                && a.attack_cooldown() <= 0.
+                && a.attack_ready()
                 && b.had_attack_target(i) == Some(false)
         }) {
             if !candidates(b, i, None).is_empty() {
@@ -425,8 +425,7 @@ fn install_haruka(b: &mut Battle, unit: usize) {
                 else {
                     return;
                 };
-                // A self-recovery effect (汲取者之喙's lifesteal) is not one of her heals: it would
-                // heal on this splash's damage and splash again until the hook depth guard.
+                // A self-recovery effect (汲取者之喙's lifesteal) is not one of her heals.
                 if opts.regen || opts.self_heal || *amount <= 0. {
                     return;
                 }

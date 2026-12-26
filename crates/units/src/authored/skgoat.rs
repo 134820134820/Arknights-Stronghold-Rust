@@ -4,7 +4,7 @@ use simcore_engine::engine::{AuraClock, Battle};
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[2]", "skchr_skgoat_2"];
 
 /// S2: an aura that applies Sluggish for `sluggish` seconds to every enemy in range, at once when it enters
-/// and then every `interval`.
+/// and then every `interval`. The seconds are her trait's plus her first talent's.
 #[derive(Clone, Copy, Debug)]
 struct Quicksand {
     interval: f64,
@@ -27,8 +27,9 @@ pub(super) fn configure(
         skill.attack.enabled = true;
         skill.attack.no_attack = true;
         let interval = val("interval", 0.);
-        let sluggish = val("sluggish", 0.);
-        if !(interval > 0.) || !(sluggish > 0.) {
+        let own = val("sluggish", 0.);
+        let sluggish = n(tb, "sluggish", own) + n(t, "sluggish", 0.);
+        if !(interval > 0.) || !(own > 0.) {
             return Err(format!("{}: skchr_skgoat_2 needs interval and sluggish", unit.id));
         }
         unit.kit_config = Some(std::sync::Arc::new(Quicksand { interval, sluggish }));

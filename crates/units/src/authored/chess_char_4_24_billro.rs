@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, HealOptions};
+use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, HealOptions};
 
 const S1: &str = "skchr_billro_1";
 const S2: &str = "skchr_billro_2";
@@ -264,6 +264,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
     });
     // S3: ATK is updated once per full second.
     h.on_skill_tick.on_owned(owner, 0, false, |b, i, sk| {
+        let dt = b.dt();
         if b.hook_owner() != Some(i) {
             return;
         }
@@ -274,7 +275,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
         let a = b.actor_mut(i);
         let cast = a.content_mut().get_or_default::<Cast>();
         let prev = (cast.ramp + 1e-9).floor().min(RAMP_SECONDS);
-        cast.ramp += DT;
+        cast.ramp += dt;
         let step = (cast.ramp + 1e-9).floor().min(RAMP_SECONDS);
         if step != prev {
             a.put(Buff::new(

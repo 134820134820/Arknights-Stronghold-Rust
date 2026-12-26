@@ -155,7 +155,7 @@ fn during_rebirth(battle: &mut Battle, source: usize, buff: &Buff) {
         return;
     };
     let Some(ticker) = buff.ticker else { return };
-    let progress = (battle.time() - start) / ticker.data.max(DT);
+    let progress = (battle.time() - start) / ticker.data.max(CLIP_FRAME);
     battle
         .actor_mut(source)
         .restore_enemy_rebirth_progress(progress);
@@ -168,7 +168,7 @@ fn finish_rebirth(actor: &mut Actor, params: &Params) {
     };
     let (kind, base_interval) = (def.dmg_type, def.bat);
     actor.set_enemy_attack_form(kind, false);
-    actor.set_enemy_mode(1); // the second form
+    actor.switch_enemy_mode(1); // the second form
     if let Some(wolf) = actor.content_mut().get_mut::<Wolf>() {
         wolf.form = Form::Second;
     }
@@ -191,8 +191,7 @@ fn finish_rebirth(actor: &mut Actor, params: &Params) {
 }
 
 /// WildCalling takes the place of the main attack as soon as it is ready, with or without a target; silence
-/// prevents it. It would feed SP to certain summoned units, none of which appear in this mode, so the cast is
-/// just a 5.5 s stand.
+/// prevents it. The enemy stands for the 5.5 s of the cast, which has no other effect.
 fn wild_calling(actor: &mut Actor, now: f64) -> Option<f64> {
     if !skill_ready(actor, WILD_CALLING) || !can_cast_skill(actor, now, WILD_CALLING) {
         return None;
@@ -302,6 +301,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     // The FearCage cooldown pauses while an operator is caged; SP is refunded as each cage ends.
     tick: Some(|battle, source, ability| {
+        let dt = battle.dt();
         let Some(p) = ability.config::<Params>() else {
             return;
         };
@@ -314,9 +314,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(wolf) = actor.content_mut().get_mut::<Wolf>() else {
             return;
         };
-        wolf.elapsed += DT;
+        wolf.elapsed += dt;
         if wolf.elapsed < AWE_INTERVAL - 1e-9 {
-            wolf.cooldown -= DT;
+            wolf.cooldown -= dt;
             return;
         }
         wolf.elapsed -= AWE_INTERVAL;
@@ -336,7 +336,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         if caught > 0 || now < wolf.wait_until {
             wolf.cooldown += AWE_INTERVAL;
         }
-        wolf.cooldown -= DT;
+        wolf.cooldown -= dt;
     }),
     // FearCage picks its victims at random among all eligible operators.
     attack_turn: Some(|battle, source, ability, _| {
@@ -370,7 +370,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         let hp = battle.actor_mut(source).effective_hp_ratio();
         let wolf = battle.actor_mut(source).content_mut().get_mut::<Wolf>()?;
-        wolf.cooldown = cage_cooldown(&p.skill, "cooldown").max(DT);
+        wolf.cooldown = cage_cooldown(&p.skill, "cooldown").max(CLIP_FRAME);
         let bb = &p.skill["bb"];
         // The release threshold is set once, from the HP ratio at the cast, for the whole cast.
         wolf.release_below = hp + num(bb, "hp_ratio_offset", -0.2);

@@ -2,8 +2,8 @@ use crate::support;
 use crate::trait_field::{spec, unit};
 use serde_json::{Value, json};
 
-// A kit value the kit cannot work without is an error when the data lacks it, not a silent zero: 引星棘刺 S2's two
-// regeneration scalers, 冻河's snow DoT scale.
+// A kit value the kit cannot work without is an error when the data lacks it: 引星棘刺 S2's two regeneration
+// scalers, 冻河's snow DoT scale.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn kits_refuse_units_missing_a_required_blackboard_value() {

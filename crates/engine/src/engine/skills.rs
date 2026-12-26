@@ -671,6 +671,7 @@ impl Battle {
     /// The cast's clip is over. It first waits, still holding the skill state, while a shot it waits for
     /// flies, and then finishes.
     fn finish_cast_after_shots(&mut self, i: usize, serial: u32) {
+        let dt = self.dt();
         if self.actors[i].cast_serial != serial {
             return;
         }
@@ -690,10 +691,10 @@ impl Battle {
         if let Some((true, escape)) = cast
             && u.skill_hold > 0.
         {
-            u.skill_hold = u.skill_hold.max(escape + super::DT);
+            u.skill_hold = u.skill_hold.max(escape + dt);
             u.hold_tick = tick;
         }
-        self.after_effect(super::DT, false, move |b| {
+        self.after_effect(self.dt(), false, move |b| {
             b.finish_cast_after_shots(i, serial)
         });
     }
@@ -759,14 +760,14 @@ impl Battle {
 
     /// During the opening animation the unit cannot attack. Death,
     /// withdrawal or disabling control cancels the cast without
-    /// spending SP. The simulation allows SP and attack cooldown to
-    /// recover and assumes silence alone does not interrupt this wait.
+    /// spending SP. SP and attack cooldown keep recovering, and
+    /// silence alone does not interrupt this wait.
     pub(super) fn begin_pass(&mut self) {
         // nothing can be in a begin animation unless one was entered since the last scan found none
         if !self.begin_pending {
             return;
         }
-        let dt = super::DT;
+        let dt = self.dt();
         for slot in 0..self.n_ops + self.added_allies.len() {
             let i = self.ally_at(slot);
             if self.actors[i].begin_left <= 0. {
@@ -1097,7 +1098,7 @@ impl Battle {
         }
         cast.hit
             .as_ref()
-            .map_or(0., |hit| hit.delay(self.actors[i].interval()))
+            .map_or(0., |hit| f64::from(hit.delay(self.frame(), self.actors[i].interval())) * self.dt())
     }
 
     /// The pre-delay of cast `serial` ends: its spell comes unless the ability was interrupted.
@@ -1225,6 +1226,7 @@ impl Battle {
         self.actors[i].fields.presence.set_active(false);
         self.actors[i].fields.time_left = 0.;
         self.actors[i].ammo = 0;
+        self.actors[i].last_round = false;
         if self.actors[i].skill_hold.is_infinite() {
             // a cast held for the whole skill ends with it, then waits its escape time
             let escape = self.actors[i]

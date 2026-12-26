@@ -99,9 +99,7 @@ const SPLASH_KEY: &str = "iberia:splash";
 
 fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
     let enemy = &battle.actors()[target];
-    // Elemental damage, damage over time and splashes
-    // can qualify. The simulation excludes this bond's
-    // own periodic damage from triggering itself.
+    // Elemental damage, damage over time and splashes can qualify. This bond's own periodic damage does not.
     let is_splash = damage.tags.contains(&SPLASH_KEY);
     if !enemy.is_enemy()
         || !enemy.alive
@@ -110,11 +108,8 @@ fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
     {
         return;
     }
-    // Use the living attacker's bonds, cooldown and
-    // kill credit. A living summon has no bonds of
-    // its own. If the source is dead or there is none,
-    // fall back to the original source. The simulation
-    // assumes a summon's original source is its owner.
+    // Use the living attacker's bonds, cooldown and kill credit. A living summon has no bonds of its own. If
+    // the source is dead or there is none, fall back to the original source, which for a summon is its owner.
     let alive = |&i: &usize| battle.actors()[i].alive;
     let original = match damage.source {
         Some(source) => battle.actors()[source].summon_owner(),
@@ -283,8 +278,8 @@ fn dot_tick(battle: &mut Battle, target: usize, owner: usize, started: f64) -> b
         scale += scale;
     }
     if scale > 0. {
-        // The ATK is saved on each pulse while the source is alive, never on application.
-        // After the source leaves, a pulse needs a saved positive ATK to deal damage.
+        // The ATK is saved on each pulse while the source is alive. After the source leaves, a pulse needs a
+        // saved positive ATK to deal damage.
         if let Some(attack) = live_attack {
             dot.cached_attack = attack;
         } else if dot.cached_attack <= 0. {

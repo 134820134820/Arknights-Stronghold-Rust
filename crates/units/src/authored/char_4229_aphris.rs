@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, TileCoverage};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, TileCoverage};
 use simcore_model::{combat::Status, grid::Tile};
 
 pub(super) const SKILLS: &[&str] = &["skchr_aphris_1", "skchr_aphris_2", "skchr_aphris_3"];
@@ -86,8 +86,6 @@ pub(super) fn configure(
         "skchr_aphris_3" => {
             let max = n(bb, "attack@max_times", 1.);
             s.kind = SkillKind::Ammo;
-            // Each shot counts as it is fired, but the skill ends only once the current cast is over.
-            s.finish_ammo_cycle = true;
             s.ammo = n(bb, "attack@trigger_time", 20.).floor().max(1.) as usize;
             push_mod(&mut s.mods, "atkPct", n(bb, "atk", 0.));
             push_mod(
@@ -295,13 +293,14 @@ fn skill_damage(b: &mut Battle, unit: usize, enemy: usize, scale: f64, tag: &'st
 }
 
 fn pulse_beam(b: &mut Battle, unit: usize, scale: f64, interval: f64) {
+    let dt = b.dt();
     if interval <= 0. {
         return;
     }
     let Some(beam) = b.actor_mut(unit).content_mut().get_mut::<Beam>() else {
         return;
     };
-    beam.time += DT;
+    beam.time += dt;
     let mut pulses = 0;
     while beam.time >= beam.next - 1e-6 && pulses < STEP_BUDGET {
         beam.next += interval;
@@ -398,6 +397,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_open.on(0, false, |b, unit, _| {
+        let dt = b.dt();
         let Some(c) = cfg(b, unit) else { return };
         match c.mode {
             Mode::Continuous => {
@@ -419,7 +419,7 @@ pub(super) fn install(h: &mut Hooks) {
                 if charge > 0. {
                     let mut buff = Buff::new(CHARGE, Value::Null);
                     // The mode change comes 2 frames after the charge time.
-                    buff.left = charge + 2. * DT;
+                    buff.left = charge + 2. * dt;
                     buff.flags = json!({"disarm":true});
                     b.actor_mut(unit).put(buff);
                 }

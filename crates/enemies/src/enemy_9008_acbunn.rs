@@ -30,15 +30,16 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     tick_hidden: true,
     tick: Some(|battle, i, _| {
+        let dt = battle.dt();
         let actor = battle.actor_mut(i);
         let since = &mut actor.content_mut().get_or_default::<SinceLook>().0;
-        *since += DT;
+        *since += dt;
         if *since < LOOK - 1e-9 {
             return;
         }
         *since -= LOOK;
         let mode = usize::from(!actor.stealthed());
-        actor.restart_in_enemy_mode(mode);
+        actor.switch_enemy_mode(mode);
     }),
     ..stealth::HOOKS
 };

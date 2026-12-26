@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Battle, DT, DamageEvent, Flag};
+use simcore_engine::engine::{Battle, DamageEvent, Flag};
 
 pub(super) const SKILLS: &[&str] = &["skchr_snhunt_1", "skchr_snhunt_2"];
 
@@ -61,6 +61,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
     let config = *b.actors()[owner].unit_config::<Hunter>().unwrap();
     let hooks = b.hooks_mut();
     hooks.on_tick.on_owned(owner, 0, false, |battle, now| {
+        let dt = battle.dt();
         let unit = battle.hook_owner().unwrap();
         let actor = battle.actor_mut(unit);
         let Some(config) = actor.unit_config::<Hunter>().copied() else {
@@ -72,7 +73,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
         let magazine = actor.content_mut().get_or_default::<Magazine>();
         if magazine.rounds < config.max && magazine.last_attack.is_none_or(|last| now - last >= 1.0)
         {
-            magazine.reload += DT;
+            magazine.reload += dt;
             if magazine.reload >= 1.0 {
                 magazine.reload -= 1.0;
                 magazine.reloaded_from_empty = magazine.rounds == 0;

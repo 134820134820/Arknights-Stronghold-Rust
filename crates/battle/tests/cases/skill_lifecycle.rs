@@ -149,7 +149,7 @@ fn a_skill_lasts_until_its_root_ability_finishes_with_no_sp_meanwhile_unless_the
 }
 
 // The spell comes at the clip's strike point, or at the end of the clip that has none. 森蚺 S3's clip
-// marks none: its spell comes as the opening clip ends at 1.5 s, not at the cast's start.
+// marks none: its spell comes as the opening clip ends at 1.5 s.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_spell_its_clip_does_not_mark_comes_at_the_tables_time() {
@@ -243,31 +243,33 @@ fn a_stun_before_the_spell_ends_a_skill_state_cast_and_its_skill() {
 }
 
 // Some skills cannot be interrupted before their spell. 凛御银灰 S1, stunned 0.1 s into its cast, still
-// makes its spell at 0.467 s; then the stun ends the cast.
+// makes its spell at 0.467 s (0.4 s in S2); then the stun ends the cast.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn an_uninterruptible_pre_delay_keeps_its_spell_through_a_stun() {
     let pack = support::pack();
-    let mut b = battle(pack, "chess_char_5_08_a", 0, 0.);
-    hold_enemy(&mut b);
-    let t = cast(&mut b);
-    until(&mut b, t + 0.1);
-    stun(&mut b, 2.);
-    until(&mut b, t + 0.4);
-    assert!(
-        b.actors()[0].in_skill_state(),
-        "left SKILL in an uninterruptible pre-delay"
-    );
-    assert!(
-        b.actors()[0].spell_pending(),
-        "the spell was dropped in the pre-delay"
-    );
-    until(&mut b, t + 0.467 + 2. * TICK);
-    assert!(!b.actors()[0].spell_pending(), "the spell has not come");
-    assert!(
-        !b.actors()[0].in_skill_state(),
-        "still in SKILL, stunned, after the pre-delay"
-    );
+    for (skill, spell) in [(0, 0.467), (1, 0.4)] {
+        let mut b = battle(pack, "chess_char_5_08_a", skill, 0.);
+        hold_enemy(&mut b);
+        let t = cast(&mut b);
+        until(&mut b, t + 0.1);
+        stun(&mut b, 2.);
+        until(&mut b, t + spell - 0.067);
+        assert!(
+            b.actors()[0].in_skill_state(),
+            "left SKILL in an uninterruptible pre-delay"
+        );
+        assert!(
+            b.actors()[0].spell_pending(),
+            "the spell was dropped in the pre-delay"
+        );
+        until(&mut b, t + spell + 2. * TICK);
+        assert!(!b.actors()[0].spell_pending(), "the spell has not come");
+        assert!(
+            !b.actors()[0].in_skill_state(),
+            "still in SKILL, stunned, after the pre-delay"
+        );
+    }
 }
 
 // A skill that replaces an attack is still an attack, even though the unit is not in the skill
@@ -293,8 +295,8 @@ fn a_replacement_outside_the_skill_state_loses_its_spell_on_stun() {
     );
 }
 
-// A skill that picks its targets at the spell and finds none ends there, not after the clip. 塔露拉 S1:
-// its 1.2 s cast with every enemy dead before its 0.333 s spell.
+// A skill that picks its targets at the spell and finds none ends there. 塔露拉 S1: its 1.2 s cast with
+// every enemy dead before its 0.333 s spell.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_spell_with_no_target_ends_the_cast_at_the_spell() {

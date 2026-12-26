@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealOptions, SpGainOptions, SpSource,
+    Battle, Buff, BuffTicker, CLIP_FRAME, DamageEvent, Flag, HealOptions, SpGainOptions, SpSource,
 };
 
 const S1: &str = "skchr_zuole_1";
@@ -325,7 +325,7 @@ pub(super) fn install(h: &mut Hooks) {
         let (cast, deployment) = (a.skill_casts(), a.deployment());
         slash_round(b, i, count == 1);
         for (index, frame) in S3_FRAMES.into_iter().take(count).enumerate().skip(1) {
-            let delay = f64::from(frame - S3_FRAMES[0]) * simcore_engine::engine::DT;
+            let delay = f64::from(frame - S3_FRAMES[0]) * CLIP_FRAME;
             b.after_effect(delay, false, move |b| {
                 let a = &b.actors()[i];
                 if a.alive
@@ -340,6 +340,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_attack_hit.on(0, false, |b, i, target, hit| {
+        let dt = b.dt();
         if !hit.is_skill() {
             return;
         }
@@ -364,8 +365,9 @@ pub(super) fn install(h: &mut Hooks) {
             let owner = &b.actors()[i];
             let (deployment, swing) = (owner.deployment(), owner.attack_count());
             let victim = b.actors()[target].deployment();
+            let gap = b.frame().wait(0.1) as usize;
             let mut frames = 0usize;
-            b.every_owned_effect(i, DT, false, move |b| {
+            b.every_owned_effect(i, dt, false, move |b| {
                 let a = &b.actors()[i];
                 let e = &b.actors()[target];
                 if !a.is_alive()
@@ -380,10 +382,10 @@ pub(super) fn install(h: &mut Hooks) {
                     return false;
                 }
                 frames += 1;
-                if frames.is_multiple_of(3) {
+                if frames.is_multiple_of(gap) {
                     slash(b, i, target, a.attack() * scale);
                 }
-                frames < extra * 3
+                frames < extra * gap
             });
         }
     });

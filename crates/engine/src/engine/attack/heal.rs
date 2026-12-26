@@ -1,6 +1,6 @@
 use super::super::*;
 
-/// Reference heal options visible to event listeners. An explicitly tagged
+/// Heal options visible to event listeners. An explicitly tagged
 /// self heal is different from a normal heal whose target happens to be its source.
 #[derive(Clone, Copy, Debug)]
 pub struct HealOptions {
@@ -135,6 +135,7 @@ impl Battle {
         }
     }
     fn decay_heal_barrier(&mut self, i: usize, buff: &Buff) {
+        let dt = self.dt();
         let actor = &mut self.actors[i];
         if actor.active {
             return;
@@ -147,7 +148,7 @@ impl Battle {
         else {
             return;
         };
-        let next = held.absorption() - buff.ticker.map_or(0., |ticker| ticker.data) * DT;
+        let next = held.absorption() - buff.ticker.map_or(0., |ticker| ticker.data) * dt;
         if next > 1e-6 {
             held.set_absorption(next);
         } else {

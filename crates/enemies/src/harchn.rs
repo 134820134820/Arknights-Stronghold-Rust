@@ -3,7 +3,7 @@ use super::*;
 /// The summon cast plays a 1 s clip; the token appears 0.566667 s into it and follows the summoner's
 /// route.
 const CLIP: f64 = 1.0;
-const SUMMON: f64 = 0.566667;
+const SUMMON: f64 = 17. / 30.;
 
 #[derive(Clone, Debug)]
 pub(super) struct Params {

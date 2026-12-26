@@ -32,7 +32,7 @@ pub(super) fn build(data: &Value) -> Box<dyn Rule> {
         interval: number(&mire["intervalSec"])
             .filter(|&v| v > 0.)
             .unwrap_or(1.),
-        // ATTACK_SPEED MULTIPLIER: the attack-speed percentage layer, not attack-speed points.
+        // ATTACK_SPEED MULTIPLIER: the attack-speed percentage layer.
         aspd: m("aspdPerStack", "attack_speed", -0.05),
         movement: m("moveMulPerStack", "move_speed", -0.05),
         max: m("maxStacks", "max_stack_cnt", 10.).floor().max(1.),

@@ -84,7 +84,7 @@ pub fn read(
     // A move may create new pieces, whose IDs must not collide with those read.
     game.state.uid_seq = old_uid.max(uids.last().copied().unwrap_or(0));
     if let Some(old) = prior {
-        // Commands go through the board in the order pieces were placed, not in the order they were read.
+        // Commands go through the board in the order pieces were placed.
         ps.board.sort_by_key(|(tile, _)| {
             old.board
                 .iter()

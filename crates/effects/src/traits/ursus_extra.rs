@@ -44,7 +44,7 @@ mod tests {
         assert_eq!(temp_per_kill(6, &["garrison_23_a"]), 6.);
         assert_eq!(temp_per_kill(3, &["garrison_23_b"]), 6.);
         assert_eq!(temp_per_kill(6, &["garrison_23_b"]), 8.);
-        // Two carriers: the larger one, not the sum.
+        // Two carriers: the larger bonus counts.
         assert_eq!(temp_per_kill(3, &["garrison_23_a", "garrison_23_b"]), 6.);
     }
 }

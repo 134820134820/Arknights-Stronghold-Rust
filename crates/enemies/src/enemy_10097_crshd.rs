@@ -50,6 +50,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     // The neural pulse on the blocker, once per second, comes before the frame's facing update.
     tick: Some(|battle, source, ability| {
+        let dt = battle.dt();
         let Some(p) = ability.config::<Params>() else {
             return;
         };
@@ -57,7 +58,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(state) = actor.content_mut().get_mut::<Facing>() else {
             return;
         };
-        state.elapsed += DT;
+        state.elapsed += dt;
         if state.elapsed >= 1. - 1e-9 {
             state.elapsed -= 1.;
             if let Some(target) = actor.blocker() {

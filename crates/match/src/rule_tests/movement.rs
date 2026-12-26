@@ -181,7 +181,7 @@ fn full_hand_can_use_own_stack_but_never_another_owners() {
 
 #[test]
 #[ignore = "needs SIMCORE_DATA"]
-fn splitting_and_restacking_uses_owner_not_token_kind_alone() {
+fn splitting_and_restacking_follows_the_owner() {
     let mut g = prep();
     let a = acquire(&mut g, "chess_char_4_22_a");
     let b = acquire(&mut g, "chess_char_4_22_a");
@@ -259,7 +259,7 @@ fn summon_out_with_full_hand() -> (Match, u64, u64) {
 /// next hand slot that frees up.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn out_of_reach_summon_waits_for_a_hand_slot_instead_of_the_overflow() {
+fn out_of_reach_summon_waits_for_a_free_hand_slot() {
     let id = "token_10037_mitm_trshrb";
     for step in [
         json!(["turn", 0, 10, 4, "LEFT"]),

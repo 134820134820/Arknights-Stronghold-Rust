@@ -2,7 +2,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Attr, Battle, Buff, DamageEvent, Flag, StatusEvent, Grant};
-use simcore_engine::engine::{DT, SpGainOptions, SpSource};
+use simcore_engine::engine::{SpGainOptions, SpSource};
 const S1: &str = "skchr_svash2_1";
 const S2: &str = "skchr_svash2_2";
 const S3: &str = "skchr_svash2_3";
@@ -394,6 +394,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 *targets = bird_targets(b, i, &c.grid, false);
             });
         h.on_deploy.on_owned(owner, 0, false, |b, j, initial| {
+            let dt = b.dt();
             if !b.actors()[j].is_operator() {
                 return;
             }
@@ -415,7 +416,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
                     unit: j,
                     seq: b.actors()[j].deployment(),
                     cd: 1.,
-                    next_check: b.time() + DT + BIRD_CHECK_INTERVAL,
+                    next_check: b.time() + dt + BIRD_CHECK_INTERVAL,
                 };
                 let a = b.actor_mut(i).content_mut().get_or_default::<Active>();
                 if !(a.once && a.given) {
@@ -577,10 +578,11 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 return;
             }
             let c = b.actors()[i].unit_config::<Kit>().unwrap().clone();
+            let dt = b.dt();
             let a = b.actor_mut(i).content_mut().get_or_default::<Active>();
             let iv = n(&c.bb, "svash2_s_3[cost].interval", 2.).max(0.1);
-            a.dp += 1. / 30.;
-            a.reveal += 1. / 30.;
+            a.dp += dt;
+            a.reveal += dt;
             let reveal = a.reveal >= 0.25 - 1e-9;
             if reveal {
                 a.reveal = 0.

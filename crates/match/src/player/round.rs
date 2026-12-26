@@ -152,9 +152,9 @@ impl Match {
         input["colOffset"] = json!(col_offset);
         if reached {
             input["bonds"] = bond_snapshot(&self.bonds_view(seat));
-            // The simulation starts the support battle with the
-            // player's fixed and temporary layers from their own
-            // battle. Layer counts stay fixed throughout support.
+            // The support battle starts with the player's fixed and
+            // temporary layers from their own battle. Layer counts
+            // stay fixed throughout support.
             for (id, n) in self.players[seat].pending_temp_layers.iter().flatten() {
                 if input["bonds"][id]["active"] == true && *n > 0. {
                     input["bonds"][id]["tempLayers"] = json!(n);

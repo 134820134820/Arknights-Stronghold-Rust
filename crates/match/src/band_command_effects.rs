@@ -29,6 +29,8 @@ pub(crate) fn shop_discount_progress(counters: &Map<String, Value>, level: i32) 
 }
 
 pub(crate) struct CommandPlan {
+    /// Active bonds or who stands on the board chose the outcome.
+    pub reads_lineup: bool,
     pub cooldown: Option<f64>,
     action: CommandAction,
 }
@@ -336,12 +338,25 @@ impl Match {
                 }
                 _ => continue,
             };
-            return Some(CommandPlan { cooldown, action });
+            let reads_lineup = matches!(
+                key,
+                "skill_act_bond_grow_garr_cnt"
+                    | "skill_sell_char_bond_layer"
+                    | "skill_refresh_shop_board_char"
+            );
+            return Some(CommandPlan {
+                reads_lineup,
+                cooldown,
+                action,
+            });
         }
         None
     }
 
     pub(crate) fn apply_command_plan(&mut self, seat: usize, plan: CommandPlan) {
+        if plan.reads_lineup {
+            self.lineup(seat);
+        }
         match plan.action {
             CommandAction::Mark(data) => self.mark_command(seat, data),
             CommandAction::Discount(data) => self.players[seat].command_discounts.push(data),
@@ -601,7 +616,7 @@ impl Match {
                     bump(&mut ps.round, "command:promote", 1.);
                     if number(&ps.round["command:promote"]) <= number(&p["n"]) {
                         for _ in 0..int(&p["count"]).unwrap_or(0) {
-                            // 二重奏 「获得1次额外的晋升奖励」: a promotion reward too.
+                            // 二重奏 also grants a promotion reward.
                             if self.push_reward_offer(seat, "command", None, None, None, None) {
                                 self.mark_promotion_offer(seat);
                             }

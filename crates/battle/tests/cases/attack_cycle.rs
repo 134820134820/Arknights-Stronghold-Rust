@@ -28,12 +28,12 @@ fn spawn(key: &str, time: f64, count: u32) -> Value {
 
 // The operator's 1.2-second attack strikes at 0.566667 seconds at base speed.
 fn varkis() -> Value {
-    json!({"default": {"T":1.2,"s":1,"event":0.566667,"wait":1,"mas":1,"preDelay":0,"interrupt":0,"model":2,"clip":"Attack"},
+    json!({"default": {"T":1.2,"s":1,"event":17. / 30.,"wait":1,"mas":1,"preDelay":0,"interrupt":0,"model":2,"clip":"Attack"},
         "skills": {}})
 }
 // The enemy's 1.9-second melee attack strikes at 0.733333 seconds before scaling, capped at 1.1 times base duration.
 fn bigbo() -> Value {
-    json!({"T":1.9,"s":1,"event":0.733333,"wait":1,"mas":1.1,"preDelay":0,"interrupt":0,"model":2,"clip":"Attack2"})
+    json!({"T":1.9,"s":1,"event":22. / 30.,"wait":1,"mas":1.1,"preDelay":0,"interrupt":0,"model":2,"clip":"Attack2"})
 }
 
 /// `op_windup`: varkis's attackWindup (and varkis moved to (10,8), facing the route's first tile (10,9), where a crate
@@ -143,7 +143,7 @@ fn operator_strikes_after_its_wind_up_with_the_cooldown_set_at_the_cast() {
 
 // A 0.2 s stun 5 ticks into the wind-up: the attack is lost (no strike at +18), the cooldown set at the cast start
 // keeps its progress (it pauses while stunned), so the next cast waits for it — 1.2 s of countdown from the
-// cast, 36 ticks, plus the stunned ticks — instead of winding up again as soon as the stun ends.
+// cast, 36 ticks, plus the stunned ticks.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn operator_stun_in_the_wind_up_loses_the_attack_and_keeps_the_cooldown() {
@@ -220,8 +220,8 @@ fn operator_lost_target_clears_the_cooldown_and_recasts() {
 }
 
 // bigbo: I = 6, k = min(6 / 1.9, 1.1) = 1.1, speed f32(1 / 1.1) = 0.909091, step 0.0303030; 0.733333 ÷ step =
-// 24.2 → the 25th step passes the event → the strike 25 ticks after the cast start (the step-1 countdown gave 25 as
-// well); the cooldown is the full 6 s from the cast start.
+// 24.2 → the 25th step passes the event → the strike 25 ticks after the cast start; the cooldown is the full 6 s
+// from the cast start.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn enemy_model_2_strikes_on_the_animation_frame_with_the_cooldown_set_at_the_cast() {
@@ -239,13 +239,13 @@ fn enemy_model_2_strikes_on_the_animation_frame_with_the_cooldown_set_at_the_cas
         }
     }
     assert_eq!(struck.map(|t| t - t0), Some(25));
-    // the cooldown was not restarted by the strike: 6 s − 25 ticks
+    // the cooldown runs from the cast: 6 s − 25 ticks are left
     let cd = row(&b, i).0;
     assert!((cd - (6. - 25. / 30.)).abs() < 1e-6, "{cd}");
 }
 
 // bigbo stunned 0.2 s 5 ticks into its wind-up: no strike, the cooldown (6 s from the cast) runs on — the next cast
-// comes about 180 ticks after the first, not right after the stun (the step-1 rule wound up again at once).
+// comes about 180 ticks after the first.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn enemy_model_2_stun_in_the_wind_up_spends_the_cooldown() {
@@ -301,7 +301,7 @@ fn enemy_model_2_lost_target_clears_the_cooldown() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn enemy_model_2_timer_strike_counts_round_to_int_frames() {
     let key = "enemy_2004_balloon";
-    let t = json!({"T":1.333333,"s":1,"event":0.7,"wait":0,"mas":1,"preDelay":0.63,"interrupt":0,"model":2,"clip":"Attack"});
+    let t = json!({"T":40. / 30.,"s":1,"event":0.7,"wait":0,"mas":1,"preDelay":0.63,"interrupt":0,"model":2,"clip":"Attack"});
     let mut b = build(json!([spawn(key, 0., 1)]), None, Some((key, t)));
     let (t0, _) = until_cast(&mut b, |b| find(b, key), 60 * 30);
     let i = find(&b, key).unwrap();
@@ -577,8 +577,8 @@ fn the_attack_end_hook_comes_when_the_cast_ends() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn three_part_begin_only_on_the_first_attack_of_a_stay() {
-    let w = json!({"default": {"T":1,"s":1,"event":0.133333,"wait":1,"mas":-1,"preDelay":0,"interrupt":0,"model":2,
-        "three": {"begin":0.133333,"first":1,"end":0,"min":-1}}, "skills": {}});
+    let w = json!({"default": {"T":1,"s":1,"event":4. / 30.,"wait":1,"mas":-1,"preDelay":0,"interrupt":0,"model":2,
+        "three": {"begin":4. / 30.,"first":1,"end":0,"min":-1}}, "skills": {}});
     let mut b = build(json!([spawn("enemy_1001_bigbo", 0., 1)]), Some(w), None);
     let mut strikes = vec![];
     let (mut cast, mut prev_cd, mut prev_attacks) = (None::<u32>, row(&b, OP).0, 0);
@@ -620,7 +620,7 @@ fn branch_s2_later_attacks_strike_on_skill_2_loop() {
         .take();
     spec["version"] = support::pack().version().into();
     let mut data = crate::resolve(&spec);
-    data["unit"]["units"][0][0]["definition"]["attackWindup"]["skills"]["skchr_branch_2"] = json!({"T":1.533333,"s":1,
+    data["unit"]["units"][0][0]["definition"]["attackWindup"]["skills"]["skchr_branch_2"] = json!({"T":46. / 30.,"s":1,
         "event":0.8,"wait":1,"mas":1,"preDelay":0,"interrupt":0,"model":2,"clip":"Skill_2_Loop","select":1});
     let mut b = support::build(&spec, &data).unwrap();
     b.hooks_mut().on_battle_start.on(0, false, |b| {
@@ -693,10 +693,10 @@ fn disarm_in_the_wind_up_interrupts_the_attack_and_keeps_the_cooldown() {
         .get::<EndCalls>()
         .map_or(vec![], |e| e.0.clone());
     assert_eq!(ends.last(), Some(&(cast + 5)), "{ends:?}");
-    // the next cast: when the cooldown is over (+36)
+    // the next cast: when the cooldown is over (+36), seen on the frame after
     let (t, cd) = until_cast(&mut b, |_| Some(OP), 60);
     assert!((cd - 1.2).abs() < 1e-12);
-    assert_eq!(cast + 18 + t, cast + 36);
+    assert_eq!(cast + 18 + t, cast + 37);
 }
 
 #[derive(Debug, Default)]

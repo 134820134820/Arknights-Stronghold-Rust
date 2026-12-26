@@ -1,8 +1,12 @@
 use crate::support;
 
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, DT, DamageEvent, SkillActivation, SpGainOptions, SpSource};
+use simcore_engine::engine::{
+    Battle, DamageEvent, Frame, SkillActivation, SpGainOptions, SpSource,
+};
 use simcore_model::combat::DamageType;
+
+const DT: f64 = Frame::FIELD.seconds;
 
 /// `unit` on (9,3) facing right; `enemies` spawn at 0.1 s on row 9 and barely move.
 fn field(
@@ -11,10 +15,29 @@ fn field(
     enemies: &[&str],
     edit: impl FnOnce(&mut Value),
 ) -> Battle {
+    build_field(pack, unit, enemies, false, edit)
+}
+
+/// `leader`: in a leader battle, on its clock, `unit` on (3,8) and the enemies' row 3.
+fn build_field(
+    pack: &simcore::pack::Pack,
+    unit: Option<(&str, usize)>,
+    enemies: &[&str],
+    leader: bool,
+    edit: impl FnOnce(&mut Value),
+) -> Battle {
     let mut spec = crate::base_spec();
+    if leader {
+        spec["kind"] = json!("boss");
+        spec["round"] = json!(14);
+        spec["boss"] = json!({"poolMax":99_600_000,"poolHp":99_600_000});
+        spec["rect"] = json!({"r0":0,"r1":5,"c0":0,"c1":20});
+        spec["stageId"] = json!("act3autochess_m01");
+    }
+    let (row, col) = if leader { (3, 8) } else { (9, 3) };
     if let Some((chess, skill)) = unit {
         spec["players"][0]["units"] = json!([{
-            "uid": 1, "kind": "chess", "chessId": chess, "row": 9, "col": 3, "dir": "RIGHT",
+            "uid": 1, "kind": "chess", "chessId": chess, "row": row, "col": col, "dir": "RIGHT",
             "items": [], "skillIndex": skill, "potential": 6
         }]);
         if chess.starts_with("char_") {
@@ -23,8 +46,8 @@ fn field(
             pick["diy"] = json!({"charId":chess, "skillIndex":skill});
         }
     }
-    spec["routes"][0]["start"] = json!([9, 9]);
-    spec["routes"][0]["end"] = json!([9, 2]);
+    spec["routes"][0]["start"] = json!([row, col + 6]);
+    spec["routes"][0]["end"] = json!([row, col - 1]);
     spec["spawns"] = json!(
         enemies
             .iter()
@@ -87,6 +110,44 @@ fn enemy_apoptosis_starts_one_tick_after_burst_then_pulses_fifteen_times() {
             800. * ticks as f64,
             "frame {frame}"
         );
+    }
+}
+
+/// 凋亡 on an operator: 100 arts damage and 1 SP on the frame after the burst, then every second, fifteen in all.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn operator_apoptosis_starts_one_tick_after_burst_then_pulses_fifteen_times() {
+    let pack = support::pack();
+    let mut b = field(
+        pack,
+        Some(("chess_char_4_07_a", 1)),
+        &["enemy_1007_slime"],
+        |_| {},
+    );
+    let j = spawned(&mut b, 1)[0];
+    b.gain_skill_points(0, 20., SpSource::Init, SpGainOptions::IGNORE_LOCK);
+    assert!(!b.actors()[0].active);
+    let sp = b.actors()[0].skill_points();
+    assert!(sp > 15.);
+    #[derive(Debug, Default)]
+    struct Pulses(Vec<f64>);
+    b.hooks_mut().on_damage_landing.on(0, false, |b, i, d, _| {
+        if i == 0 && d.tags.contains(&"apoptosis") {
+            let sp = b.actors()[0].skill_points();
+            b.content_mut().get_or_default::<Pulses>().0.push(sp);
+        }
+    });
+    b.after_effect(0., false, move |b| {
+        let mut d = DamageEvent::new(Some(j), DamageType::Element, 2000.);
+        d.element = Some("apoptosis");
+        b.deal_damage(0, d);
+    });
+    for frame in 0_usize..=448 {
+        step(&mut b, 1);
+        let ticks = frame.div_ceil(30).min(15);
+        let pulses = b.content().get::<Pulses>().map_or(vec![], |p| p.0.clone());
+        assert_eq!(pulses.len(), ticks, "frame {frame}");
+        assert!((b.actors()[0].skill_points() - (sp - ticks as f64)).abs() < 1e-6, "frame {frame}");
     }
 }
 
@@ -166,8 +227,8 @@ fn yu_s2_teleports_four_ticks_after_damage() {
             damage.get_or_insert(frame);
         }
         if b.actors()[j].tile() == (9, 3) {
-            assert_eq!(damage, Some(16));
-            assert_eq!(frame, 20);
+            assert_eq!(damage, Some(17));
+            assert_eq!(frame, 21);
             return;
         }
     }
@@ -176,14 +237,14 @@ fn yu_s2_teleports_four_ticks_after_damage() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn normal_attacks_follow_rounded_frames_for_both_sides() {
+fn normal_attacks_wait_out_the_cooldown_and_a_frame_on_both_sides() {
     let pack = support::pack();
-    for (seconds, frames) in [
-        (1.074, 32),
-        (0.915, 27),
-        (1.05, 32),
-        (0.678, 20),
-        (2.85, 86),
+    for (seconds, unit, enemy) in [
+        (1.074, 32, 34),
+        (0.915, 27, 29),
+        (1.05, 32, 33),
+        (0.678, 20, 20),
+        (2.85, 86, 87),
     ] {
         let mut b = field(
             pack,
@@ -214,7 +275,7 @@ fn normal_attacks_follow_rounded_frames_for_both_sides() {
         }
         for (side, hits) in attacks.iter().enumerate() {
             assert!(
-                hits.len() >= 3 && hits.windows(2).all(|p| p[1] - p[0] == frames),
+                hits.len() >= 3 && hits.windows(2).all(|p| p[1] - p[0] == [unit, enemy][side]),
                 "{seconds} side {side}: {hits:?}"
             );
         }
@@ -223,9 +284,9 @@ fn normal_attacks_follow_rounded_frames_for_both_sides() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn spider_full_seconds_do_not_gain_a_tick() {
+fn full_seconds_gain_the_frame_the_next_attack_is_seen_on() {
     let pack = support::pack();
-    for (seconds, frames) in [(1., 30), (3., 90)] {
+    for (seconds, frames) in [(1., 32), (3., 91)] {
         let mut b = field(
             pack,
             Some(("char_300_phenxi", 2)),
@@ -252,7 +313,7 @@ fn spider_full_seconds_do_not_gain_a_tick() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn attack_period_rounds_only_the_cooldown() {
+fn the_attack_cooldown_is_the_exact_interval() {
     let pack = support::pack();
     let mut b = field(
         pack,
@@ -263,11 +324,11 @@ fn attack_period_rounds_only_the_cooldown() {
     let enemy = spawned(&mut b, 1)[0];
     for i in [0, enemy] {
         let a = b.actor_mut(i);
-        for (seconds, frames) in [(1.074, 32.), (0.915, 27.), (1.05, 32.), (0.678, 20.)] {
+        for seconds in [1.074, 0.915, 1.05, 0.678] {
             a.replace_base_attack_interval(seconds);
             a.start_attack_interval();
             assert!((a.interval() - seconds).abs() < 1e-9, "{}", a.interval());
-            assert!((a.attack_cooldown() - frames * DT).abs() < 1e-9);
+            assert!((a.attack_cooldown() - seconds).abs() < 1e-9);
         }
     }
 }
@@ -281,7 +342,7 @@ fn track_hits(b: &mut Battle, tag: &'static str) -> std::rc::Rc<std::cell::RefCe
         .on(1000, false, move |b, _, hit| {
             if hit.tags.contains(&tag) {
                 log.borrow_mut()
-                    .push(((b.time() - start) / DT).round() as i32);
+                    .push(((b.time() - start) / b.dt()).round() as i32);
             }
         });
     frames
@@ -446,7 +507,7 @@ fn clemnt_salvo_waits_a_full_period_before_each_impact() {
     let mut hit = DamageEvent::new(Some(0), DamageType::Element, 2000.);
     hit.element = Some("erosion");
     b.deal_damage(j, hit);
-    // Launch at tick 0. The half-second audio cue must not deal damage.
+    // Launch at tick 0. The first impact is on tick 31.
     step(&mut b, 31);
     assert!(hits.borrow().is_empty());
     step(&mut b, 65);
@@ -575,7 +636,7 @@ fn ulpia_anchor_hits_and_moves_only_on_arrival() {
             "distance {distance}, left {}",
             b.actors()[0].time_left
         );
-        // Standing down after S3 is a separate action, not extra skill uptime.
+        // Standing down after S3 is a separate action.
         let marker = b
             .actors()
             .iter()
@@ -903,7 +964,7 @@ fn special_attacks_use_the_frame_aligned_period() {
             }
         }
         assert!(
-            hits.len() >= 3 && hits.windows(2).all(|p| p[1] - p[0] == 20),
+            hits.len() >= 3 && hits.windows(2).all(|p| p[1] - p[0] == 22),
             "{key}: {hits:?}"
         );
     }
@@ -1023,7 +1084,7 @@ fn birth_starts_early_even_without_a_route_preview() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn bounty_alone_in_an_invalid_slot_inherits_its_preview() {
-    // No ordinary enemy for h02 action 0. Changing the bounty route must not lose the preview.
+    // No ordinary enemy for h02 action 0. The bounty keeps the preview on either route.
     for route in [1, 0] {
         let rows = json!([
             {"time":3,"enemyKey":"enemy_1005_yokai_2","routeIndex":9,"actionIndex":9},
@@ -1042,11 +1103,94 @@ fn bounty_alone_in_an_invalid_slot_inherits_its_preview() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn split_action_previews_only_its_first_nominal_enemy() {
     // The later run starts its entrance first, but the appended bounty owns
-    // the only preview pair at 0 and 0.3. There is no negative offset.
+    // the only preview pair at 0 and 0.3.
     let rows = json!([
         {"time":3.5,"enemyKey":"enemy_10043_sailor","routeIndex":3,"actionIndex":3},
         {"time":5,"enemyKey":"enemy_1116_liprr","routeIndex":2,"actionIndex":2},
         {"time":3,"enemyKey":"enemy_1007_slime","tag":"bounty","routeIndex":3,"actionIndex":3}
     ]);
     assert_eq!(three_arrivals("act3autochess_04", 4, rows), [165, 181, 242]);
+}
+
+/// Waits given in seconds, and one given in frames, on the 0.05 s frame of a leader battle.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn projectile_waits_follow_the_leader_battle_clock() {
+    let pack = support::pack();
+    let start = |chess, skill, x| {
+        let mut b = build_field(pack, Some((chess, skill)), &["enemy_1007_slime"], true, |_| {});
+        assert_eq!(b.dt(), 0.05);
+        let j = spawned(&mut b, 1)[0];
+        b.actor_mut(j).set_position((x, 3.));
+        (b, j)
+    };
+    let open = |b: &mut Battle| {
+        b.gain_skill_points(0, 100., SpSource::Init, SpGainOptions::IGNORE_LOCK);
+        for _ in 0..60 {
+            if b.actors()[0].skill_casts() > 0 || b.activate_ready_skill(0, SkillActivation::StoredCharge) {
+                return;
+            }
+            step(b, 1);
+        }
+        panic!("the skill never opened");
+    };
+    let gaps = |hits: &[i32]| hits.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+
+    // 克莱门莎 S3: a second and a frame each.
+    let (mut b, j) = start("chess_char_6_04_a", 2, 10.);
+    open(&mut b);
+    step(&mut b, 10);
+    let hits = track_hits(&mut b, "clemnt:bomb");
+    let mut hit = DamageEvent::new(Some(0), DamageType::Element, 2000.);
+    hit.element = Some("erosion");
+    b.deal_damage(j, hit);
+    step(&mut b, 70);
+    hits.borrow_mut().dedup();
+    assert_eq!(&*hits.borrow(), &[21, 42, 63]);
+
+    // 克莱门莎 S2: ten frames, then a second each.
+    let (mut b, j) = start("chess_char_6_04_a", 1, 11.);
+    let hits = track_hits(&mut b, "clemnt:vortex");
+    open(&mut b);
+    let (mut carried, mut stopped) = (false, None);
+    for frame in 0..140 {
+        step(&mut b, 1);
+        let on = b.actors()[j].buffs().iter().any(|x| x.key.starts_with("clemnt:carry:"));
+        if carried && !on {
+            stopped.get_or_insert(frame);
+        }
+        carried |= on;
+    }
+    let stopped = stopped.unwrap();
+    assert_eq!(&hits.borrow()[..3], &[stopped + 30, stopped + 50, stopped + 70]);
+
+    // 雷子 S3: 0.28 s between the four currents, 0.6 s before one hits again.
+    let (mut b, _) = start("char_1043_leizi2", 2, 9.);
+    let hits = track_hits(&mut b, "leizi2:current");
+    open(&mut b);
+    step(&mut b, 50);
+    assert_eq!(gaps(&hits.borrow()[..4]), [6, 6, 6]);
+    let (mut b, j) = start("char_1043_leizi2", 2, 9.);
+    let hits = track_hits(&mut b, "leizi2:current");
+    open(&mut b);
+    while hits.borrow().is_empty() {
+        step(&mut b, 1);
+    }
+    b.actor_mut(j).set_position((9., 4.));
+    step(&mut b, 27);
+    assert_eq!(gaps(&hits.borrow()), [13, 13]);
+
+    // 余 S2: 0.13 s.
+    let (mut b, j) = start("chess_char_4_07_a", 1, 9.);
+    let hp = b.actors()[j].hp();
+    open(&mut b);
+    let mut damage = None;
+    let teleported = (1..=30).find(|&frame| {
+        step(&mut b, 1);
+        if b.actors()[j].hp() < hp {
+            damage.get_or_insert(frame);
+        }
+        b.actors()[j].tile() == (3, 8)
+    });
+    assert_eq!(teleported.unwrap() - damage.unwrap(), 3);
 }

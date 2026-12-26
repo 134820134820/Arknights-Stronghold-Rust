@@ -26,7 +26,7 @@ pub(super) fn fire(battle: &mut simcore_engine::engine::Battle, target: usize) {
         .map(|grant| (roster.start + grant.unit, grant.grant))
         .collect();
     for (unit, grant) in grants {
-        if battle.in_current_or_base_range(unit, target) {
+        if battle.in_garrison_range(unit, target, true) {
             LayerGrant::give(battle, grant, unit, None);
         }
     }

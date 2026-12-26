@@ -1,7 +1,7 @@
 use super::{tier5::*, *};
 use crate::professions::ReaperHealScale;
 use serde_json::json;
-use simcore_engine::engine::{Actor, AttackPath, Battle, Buff, DT, DamageEvent, Flag, InjuryDodge};
+use simcore_engine::engine::{Actor, AttackPath, Battle, Buff, DamageEvent, Flag, InjuryDodge};
 use simcore_model::{clip::playback_scale, wave_content::event_steps_from};
 use std::cell::Cell;
 
@@ -78,8 +78,6 @@ pub(super) fn configure(
     let first = &d["namedTalents"][0]["bb"];
     let second = &d["namedTalents"][1]["bb"];
     skill.kind = SkillKind::Ammo;
-    // The last bullet's attack plays out before the skill ends.
-    skill.finish_ammo_cycle = true;
     skill.duration = 0.;
     let default_ammo = match skill.id.as_str() {
         S1 => 8.,
@@ -289,6 +287,8 @@ fn close(b: &mut Battle, i: usize) {
 }
 
 fn tick_closing(b: &mut Battle, i: usize) {
+    let frame = b.frame();
+    let dt = b.dt();
     let a = &b.actors()[i];
     let Some(closing) = a.content().get::<State>().and_then(|s| s.closing.as_ref()) else {
         return;
@@ -311,8 +311,8 @@ fn tick_closing(b: &mut Battle, i: usize) {
             let scale = playback_scale(CLOSING_CLIP, Some(CLOSING_CLIP), None, a.interval(), slow);
             Clip {
                 frame: 0,
-                strike: event_steps_from(CLOSING_EVENT, 0., 1. / scale as f32),
-                end: (CLOSING_CLIP * scale / DT).round() as u32,
+                strike: event_steps_from(frame, CLOSING_EVENT, 0., 1. / scale as f32),
+                end: (CLOSING_CLIP * scale / dt).round() as u32,
             }
         }
     };
@@ -350,12 +350,13 @@ fn verdict(b: &mut Battle, i: usize, marked: Vec<usize>) {
 fn followup_gap(a: &Actor) -> u32 {
     let skill = a.skill_definition().filter(|_| a.active).map(|k| k.id.as_str());
     let (clip, first, second, cap) = match skill {
-        Some(S2) => (1.3, 0.4, 0.533333, 1.),
-        Some(S3) => (1.633333, 0.266667, 0.366667, 1.2),
-        _ => (1.3, 0.3, 0.366667, 1.),
+        Some(S2) => (1.3, 0.4, 16. / 30., 1.),
+        Some(S3) => (49. / 30., 8. / 30., 11. / 30., 1.2),
+        _ => (1.3, 0.3, 11. / 30., 1.),
     };
     let speed = 1. / playback_scale(clip, None, Some(cap), a.interval(), a.slow_down()) as f32;
-    event_steps_from(second, 0., speed) - event_steps_from(first, 0., speed)
+    let frame = a.frame();
+    event_steps_from(frame, second, 0., speed) - event_steps_from(frame, first, 0., speed)
 }
 
 fn install_talents(b: &mut Battle, unit: usize) {
@@ -383,6 +384,7 @@ fn install_talents(b: &mut Battle, unit: usize) {
     b.hooks_mut()
         .on_attack
         .on_owned(unit, 0, false, |b, i, _, _, _| {
+            let dt = b.dt();
             if b.hook_owner() != Some(i) {
                 return;
             }
@@ -399,7 +401,7 @@ fn install_talents(b: &mut Battle, unit: usize) {
             }
             let gap = followup_gap(&b.actors()[i]);
             let attack = b.actors()[i].attack_count();
-            b.after_effect(f64::from(gap) * DT, false, move |b| {
+            b.after_effect(f64::from(gap) * dt, false, move |b| {
                 let a = &b.actors()[i];
                 if !a.alive
                     || a.is_hidden()

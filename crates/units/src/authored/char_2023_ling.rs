@@ -369,7 +369,7 @@ pub(super) fn install(h: &mut Hooks) {
             for j in standing(b, i) {
                 sync_strike(b, j, c.targets);
             }
-            // Recycle pre-delay in skchr_ling_2.
+            // S2 recalls the summons below `recall_hp` after 1.2 s.
             b.after_effect(1.2, false, move |b| {
                 if !b.actors()[i].alive || b.actors()[i].hidden {
                     return;

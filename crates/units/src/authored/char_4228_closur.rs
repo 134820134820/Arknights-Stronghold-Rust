@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DeathReason, Flag, RedeployCost};
+use simcore_engine::engine::{Battle, Buff, DeathReason, Flag, RedeployCost};
 use simcore_model::grid::Tile;
 use std::collections::BTreeMap;
 
@@ -278,11 +278,12 @@ fn recover(b: &mut Battle, i: usize, owner: usize, deployment: u32) {
 }
 
 fn tick_supply(b: &mut Battle, i: usize) {
+    let dt = b.dt();
     let dp = &mut b.actor_mut(i).content_mut().get_or_default::<State>().dp;
     if dp.interval <= 0. || dp.step <= 0. {
         return;
     }
-    dp.elapsed += DT;
+    dp.elapsed += dt;
     let mut produced = 0.;
     // At most 8 payouts per tick.
     for _ in 0..8 {

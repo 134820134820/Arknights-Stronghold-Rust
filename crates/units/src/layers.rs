@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn layer_decides_the_mod_key() {
         let s = skill();
-        // 卡涅利安 S2-like: base_attack_time −0.6 is seconds (ADDITION), not a ratio
+        // 卡涅利安 S2-like: base_attack_time −0.6 as an ADDITION is in seconds
         assert_eq!(
             layer_mod(&s, "base_attack_time", Some(-0.6)),
             Some(("batFlat", -0.6))

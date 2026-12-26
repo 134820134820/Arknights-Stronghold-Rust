@@ -38,8 +38,15 @@ fn rushing(actor: &Actor) -> bool {
     actor.buffs().iter().any(|b| b.key == "ab:rush")
 }
 
+/// Its first form walking and rushing, then the reborn one walking and rushing.
+fn mode(actor: &Actor) -> usize {
+    2 * usize::from(actor.content().get::<Reborn>().is_some()) + usize::from(rushing(actor))
+}
+
 // Rebirth resets Rush to its initial cooldown and grants a window of invincibility.
 fn finish(actor: &mut Actor, p: &Params) {
+    let mode = mode(actor);
+    actor.switch_enemy_mode(mode);
     actor.finish_enemy_rebirth(p.rebirth_ratio);
     set_skill_timer(actor, "Rush", num(&p.rush, "initCooldown", 0.));
     if p.invincible > 0. {
@@ -76,6 +83,10 @@ pub(super) const HOOKS: Hooks = Hooks {
     // The rebirth completes when its buff expires.
     buff_expired: Some(|battle, source, ability, key| {
         let actor = battle.actor_mut(source);
+        if key == "ab:rush" {
+            let mode = mode(actor);
+            switch_mode(actor, mode);
+        }
         if key == REBORN
             && actor.is_alive()
             && let Some(p) = ability.config::<Params>()
@@ -125,7 +136,10 @@ pub(super) const HOOKS: Hooks = Hooks {
         on_skill_event(battle, source, "Rush", cast, move |battle| {
             let mut buff = Buff::new("ab:rush", json!({"movePct": speed})); // a multiplier
             buff.left = duration;
-            battle.actor_mut(source).put(buff);
+            let actor = battle.actor_mut(source);
+            actor.put(buff);
+            let mode = mode(actor);
+            actor.switch_enemy_mode(mode);
         });
         Some(cast)
     }),

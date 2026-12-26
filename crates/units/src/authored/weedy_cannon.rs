@@ -161,15 +161,15 @@ fn install_cannon(b: &mut Battle, j: usize) {
             b.actor_mut(i).put(m);
         }
         if c.iv > 0. && c.sp > 0. {
-            let tick = b.tick;
+            let (tick, dt) = (b.tick, b.dt());
             let clock = &mut b.actor_mut(j).content_mut().get_or_default::<Clock>().0;
-            clock.run(tick, true);
+            clock.run(dt, tick, true);
             let mut count = 0;
             while clock.seconds + 1e-9 >= c.iv {
                 clock.seconds -= c.iv;
                 count += 1;
             }
-            let next = clock.reaches(c.iv);
+            let next = clock.reaches(dt, c.iv);
             for _ in 0..count {
                 b.gain_skill_points(i, c.sp, SpSource::Talent, SpGainOptions::default());
             }

@@ -80,7 +80,7 @@ fn update(b: &mut Battle, i: usize, active: bool) {
             && a.is_alive()
             && !a.is_hidden()
             && match aura.targets {
-                Targets::Operators => !a.is_enemy() && !a.is_device(),
+                Targets::Operators => a.is_default_ally(),
                 Targets::OtherEnemies => j != i && a.is_enemy(),
                 Targets::GroundPeers => j != i && a.is_enemy() && !a.is_flying(),
                 Targets::Phalanx => {

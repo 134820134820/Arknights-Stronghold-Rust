@@ -2,7 +2,7 @@ use super::*;
 
 /// ForeverEnhance is a 1 s cast that adds its stack 0.333333 s in. The swordsman cannot attack during the cast.
 const CLIP: f64 = 1.0;
-const ENHANCE: f64 = 0.333333;
+const ENHANCE: f64 = 10. / 30.;
 const SKILL: &str = "ForeverEnhance";
 
 /// How many times it can cast ForeverEnhance: it starts with full SP, each cast costs 1 and none is recovered.
@@ -55,11 +55,12 @@ fn enhance(e: &mut Actor, speed: f64, atk: f64) {
 /// stunned, frozen, asleep, levitated or pushed. A failed attempt costs nothing and waits for the next interval.
 /// The SP runs out before the stacks reach their cap (10 or 15).
 fn tick(b: &mut Battle, i: usize, p: &Params) {
+    let dt = b.dt();
     let now = b.time();
     let e = b.actor_mut(i);
     tick_skill(e, SKILL, 0.);
     let c = e.content_mut().get_or_default::<Charge>();
-    c.elapsed += DT;
+    c.elapsed += dt;
     if c.elapsed < p.interval - 1e-9 {
         return;
     }

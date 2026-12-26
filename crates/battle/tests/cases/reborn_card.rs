@@ -94,7 +94,7 @@ fn indomitable_card_returns_through_the_seat_poll_for_free() {
     }
 }
 
-// The template has no once-per-frame guard: a second knock-out at the same moment rolls again.
+// A second knock-out at the same moment rolls again.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn second_knock_out_at_the_same_moment_rolls_again() {
@@ -200,8 +200,8 @@ fn egir_opening_revives_skip_members_holding_a_card() {
     );
 }
 
-// 阿戈尔's free revives are spent as the cards are handed out (max_free_respawn_cnt 3), not when the pieces stand up
-// again: of four members knocked out together, three hold cards and one gets none.
+// 阿戈尔's free revives are spent as the cards are handed out (max_free_respawn_cnt 3): of four members
+// knocked out together, three hold cards and one gets none.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn egir_free_revives_are_spent_when_the_card_is_handed_out() {
@@ -224,7 +224,7 @@ fn egir_free_revives_are_spent_when_the_card_is_handed_out() {
     assert_eq!(cards, 3);
 }
 
-// 突袭: a revive through the card counts as a revive (the timer was zeroed, not running), so the member jumps.
+// 突袭: a revive through the card counts as a revive, so the member jumps.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn raid_member_back_through_the_card_jumps() {
@@ -299,7 +299,7 @@ fn indomitable_sp_skips_the_fallen_even_when_already_revived() {
 #[derive(Debug)]
 struct Revived(f64);
 
-const WEEDY: &str = "chess_char_4_05_a"; // 温蒂: MELEE, trait "可以放置于远程位"
+const WEEDY: &str = "chess_char_4_05_a"; // 温蒂: MELEE, placeable on ranged tiles
 
 // A melee piece whose trait lets it stand on ranged tiles can be redeployed on either kind, so its
 // revive card brings it back onto a ranged-only tile.
@@ -332,7 +332,7 @@ fn a_melee_piece_placeable_on_ranged_tiles_returns_to_a_ranged_only_tile() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn cocoon_limits_are_shared_per_wearer_not_per_item() {
+fn cocoon_copies_share_one_limit_per_wearer() {
     let plain = "chess_item_4_08_e_a";
     let gold = "chess_item_4_08_e_b";
     for items in [[plain, gold], [gold, plain], [gold, gold], [plain, plain]] {

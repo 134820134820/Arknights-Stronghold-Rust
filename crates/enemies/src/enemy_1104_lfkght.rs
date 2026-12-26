@@ -95,8 +95,7 @@ fn weakest_target(battle: &Battle) -> Option<usize> {
         .iter()
         .enumerate()
         .filter(|(_, actor)| {
-            !actor.is_enemy()
-                && !actor.is_device()
+            actor.is_default_ally()
                 && actor.is_alive()
                 && !actor.buffs().iter().any(|buff| buff.key == "reg:weaken")
         })

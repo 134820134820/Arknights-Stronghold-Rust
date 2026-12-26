@@ -130,6 +130,30 @@ impl Actor {
 }
 
 impl Battle {
+    /// A pursuing summon's other form: its reach, its block and what else its attack changes. The attack under way
+    /// is cut off and the new form's is ready at once.
+    pub fn set_pursuit_form(
+        &mut self,
+        i: usize,
+        range: f64,
+        block: f64,
+        change: impl FnOnce(&mut UnitContent),
+    ) {
+        self.interrupt_attack_for_skill(i);
+        let a = &mut self.actors[i];
+        if let Some(pursuit) = &mut a.pursuit {
+            pursuit.range = range;
+        }
+        if let Some(unit) = &mut a.op {
+            change(Rc::make_mut(unit));
+        }
+        a.base.block = block;
+        a.recalc();
+        a.reset_attack_cooldown();
+    }
+}
+
+impl Battle {
     /// Attach the pursuit profile immediately after spawning a mobile token. Returns its birth targets.
     pub fn start_pursuit(
         &mut self,
@@ -258,6 +282,7 @@ impl Battle {
             || a.flag(Flag::Stun)
             || a.flag(Flag::NoMove)
             || a.is_blocking()
+            || a.cast_open.is_some()
             || a.s.speed <= 0.
             || self.time() - a.last_attack_at < 0.35 - EPS)
         {
@@ -336,7 +361,7 @@ impl Battle {
         let Some(r) = p.route.as_mut() else {
             return;
         };
-        let mut budget = a.s.speed * 0.5 * DT;
+        let mut budget = a.s.speed * 0.5 * self.dt();
         let start = a.tile();
         let (mut x, mut y) = (a.x, a.y);
         while budget > EPS {
@@ -422,34 +447,60 @@ mod tests {
         let start = (0, 0);
         trace.search(0., &grid, start, &mut path, || Some((20, (0, 1))));
         assert!(path.is_none());
-        trace.search(DT, &grid, start, &mut path, || Some((30, (1, 0))));
+        trace.search(Frame::FIELD.seconds, &grid, start, &mut path, || {
+            Some((30, (1, 0)))
+        });
         assert_eq!(path.as_ref().unwrap().target, Some(30));
-        trace.search(2. * DT, &grid, start, &mut path, || {
+        trace.search(2. * Frame::FIELD.seconds, &grid, start, &mut path, || {
             panic!("new target is on cooldown")
         });
 
-        let due = 1. + DT;
+        let due = 1. + Frame::FIELD.seconds;
         trace.search(due, &grid, start, &mut path, || Some((30, (1, 0))));
-        trace.search(due + DT, &grid, start, &mut path, || Some((30, (1, 1))));
-        assert_eq!(path.as_ref().unwrap().tiles.last(), Some(&(1, 1)));
-        trace.search(due + 2. * DT, &grid, start, &mut path, || {
-            Some((30, (0, 1)))
+        trace.search(due + Frame::FIELD.seconds, &grid, start, &mut path, || {
+            Some((30, (1, 1)))
         });
         assert_eq!(path.as_ref().unwrap().tiles.last(), Some(&(1, 1)));
-        trace.search(due + 3. * DT, &grid, start, &mut path, || {
-            Some((20, (0, 1)))
-        });
+        trace.search(
+            due + 2. * Frame::FIELD.seconds,
+            &grid,
+            start,
+            &mut path,
+            || Some((30, (0, 1))),
+        );
+        assert_eq!(path.as_ref().unwrap().tiles.last(), Some(&(1, 1)));
+        trace.search(
+            due + 3. * Frame::FIELD.seconds,
+            &grid,
+            start,
+            &mut path,
+            || Some((20, (0, 1))),
+        );
         assert_eq!(path.as_ref().unwrap().target, Some(30));
-        trace.search(due + 4. * DT, &grid, start, &mut path, || None);
+        trace.search(
+            due + 4. * Frame::FIELD.seconds,
+            &grid,
+            start,
+            &mut path,
+            || None,
+        );
         assert!(path.is_none());
-        trace.search(due + 5. * DT, &grid, start, &mut path, || {
-            Some((40, (1, 2)))
-        });
+        trace.search(
+            due + 5. * Frame::FIELD.seconds,
+            &grid,
+            start,
+            &mut path,
+            || Some((40, (1, 2))),
+        );
         assert_eq!(path.as_ref().unwrap().target, Some(40));
-        trace.reset(due + 6. * DT, &mut path);
-        trace.search(due + 7. * DT, &grid, start, &mut path, || {
-            Some((50, (2, 1)))
-        });
+        trace.reset(due + 6. * Frame::FIELD.seconds, &mut path);
+        trace.search(
+            due + 7. * Frame::FIELD.seconds,
+            &grid,
+            start,
+            &mut path,
+            || Some((50, (2, 1))),
+        );
         assert_eq!(path.unwrap().target, Some(50));
     }
 

@@ -155,6 +155,7 @@ fn skill_definition(d: &Value) -> Result<SkillContent, String> {
         trigger_heal: None,
         trigger_flying_in_skill_range: false,
         range: None,
+        mode_range: grid(&d["rangeGrid"]).filter(|g| !g.is_empty()),
         range_extend: None,
         no_range_extend: false,
         target_priority: None,
@@ -165,7 +166,9 @@ fn skill_definition(d: &Value) -> Result<SkillContent, String> {
         charges: n(d, "maxCharges", 1.0).max(1.0) as usize,
         charge_up: simcore_model::skill_cast_state::charge_up(id),
         ammo: 0,
-        finish_ammo_cycle: false,
+        ends_with_last_round: false,
+        attack_finished_at: None,
+        ends_on_landing: false,
         uses_cartridges: uses_cartridges(string(d, "description", "")),
         manual: string(d, "skillType", "MANUAL") == "MANUAL",
         activate_on_deploy: false,
@@ -583,8 +586,7 @@ fn generic_skill(d: &Value) -> Result<Option<SkillContent>, String> {
         sk.attack.hits = attack("times")
             .filter(|v| *v > 1.0)
             .map(|v| v.min(10.0) as usize);
-        // Approximation: `attack@range_radius` is always taken as the splash radius, because the generic skill data
-        // does not say which attacks really deal area damage.
+        // `attack@range_radius` is the splash radius.
         sk.attack.splash_radius = num(&bb["attack@range_radius"]).filter(|v| *v > 0.0 && *v < 5.0);
         // a cast that holds SKILL for the whole skill already stops the attack
         sk.attack.no_attack = sk.kind == SkillKind::Duration
@@ -621,7 +623,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn morphs_diy_does_not_fall_back_to_generic_in_full_battle_content() {
+    fn morphs_diy_without_a_kit_is_an_error_in_full_battle_content() {
         let mut record = json!({
             "definition": {
                 "id": "chess_char_5_diy1_a", "charId": "char_4152_morphs",

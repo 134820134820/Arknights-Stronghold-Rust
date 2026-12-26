@@ -54,7 +54,7 @@ fn finish(actor: &mut Actor, p: &Params) {
     // Rebirth empties SP and switches to the second form.
     skill_sp::clear(actor);
     actor.set_enemy_attack_form(DamageType::Phys, true);
-    actor.set_enemy_mode(1);
+    actor.switch_enemy_mode(1);
     actor.remove("ab:warden");
     let mut mods = p.killer.clone();
     let bat = actor.enemy_definition().unwrap().bat;
@@ -168,7 +168,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             return false;
         }
         state.reborn = true;
-        confinement::free_all_prisoners(battle);
+        confinement::free_all_prisoners(battle, None);
         let p = ability.config::<Params>().unwrap();
         start_rebirth(battle, i, p.rebirth, None);
         if p.rebirth <= 0. {

@@ -355,7 +355,7 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_skill_tick.on(0, false, |b, i, k| {
         let a = b.actor_mut(i);
         if k.id == SKILLS[1] && a.time_left.is_finite() {
-            a.elapse_skill_time(1. / 30.);
+            a.elapse_skill_time(a.dt());
             if a.time_left <= 1e-9 {
                 b.end_skill(i);
             }

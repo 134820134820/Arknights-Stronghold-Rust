@@ -1,5 +1,5 @@
 // Shared helpers: conditional SP recovery, enemy-in-range checks and reveal.
-use simcore_engine::engine::{Battle, DT, Flag, SpSource, hooks::Watch};
+use simcore_engine::engine::{Battle, Flag, SpSource, hooks::Watch};
 use simcore_model::combat::Status;
 
 #[derive(Debug)]
@@ -25,12 +25,13 @@ pub(super) fn sp_time_bonus(
         .hooks_mut()
         .on_sp_gain
         .on_owned(unit, 0, false, |b, i, amount, reason, _| {
+            let dt = b.dt();
             if b.hook_owner() == Some(i)
                 && reason == SpSource::Time
                 && let Some(bonus) = b.actors()[i].content().get::<SpTimeBonus>()
                 && (bonus.condition)(b, i)
             {
-                *amount += bonus.per_sec * DT;
+                *amount += bonus.per_sec * dt;
             }
         });
 }

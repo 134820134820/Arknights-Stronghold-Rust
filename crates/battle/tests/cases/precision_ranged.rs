@@ -1,13 +1,13 @@
 // The three-member 精准 bond reaches every operator that can be placed on ranged tiles. That includes
-// melee operators whose trait reads "可以放置于远程位" (温蒂, 歌蕾蒂娅), wherever they stand.
+// melee operators whose trait allows it (温蒂, 歌蕾蒂娅), wherever they stand.
 use crate::support;
 
 use serde_json::json;
 use simcore::pack::Pack;
 use simcore_engine::engine::Battle;
 
-const WEEDY: &str = "chess_char_4_05_a"; // 温蒂: MELEE, 可以放置于远程位
-const GLADIIA: &str = "chess_char_5_09_a"; // 歌蕾蒂娅: MELEE, 可以放置于远程位
+const WEEDY: &str = "chess_char_4_05_a"; // 温蒂: MELEE, placeable on ranged tiles
+const GLADIIA: &str = "chess_char_5_09_a"; // 歌蕾蒂娅: MELEE, placeable on ranged tiles
 const SHARK: &str = "chess_char_1_03_a"; // 幽灵鲨: MELEE only
 
 fn battle(pack: &Pack, tier: i64) -> Battle {

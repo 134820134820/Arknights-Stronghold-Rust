@@ -54,7 +54,8 @@ struct Node {
 #[derive(Debug, Default)]
 struct Board {
     seq: u32,
-    ammo: usize,
+    /// Tick the last follower S3 has queued is cast at.
+    building_until: u32,
     nodes: Vec<Node>,
 }
 #[derive(Debug, Default)]
@@ -223,30 +224,49 @@ fn can_deploy_stone(b: &Battle, token: usize, tile: (i32, i32)) -> bool {
         && (!b.walk_enemy_on(tile) || active && b.range_tiles_of(owner).any(|p| p == tile))
 }
 
-fn deploy_followers(b: &mut Battle, owner: usize, tile: (i32, i32), cap: usize, active: bool) {
-    let (spent, left) = change(b, owner, |b, board| {
-        let count = if active { 3.min(board.ammo) } else { 1 };
-        let spent = drop_followers(b, owner, board, tile, count, cap);
-        if active {
-            board.ammo = board.ammo.saturating_sub(spent);
+/// The wait before a stone's first follower, then one cast after another.
+const BUILD_DELAY: u32 = 2;
+const BUILD_CAST: f32 = 0.25;
+/// The followers a stone adds for rounds during S3.
+const EXTRA_FOLLOWERS: usize = 3;
+
+/// Every stone brings one free follower. In S3's range up to three more follow, a round each;
+/// the skill ends once the last of them is cast.
+fn deploy_followers(b: &mut Battle, owner: usize, tile: (i32, i32), cap: usize, in_skill: bool) {
+    let frame = b.frame();
+    let rounds = if in_skill { b.actors()[owner].skill_rounds() } else { 0 };
+    let count = 1 + EXTRA_FOLLOWERS.min(rounds);
+    let now = b.tick;
+    let (spent, until) = change(b, owner, |b, board| {
+        let placed = drop_followers(b, owner, board, tile, count, cap);
+        if rounds > 0 && placed > 0 {
+            board.building_until = board.building_until.max(now + BUILD_DELAY) + placed as u32 * (frame.wait(BUILD_CAST) + 1);
         }
-        (spent, board.ammo)
+        (placed.saturating_sub(1), board.building_until)
     });
-    if active && spent > 0 && let Some(k) = b.actors()[owner].skill_definition().cloned() {
-        let before = left + spent;
-        let rounds = b.actors()[owner].skill_rounds();
-        if rounds >= before {
-            b.spend_skill_ammo(owner, rounds - before, None);
-        } else {
-            b.actor_mut(owner).add_ammo(before - rounds);
-        }
+    if spent > 0 && let Some(k) = b.actors()[owner].skill_definition().cloned() {
         for _ in 0..spent {
             b.spend_skill_ammo(owner, 1, Some(&k));
         }
-        if left == 0 {
-            b.end_skill(owner);
+        if spent == rounds {
+            b.close_after_last_round(owner, until - now);
         }
     }
+}
+
+/// With no stone left in hand and no follower to build, the rounds
+/// left come back as stones and the skill ends on its next tick.
+fn discard_rounds(b: &mut Battle, owner: usize) {
+    let a = &b.actors()[owner];
+    let rounds = a.skill_rounds();
+    if !a.active || rounds == 0 || b.summon_stock(owner) >= 1. {
+        return;
+    }
+    if a.content().get::<Board>().is_some_and(|w| b.tick < w.building_until) {
+        return;
+    }
+    b.recharge_devices(owner, rounds as f64);
+    b.drain_skill_ammo(owner, rounds);
 }
 
 fn refresh_slow(b: &mut Battle, target: usize, buff: &Buff) {
@@ -496,7 +516,7 @@ pub(super) fn install(h: &mut Hooks) {
         let overflow = (b.summon_stock(i) as usize + stock).saturating_sub(cap);
         b.recharge_devices(i, stock as f64);
         change(b, i, |b, w| {
-            w.ammo = ammo;
+            w.building_until = 0;
             let open =
                 follower_cap.saturating_sub(w.nodes.iter().filter(|n| n.actor.is_none()).count());
             let count = overflow.min(open);
@@ -522,13 +542,6 @@ pub(super) fn install(h: &mut Hooks) {
                 add_node(w, p, None);
             }
         });
-    });
-    h.on_before_skill_cleanup.on(0, false, |b, i| {
-        if b.actors()[i].unit_config::<Wang>().is_some() {
-            let w = b.actor_mut(i).content_mut().get_or_default::<Board>();
-            let ammo = std::mem::take(&mut w.ammo);
-            b.recharge_devices(i, ammo as f64);
-        }
     });
 }
 
@@ -557,8 +570,8 @@ fn install_stone(b: &mut Battle, owner: usize) {
             }
         });
         if !initial {
-            let active = active_skill && b.actors()[i].active && b.range_tiles_of(i).any(|p| p == at);
-            deploy_followers(b, i, at, cap, active);
+            let in_skill = active_skill && b.actors()[i].active && b.range_tiles_of(i).any(|p| p == at);
+            deploy_followers(b, i, at, cap, in_skill);
         }
     });
     h.on_death.on_owned(owner, -10, false, |b, j| {
@@ -592,10 +605,13 @@ fn install_owned(b: &mut Battle, owner: usize) {
             w.nodes.retain(|n| n.actor.is_some() || n.tile != at);
         }
     });
-    h.on_tick.on_owned(owner, 0, false, |b, _| {
+    h.on_tick.on_owned(owner, 0, false, move |b, _| {
         let i = b.hook_owner().unwrap();
         if b.actors()[i].alive && !b.actors()[i].hidden {
             on_tick(b, i);
+            if !passive {
+                discard_rounds(b, i);
+            }
         }
     });
     if passive {

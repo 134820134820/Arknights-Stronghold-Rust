@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, DeathReason, Flag, HealOptions};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, DeathReason, Flag, HealOptions};
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_model::grid::Tile;
 use std::collections::VecDeque;
@@ -385,26 +385,27 @@ fn upgrade_dragon(b: &mut Battle, i: usize) {
 }
 
 fn crown_strike(b: &mut Battle, i: usize, epoch: u64, left: usize, scale: f64) {
+    let frame = b.frame();
+    let dt = b.dt();
     if !active_cast(b, i, epoch) {
         return;
     }
     if b.actors()[i].flag(Flag::Stun) {
-        b.after_effect(DT, false, move |b| crown_strike(b, i, epoch, left, scale));
+        b.after_effect(dt, false, move |b| crown_strike(b, i, epoch, left, scale));
         return;
     }
-    // The S3 attack is a separate loop, not a spell on skill open. Each cast hits at its
-    // attack event and runs its follow-up when the cast ends.
+    // The S3 attack loops. Each cast hits at its attack event and runs its follow-up when the cast ends.
     let actor = &b.actors()[i];
-    let period = actor.attack_period();
     let speed_scale =
         simcore_model::clip::playback_scale(1.6, None, Some(1.), actor.interval(), 1.);
+    let period = actor.attack_spacing(1.6 * speed_scale, false);
     let ticks =
-        simcore_model::wave_content::event_steps_from(0.566667, 0., 1. / speed_scale as f32);
-    let hit_time = f64::from(ticks) * DT;
-    let finish = (1.6 * speed_scale / DT).round().max(f64::from(ticks)) * DT;
+        simcore_model::wave_content::event_steps_from(frame, 17. / 30., 0., 1. / speed_scale as f32);
+    let hit_time = f64::from(ticks) * dt;
+    let finish = (1.6 * speed_scale / dt).round().max(f64::from(ticks)) * dt;
     let start = b.time();
     let mut landed = false;
-    b.every_owned_effect(i, DT, false, move |b| {
+    b.every_owned_effect(i, dt, false, move |b| {
         if !active_cast(b, i, epoch) {
             return false;
         }
@@ -437,6 +438,7 @@ fn crown_strike(b: &mut Battle, i: usize, epoch: u64, left: usize, scale: f64) {
 }
 
 fn swallow(b: &mut Battle, i: usize, epoch: u64) {
+    let dt = b.dt();
     let Some(j) = skeletons(b, i).find(|&j| !has(b, j, DRAGON)) else {
         return;
     };
@@ -453,9 +455,9 @@ fn swallow(b: &mut Battle, i: usize, epoch: u64) {
             upgrade_dragon(b, i);
         }
     };
-    b.after_effect(DT, false, promote);
+    b.after_effect(dt, false, promote);
     if twice {
-        b.after_effect(DELAY_UPGRADE + DT, false, promote);
+        b.after_effect(DELAY_UPGRADE + dt, false, promote);
     }
 }
 
@@ -656,6 +658,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_open.on(0, false, |b, i, sk| {
+        let dt = b.dt();
         if sk.id == TOKEN_SKILL && b.actors()[i].unit_config::<Skeleton>().is_some() {
             let state = b.actor_mut(i).content_mut().get_or_default::<State>();
             state.epoch += 1;
@@ -689,7 +692,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
             NecrasSkill::Crown { strikes, scale, .. } => {
                 // The first strike comes one frame after the start.
-                b.after_effect(DT, false, move |b| {
+                b.after_effect(dt, false, move |b| {
                     crown_strike(b, i, epoch, strikes, scale)
                 });
             }

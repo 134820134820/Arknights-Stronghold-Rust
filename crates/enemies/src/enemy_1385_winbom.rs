@@ -19,9 +19,9 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     Params {
         shots,
         // The three sprays land 0.6, 1.6 and 2.6 seconds
-        // after casting starts. The simulation assumes
-        // the ending animation follows the last spray
-        // immediately. The cast ends around 2.87
+        // after casting starts. The ending animation
+        // follows the last spray at once.
+        // The cast ends around 2.87
         // seconds, then the attacker is disarmed for
         // three seconds before it can begin another cast.
         gap: LOOP,

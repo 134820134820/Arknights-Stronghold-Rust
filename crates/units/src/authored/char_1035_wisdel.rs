@@ -97,6 +97,7 @@ pub(super) fn configure(
         }
         "skchr_wisdel_3" => {
             s.kind = SkillKind::Ammo;
+            s.attack_finished_at = Some(1.5);
             s.ammo = n(bb, "attack@trigger_time", 6.).floor().max(1.) as usize;
             push_mod(&mut s.mods, "atkPct", n(bb, "atk", 0.));
             push_mod(
@@ -104,7 +105,7 @@ pub(super) fn configure(
                 "batPct",
                 bat_mod(n(bb, "base_attack_time", 0.), u.stats.bat, false),
             );
-            // The base can_hit_fly remains false and only Dawn's skill profile opens airborne targets.
+            // Only this skill's profile can target airborne enemies.
             u.profile.ground_only = false;
             s.attack.enabled = true;
             s.attack.can_hit_fly = Some(true);
@@ -400,8 +401,7 @@ pub(super) fn install(h: &mut Hooks) {
                 .0 = true;
         }
     });
-    // The overload attack selects one target before each spell
-    // (modeVolley). Its damage scale stays with the attack.
+    // The overload attack selects one target before each spell. Its damage scale stays with the attack.
     h.on_before_attack
         .on(-100, false, |b, unit, _, is_skill, profile| {
             if let Some(Kit {
@@ -443,8 +443,7 @@ pub(super) fn install(h: &mut Hooks) {
                 targets.push(pool[(b.rng_draw() * pool.len() as f64).floor() as usize]);
             }
         });
-    // attack@main_atk_scale: the attack's main target only. The engine's splash hits are attacks of NORMAL type too
-    // now, marked off_target.
+    // attack@main_atk_scale: the attack's main target only. Splash hits are marked off_target.
     h.on_damage_hit.on(0, false, |b, _, hit| {
         if hit.is_attack
             && hit.attack_type == AttackType::Normal

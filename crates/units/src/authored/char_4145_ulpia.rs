@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, DT, HealOptions, TileCoverage, hooks::Hooks};
+use simcore_engine::engine::{Actor, Battle, Buff, CLIP_FRAME, HealOptions, TileCoverage, hooks::Hooks};
 const S1: &str = "skchr_ulpia_1";
 const S2: &str = "skchr_ulpia_2";
 const S3: &str = "skchr_ulpia_3";
@@ -113,9 +113,6 @@ pub(super) fn configure(
             return Ok(false);
         }
         u.profile.no_attack = true;
-        u.initial_token_flags
-            .after
-            .push(("trait:untargetable", json!({"untargetable":true})));
         u.kit_config = Some(std::sync::Arc::new(BoardMarker));
         Ok(true)
     });
@@ -180,6 +177,7 @@ fn pull(b: &mut Battle, i: usize, main: usize, c: &Kit) {
     }
 }
 fn anchor(b: &mut Battle, i: usize, c: &Kit) {
+    let dt = b.dt();
     let a = &b.actors()[i];
     let home = a.tile();
     let (dr, dc) = match a.dir.as_str() {
@@ -202,18 +200,18 @@ fn anchor(b: &mut Battle, i: usize, c: &Kit) {
             }
         }
     }
-    // The five-tile example releases on frame 17.
-    // Lock the endpoint now, then sample the affected enemies only at arrival.
-    let delay = (17. + 2. * f64::from(stop)) * DT;
+    // The dash arrives 17 frames in, plus 2 for each tile travelled. The endpoint is locked here; the affected
+    // enemies are sampled at arrival.
+    let delay = (17. + 2. * f64::from(stop)) * CLIP_FRAME;
     let deployment = a.deployment();
     let cast = a.skill_casts();
     let mut travel = Buff::new("ulpia:travel", Value::Null);
     travel.flags = json!({"disarm":true});
-    travel.left = delay + DT;
-    // The reported ten protected frames are modelled at the start of the wind-up.
+    travel.left = delay + dt;
+    // Protected for the first ten frames of the wind-up.
     let mut guard = Buff::new("ulpia:guard", Value::Null);
     guard.flags = json!({"invulnerable":true,"noBlock":true});
-    guard.left = 10. * DT;
+    guard.left = 10. * CLIP_FRAME;
     b.actor_mut(i).put(guard);
     b.actor_mut(i).put(travel);
     // Travel consumes part of the skill duration already running since activation.
@@ -252,12 +250,7 @@ fn land_anchor(b: &mut Battle, i: usize, c: &Kit, home: (i32, i32), (dr, dc): (i
         return;
     };
     if b.move_redeploy(i, dest, false) && b.actors()[i].alive && b.actors()[i].active {
-        let marker = b.spawn_kit_token(i, MARKER, home, |u, _| {
-            u.profile.no_attack = true;
-            u.initial_token_flags
-                .after
-                .push(("trait:untargetable", json!({"untargetable":true})));
-        });
+        let marker = b.spawn_kit_token(i, MARKER, home, |u, _| u.profile.no_attack = true);
         b.actor_mut(i).content_mut().insert(Anchor {
             home: Some((home, marker)),
         });
@@ -265,6 +258,7 @@ fn land_anchor(b: &mut Battle, i: usize, c: &Kit, home: (i32, i32), (dr, dc): (i
 }
 
 fn begin_return(b: &mut Battle, i: usize) {
+    let dt = b.dt();
     let a = &b.actors()[i];
     if !a
         .content()
@@ -279,12 +273,12 @@ fn begin_return(b: &mut Battle, i: usize) {
     }
     // The return withdraws the marker and restores her when its clip ends. The clip is ten frames
     // long, at most at base duration, and is not part of the S3 uptime.
-    let clip = 10. * DT;
+    let clip = 10. * CLIP_FRAME;
     let delay = clip * simcore_model::clip::playback_scale(clip, None, Some(1.), a.interval(), 1.);
     let (deployment, cast) = (a.deployment(), a.skill_casts());
     let mut guard = Buff::new("ulpia:return", Value::Null);
     guard.flags = json!({"invulnerable":true,"noBlock":true,"noSp":true,"silence":true});
-    guard.left = delay + DT;
+    guard.left = delay + dt;
     b.actor_mut(i).put(guard);
     b.after_effect(delay, false, move |b| {
         let a = &b.actors()[i];

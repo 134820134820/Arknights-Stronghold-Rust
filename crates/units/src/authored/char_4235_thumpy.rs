@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, Battle, Buff, DT, DamageEvent, Flag, PushDirection, TileCoverage,
+    Actor, Battle, Buff, DamageEvent, Flag, PushDirection, TileCoverage,
 };
 use simcore_model::{combat::Status, grid::Tile};
 use std::{collections::HashSet, rc::Rc};
@@ -176,6 +176,7 @@ fn glue_tiles(b: &Battle, unit: usize, count: usize) -> Vec<Tile> {
 /// The belt and the spreading foam give each entrant its own trigger and remove it on exit. Its first tick comes
 /// at once. Refresh membership every tick.
 fn due(b: &mut Battle, unit: usize, k: Kit, targets: &mut Vec<usize>) {
+    let dt = b.dt();
     let now = b.time();
     let mut next = std::mem::take(&mut b.actor_mut(unit).content_mut().get_or_default::<State>().next);
     next.retain(|&(id, seq), _| targets.contains(&id) && b.actors()[id].deployment() == seq);
@@ -188,7 +189,7 @@ fn due(b: &mut Battle, unit: usize, k: Kit, targets: &mut Vec<usize>) {
         }
         *due += k.interval;
         if first && k.mode == Mode::Glue {
-            *due -= DT;
+            *due -= dt;
         }
         true
     });
@@ -253,7 +254,8 @@ fn pulse_hit(b: &mut Battle, unit: usize, target: usize, k: Kit, glue: bool) {
 
 // carry: a belt moves the centre, even if the enemy is stealthed, after normal movement.
 fn carry(b: &mut Battle, k: Kit, area: &Area) {
-    let step = k.rate * DT;
+    let dt = b.dt();
+    let step = k.rate * dt;
     if step <= 0. {
         return;
     }
@@ -358,6 +360,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_open.on(0, false, |b, unit, _| {
+        let dt = b.dt();
         let Some(k) = cfg(b, unit) else { return };
         let mut area = Area::default();
         match k.mode {
@@ -382,11 +385,11 @@ pub(super) fn install(h: &mut Hooks) {
         }
         let state = b.actor_mut(unit).content_mut().get_or_default::<State>();
         state.area = Some(Rc::new(area));
-        // The belt first acts after 0.5 s (approximate).
+        // The belt first acts after 0.5 s.
         state.started = false;
         state.next.clear();
         // Foam: the strike at frame 7 plus the spread, first contact at frame 12; the opening frame ticks too.
-        state.acc = if k.mode == Mode::Belt { k.interval - 0.5 } else { k.interval - FOAM_CONTACT - DT };
+        state.acc = if k.mode == Mode::Belt { k.interval - 0.5 } else { k.interval - FOAM_CONTACT - dt };
     });
     h.on_skill_tick.on_kit::<Kit>(|b, unit, _| {
         if let Some(k) = cfg(b, unit).filter(|k| k.mode != Mode::Push) {
@@ -533,13 +536,14 @@ pub(super) fn install(h: &mut Hooks) {
 }
 
 fn run_area(b: &mut Battle, unit: usize, k: Kit) {
+    let dt = b.dt();
     // Leave the active area visible to nested damage and elemental-burst callbacks during pulses.
     let state = b.actor_mut(unit).content_mut().get_or_default::<State>();
     let Some(area) = state.area.clone() else {
         return;
     };
     if !state.started {
-        state.acc += DT;
+        state.acc += dt;
         if state.acc + 1e-9 < k.interval {
             return;
         }

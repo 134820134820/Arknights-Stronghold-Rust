@@ -23,8 +23,7 @@ fn field<'a>(v: &'a Value, keys: &[&str]) -> &'a Value {
         .find(|x| !x.is_null())
         .unwrap_or(&Value::Null)
 }
-/// An object from already built values, keys in the order given. `json!` would serialize each value into a second
-/// copy and drop the first; the rows resolved here are whole unit and stage definitions.
+/// An object from already built values, keys in the order given.
 fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
     Value::Object(
         entries
@@ -90,7 +89,13 @@ const REQUIRED_TIMINGS: [Timing; 2] = [
 ];
 
 /// Battles still run without these, with the stated error.
-const OPTIONAL_TIMINGS: [Timing; 4] = [
+const OPTIONAL_TIMINGS: [Timing; 5] = [
+    (
+        "defs",
+        "/attackWindup/default/group",
+        |v| *v == 1,
+        "some operators whose attack clip fills the attack interval strike again a frame early",
+    ),
     (
         "defs",
         "/skill/beginAnim",
@@ -211,12 +216,7 @@ impl Pack {
     pub fn boss_branches(&self, wave: &str) -> Option<&Value> {
         self.boss_branches.get(wave).map(Arc::as_ref)
     }
-    /// The special mark of each tile of a map, row by row over the whole board: `start`, `end`, `telin`, `telout`, ..
-    pub fn stage_marks(&self, stage: &str) -> &Value {
-        &self.table["stages"][stage]["special"]
-    }
-
-    /// Matching version strings alone do not catch a pack from a different table export.
+    /// Refuse a pack from a different table export, even when the version strings match.
     pub(super) fn check_tables(&self, raw: &Value) -> Result<(), String> {
         if self.version() != raw["config"]["version"]["id"] {
             return Err(format!(
@@ -669,8 +669,9 @@ mod tests {
             *bad["defs"][0].pointer_mut(path).unwrap() = broken;
             assert!(check_timings(&bad).unwrap_err().contains(what), "{path}");
         }
-        let gaps_with = |begin: Value, layers: Value, passive: Value, enemy: Value| {
+        let gaps_with = |group: Value, begin: Value, layers: Value, passive: Value, enemy: Value| {
             let mut data = table.clone();
+            data["defs"][0]["attackWindup"]["default"]["group"] = group;
             data["defs"][0]["skill"]["beginAnim"] = begin;
             data["defs"][0]["skill"]["layers"] = layers;
             data["defs"][0]["passiveLayers"] = passive;
@@ -681,6 +682,7 @@ mod tests {
             json!([{"attribute":"ATK","layer":"ADDITION","key":"atk","component":"A","part":"1"}]);
         assert_eq!(
             gaps_with(
+                json!(1),
                 json!(0.5),
                 layer.clone(),
                 layer,
@@ -689,7 +691,7 @@ mod tests {
             0
         );
         assert_eq!(
-            gaps_with(json!({}), json!([{}]), json!(true), json!({})),
+            gaps_with(json!(0), json!({}), json!([{}]), json!(true), json!({})),
             OPTIONAL_TIMINGS.len()
         );
         pack.table["units"]["x"] = Value::Null;

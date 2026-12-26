@@ -588,3 +588,96 @@ fn an_egir_member_hands_what_it_devoured_to_its_replacement_on_its_first_fall_on
     knock_out(&mut b, 1);
     assert!(b.actors()[nine].alive);
 }
+
+fn fall(b: &mut Battle, unit: usize) {
+    enter_fully(b, unit);
+    b.deal_damage(
+        unit,
+        DamageEvent::sourceless(DamageType::True, 1e8, None, None),
+    );
+    assert_eq!(b.fault(), None);
+}
+
+// Only the fallen member has to be a ground operator. The rightmost Kazimierz piece comes on, 远牙 included, wherever the
+// stage lets it stand.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_ranged_kazimierz_piece_takes_over_from_a_ground_operator() {
+    let spec = kazimierz_spec(json!([
+        hand(8, 0, "chess_char_3_12_a", &["kazimierzShip"]),
+        hand(9, 5, "chess_char_4_12_a", &["kazimierzShip"]), // 远牙
+    ]));
+    // The stage's own tiles.
+    let mut b = support::build(&spec, &crate::resolve(&spec)).unwrap();
+    while foe(&b).is_none() {
+        support::step(&mut b).unwrap();
+    }
+    fall(&mut b, 1);
+    let unit = joined(&b, 9).expect("远牙 did not join");
+    assert!(joined(&b, 8).is_none());
+    assert_eq!(b.actors()[unit].tile(), (9, 4));
+    assert_eq!(b.actors()[unit].direction(), "LEFT");
+}
+
+// A replacement keeps the direction of the one it replaces. The right half of the leader field is mirrored, so an
+// operator placed facing RIGHT faces LEFT there, and so does whoever takes over from it.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_replacement_faces_as_the_fallen_operator_did_on_the_right_half_of_the_leader_field() {
+    for bond in ["kazimierzShip", "egirShip"] {
+        for (placed, facing) in [("RIGHT", "LEFT"), ("LEFT", "RIGHT"), ("UP", "UP")] {
+            let mut spec = if bond == "egirShip" {
+                harmony_spec(bond, false)
+            } else {
+                kazimierz_spec(json!([]))
+            };
+            let piece = if bond == "egirShip" {
+                "chess_char_1_03_a"
+            } else {
+                "chess_char_3_12_a"
+            };
+            let player = &mut spec["players"][0];
+            player["bench"] = json!([hand(9, 0, piece, &[bond])]);
+            player["side"] = json!("R");
+            player["units"][1]["dir"] = json!(placed);
+            spec["kind"] = json!("boss");
+            spec["fieldId"] = json!("b1");
+            spec["round"] = json!(14);
+            spec["rect"] = json!({"r0":0,"r1":5,"c0":0,"c1":20});
+            spec["waveId"] = json!("act3autochess_h07_10");
+            spec["bossId"] = json!("boss_13");
+            spec["boss"] = json!({"poolHp":1e9,"poolMax":1e9});
+            spec["spawns"] = json!([]);
+            spec["routes"] = json!([]);
+            let mut b = support::build(&spec, &crate::resolve(&spec)).unwrap();
+            while !b.actors()[1].alive {
+                support::step(&mut b).unwrap();
+            }
+            let tile = b.actors()[1].tile();
+            assert!(tile.1 > 10, "{tile:?}");
+            fall(&mut b, 1);
+            let unit = joined(&b, 9).unwrap_or_else(|| panic!("{bond} {placed}"));
+            assert_eq!(b.actors()[unit].tile(), tile);
+            assert_eq!(b.actors()[unit].direction(), facing, "{bond} {placed}");
+        }
+    }
+}
+
+// The bond calls the hand three times a battle, however many members fall for the first time.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_egir_bond_calls_the_hand_three_times_a_battle() {
+    let mut spec = harmony_spec("egirShip", false);
+    let player = &mut spec["players"][0];
+    let fourth = unit(4, "chess_char_1_03_a", 9);
+    player["units"].as_array_mut().unwrap().push(fourth);
+    player["bench"] = (0..4)
+        .map(|i| hand(10 + i, i, "chess_char_1_03_a", &["egirShip"]))
+        .collect();
+    let mut b = start(&spec);
+    for i in 0..4 {
+        knock_out(&mut b, i);
+        assert_eq!(joined(&b, 13 - i).is_some(), i < 3, "fall {i}");
+    }
+    assert!(b.actors()[3].is_waiting_operator());
+}

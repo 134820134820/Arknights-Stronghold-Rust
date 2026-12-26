@@ -439,7 +439,7 @@ fn strike(b: &mut Battle, i: usize, targets: &[usize], skill: bool) {
 }
 
 /// The crash picks one enemy at random, flying or ground, sleepers included, among those on the 13 tiles
-/// around the Carlton. The talent's `range_radius` plays no part.
+/// around the Carlton.
 fn crash_targets(b: &Battle, token: usize, at: (f64, f64)) -> Vec<usize> {
     let mut foes = b.foes_in_collider_radius(at, 3.5);
     foes.retain(|&j| b.inside_range(token, j, X1));

@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, Battle, Buff, Calculation, DT, DamageCancellation, DamageEvent, Flag, StatusEvent,
+    Actor, Battle, Buff, Calculation, DamageCancellation, DamageEvent, Flag, StatusEvent,
 };
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use std::collections::{HashMap, HashSet};
@@ -165,8 +165,8 @@ fn lexicon(battle: &mut Battle, unit: usize, cfg: Logos) {
         let Some(target) = pick(battle, &candidates) else {
             continue;
         };
-        // The first draw picks one of six launch points, whose offsets are not simulated. The second is the delay
-        // before the projectile appears. It starts from where Logos stands now.
+        // The first draw picks one of six launch points. The second is the delay before the projectile
+        // appears. It starts from where Logos stands now.
         battle.rng_draw();
         let born = TALENT_BORN_DELAY * battle.rng_draw();
         let source = &battle.actors()[unit];
@@ -351,6 +351,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         });
     // S1 executes, S2 keeps the beam's rhythm, S3 slows enemy shots in flight.
     hooks.on_skill_tick.on_kit::<Logos>(|battle, unit, _| {
+        let dt = battle.dt();
         let actor = &battle.actors()[unit];
         let Some(cfg) = actor.unit_config::<Logos>().copied() else {
             return;
@@ -398,7 +399,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                     || actor.attack_cooldown().min(cadence),
                     |last| {
                         let left = last + cadence - now;
-                        if left > 1e-6 { left + DT } else { 0. }
+                        if left > 1e-6 { left + dt } else { 0. }
                     },
                 );
                 if break_lock {

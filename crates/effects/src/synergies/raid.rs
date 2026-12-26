@@ -190,7 +190,7 @@ fn landing(b: &Battle, unit: usize, ranged: bool, enemy: usize) -> Option<Tile> 
         })
 }
 
-// Whether an enemy is on the unit's tile or the one ahead (not its attack range).
+// Whether an enemy is on the unit's tile or the one ahead.
 fn enemy_ahead(b: &Battle, i: usize) -> bool {
     let a = &b.actors()[i];
     let tiles = front(a.tile(), a.direction());
@@ -370,13 +370,14 @@ fn skill_finished(b: &mut Battle, i: usize) {
 
 pub(super) fn install_hooks(h: &mut Hooks) {
     h.on_effect_setup.on(0, true, |b| {
+        let dt = b.dt();
         if b.player_effect_rosters().any(|(effects, _)| {
             effects
                 .seat_state
                 .get::<Raid>()
                 .is_some_and(|r| !r.members.is_empty())
         }) {
-            b.every_effect(simcore_engine::engine::DT, false, poll);
+            b.every_effect(dt, false, poll);
         }
     });
     // An automatic skill that starts before any jump, with the unit not blocking, adds [trig].

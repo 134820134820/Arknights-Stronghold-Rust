@@ -52,10 +52,8 @@ fn tick(battle: &mut Battle) {
                 .actors()
                 .iter()
                 .enumerate()
-                // Test the tile containing the enemy's position against
-                // the mark. The simulation checks every tick so an
-                // enemy spawned directly on the mark can trigger it.
-                // Tiles covered only by the edge of the enemy do not count.
+                // Every tick, test the tile containing the enemy's position against the mark. An enemy
+                // spawned directly on the mark counts. Tiles covered only by the edge of the enemy do not.
                 .filter(|(_, actor)| actor.alive && actor.is_enemy() && actor.tile() == tile)
                 .map(|(i, _)| i)
                 .collect();

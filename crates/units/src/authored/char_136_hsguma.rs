@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, Flag, hooks::Hooks};
+use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, Flag, hooks::Hooks};
 
 const S1: &str = "skchr_hsguma_1";
 const S2: &str = "skchr_hsguma_2";
@@ -126,6 +126,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_tick.on_kit::<Hoshiguma>(|b, i, k| {
+        let dt = b.dt();
         if k.id != S3 {
             return;
         }
@@ -135,7 +136,7 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(saw) = a.content_mut().get_mut::<Saw>() else {
             return;
         };
-        saw.elapsed += DT;
+        saw.elapsed += dt;
         if saw.elapsed + 1e-9 < saw.next {
             return;
         }

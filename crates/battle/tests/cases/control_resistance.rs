@@ -93,7 +93,7 @@ fn groundbind_ignores_gas_and_resistance() {
         remaining(&mut b, j, Status::Groundbind, 90);
     }
 
-    // The creator used by Siracusa and riot gear explicitly opts in.
+    // Siracusa and riot gear bind through the abnormal creator, whose groundbind the gas does lengthen.
     let (mut b, j) = field(SLIME, [&[GAS], &[]]);
     assert!(b.status(0, j, Status::Groundbind, 3.));
     let event = StatusEvent::abnormal_creator(Status::Groundbind, 2.);

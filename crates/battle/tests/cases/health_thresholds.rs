@@ -200,6 +200,9 @@ fn armor_samples_half_health_inclusively() {
     silent_to(&mut b, e, 0.5);
     step(&mut b, 17);
     assert_eq!(b.actors()[e].hp_ratio(), 0.5);
+    // The call's cast of 2.5 s.
+    assert_eq!(plates(&b), 0);
+    step(&mut b, 75);
     assert_eq!(plates(&b), 2);
     step(&mut b, 17);
     assert_eq!(plates(&b), 2);
@@ -215,7 +218,7 @@ fn armor_waits_for_the_periodic_check() {
     step(&mut b, 3);
     assert!((b.actors()[e].hp_ratio() - 0.45).abs() < 1e-6);
     assert_eq!(plates(&b), 0);
-    step(&mut b, 12);
+    step(&mut b, 12 + 75);
     assert_eq!(plates(&b), 2);
     let (hidden, _) = mech("enemy_9029_acfnc_2");
     assert_eq!(plates(&hidden), 2);

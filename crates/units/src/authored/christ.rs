@@ -57,7 +57,7 @@ fn install_christine(b: &mut Battle, owner: usize) {
     let has_skill_rider = c.neural_ratio > 0.;
     let h = b.hooks_mut();
     if has_feast {
-        // The talent damage fires the moment a palsy layer interrupts an attack, not when palsy is applied.
+        // The talent damage fires the moment a palsy layer interrupts an attack.
         h.on_palsy_trigger
             .on_owned(owner, 0, false, |b, j, _, _| {
                 if !b.actors()[j].is_enemy() {

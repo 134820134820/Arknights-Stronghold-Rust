@@ -79,6 +79,7 @@ pub(super) fn configure(
     skill.kind = SkillKind::Duration;
     if selected == S3 {
         skill.kind = SkillKind::Ammo;
+        skill.attack_finished_at = Some(1.1);
         skill.ammo = n(bb, "attack@s3_trigger_time", 8.).floor().max(1.) as usize;
         skill.attack.enabled = true;
         skill.attack.hits = Some(0);

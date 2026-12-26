@@ -9,19 +9,16 @@ type Tile = (i32, i32);
 const ROCKFALL_DELAY: f64 = 1.;
 /// The damage comes once, this long after the attack put it on its target.
 const ATTACK_DELAY: f64 = 0.4;
-// The rockfall clip follows the attack interval.
-const ROCKFALL_CAST: Cast = Cast::AttackSpeed {
-    clip: 3.,
-    max_scale: Some(1.),
-};
 const ROCKFALL_TARGETS: [usize; 3] = [2, 4, 8];
 const TENTACLE_RADIUS: f64 = 1.;
+/// From the tentacle's coming to its first strike.
 const TENTACLE_GROW: f64 = 14.;
 const TENTACLE_ATTACK: f64 = 150.;
 const TENTACLE_STRIKES: usize = 5;
+/// Counted from the cast's start, whatever becomes of the cast.
 const DOOM_DELAY: f64 = 4.;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Tide,
     Rockfall,
@@ -29,17 +26,34 @@ enum Kind {
     Doom,
 }
 
+/// Every skill by its key, with the stage it belongs to.
+const SKILLS: [(&str, usize, Kind); 10] = [
+    ("Tidewater", 0, Kind::Tide),
+    ("Rockfall", 0, Kind::Rockfall),
+    ("SummonTentac", 0, Kind::Tentacle),
+    ("TidewaterG1", 1, Kind::Tide),
+    ("RockfallG1", 1, Kind::Rockfall),
+    ("SummonTentacG1", 1, Kind::Tentacle),
+    ("TidewaterG2", 2, Kind::Tide),
+    ("RockfallG2", 2, Kind::Rockfall),
+    ("SummonTentacG2", 2, Kind::Tentacle),
+    ("Doom", 2, Kind::Doom),
+];
+
 impl Kind {
+    /// It needs no target, and no stun ends its cast.
     fn own(self) -> bool {
         matches!(self, Self::Tentacle | Self::Doom)
     }
 
-    fn clip(self, actor: &Actor) -> f64 {
+    /// The cast and its clip's event.
+    fn cast(self) -> (Cast, f64) {
+        let swing = |clip| Cast::AttackSpeed { clip, max_scale: Some(1.) };
         match self {
-            Self::Tide => actor.interval().clamp(1.666667 * 0.1, 1.666667),
-            Self::Rockfall => ROCKFALL_CAST.seconds(actor),
-            Self::Tentacle => 2.,
-            Self::Doom => 134. / 30.,
+            Self::Tide => (swing(50. / 30.), 10. / 30.),
+            Self::Rockfall => (swing(3.), 28. / 30.),
+            Self::Tentacle => (swing(2.), 20. / 30.),
+            Self::Doom => (Cast::Clip(134. / 30.), 49. / 30.),
         }
     }
 }
@@ -55,7 +69,7 @@ struct Skill {
     element: f64,
     branch: String,
     /// The season prefabKey.
-    name: String,
+    name: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -69,45 +83,30 @@ pub(super) struct Params {
 
 pub(super) fn read(input: AbilityInput<'_>) -> Params {
     let mut skills = Vec::new();
-    for (stage, suffix) in ["", "G1", "G2"].into_iter().enumerate() {
-        for (name, kind) in [
-            ("Tidewater", Kind::Tide),
-            ("Rockfall", Kind::Rockfall),
-            ("SummonTentac", Kind::Tentacle),
-            ("Doom", Kind::Doom),
-        ] {
-            let name = if matches!(kind, Kind::Doom) {
-                if stage != 2 {
-                    continue;
-                }
-                name.to_string()
-            } else {
-                format!("{name}{suffix}")
-            };
-            let skill = input.skill(&name);
-            if skill.is_null() {
-                continue;
-            }
-            let bb = &skill["bb"];
-            skills.push(Skill {
-                stage,
-                kind,
-                initial: num(skill, "initCooldown", 0.),
-                cooldown: num(skill, "cooldown", 0.),
-                priority: num(skill, "priority", 0.),
-                scale: if matches!(kind, Kind::Doom) {
-                    num(bb, "value", 0.).abs()
-                } else {
-                    num(bb, "atk_scale", 0.)
-                },
-                element: num(bb, "ep_damage_ratio", 0.),
-                branch: skill["bbStr"]["branch_id"]
-                    .as_str()
-                    .unwrap_or("dslily_dstnta")
-                    .into(),
-                name,
-            });
+    for (name, stage, kind) in SKILLS {
+        let skill = input.skill(name);
+        if skill.is_null() {
+            continue;
         }
+        let bb = &skill["bb"];
+        skills.push(Skill {
+            stage,
+            kind,
+            initial: num(skill, "initCooldown", 0.),
+            cooldown: num(skill, "cooldown", 0.),
+            priority: num(skill, "priority", 0.),
+            scale: if kind == Kind::Doom {
+                num(bb, "value", 0.).abs()
+            } else {
+                num(bb, "atk_scale", 0.)
+            },
+            element: num(bb, "ep_damage_ratio", 0.),
+            branch: skill["bbStr"]["branch_id"]
+                .as_str()
+                .unwrap_or("dslily_dstnta")
+                .into(),
+            name,
+        });
     }
     Params {
         skills,
@@ -131,7 +130,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 struct Quintus {
     stage: usize,
     stage_at: f64,
-    left: Vec<f64>,
+    /// Tentacle branches already called.
     tent: usize,
     devices: Vec<Vec<Vec<Tile>>>,
 }
@@ -160,14 +159,11 @@ fn grow(actor: &mut Actor, p: &Params, now: f64) {
     let bonus = p.attack_bonus[q.stage];
     q.stage += 1;
     q.stage_at = now;
-    for (slot, skill) in p.skills.iter().enumerate() {
-        if skill.stage == q.stage {
-            q.left[slot] = skill.initial;
-        }
-    }
+    let stage = q.stage;
     let mut buff = Buff::new("boss:grow", json!({"atkPct":bonus}));
     buff.persist = true;
     actor.put(buff);
+    switch_mode(actor, stage);
 }
 
 // Tidewater hits every ally on the map with arts damage and neural element.
@@ -182,7 +178,7 @@ fn tidewater(b: &mut Battle, i: usize, skill: &Skill) {
     }
 }
 
-fn rockfall(b: &mut Battle, i: usize, skill: &Skill) {
+fn rockfall(b: &mut Battle, i: usize, skill: &Skill, event: f64) {
     let candidates = (0..b.actors().len())
         .filter(|&j| b.enemy_can_target(i, j, true))
         .collect();
@@ -194,12 +190,7 @@ fn rockfall(b: &mut Battle, i: usize, skill: &Skill) {
         .map(|j| (j, b.actors()[j].deployment()))
         .collect();
     let scale = skill.scale;
-    let started = b.time();
-    let wind = ROCKFALL_CAST.at(&b.actors()[i], 28. / 30.);
-    b.after_effect(wind, false, move |b| {
-        if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), started) {
-            return;
-        }
+    on_skill_event(b, i, skill.name, event, move |b| {
         for (target, deployment) in targets {
             let a = &b.actors()[target];
             if !a.is_alive() || a.deployment() != deployment {
@@ -295,10 +286,10 @@ fn attack_turn(b: &mut Battle, i: usize, p: &Params, own_only: bool) -> Option<f
     for (slot, skill) in p.skills.iter().enumerate() {
         let phases = &state.devices[slot];
         if skill.stage != state.stage
-            || state.left[slot] > 1e-9
+            || !skill_timer_out(actor, skill.name, skill.initial)
             || (own_only && !skill.kind.own())
             || (!phases.is_empty() && state.tent >= phases.len())
-            || !can_cast_skill(actor, b.time(), &skill.name)
+            || !can_cast_skill(actor, b.time(), skill.name)
         {
             continue;
         }
@@ -315,33 +306,24 @@ fn attack_turn(b: &mut Battle, i: usize, p: &Params, own_only: bool) -> Option<f
     } else {
         ready.first()?
     };
-    let skill = &p.skills[slot];
-    let clip = skill.kind.clip(&b.actors()[i]);
-    let state = b.actor_mut(i).content_mut().get_mut::<Quintus>()?;
-    state.left[slot] = (skill.cooldown + clip).max(DT);
+    let skill = p.skills[slot].clone();
+    let (cast, event) = skill.kind.cast();
+    let (seconds, event) = (cast.seconds(&b.actors()[i]), cast.at(&b.actors()[i], event));
+    begin_skill_cast(b.actor_mut(i), skill.name, skill.cooldown, seconds, skill.kind.own());
     match skill.kind {
-        Kind::Tide => {
-            let skill = skill.clone();
-            let started = b.time();
-            // The blow lands 0.333 s into the cast, unless the cast was interrupted before that.
-            b.after_effect(clip / 5., false, move |b| {
-                if super::helpers::attack_event_pending(&b.actors()[i], b.time(), started) {
-                    tidewater(b, i, &skill);
-                }
-            });
-        }
-        Kind::Rockfall => rockfall(b, i, skill),
-        Kind::Tentacle => {
-            let spots = state.devices[slot]
-                .get(state.tent)
-                .cloned()
-                .unwrap_or_default();
+        Kind::Tide => on_skill_event(b, i, skill.name, event, move |b| tidewater(b, i, &skill)),
+        Kind::Rockfall => rockfall(b, i, &skill, event),
+        Kind::Tentacle => on_skill_event(b, i, skill.name, event, move |b| {
+            let Some(state) = b.actor_mut(i).content_mut().get_mut::<Quintus>() else {
+                return;
+            };
+            let spots = state.devices[slot].get(state.tent).cloned().unwrap_or_default();
             state.tent += 1;
             summon_tentacle(b, i, spots);
-        }
+        }),
         Kind::Doom => doom(b, i, skill.scale),
     }
-    Some(clip)
+    Some(seconds)
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -353,13 +335,12 @@ pub(super) const HOOKS: Hooks = Hooks {
         let state = Quintus {
             stage: 0,
             stage_at: now,
-            left: p.skills.iter().map(|s| s.initial).collect(),
             tent: 0,
             devices: p
                 .skills
                 .iter()
                 .map(|s| {
-                    if matches!(s.kind, Kind::Tentacle) {
+                    if s.kind == Kind::Tentacle {
                         b.boss_device_branch(&s.branch)
                     } else {
                         Vec::new()
@@ -415,7 +396,6 @@ pub(super) const HOOKS: Hooks = Hooks {
         };
         let now = b.time();
         let a = b.actor_mut(i);
-        super::helpers::observe_attack_state(a, now);
         // The growth countdown is independent of damage.
         if let Some(q) = a.content().get::<Quintus>()
             && q.stage < 2
@@ -423,10 +403,10 @@ pub(super) const HOOKS: Hooks = Hooks {
         {
             grow(a, p, now);
         }
-        if let Some(q) = a.content_mut().get_mut::<Quintus>() {
-            for left in &mut q.left {
-                *left -= DT;
-            }
+        let stage = a.enemy_mode();
+        for skill in &p.skills {
+            // The skills of G1 and G2 run in their own stage alone.
+            tick_mode_skill(a, skill.name, skill.initial, skill.stage == stage, skill.stage > 0);
         }
     }),
     ..Hooks::EMPTY

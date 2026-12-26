@@ -35,6 +35,12 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
+/// Skill 1 lasts its launch clip and sends the blade out as that ends; there a second clip plays before it flies. The
+/// blade that comes back plays a clip of its own before anything else.
+const LAUNCH_BEGIN: f64 = 41. / 30.;
+const LAUNCH_END: f64 = 22. / 30.;
+const BACK_END: f64 = 35. / 30.;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Form {
     Hover,
@@ -48,7 +54,10 @@ struct Blade {
     form: Form,
     home: (f64, f64),
     hits: usize,
-    left: f64,
+    /// It has not yet played the clip it comes with.
+    arriving: bool,
+    /// When a dive under way starts to move.
+    fly_at: f64,
 }
 
 #[derive(Debug)]
@@ -68,6 +77,7 @@ fn leader(b: &Battle, i: usize) -> Option<usize> {
 
 // Stun the units in the 3x3 area around the tile.
 fn stun_blast(b: &mut Battle, source: usize, blade: usize, (r, c): (i32, i32), p: &Params) {
+    let dt = b.dt();
     let targets: Vec<_> = b
         .actors()
         .iter()
@@ -87,7 +97,8 @@ fn stun_blast(b: &mut Battle, source: usize, blade: usize, (r, c): (i32, i32), p
             buff.left = p.duration;
             buff.ticker = Some(BuffTicker {
                 interval: 1.,
-                acc: 0.,
+                // It hurts as it lands and then every interval: 0, 1, .. up to `dot_duration`.
+                acc: 1. - dt,
                 data: p.dot,
                 tick: |b, j, buff| {
                     let Some(source) = b.actors()[j].content().get::<DiveSource>() else {
@@ -127,7 +138,11 @@ fn replace(b: &mut Battle, i: usize, p: &Params) {
     });
     if let Some(replacement) = b.spawn_boss_enemy(input, pos) {
         let hp = b.actors()[i].current_hp();
-        b.actor_mut(replacement).set_enemy_hp(hp);
+        let a = b.actor_mut(replacement);
+        a.set_enemy_hp(hp);
+        if let Some(blade) = a.content_mut().get_mut::<Blade>() {
+            blade.arriving = true;
+        }
     }
     b.kill_wave_actor(i, None);
 }
@@ -147,19 +162,22 @@ fn shot_down(b: &mut Battle, i: usize, p: &Params) {
     b.actor_mut(i).put(buff);
 }
 
-// Blink to the route start and lock the lowest-ATK operator's tile.
+// Blink to the route start and lock the tile of the unit with the least attack. A summon counts, a trap-or-item one
+// excepted, though only an operator lets the skill begin.
 fn sortie(b: &mut Battle, i: usize, p: &Params) {
-    let mut ops: Vec<_> = b
+    let now = b.time();
+    let mut units: Vec<_> = b
         .actors()
         .iter()
         .enumerate()
-        .filter_map(|(j, a)| (a.is_operator() && a.is_alive() && !a.is_hidden()).then_some(j))
+        .filter_map(|(j, a)| (a.is_default_ally() && a.is_alive() && !a.is_hidden()).then_some(j))
         .collect();
-    b.sort_enemy_attack_targets(i, &mut ops);
-    let Some(target) = ops
+    b.sort_enemy_attack_targets(i, &mut units);
+    let Some(target) = units
         .into_iter()
         .min_by(|&a, &c| b.actors()[a].attack().total_cmp(&b.actors()[c].attack()))
     else {
+        set_skill_timer(b.actor_mut(i), "1", 0.);
         return;
     };
     let tile = b.actors()[target].tile();
@@ -172,6 +190,7 @@ fn sortie(b: &mut Battle, i: usize, p: &Params) {
     };
     blade.form = Form::Dive(tile);
     blade.hits = 0;
+    blade.fly_at = now + LAUNCH_END;
     a.remove("boss:hover");
     let mut buff = Buff::new("boss:sortie", Value::Null);
     buff.persist = true;
@@ -183,10 +202,7 @@ fn sortie(b: &mut Battle, i: usize, p: &Params) {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    spawn: Some(|b, i, ability| {
-        let Some(p) = ability.config::<Params>() else {
-            return;
-        };
+    spawn: Some(|b, i, _| {
         let a = b.actor_mut(i);
         let mut hover = Buff::new("boss:hover", Value::Null);
         hover.persist = true;
@@ -201,7 +217,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             form: Form::Hover,
             home,
             hits: 0,
-            left: p.initial,
+            arriving: false,
+            fly_at: 0.,
         });
     }),
     attack_profile: Some(|_, _| EnemyAttackProfile {
@@ -265,38 +282,51 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
     }),
     tick_hidden: true,
+    attack_turn: Some(|b, i, ability, _| {
+        let p = ability.config::<Params>()?;
+        let blade = b.actor_mut(i).content_mut().get_mut::<Blade>()?;
+        if blade.form != Form::Hover {
+            return None;
+        }
+        if std::mem::take(&mut blade.arriving) {
+            return Some(BACK_END);
+        }
+        let a = &b.actors()[i];
+        if !skill_timer_out(a, "1", p.initial)
+            || !can_cast_skill(a, b.time(), "1")
+            || !(0..b.actors().len()).any(|j| b.actors()[j].is_operator() && b.enemy_can_target(i, j, true))
+        {
+            return None;
+        }
+        // It never comes back to this skill: the blade that returns is a new one.
+        begin_skill(b.actor_mut(i), "1", f64::INFINITY, LAUNCH_BEGIN);
+        let p = p.clone();
+        on_skill_event(b, i, "1", LAUNCH_BEGIN, move |b| sortie(b, i, &p));
+        Some(LAUNCH_BEGIN)
+    }),
     tick: Some(|b, i, ability| {
+        let dt = b.dt();
         let Some(p) = ability.config::<Params>() else {
             return;
         };
         let now = b.time();
         let a = b.actor_mut(i);
+        tick_skill(a, "1", p.initial);
         let can_cast = a.can_cast_enemy_skill(now, false);
-        // Silence only keeps skill 1 from starting; a dive in progress goes on.
-        let can_start = can_cast_skill(a, now, "1");
         let Some(blade) = a.content_mut().get_mut::<Blade>() else {
             return;
         };
-        blade.left -= DT;
-        let ready = blade.left <= 1e-9;
-        match blade.form {
-            Form::Dive(tile) if can_cast => {
-                let (r, c) = tile;
-                let step = a.movement_speed() * 0.5 * DT; // Movement speed 1 is 0.5 tiles per second.
-                if a.step_toward((f64::from(c), f64::from(r)), step) {
-                    let source = leader(b, i).unwrap_or(i);
-                    stun_blast(b, source, i, tile, p);
-                    replace(b, i, p);
-                }
+        if let Form::Dive(tile) = blade.form
+            && can_cast
+            && now >= blade.fly_at - 1e-9
+        {
+            let (r, c) = tile;
+            let step = a.movement_speed() * 0.5 * dt; // Movement speed 1 is 0.5 tiles per second.
+            if a.step_toward((f64::from(c), f64::from(r)), step) {
+                let source = leader(b, i).unwrap_or(i);
+                stun_blast(b, source, i, tile, p);
+                replace(b, i, p);
             }
-            Form::Hover if can_start && ready => {
-                if (0..b.actors().len())
-                    .any(|j| b.actors()[j].is_operator() && b.enemy_can_target(i, j, true))
-                {
-                    sortie(b, i, p);
-                }
-            }
-            _ => {}
         }
     }),
     ..Hooks::EMPTY

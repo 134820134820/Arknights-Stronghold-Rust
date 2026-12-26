@@ -184,7 +184,7 @@ fn cost_bldsk_s2() {
     observe(&mut b, 0);
     b.reposition_enemy(e, (3., 9.));
     activate(&mut b);
-    step(&mut b, 75);
+    step(&mut b, 76);
     check_cost(&mut b, 0);
 }
 

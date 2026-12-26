@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, hooks::Hooks};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, hooks::Hooks};
 use std::collections::HashSet;
 
 const S1: &str = "skchr_blkkgt_1";
@@ -220,6 +220,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_tick.on_kit::<Legend>(|b, i, _| {
+        let dt = b.dt();
         let Some(Legend {
             cuts:
                 Cuts::Draw {
@@ -239,8 +240,8 @@ pub(super) fn install(h: &mut Hooks) {
         let (limit, count, interval, scale, pull_interval, force) =
             (*limit, *count, *interval, *scale, *pull_interval, *force);
         let state = b.actor_mut(i).content_mut().get_or_default::<Memory>();
-        state.slash_elapsed += DT;
-        state.pull_elapsed += DT;
+        state.slash_elapsed += dt;
+        state.pull_elapsed += dt;
         let before = state.slashes;
         while state.slash_elapsed + 1e-9 >= interval && state.slashes < count {
             state.slash_elapsed -= interval;

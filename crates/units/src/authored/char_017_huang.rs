@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, Flag, HealOptions, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, HealOptions, StatusEvent};
 
 pub(super) const SKILLS: &[&str] = &["skchr_huang_1", "skchr_huang_2", "skchr_huang_3"];
 
@@ -281,6 +281,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_tick.on_kit::<Huang>(|b, i, k| {
+        let dt = b.dt();
         let a = b.actor_mut(i);
         let Some(c) = a.unit_config::<Huang>().copied() else {
             return;
@@ -298,7 +299,7 @@ pub(super) fn install(h: &mut Hooks) {
         else {
             return;
         };
-        ramp.elapsed += DT;
+        ramp.elapsed += dt;
         let elapsed = ramp.elapsed + 1e-9;
         let cut = ramp.cuts < CUTS && elapsed >= FIRST_CUT + f64::from(ramp.cuts);
         ramp.cuts += u32::from(cut);

@@ -115,6 +115,9 @@ pub struct PlayerState {
     pub lp_at_final: Option<f64>,
     pub last_result: Value,
     pub legality_stale: bool,
+    /// How often this preparation has read the lineup so far. See `Match::lineup`.
+    #[serde(default)]
+    pub lineup_reads: i32,
     pub deploy_field: Option<String>,
     /// The deployment side read from outside, when the pairing behind it is unknown.
     #[serde(skip)]
@@ -245,6 +248,7 @@ impl PlayerState {
             lp_at_final: None,
             last_result: Value::Null,
             legality_stale: false,
+            lineup_reads: 0,
             deploy_field: None,
             observed_field: None,
             diy_records: Default::default(),

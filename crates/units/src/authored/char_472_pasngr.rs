@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Attr, Battle, Buff, DT, DamageEvent, hooks::Hooks};
+use simcore_engine::engine::{Attr, Battle, Buff, CLIP_FRAME, DamageEvent, hooks::Hooks};
 
 pub(super) const SKILLS: &[&str] = &["skchr_pasngr_1", "skchr_pasngr_2", "skchr_pasngr_3"];
 const S3: &str = "skchr_pasngr_3";
@@ -46,7 +46,7 @@ pub(super) fn configure(
                 sluggish: bv(bb, "sluggish", 0.5),
             });
         }
-        // S2 聚焦指令: base attack time ×(1 + v) (akdata 乘算负数), range +1, bounces attack@max_target
+        // S2 聚焦指令: base attack time ×(1 + v), range +1, bounces attack@max_target
         "skchr_pasngr_2" => {
             push_mod(&mut skill.mods, "atkPct", n(bb, "atk", 0.0));
             let bat = n(bb, "base_attack_time", 0.0);
@@ -85,7 +85,7 @@ pub(super) fn configure(
         area: grid(&d["skill"]["rangeGrid"]).unwrap_or_default(),
         scale: n(bb, "atk_scale", 1.0),
         duration: n(bb, "duration", 4.0),
-        interval: n(bb, "interval", 0.5).max(DT),
+        interval: n(bb, "interval", 0.5).max(CLIP_FRAME),
         count: n(bb, "chain.max_target", 4.0).floor().max(1.0) as usize,
         hop: num(&tb["skill@chain.atk_scale"]).unwrap_or(1.0 - profile.falloff),
         sluggish: n(bb, "sluggish", 0.0),
@@ -249,6 +249,7 @@ fn strike(b: &mut Battle, i: usize, st: &Storm, cloud: Cloud) {
 }
 
 fn storm_tick(b: &mut Battle, i: usize) {
+    let dt = b.dt();
     let Some(st) = b.actors()[i]
         .unit_config::<Config>()
         .and_then(|c| c.storm.clone())
@@ -263,7 +264,7 @@ fn storm_tick(b: &mut Battle, i: usize) {
         .unwrap_or_default();
     let mut kept = Vec::new();
     for mut cloud in clouds {
-        cloud.elapsed += DT;
+        cloud.elapsed += dt;
         if cloud.elapsed + 1e-9 >= cloud.next && cloud.next <= cloud.until + 1e-9 {
             cloud.next += st.interval;
             // The storm ends when its caster leaves.

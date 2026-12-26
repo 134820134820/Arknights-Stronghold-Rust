@@ -154,6 +154,7 @@ impl Battle {
     }
 
     fn decay_resisted_palsy(&mut self, j: usize, _: &Buff) {
+        let dt = self.dt();
         let resistance = self.resistance(j);
         let target = &mut self.actors[j];
         let Some(palsy) = target.fields.buffs.iter_mut().find(|b| b.key == "palsy") else {
@@ -170,7 +171,7 @@ impl Battle {
             }
             return;
         }
-        timer.acc += DT;
+        timer.acc += dt;
         if timer.acc < timer.data - 1e-9 {
             return;
         }
@@ -465,8 +466,7 @@ impl Battle {
             })
             .collect();
         // The drum ignores summons of the trap, item or obstacle categories: their fall grants nothing.
-        use simcore_model::token_category::{DEFAULT, category};
-        if victim.token.is_some() && category(victim.key()) & DEFAULT == 0 {
+        if victim.trap_or_item {
             return;
         }
         for (i, sp) in drums {
@@ -636,6 +636,9 @@ impl Battle {
         a.fields.presence.set_active(false);
         a.fields.buffs.retain(|b| b.persist);
         a.recalc();
+        if a.is_operator() {
+            a.recycles += 1;
+        }
         match reason {
             OperatorExit::Killed => {
                 self.deaths += 1;
@@ -742,7 +745,7 @@ impl Battle {
         } else {
             self.settle_operator_exit(j, OperatorExit::Killed);
         }
-        // The ursus kill hook has no faction or kind filter (「击倒其他单位」).
+        // The ursus kill hook counts allied units too.
         if self.actors[j].enemy.is_none()
             && let Some(i) = killer
         {

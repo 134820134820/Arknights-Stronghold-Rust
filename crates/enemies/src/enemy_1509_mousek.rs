@@ -9,7 +9,7 @@ const CLIPS: [f64; 2] = [70. / 30., 40. / 30.]; // cast lengths of drift and sto
 const MARK: &str = "Mark";
 const MARK_INITIAL: f64 = 1.;
 const MARK_COOLDOWN: f64 = 9999.;
-const MARK_CLIP: f64 = 2.333333;
+const MARK_CLIP: f64 = 70. / 30.;
 
 #[derive(Clone, Debug)]
 pub(super) struct Params {
@@ -76,10 +76,16 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     tick_hidden: true,
     tick: Some(|battle, i, _| {
-        tick_skill(battle.actor_mut(i), MARK, MARK_INITIAL);
+        let dt = battle.dt();
+        let actor = battle.actor_mut(i);
+        tick_skill(actor, MARK, MARK_INITIAL);
+        // The sand shield used up switches it to its other mode for good
+        if !actor.buffs().iter().any(|buff| buff.key == "ab:sandDef") {
+            actor.switch_enemy_mode(1);
+        }
         if let Some(sand) = battle.actor_mut(i).content_mut().get_mut::<Sand>() {
             for left in &mut sand.left {
-                *left -= DT;
+                *left -= dt;
             }
         }
     }),
@@ -146,7 +152,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let skill = &params.skills[slot];
         let clip = CLIPS[slot];
         battle.actor_mut(i).content_mut().get_mut::<Sand>()?.left[slot] =
-            (num(skill, "cooldown", 0.) + clip).max(DT);
+            (num(skill, "cooldown", 0.) + clip).max(CLIP_FRAME);
         let bb = &skill["bb"];
         if slot == DRIFT {
             let center = battle.actors()[target].tile();

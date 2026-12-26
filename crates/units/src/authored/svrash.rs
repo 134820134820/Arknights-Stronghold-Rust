@@ -80,8 +80,7 @@ pub(super) fn configure(
 }
 
 fn install_silverash(b: &mut Battle, i: usize) {
-    // The simulation refreshes the talent's reveal
-    // every tick while an enemy is within attack range.
+    // The talent's reveal is refreshed every tick while an enemy is within attack range.
     super::tier1::reveal_aura(b, i);
     let cfg = b.actors()[i].unit_config::<SilverAsh>().unwrap();
     if cfg.arts <= 0. {

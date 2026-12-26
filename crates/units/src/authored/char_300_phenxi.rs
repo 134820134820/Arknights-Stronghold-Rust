@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Battle, Buff, DT, DamageEvent, EnemyShotTarget, Flag, hooks::Hooks,
+    Attr, Battle, Buff, CLIP_FRAME, DamageEvent, EnemyShotTarget, Flag, hooks::Hooks,
 };
 use simcore_model::projectile_flight::flight;
 
@@ -11,7 +11,7 @@ const S3: &str = "skchr_phenxi_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 /// The second frame of the shot (its event is at 0.033333 s).
-const S3_EVENT: f64 = 2. * DT;
+const S3_EVENT: f64 = 2. * CLIP_FRAME;
 
 const PEAK: &str = "talent:phenxi:peak";
 const SPEED: &str = "talent:phenxi:aspd";
@@ -354,6 +354,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_tick.on_kit::<Fiammetta>(|b, i, k| {
+        let dt = b.dt();
         let a = &b.actors()[i];
         if k.id != S3 || !a.alive || a.hidden || a.flag(Flag::Stun) {
             return;
@@ -361,10 +362,12 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = a.unit_config::<Fiammetta>().copied() else {
             return;
         };
-        let interval = a.attack_period();
+        // S3 plays its 20-frame clip at up to its own speed.
+        let clip: f64 = 20. / 30.;
+        let interval = a.attack_spacing(clip.min(a.interval()), false);
         let disarmed = a.flag(Flag::Disarm);
         let firing = b.actor_mut(i).content_mut().get_or_default::<Firing>();
-        firing.cooldown -= DT;
+        firing.cooldown -= dt;
         if firing.cooldown <= 1e-9 && !disarmed {
             firing.cooldown = interval;
             fire_s3(b, i, c);

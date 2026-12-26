@@ -146,8 +146,8 @@ fn bombardier_uses_its_declared_child_override() {
     assert_eq!(child(&overrides).as_deref(), Some("elite"));
 }
 
-// A kit that cannot work without a blackboard value refuses the enemy when the value is missing, rather than
-// reading zero: 泥岩's charge, the 直击 guard's shell count and scale, the 收割者's summon count.
+// A kit that cannot work without a blackboard value refuses the enemy when the value is missing:
+// 泥岩's charge, the 直击 guard's shell count and scale, the 收割者's summon count.
 #[test]
 fn kits_refuse_enemies_missing_a_required_blackboard_value() {
     let read = |key: &str, record: Value| {

@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Attr, Battle, DT, DamageEvent, Flag, hooks::Hooks};
+use simcore_engine::engine::{Attr, Battle, DamageEvent, Flag, hooks::Hooks};
 
 const S1: &str = "skchr_gdglow_1";
 const S2: &str = "skchr_gdglow_2";
@@ -47,8 +47,7 @@ pub(super) fn configure(
         skill.kind = SkillKind::Duration;
         skill.range = Some(whole_field_grid());
     }
-    // S1/S2 emit a speed-10 body projectile. The kit already drives
-    // both funnels, so do not attach the profession's default drone.
+    // S1/S2 emit a speed-10 body projectile, and the kit drives both funnels.
     skill.attack.no_attack = skill.id == S3;
     if skill.id != S3 {
         skill.attack.suppress_funnel = true;
@@ -144,6 +143,7 @@ fn drone_hit(
 }
 
 fn tick(b: &mut Battle, unit: usize) {
+    let dt = b.dt();
     let Some(c) = b.actors()[unit].unit_config::<Goldenglow>().cloned() else {
         return;
     };
@@ -158,7 +158,7 @@ fn tick(b: &mut Battle, unit: usize) {
         if !b.actors()[unit].alive || !b.actors()[unit].active {
             return;
         }
-        drone.cooldown = (drone.cooldown - DT).max(0.);
+        drone.cooldown = (drone.cooldown - dt).max(0.);
         if drone
             .lock
             .is_some_and(|j| !b.can_target_with_profile(unit, j) || b.actors()[j].flag(Flag::Sleep))

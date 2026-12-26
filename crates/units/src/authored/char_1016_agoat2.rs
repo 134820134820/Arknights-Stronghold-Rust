@@ -60,8 +60,7 @@ pub(super) fn configure(
     let ash = &d["namedTalents"][1]["bb"];
     s.trigger_heal = Some(true);
     let shots = if s.id == S3 {
-        // The engine repeats the heal from this record; without
-        // it every pulse would land at once, so refuse to build instead.
+        // The heal's repeats come from this record, which is required.
         let shots = d["attackWindup"]["skills"][S3]["additionalTimes"]
             .as_u64()
             .ok_or(format!(

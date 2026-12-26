@@ -163,9 +163,8 @@ fn reveal(b: &mut Battle, target: usize) {
                                     .any(|bond| bond == BOND || (cfg.harmony && bond == "maniShip"))
                         })
                 })
-                // Reveal covers the member's base attack
-                // tiles. The simulation ignores skill-specific
-                // grids and later attack range extensions.
+                // Reveal covers the member's base attack tiles, without skill-specific grids or later attack
+                // range extensions.
                 && b.inside_range(i, target, b.unextended_attack_grid(i))
         });
     let buff = seen.then(|| {

@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, BuffTicker, DT, DamageEvent, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, BuffTicker, CLIP_FRAME, DamageEvent, SpGainOptions, SpSource};
 use simcore_model::math::hypot;
 
 const S1: &str = "skchr_ifrit_1";
@@ -73,13 +73,13 @@ pub(super) fn configure(
     }
     let t1 = &d["namedTalents"][1]["bb"];
     let tr = &d["traitBb"];
-    let interval = n(t1, "interval", 6.).max(DT / 8.);
+    let interval = n(t1, "interval", 6.).max(CLIP_FRAME / 8.);
     unit.kit_config = Some(std::sync::Arc::new(Ifrit {
         melt: n(&d["namedTalents"][0]["bb"], "magic_resistance", 0.),
         sp: n(t1, "sp", 0.),
         sp_interval: interval,
         dice_sp: n(t1, "ifrit_e_002[dice_sp].sp", 0.),
-        dice_interval: n(t1, "ifrit_e_002[dice_sp].interval", interval).max(DT / 8.),
+        dice_interval: n(t1, "ifrit_e_002[dice_sp].interval", interval).max(CLIP_FRAME / 8.),
         dice_prob: n(t1, "ifrit_e_002[dice_sp].prob", 0.),
         min_distance: n(tr, "min_dist", 0.),
         max_distance: n(tr, "max_dist", 4.),
@@ -178,15 +178,16 @@ fn scorch(b: &mut Battle, i: usize, c: Ifrit) {
 }
 
 fn tick_scorch(b: &mut Battle, i: usize, c: Ifrit) {
+    let dt = b.dt();
     // S3 ends when she cannot act. The check reads her stats, which also syncs her HP to its maximum.
     if !b.actors()[i].can_act() {
         b.end_skill(i);
         return;
     }
     let state = b.actor_mut(i).content_mut().get_or_default::<Scorch>();
-    state.elapsed += DT;
+    state.elapsed += dt;
     let elapsed = state.elapsed;
-    // S3 strikes once a second and loses HP once a second, both longer than DT.
+    // S3 strikes once a second and loses HP once a second, both longer than a frame.
     let pulse = elapsed >= state.next - 1e-6;
     if pulse {
         state.next += 1.;
@@ -205,12 +206,13 @@ fn tick_scorch(b: &mut Battle, i: usize, c: Ifrit) {
 }
 
 fn tick_rhine(b: &mut Battle, i: usize, c: Ifrit) {
+    let dt = b.dt();
     if !b.actors()[i].alive {
         return;
     }
     let state = b.actor_mut(i).content_mut().get_or_default::<Rhine>();
-    state.sp += DT;
-    state.dice += DT;
+    state.sp += dt;
+    state.dice += dt;
     let mut sp = state.sp;
     let mut dice = state.dice;
     for _ in 0..8 {

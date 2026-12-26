@@ -139,7 +139,7 @@ fn exit_estimate_uses_four_way_cost_before_corner_smoothing() {
     assert!((distance - 7.446).abs() < 1e-5, "{distance}");
 
     // A flyer has a direct shot to the exit, but its hatred still uses
-    // the four-way field, not the five-tile Euclidean distance.
+    // the four-way field.
     b.actor_mut(id).set_enemy_flight(true);
     b.reposition_enemy(id, (6., 12.));
     assert_eq!(b.remaining(id), 7.);
@@ -231,7 +231,7 @@ fn blemishine_s3_strikes_a_blocked_enemy_outside_her_range() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn exit_estimate_follows_the_route_not_the_visible_motion() {
+fn exit_estimate_follows_the_route_under_levitate_and_groundbind() {
     // From (9,10) to (9,2), m02's walls make the ground route longer than eight steps.
     for (flying, status) in [(false, Status::Levitate), (true, Status::Groundbind)] {
         let mut spec =

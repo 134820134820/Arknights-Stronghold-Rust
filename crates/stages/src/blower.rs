@@ -23,7 +23,7 @@ struct Blower {
 struct BlowerState {
     air_atk: f64,
     air_mul: Option<f64>,
-    /// The held multiplier comes from moving with the wind: it adds up with other speed multipliers instead of scaling the result.
+    /// The held multiplier comes from moving with the wind: it adds up with other speed multipliers.
     air_equal: bool,
     air_xy: Option<(f64, f64)>,
 }

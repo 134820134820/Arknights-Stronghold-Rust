@@ -129,8 +129,7 @@ pub fn unit_kits(definition: &Value) -> impl Iterator<Item = &str> {
     .filter_map(Value::as_str)
 }
 
-/// A kit's name as the listeners look it up: FNV-1a, so that a name in the code and one in a record agree without a
-/// table. Two names that met would only install a listener that never finds its unit.
+/// A kit's name as the listeners look it up: FNV-1a.
 pub fn kit_id(name: &str) -> u64 {
     name.bytes().fold(0xcbf29ce484222325, |hash, b| (hash ^ u64::from(b)).wrapping_mul(0x100000001b3))
 }

@@ -1,3 +1,4 @@
+use super::helpers::expose;
 use super::*;
 use simcore_model::combat::Status;
 
@@ -56,12 +57,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     taken: Some(|battle, i, ability, damage, amount| {
         let config = ability.config::<Params>().unwrap();
         if amount > 0. && config.weakness_duration > 0. && damage.tags.contains(&"terrain") {
-            let mut buff = Buff::new(
-                "ab:natureWeak",
-                json!({"dmgTakenMul": config.weakness_scale}),
-            );
-            buff.left = config.weakness_duration;
-            battle.actors_mut()[i].put(buff);
+            expose(battle, i, i, config.weakness_duration, config.weakness_scale);
         }
     }),
     ..Hooks::EMPTY

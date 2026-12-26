@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, Flag, PushDirection, SkillActivation};
+use simcore_engine::engine::{Battle, Buff, Flag, PushDirection, SkillActivation};
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use simcore_model::math::hypot;
 
@@ -141,8 +141,7 @@ fn reload_interval(b: &Battle, i: usize, c: Hunter) -> f64 {
 }
 // Reloading from an empty magazine loads `extra` more rounds.
 fn start_reload(b: &mut Battle, i: usize, c: Hunter) {
-    // The reload lasts 13 frames, and one extra tick passes before the next attack starts.
-    let cd = reload_interval(b, i, c) + DT;
+    let cd = reload_interval(b, i, c);
     let m = magazine(b, i);
     m.reloading = true;
     if m.ammo == 0 {
@@ -167,9 +166,9 @@ fn reset_trait(b: &mut Battle, i: usize, c: Hunter) {
     m.target = None;
 }
 fn can_attack(b: &mut Battle, i: usize) -> bool {
-    // The pre-movement target check runs before the last cooldown tick.
+    // The pre-movement target check comes before the unit's turn.
     // Only enter/complete a reload when the attack is actually ready.
-    if b.actors()[i].attack_cooldown() > 0. {
+    if !b.actors()[i].attack_ready() {
         return true;
     }
     let c = *b.actors()[i].unit_config::<Hunter>().unwrap();

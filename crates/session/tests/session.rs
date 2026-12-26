@@ -50,6 +50,17 @@ fn an_invalid_seat_count_is_refused_before_any_seat_is_built() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_seat_that_stands_for_a_part_of_the_team_sees_its_share() {
+    let share = |share| Session::reset_share(season(), "mode_multi_abyss", 1, &[], share);
+    let game = share(0.25).unwrap();
+    assert_eq!(game.decision().unwrap().observation["teamShare"], 0.25);
+    assert!(solo().decision().unwrap().observation["teamShare"].is_null());
+    assert!(share(0.).is_err() && share(1.5).is_err());
+    assert!(Session::reset_share(season(), "mode_single_20", 1, &[], 0.25).is_err());
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_fork_plays_on_like_the_original_until_it_is_reseeded() {
     let mut game = solo();
     let mut fork = game.clone();

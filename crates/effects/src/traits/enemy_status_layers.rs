@@ -2,6 +2,7 @@ use super::*;
 #[derive(Debug)]
 struct EnemyStatusGrant {
     unit: usize,
+    at_root: bool,
     probability: f64,
     status: simcore_model::combat::Status,
     grant: Grant,
@@ -38,6 +39,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     };
     effects.add_seat_hook(EnemyStatusGrant {
         unit: ctx.i,
+        at_root: n(&p["at_root"]) == 1.,
         probability: number(&p["prob"]).unwrap_or(1.),
         status,
         grant,
@@ -79,7 +81,7 @@ pub(super) fn install(h: &mut Hooks) {
                     let actor = &battle.actors()[unit];
                     if !actor.is_alive()
                         || actor.is_hidden()
-                        || !battle.in_current_range(unit, target)
+                        || !battle.in_garrison_range(unit, target, grant.at_root)
                     {
                         continue;
                     }

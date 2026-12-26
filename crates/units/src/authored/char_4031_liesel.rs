@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{AttackPath, Battle, Buff, BuffTicker, DT, DamageEvent};
+use simcore_engine::engine::{AttackPath, Battle, Buff, BuffTicker, DamageEvent};
 
 pub(super) const SKILLS: &[&str] = &["skchr_liesel_1", "skchr_liesel_2"];
 const SPLASH: f64 = 1.7;
@@ -59,9 +59,10 @@ pub(super) fn configure(
 // S2 fires its three shots one frame apart. Each picks its single target when fired and skips enemies this
 // Liesel has targeted within the last 1.5 s. A shot without a target is lost.
 fn cast(b: &mut Battle, i: usize, cfg: Liesel) {
+    let dt = b.dt();
     fire(b, i, cfg, 0);
     for shot in 1..SHOTS {
-        b.after_effect(shot as f64 * DT, false, move |b| {
+        b.after_effect(shot as f64 * dt, false, move |b| {
             if b.actors()[i].alive {
                 fire(b, i, cfg, shot);
             }

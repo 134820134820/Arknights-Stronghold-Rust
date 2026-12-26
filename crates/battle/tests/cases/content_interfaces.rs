@@ -2,7 +2,7 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore_engine::engine::{
-    Battle, Buff, DT, DamageEvent, DeathReason, Flag, Registry, SkillActivation, SpGainOptions,
+    Battle, Buff, DamageEvent, DeathReason, Flag, Frame, Registry, SkillActivation, SpGainOptions,
     SpSource, SummonPlacement,
 };
 use simcore_model::unit_content::{HealBarrier, Talent};
@@ -12,6 +12,8 @@ use simcore_model::{
     wave_content::EnemyAbility,
 };
 use std::rc::Rc;
+
+const DT: f64 = Frame::FIELD.seconds;
 
 #[derive(Default, Debug)]
 struct Events(Vec<&'static str>);
@@ -280,7 +282,7 @@ fn timers_run_in_due_order_and_defer_new_callbacks() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn registered_content_runs_at_the_native_battle_boundaries() {
+fn registered_content_runs_at_the_battle_boundaries() {
     let fixture = fixture();
     let mut spec = crate::base_spec();
     let mut data = fixture["data"].clone();

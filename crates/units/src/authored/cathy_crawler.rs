@@ -49,13 +49,10 @@ pub(super) fn configure(
         refill,
         overclock,
         idle: n(bb, "interval", 0.),
-        period: n(bb, "catsld_t_1[timer][interval].interval", 1.).max(simcore_engine::engine::DT),
+        period: n(bb, "catsld_t_1[timer][interval].interval", 1.).max(simcore_engine::engine::CLIP_FRAME),
     }));
     unit.profile.no_attack = true;
-    unit.initial_token_flags.after.extend([
-        ("trait:untargetable", json!({"untargetable":true})),
-        ("token:catDevice", json!({"invulnerable":true})),
-    ]);
+    unit.initial_token_flags.after.push(("token:catDevice", json!({"invulnerable":true})));
     Ok(true)
 }
 // Only a living deployed operator can be connected.
@@ -158,10 +155,11 @@ fn tick(b: &mut Battle, i: usize, c: Crawler) -> bool {
     }
     true
 }
-// The host kit still calls this entry point.
+// Entry point called by the host kit.
 pub(super) fn install(_: &mut Hooks) {}
 
 fn install_owner(b: &mut Battle, owner: usize) {
+    let dt = b.dt();
     let c = *b.actors()[owner].unit_config::<Crawler>().unwrap();
     b.hooks_mut()
         .on_deploy
@@ -170,7 +168,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 pick(b, i);
             }
         });
-    b.every_owned_effect(owner, simcore_engine::engine::DT, false, move |b| tick(b, owner, c));
+    b.every_owned_effect(owner, dt, false, move |b| tick(b, owner, c));
     b.hooks_mut().on_death.on_owned(owner, 0, false, |b, i| {
         if b.hook_owner() == Some(i) {
             b.actor_mut(i)

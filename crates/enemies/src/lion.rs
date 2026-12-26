@@ -1,4 +1,6 @@
 use super::*;
+use simcore_engine::engine::EnemyShotTarget;
+use simcore_model::projectile_flight::flight;
 
 const PIECES: [&str; 3] = [
     "enemy_10028_vtswd",
@@ -6,8 +8,16 @@ const PIECES: [&str; 3] = [
     "enemy_10030_vtwand",
 ];
 const HELD: &str = "boss:equipHeld";
-const EQUIP_CLIP: f64 = 110. / 30.;
-const REPEL_CLIP: f64 = 170. / 30.;
+/// Throwing a piece of equipment: an attack whose shot leaves at the clip's first event. From then on beyond any
+/// interrupt, the shot goes off on its target after `EQUIP_SHOT`.
+const EQUIP_CAST: Cast = Cast::Clip(110. / 30.);
+const EQUIP_EVENT: f64 = 0.9;
+const EQUIP_SHOT: f64 = 0.12;
+/// Waking the equipment takes the place of an attack and has no cooldown; the equipment comes alive at the clip's event.
+const STORE_CLIP: f64 = 100. / 30.;
+const STORE_EVENT: f64 = 49. / 30.;
+/// The last blow: it lands at the clip's event, and the lion goes as the cast ends, finished or interrupted.
+const REPEL_CAST: Cast = Cast::Clip(170. / 30.);
 const REPEL_EVENT: f64 = 4.3;
 
 #[derive(Clone, Debug)]
@@ -42,15 +52,15 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 }
 #[derive(Debug)]
 struct Lion {
-    suicide: Option<(f64, f64)>,
+    /// The repel has begun: the lives it takes as it ends.
+    suicide: Option<f64>,
     sp: f64,
     advanced: bool,
-    animation: Option<f64>,
-    wand: bool,
-    vest_side: f64,
+    /// The way it faces, 1 to the right: it turns to the target of each attack and skill.
+    facing: f64,
+    /// Whether the shield covers its front. The first one does, and each new one covers the other side.
+    vest_front: bool,
     vest_cut: f64,
-    equip_left: f64,
-    repel_left: f64,
 }
 #[derive(Clone, Copy, Debug)]
 struct Held {
@@ -73,9 +83,7 @@ fn targets(b: &mut Battle, i: usize) -> Vec<usize> {
         return Vec::new();
     };
     let range = definition.range_radius;
-    let mut targets = b.enemy_skill_targets(i, if range > 0. { range } else { 3.4 });
-    targets.sort_unstable();
-    targets
+    b.enemy_skill_targets(i, if range > 0. { range } else { 3.4 })
 }
 
 fn equipment(b: &Battle) -> Vec<(usize, usize)> {
@@ -126,12 +134,17 @@ fn skill_damage(b: &mut Battle, i: usize, j: usize, kind: DamageType, amount: f6
     b.deal_damage(j, damage);
 }
 
-fn decree(b: &mut Battle, i: usize, sk: &Value, p: &Params) {
-    let available = targets(b, i);
-    let Some(j) = choose(b, &available) else {
-        return;
-    };
-    let (r, c) = b.actors()[j].tile();
+fn face(b: &mut Battle, i: usize, target: usize) {
+    let dx = b.actors()[target].tile().1 - b.actors()[i].tile().1;
+    if dx != 0
+        && let Some(state) = b.actor_mut(i).content_mut().get_mut::<Lion>()
+    {
+        state.facing = f64::from(dx.signum());
+    }
+}
+
+/// The thrown piece goes off on `(r, c)`.
+fn decree(b: &mut Battle, i: usize, (r, c): (i32, i32), sk: &Value, p: &Params) {
     let scale = num(&sk["bb"], "atk_scale", 0.);
     let in_range: Vec<_> = b
         .actors()
@@ -145,7 +158,8 @@ fn decree(b: &mut Battle, i: usize, sk: &Value, p: &Params) {
     for j in in_range {
         skill_damage(b, i, j, DamageType::Phys, b.actors()[i].attack() * scale);
     }
-    let taken = equipment(b);
+    let mut taken: Vec<_> = equipment(b).into_iter().map(|(j, _)| j).collect();
+    taken.extend((0..b.actors().len()).filter(|&j| b.actors()[j].alive && b.actors()[j].key() == super::golden_echo::KEY));
     let free: Vec<_> = [(r, c), (r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1)]
         .into_iter()
         .filter_map(|tile| {
@@ -154,7 +168,7 @@ fn decree(b: &mut Battle, i: usize, sk: &Value, p: &Params) {
                 || !grid.low(tile)
                 || !grid.ground_passable(tile)
                 || b.actors()[i].tile() == tile
-                || taken.iter().any(|(j, _)| b.actors()[*j].tile() == tile)
+                || taken.iter().any(|&j| b.actors()[j].tile() == tile)
             {
                 return None;
             }
@@ -170,8 +184,7 @@ fn decree(b: &mut Battle, i: usize, sk: &Value, p: &Params) {
         if let Some(j) = holder {
             give(b, j, piece, p);
         } else {
-            // The pieces carry the round's enemy multipliers like every other enemy. They are untargetable and
-            // invulnerable here, so nothing reads those yet.
+            // The pieces carry the round's enemy multipliers like every other enemy.
             let mods = b.boss_summon_mods_for(i, 1.);
             let spawn = json!({"enemyKey":PIECES[piece],"tag":"part","countInTotal":false,"mods":mods,
                 "route":{"start":tile,"end":tile,"checkpoints":[{"type":"WAIT","time":99999}]}});
@@ -180,62 +193,62 @@ fn decree(b: &mut Battle, i: usize, sk: &Value, p: &Params) {
     }
 }
 
+/// The equipment the lion would wake now: the latest `n` pieces. A sword only counts
+/// with someone in reach for it to strike.
+fn stored(b: &mut Battle, i: usize, n: usize) -> Vec<(usize, usize)> {
+    let reach = !targets(b, i).is_empty();
+    let mut pieces: Vec<_> = equipment(b).into_iter().filter(|&(_, piece)| piece != 0 || reach).collect();
+    pieces.reverse();
+    pieces.truncate(n);
+    pieces
+}
+
 fn animate(b: &mut Battle, i: usize, sk: &Value, n: usize) {
-    let equipment = equipment(b);
-    for &(j, piece) in &equipment[equipment.len().saturating_sub(n)..] {
+    for (j, piece) in stored(b, i, n) {
         match piece {
             0 => {
-                let candidates = targets(b, i);
-                if let Some(target) = choose(b, &candidates) {
-                    skill_damage(
-                        b,
-                        i,
-                        target,
-                        DamageType::Phys,
-                        b.actors()[i].attack() * num(&sk["bb"], "atk_scale", 0.),
-                    );
+                // The sword itself strikes at the leader's most hated operator in reach.
+                if let Some(&target) = targets(b, i).first() {
+                    let from = b.actors()[j].position();
+                    let amount = b.actors()[i].attack() * num(&sk["bb"], "atk_scale", 0.);
+                    let speed = flight("projectile_enemy_vtlionk_s2").speed;
+                    b.enemy_projectile_from(i, from, EnemyShotTarget::Homing(target), speed, false, move |b, hit, _, _| {
+                        if let Some(target) = hit {
+                            skill_damage(b, i, target, DamageType::Phys, amount);
+                        }
+                    });
                 }
             }
-            _ => {
+            1 => {
                 let a = b.actor_mut(i);
                 let Some(data) = a.content_mut().get_mut::<Lion>() else {
                     b.record_missing_field(i, "content.lion");
                     return;
                 };
-                if piece == 1 {
-                    data.vest_side = -data.vest_side;
-                    data.vest_cut = num(&sk["bb"], "damage_resistance", 0.);
-                    let mut vest = Buff::new("boss:vest", Value::Null);
-                    vest.set_absorption(num(&sk["bb"], "dynamic", 0.));
-                    vest.persist = true;
-                    a.put(vest);
-                } else {
-                    data.wand = true;
-                }
+                data.vest_front = !data.vest_front;
+                data.vest_cut = num(&sk["bb"], "damage_resistance", 0.);
+                let mut vest = Buff::new("boss:vest", Value::Null);
+                vest.set_absorption(num(&sk["bb"], "dynamic", 0.));
+                vest.persist = true;
+                a.put(vest);
             }
+            _ => super::golden_echo::place(b, b.actors()[j].tile()),
         }
         b.kill_wave_actor(j, None);
     }
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    spawn: Some(|b, i, ability| {
-        let Some(p) = ability.config::<Params>() else {
-            b.record_missing_field(i, "ability.lion.params");
-            return;
-        };
+    spawn: Some(|b, i, _| {
         let a = b.actor_mut(i);
         super::helpers::bound_leader(a);
         a.content_mut().insert(Lion {
             suicide: None,
             sp: 0.,
             advanced: false,
-            animation: None,
-            wand: false,
-            vest_side: -1.,
+            facing: -1.,
+            vest_front: false,
             vest_cut: 0.,
-            equip_left: 0.,
-            repel_left: num(&p.repel, "initCooldown", 0.),
         });
 
         b.hooks_mut()
@@ -274,47 +287,32 @@ pub(super) const HOOKS: Hooks = Hooks {
             });
     }),
     tick: Some(|b, i, ability| {
+        let dt = b.dt();
         let Some(p) = ability.config::<Params>() else {
             b.record_missing_field(i, "ability.lion.params");
             return;
         };
-        let now = b.time();
-        let equipped = !equipment(b).is_empty();
         let a = b.actor_mut(i);
         let ratio = a.effective_hp_ratio();
-        let can_cast = super::helpers::observe_attack_state(a, now);
+        tick_skill(a, "store", 0.);
+        tick_skill(a, "equip", 0.);
+        tick_skill(a, "Suicide", num(&p.repel, "initCooldown", 0.));
+        let (equipping, repelling) = (skill_casting(a, "equip"), skill_casting(a, "Suicide"));
         let Some(state) = a.content_mut().get_mut::<Lion>() else {
             b.record_missing_field(i, "content.lion");
             return;
         };
         // When the cast ends, normally or interrupted, the boss dies.
-        if state.suicide.is_some_and(|(end, _)| !can_cast || now + 1e-9 >= end) {
-            let (_, amount) = state.suicide.take().unwrap();
+        if !repelling && let Some(amount) = state.suicide.take() {
             b.lose_boss_life(amount);
             b.kill_wave_actor(i, None);
             return;
         }
         let advance = !state.advanced && ratio <= p.advance[0];
         state.advanced |= advance;
-        state.equip_left -= DT;
-        state.repel_left -= DT;
-        let mut animation = None;
-        if can_cast {
-            state.sp += DT;
-            if !equipped {
-                state.animation = None;
-            } else if now >= *state.animation.get_or_insert(now + 2.) {
-                let adv = state.advanced && !p.animate[1].is_null();
-                animation = Some((
-                    usize::from(adv),
-                    if adv {
-                        num(&p.animate[1]["bb"], "max_target", 2.) as usize
-                    } else {
-                        1
-                    },
-                ));
-                state.animation = Some(now + if p.cost.is_finite() { p.cost } else { 2. });
-            }
+        // The SP stands still through the cast that spent it.
+        if !equipping {
+            state.sp += dt;
         }
         if advance {
             let mut buff = Buff::new(
@@ -323,9 +321,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             );
             buff.persist = true;
             a.put(buff);
-        }
-        if let Some((form, n)) = animation {
-            animate(b, i, &p.animate[form], n);
+            switch_mode(a, 1);
         }
     }),
     attack_turn: Some(|b, i, ability, own| {
@@ -345,9 +341,11 @@ pub(super) const HOOKS: Hooks = Hooks {
             b.record_missing_field(i, "content.lion");
             return None;
         };
-        let equip_ready = state.equip_left <= 1e-9 && state.sp >= p.cost;
-        let repel = state.repel_left <= 1e-9 && !p.repel.is_null() && can_cast_skill(a, now, "Suicide");
+        let equip_ready = skill_ready(a, "equip") && state.sp >= p.cost;
+        let repel = skill_ready(a, "Suicide") && !p.repel.is_null() && can_cast_skill(a, now, "Suicide");
+        let form = usize::from(state.advanced && !p.animate[1].is_null());
         let equip = equip_ready && !targets(b, i).is_empty();
+        let count = if form == 1 { num(&p.animate[1]["bb"], "max_target", 2.) as usize } else { 1 };
         let use_equip = match (equip, repel) {
             (true, true) => {
                 match num(&p.equip[0], "priority", 0.).total_cmp(&num(&p.repel, "priority", 0.)) {
@@ -357,7 +355,17 @@ pub(super) const HOOKS: Hooks = Hooks {
             }
             (true, false) => true,
             (false, true) => false,
-            _ => return None,
+            _ => {
+                if p.animate[form].is_null() || stored(b, i, count).is_empty() {
+                    return None;
+                }
+                let cast = Cast::AttackSpeed { clip: STORE_CLIP, max_scale: Some(1.) };
+                let (seconds, event) = (cast.seconds(&b.actors()[i]), cast.at(&b.actors()[i], STORE_EVENT));
+                begin_skill(b.actor_mut(i), "store", 0., seconds);
+                let sk = p.animate[form].clone();
+                on_skill_event(b, i, "store", event, move |b| animate(b, i, &sk, count));
+                return Some(seconds);
+            }
         };
         let Some(state) = b.actor_mut(i).content_mut().get_mut::<Lion>() else {
             b.record_missing_field(i, "content.lion");
@@ -365,35 +373,34 @@ pub(super) const HOOKS: Hooks = Hooks {
         };
         if use_equip {
             let advanced = state.advanced && !p.equip[1].is_null();
-            state.equip_left = EQUIP_CLIP;
             state.sp = 0.;
-            decree(b, i, &p.equip[usize::from(advanced)], p);
-            Some(EQUIP_CLIP)
+            let (sk, p) = (p.equip[usize::from(advanced)].clone(), p.clone());
+            let &target = targets(b, i).first()?;
+            face(b, i, target);
+            let a = &b.actors()[i];
+            let (seconds, event) = (EQUIP_CAST.seconds(a), EQUIP_CAST.at(a, EQUIP_EVENT));
+            begin_skill(b.actor_mut(i), "equip", 0., seconds);
+            on_skill_event(b, i, "equip", event, move |b| {
+                // A target lost meanwhile is struck where it stood.
+                let tile = b.actors()[target].tile();
+                b.after_effect(EQUIP_SHOT, false, move |b| decree(b, i, tile, &sk, &p));
+            });
+            Some(seconds)
         } else {
-            state.repel_left = (num(&p.repel, "cooldown", 0.) + REPEL_CLIP).max(DT);
-            state.suicide = Some((now + REPEL_CLIP, num(&p.repel["bb"], "value", 0.).abs()));
+            state.suicide = Some(num(&p.repel["bb"], "value", 0.).abs());
             let scale = num(&p.repel["bb"], "atk_scale", 0.);
-            // The hit lands at REPEL_EVENT, not as the cast begins, and is lost if the lion cannot finish the
-            // cast.
-            let started = b.time();
-            b.after_effect(REPEL_EVENT, false, move |b| {
-                if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), started) {
-                    return;
-                }
+            let a = &b.actors()[i];
+            let (seconds, event) = (REPEL_CAST.seconds(a), REPEL_CAST.at(a, REPEL_EVENT));
+            begin_skill(b.actor_mut(i), "Suicide", num(&p.repel, "cooldown", 0.), seconds);
+            on_skill_event(b, i, "Suicide", event, move |b| {
                 let targets: Vec<_> = (0..b.actors().len())
                     .filter(|&target| b.enemy_area_selectable(i, target))
                     .collect();
                 for target in targets {
-                    skill_damage(
-                        b,
-                        i,
-                        target,
-                        DamageType::Arts,
-                        b.actors()[i].attack() * scale,
-                    );
+                    skill_damage(b, i, target, DamageType::Arts, b.actors()[i].attack() * scale);
                 }
             });
-            Some(REPEL_CLIP)
+            Some(seconds)
         }
     }),
     incoming: Some(|b, i, _, hit| {
@@ -403,9 +410,14 @@ pub(super) const HOOKS: Hooks = Hooks {
             b.record_missing_field(i, "content.lion");
             return;
         };
-        let dx = b.actors()[source].x - a.x;
+        // The shield cuts only physical and arts damage; what it absorbs has no such limit.
+        if !matches!(hit.kind, DamageType::Phys | DamageType::Arts) {
+            return;
+        }
+        // Sides go by grid column, and one in the same column is on neither side.
+        let dx = f64::from(b.actors()[source].tile().1 - a.tile().1);
         if dx != 0.
-            && dx.signum() == state.vest_side
+            && (dx.signum() == state.facing) == state.vest_front
             && a.buffs()
                 .iter()
                 .any(|buff| buff.key == "boss:vest" && buff.absorption() > 0.)
@@ -413,36 +425,10 @@ pub(super) const HOOKS: Hooks = Hooks {
             hit.multiplier *= 1. - state.vest_cut;
         }
     }),
-    hit_out: Some(|b, i, _, _, hit| {
-        if !hit.is_attack {
-            return;
+    after_attack: Some(|b, i, _, targets| {
+        if let Some(&(target, ..)) = targets.first() {
+            face(b, i, target);
         }
-        let Some(state) = b.actors()[i].content().get::<Lion>() else {
-            b.record_missing_field(i, "content.lion");
-            return;
-        };
-        if state.wand {
-            hit.kind = DamageType::Arts;
-        }
-    }),
-    dealt: Some(|b, i, target, ability, _, _| {
-        let Some(state) = b.actor_mut(i).content_mut().get_mut::<Lion>() else {
-            b.record_missing_field(i, "content.lion");
-            return;
-        };
-        if !std::mem::take(&mut state.wand) {
-            return;
-        }
-        let Some(p) = ability.config::<Params>() else {
-            b.record_missing_field(i, "ability.lion.params");
-            return;
-        };
-        b.status(
-            i,
-            target,
-            Status::Disarm,
-            num(&p.equipment[2], "1.disarmed_duration", 0.),
-        );
     }),
     ..Hooks::EMPTY
 };

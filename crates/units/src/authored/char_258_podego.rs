@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, DT, DamageEvent, EnemyShotTarget, SkillActivation};
+use simcore_engine::engine::{Battle, DamageEvent, EnemyShotTarget, SkillActivation};
 use std::collections::BTreeMap;
 
 pub(super) const SKILLS: &[&str] = &["skchr_podego_1", "skchr_podego_2"];
@@ -129,9 +129,10 @@ const BOTTLE_SPEED: f64 = 10.;
 // Each enemy is hit the frame it first touches the cloud, then again 1 s after its own last hit while it
 // stays: there is no common clock for the whole cloud. The cloud lasts `duration` from the landing.
 fn spores(b: &mut Battle, i: usize, (x, y): (f64, f64), amount: f64, duration: f64) {
+    let dt = b.dt();
     let until = b.time() + duration;
     let mut hit_until: BTreeMap<usize, f64> = BTreeMap::new();
-    b.every_effect(DT, true, move |b| {
+    b.every_effect(dt, true, move |b| {
         let now = b.time();
         if now > until - 1e-9 {
             return false;

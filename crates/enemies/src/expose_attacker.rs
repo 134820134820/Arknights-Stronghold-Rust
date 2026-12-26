@@ -15,9 +15,9 @@ pub(super) const HOOKS: Hooks = Hooks {
             return;
         }
         let (duration, scale) = *ab.config::<(f64, f64)>().unwrap();
-        let a = b.actor_mut(j);
-        if !a.is_enemy() && !a.is_device() {
-            expose(a, duration, scale);
+        let a = &b.actors()[j];
+        if a.is_default_ally() {
+            expose(b, i, j, duration, scale);
         }
     }),
     ..Hooks::EMPTY

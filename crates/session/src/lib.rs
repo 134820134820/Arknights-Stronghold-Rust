@@ -65,6 +65,30 @@ impl Session {
         seats: usize,
         players: &[Value],
     ) -> Result<Self, String> {
+        Self::start(season, mode, seed, seats, players, None)
+    }
+
+    /// Start a co-op match of one seat that stands for the part `team_share` of a co-op team, above 0 and at most 1. The
+    /// layers that open the hidden round and the lives lost in a leader's overtime are scaled by it. The seat of a
+    /// team of two or more meets both leaders of a two-leader level.
+    pub fn reset_share(
+        season: &Season,
+        mode: &str,
+        seed: u32,
+        players: &[Value],
+        team_share: f64,
+    ) -> Result<Self, String> {
+        Self::start(season, mode, seed, 1, players, Some(team_share))
+    }
+
+    fn start(
+        season: &Season,
+        mode: &str,
+        seed: u32,
+        seats: usize,
+        players: &[Value],
+        team_share: Option<f64>,
+    ) -> Result<Self, String> {
         let gd = season.modes.get(mode)?;
         if !gd.is_solo() && !mode.starts_with("mode_multi_") {
             return Err(format!("unsupported mode: {mode}"));
@@ -77,8 +101,12 @@ impl Session {
         let seats = (0..seats)
             .map(|seat| Seat::from_account(seat, players.get(seat).unwrap_or(&full)))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut game = Match::new(gd, MatchOptions { seed }, seats)?;
+        if let Some(share) = team_share {
+            game.set_team_share(share)?;
+        }
         let mut session = Self {
-            flow: Flow::new(Match::new(gd, MatchOptions { seed }, seats)?)?,
+            flow: Flow::new(game)?,
             pack: season.pack.clone(),
             decision: None,
             result: Value::Null,

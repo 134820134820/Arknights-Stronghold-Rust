@@ -141,9 +141,7 @@ impl ItemHit {
                 }
             }
             Condition::ResistibleEffect => {
-                // acarm144 checks the buff's resistance tag, not immobilization.
-                // The slowdown key represents the YES parent (Closure/Sargon)
-                // and its internal modifier. Pre-timed stuns also keep their tag.
+                // acarm144 answers an enemy with a resistible effect, a stun or a slowdown.
                 if !item_proc
                     && foe.buffs.iter().any(|buff| {
                         buff.resistible || matches!(buff.key.as_str(), "stun" | "slowdown")
@@ -183,7 +181,7 @@ mod tests {
     // how it triggers. Attack bonuses precede defence and
     // damage bonuses follow it, including chance-based bonuses.
     #[test]
-    fn class_item_hit_stage_follows_the_field_not_the_condition() {
+    fn class_item_hit_stage_follows_its_stage_field() {
         for (condition, stage) in [
             (Condition::Chance(0.3), Stage::AttackScale),
             (Condition::Chance(0.3), Stage::DamageScale),

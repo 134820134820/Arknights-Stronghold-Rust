@@ -283,7 +283,7 @@ fn solo_20_leader_keeps_its_pool_and_takes_the_attack_factor() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 // A one-seat leader field treats bounties as a normal battle does: the bounty units go among their
-// host action's units and the action is re-timed, rather than following the whole wave.
+// host action's units and the action is re-timed.
 fn solo_20_leader_field_inserts_bounties_into_the_host_action() {
     let (raw, pack, _) = season_data();
     let modes = Modes::new(raw);
@@ -438,8 +438,7 @@ fn solo_20_leader_field_inserts_bounties_into_the_host_action() {
         eprintln!(
             "  opening {opening:.3}; bounty entered at schedule t={first_bounty:.3}, planned {bt}"
         );
-        // Each intervening spawn yields a 50 ms leader step. The field
-        // observes the two deadlines on its 30 Hz grid.
+        // Each intervening spawn yields one 50 ms leader frame.
         let preceding = got
             .iter()
             .flat_map(|s| {
@@ -451,7 +450,7 @@ fn solo_20_leader_field_inserts_bounties_into_the_host_action() {
             .count();
         let expected = bt + preceding as f64 * 0.05;
         assert!(
-            (first_bounty - expected).abs() <= 1. / 30. + 1e-9,
+            (first_bounty - expected).abs() <= 0.05 + 1e-9,
             "R{round}: bounty entered at {first_bounty}, expected {expected}"
         );
         assert!(

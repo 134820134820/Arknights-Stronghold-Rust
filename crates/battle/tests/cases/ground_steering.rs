@@ -78,14 +78,14 @@ fn lower_gate_enemy_meets_the_corner_operator() {
     let i = blocked.expect("the enemy walked past the operator on (9,8) unblocked");
     let a = &battle.actors()[i];
     assert_eq!(a.blocker(), Some(blocker));
-    // Blocked inside (10,8): above the operator, not on the corner point of a centre-to-centre leg.
+    // Blocked inside (10,8), above the operator.
     assert_eq!(a.tile(), (10, 8), "blocked at ({}, {})", a.y, a.x);
     assert!((a.x - 8.).hypot(a.y - 9.) < 0.5f64.sqrt());
 }
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn lower_gate_enemy_cuts_through_the_floor_tile_and_never_visits_the_corner_centre() {
+fn lower_gate_enemy_cuts_through_the_floor_tile() {
     let pack = support::pack();
     let mut battle = build(pack, &lower_gate("act3autochess_m04", json!([])));
     let mut tiles = vec![];
@@ -248,8 +248,8 @@ fn invalid_checkpoint_can_be_skipped_but_the_final_gate_is_separate() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn empty_checkpoint_route_keeps_the_selected_ground_node_until_close() {
-    // Both routes cross the same corner. With an explicit move checkpoint the enemy no longer has to
-    // visit every path node closely, even if that checkpoint is the exit itself.
+    // Both routes cross the same corner. With an explicit move checkpoint, even the exit itself, the enemy
+    // need not visit every path node closely.
     for (checkpoints, stable) in [(json!([]), true), (json!([[9, 2]]), false)] {
         let mut spec = lower_gate("act3autochess_m02", json!([]));
         spec["routes"][0]["checkpoints"] = checkpoints;

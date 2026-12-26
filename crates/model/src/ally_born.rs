@@ -232,17 +232,17 @@ pub const ALLY_BORN_TIME: [(&str, f32); 352] = [
     ("token_10007_phatom_twin", 1.0),
     ("token_10008_cqbw_box", 0.5),
     ("token_10009_weedy_cannon", 1.0),
-    ("token_10012_rosmon_shield", 0.133333),
-    ("token_10015_dusk_drgn", 0.666667),
+    ("token_10012_rosmon_shield", 0.13333334),
+    ("token_10015_dusk_drgn", 0.6666667),
     ("token_10017_skadi2_dedant", 1.0),
     ("token_10018_robrta_mach", 1.0),
-    ("token_10019_nearl2_sword", 0.333333),
+    ("token_10019_nearl2_sword", 0.33333334),
     ("token_10020_ling_soul1", 1.0),
     ("token_10020_ling_soul2", 1.0),
     ("token_10020_ling_soul3", 1.0),
     ("token_10022_kazema_shadow", 1.0),
     ("token_10024_ebnhlz_rcube", 1.0),
-    ("token_10025_doroth_recttp", 0.433333),
+    ("token_10025_doroth_recttp", 0.43333334),
     ("token_10026_bgsnow_subbow", 1.0),
     ("token_10027_ironmn_pile1", 1.0),
     ("token_10027_ironmn_pile2", 1.0),
@@ -273,7 +273,7 @@ pub const ALLY_BORN_TIME: [(&str, f32); 352] = [
     ("token_10059_nasti_nstdef", 1.0),
     ("token_10060_nasti_nstchr", 1.0),
     ("token_10061_nasti_nstbld", 1.0),
-    ("token_10064_wang_stone1", 0.333333),
+    ("token_10064_wang_stone1", 0.33333334),
     ("token_10065_demetr_dmtpos", 0.0),
     ("token_10066_closur_ourbase", 1.0),
     ("token_10068_kalts2_mtship", 1.0),
@@ -417,7 +417,7 @@ mod tests {
         assert!(ALLY_BORN_TIME.is_sorted_by(|a, b| a.0 < b.0));
         assert_eq!(ally_born_time("char_103_angel"), Some(1.));
         // A clip's own length.
-        assert_eq!(ally_born_time("token_10012_rosmon_shield"), Some(0.133333));
+        assert_eq!(ally_born_time("token_10012_rosmon_shield"), Some(0.13333334));
         // No entrance clip.
         assert_eq!(ally_born_time("token_10028_vigil_wolf"), Some(0.));
         assert_eq!(ally_born_time("missing"), None);

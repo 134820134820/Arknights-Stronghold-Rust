@@ -29,6 +29,8 @@ enum Request {
         seats: usize,
         #[serde(default)]
         players: Vec<Value>,
+        #[serde(rename = "teamShare")]
+        team_share: Option<f64>,
     },
     Observe {
         #[serde(default)]
@@ -73,8 +75,15 @@ impl Server<'_> {
                 seed,
                 seats,
                 players,
+                team_share,
             } => {
-                let game = Session::reset(self.season, &mode, seed, seats, &players)?;
+                let game = match team_share {
+                    None => Session::reset(self.season, &mode, seed, seats, &players)?,
+                    Some(share) if seats == 1 => {
+                        Session::reset_share(self.season, &mode, seed, &players, share)?
+                    }
+                    Some(_) => return Err("teamShare needs a co-op match of one seat".into()),
+                };
                 self.sessions = BTreeMap::from([(0, game)]);
                 self.forks = 0;
                 0

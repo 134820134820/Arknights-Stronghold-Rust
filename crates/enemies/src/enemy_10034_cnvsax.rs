@@ -29,9 +29,6 @@ pub(super) const HOOKS: Hooks = Hooks {
         buff.persist = true;
         actor.put(buff);
         actor.content_mut().insert(NoAttack(true));
-        // Its first mode, the invisible one, has no attack (`suppress` below): every attack is the second
-        // mode's.
-        actor.set_enemy_mode(1);
     }),
     tick_hidden: true,
     tick: Some(|battle, i, ability| {
@@ -40,6 +37,13 @@ pub(super) const HOOKS: Hooks = Hooks {
         // The normal attack profile retains this tick-end value through the next attack phase.
         let stealthed = actor.stealthed();
         actor.content_mut().insert(NoAttack(stealthed));
+        // Two modes: invisible, without an attack (`suppress` below), and seen, whose attack and `fire` are ready as
+        // it enters it.
+        let mode = usize::from(!stealthed);
+        if actor.enemy_mode() != mode {
+            actor.switch_enemy_mode(mode);
+            actor.content_mut().insert(AbilityReady(f64::NEG_INFINITY));
+        }
         // The jazzman attacks only while visible; being blocked reveals it. Once it has first been seen, the timer
         // of `fire` runs only while it is visible.
         tick_mode_skill(actor, "fire", num(skill, "initCooldown", 0.), !stealthed, false);
@@ -64,6 +68,7 @@ const LASSO_SPEED: f64 = 10.;
 struct AbilityReady(f64);
 
 fn cast(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bool) -> Option<f64> {
+    let dt = battle.dt();
     let p = ability.config::<Params>().unwrap();
     let now = battle.time();
     let actor = &battle.actors()[source];
@@ -105,7 +110,7 @@ fn cast(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bool) -> 
     let (mut connect, mut cd_end, mut pulses) = (f64::INFINITY, f64::INFINITY, 0.);
     let mut target = usize::MAX;
     let mut missed = false;
-    battle.every_effect(DT, false, move |b| {
+    battle.every_effect(dt, false, move |b| {
         let now = b.time();
         let e = &b.actors()[source];
         let stopped = !cast_live(e, "fire", serial);

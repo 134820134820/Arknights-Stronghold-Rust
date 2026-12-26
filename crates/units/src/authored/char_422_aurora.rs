@@ -30,7 +30,7 @@ pub(super) fn configure(
         push_mod(&mut skill.mods, "blockCnt", n(bb, "block_cnt", 0.0));
     } else {
         skill.kind = SkillKind::Ammo;
-        // The season's skill text supplies nine rounds at both strengths.
+        // Nine rounds at both strengths.
         skill.ammo = 9;
         skill.attack.enabled = true;
         attack_bonus(skill, bb);

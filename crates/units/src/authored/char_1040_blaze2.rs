@@ -1,7 +1,7 @@
 use super::{tier5::*, *};
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Actor, Battle, Buff, BuffTicker, DT, DamageEvent, Flag, HealOptions, SpGainOptions, SpSource,
+    Attr, Actor, Battle, Buff, BuffTicker, DamageEvent, Flag, HealOptions, SpGainOptions, SpSource,
     stage::COLS,
 };
 
@@ -451,6 +451,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     // The ammo skill costs her HP while it runs.
     h.on_skill_tick.on_kit::<Blaze>(|b, i, _| {
+        let dt = b.dt();
         let Some(c) = b.actors()[i]
             .unit_config::<Blaze>()
             .copied()
@@ -458,7 +459,7 @@ pub(super) fn install(h: &mut Hooks) {
         else {
             return;
         };
-        state(b, i).elapsed += DT;
+        state(b, i).elapsed += dt;
         while b.actors()[i].alive && state(b, i).elapsed >= 1. {
             state(b, i).elapsed -= 1.;
             b.apply_skipped_loss(i, b.actors()[i].max_hp() * c.hp_cost, Some(i), &[]);

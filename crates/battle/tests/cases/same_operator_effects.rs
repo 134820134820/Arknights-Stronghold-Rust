@@ -151,6 +151,53 @@ fn most_held(id: &str, skill: usize, key: &str) -> usize {
         .unwrap()
 }
 
+// A unit holds one 脆弱, whoever gives it: the strongest counts.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn two_gnosises_and_other_fragility_count_once() {
+    let taken = |copies: usize, other: f64| {
+        let mut spec = field(&["4_09", "4_09"][..copies]);
+        spec["routes"][0]["start"] = json!([10, 2]);
+        let (mut b, e) = start(&spec);
+        b.status(0, e, Status::Cold, 5.);
+        if other > 0. {
+            let mut event = StatusEvent::new(Status::Fragile, 5.);
+            event.value = Some(other);
+            b.apply_status(None, e, event);
+        }
+        step(&mut b, 2);
+        b.deal_damage(e, DamageEvent::sourceless(DamageType::True, 1000., None, None))
+    };
+    let one = taken(1, 0.);
+    assert!(one > 1000., "{one}");
+    check(taken(2, 0.), one);
+    check(taken(1, 0.01), one);
+    check(taken(2, 2.), 3000.);
+}
+
+// 重装侦察兵 makes its attacker take 1.2 times damage, as the one 脆弱 a unit holds.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_heavy_scouts_exposure_and_other_fragility_count_once() {
+    let taken = |exposed: bool, other: f64| {
+        let mut spec = field(&["4_02"]);
+        spec["spawns"][0]["enemyKey"] = json!("enemy_1402_tgshd_2");
+        let (mut b, e) = start(&spec);
+        if exposed {
+            hit(&mut b, 0, e);
+        }
+        if other > 0. {
+            let mut event = StatusEvent::new(Status::Fragile, 5.);
+            event.value = Some(other);
+            b.apply_status(None, 0, event);
+        }
+        b.deal_damage(0, DamageEvent::sourceless(DamageType::True, 100., None, None))
+    };
+    check(taken(false, 0.), 100.);
+    check(taken(true, 0.), 120.);
+    check(taken(true, 0.5), 150.);
+}
+
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn independent_effects_of_two_copies_coexist() {
@@ -159,7 +206,6 @@ fn independent_effects_of_two_copies_coexist() {
         ("char_134_ifrit", 1, "ifrit:pyroDef"),
         ("char_134_ifrit", 1, "ifrit:pyroBurn"),
         ("char_134_ifrit", 2, "ifrit:scorchRes"),
-        ("4_09", 0, "gnosis:fragile"),
         ("5_20", 0, "talent:monstr:aspd"),
         ("5_15", 0, "rosmon:stable"),
         ("1_17", 1, "meteo:def"),

@@ -80,7 +80,7 @@ fn end_cast(a: &mut Actor, key: &'static str, carry: f64, interrupted: bool) {
 /// Run skill `key`'s timer for this tick, starting it at `initial` the first time, and end its cast when the cast is
 /// over or interrupted (SkillCast::interrupted). Whether the skill is ready: its timer out and no cast of it running.
 pub(super) fn tick_skill(a: &mut Actor, key: &'static str, initial: f64) -> bool {
-    let rate = slow_down(a);
+    let (dt, rate) = (a.dt(), slow_down(a));
     slot(a, key, initial);
     let interrupted = find(a, key)
         .and_then(|s| s.cast.as_ref())
@@ -89,14 +89,14 @@ pub(super) fn tick_skill(a: &mut Actor, key: &'static str, initial: f64) -> bool
     match (s.cast.as_mut(), interrupted) {
         (Some(_), Some(true)) => end_cast(a, key, 0., true),
         (Some(cast), _) => {
-            cast.left -= DT;
+            cast.left -= dt;
             let left = cast.left;
             if left <= 1e-9 {
                 end_cast(a, key, left, false);
             }
         }
         (None, _) => {
-            s.left -= DT * rate;
+            s.left -= dt * rate;
             return s.left <= 1e-9;
         }
     }
@@ -179,9 +179,9 @@ pub(super) fn begin_skill_cast(
     let unbalance_until = a.unbalance_until();
     let palsying_until = a.palsying_until();
     if stun_immune {
-        a.set_held_turns_through_stun(cast_turns(cast));
+        a.set_held_turns_through_stun(cast_turns(a.frame(), cast));
     } else {
-        a.set_held_turns(cast_turns(cast));
+        a.set_held_turns(cast_turns(a.frame(), cast));
     }
     let s = slot(a, key, 0.);
     s.serial += 1;
@@ -189,12 +189,12 @@ pub(super) fn begin_skill_cast(
     s.buffs.clear();
     if cast <= 1e-9 {
         s.cast = None;
-        s.left = cooldown.max(DT);
+        s.left = cooldown.max(CLIP_FRAME);
         return;
     }
     s.cast = Some(SkillCast {
         left: cast,
-        cooldown: cooldown.max(DT),
+        cooldown: cooldown.max(CLIP_FRAME),
         reset_main: None,
         unbalance_until,
         palsying_until,
@@ -219,7 +219,7 @@ pub(super) fn finish_skill_cast(a: &mut Actor, key: &'static str) {
     if let Some(cast) = s.cast.take() {
         s.interrupted = false;
         s.left = cast.cooldown;
-        a.set_held_turns(cast_turns(0.));
+        a.set_held_turns(cast_turns(a.frame(), 0.));
         if let Some(wait_first) = cast.reset_main {
             a.restart_attack(wait_first);
         }
@@ -244,6 +244,14 @@ pub(super) fn interrupt_casts(a: &mut Actor) {
     });
     for key in keys {
         end_cast(a, key, 0., true);
+    }
+}
+
+/// Another mode, which also ends the skill the enemy casts now.
+pub(super) fn switch_mode(a: &mut Actor, mode: usize) {
+    if a.enemy_mode() != mode {
+        interrupt_casts(a);
+        a.switch_enemy_mode(mode);
     }
 }
 

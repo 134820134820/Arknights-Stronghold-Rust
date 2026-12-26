@@ -201,14 +201,6 @@ fn extend_line(tiles: &mut BTreeSet<Tile>, (mut r, mut c): Tile, (end_r, end_c):
 #[derive(Debug)]
 struct Loadout(Arc<UnitRow>);
 
-/// A summon whose category lacks DEFAULT cannot be selected by any enemy attack or skill
-/// (「不会受到攻击」). The category is fixed for the summon's lifetime, except for rally-point tokens,
-/// which the table leaves out. Some kits also set the flag themselves.
-fn enemies_cannot_select(key: &str) -> bool {
-    use simcore_model::token_category::{DEFAULT, category};
-    category(key) & DEFAULT == 0
-}
-
 impl Actor {
     /// The selected operator form, skill and module determine the summon variant.
     pub fn summon_row(&self, id: &str) -> Option<&Arc<UnitRow>> {
@@ -225,7 +217,7 @@ impl Actor {
                 self.persistent_token_flags(key, flags.clone());
             }
         }
-        if def["untargetable"] == true || enemies_cannot_select(&self.key) {
+        if def["untargetable"] == true && !self.trap_or_item {
             self.persistent_token_flags("trait:untargetable", json!({"untargetable":true}));
         }
         let abnormal = list(&def["abnormal"]);
@@ -1335,7 +1327,7 @@ mod tests {
     }
 
     #[test]
-    fn enemy_selectors_exclude_item_tokens_without_granting_damage_immunity() {
+    fn enemy_selectors_exclude_item_tokens_by_category_alone() {
         for (id, selectable) in [
             ("token_10024_ebnhlz_rcube", false),
             ("token_10009_weedy_cannon", false),
@@ -1346,9 +1338,10 @@ mod tests {
         ] {
             let mut token = Actor::new(id.into(), (0, 0), Stats::default());
             token.fields.presence.set_alive(true);
-            token.apply_token_flags(&Value::Null);
+            token.apply_token_flags(&json!({"untargetable": !selectable}));
+            assert_eq!(token.is_default_ally(), selectable, "{id}");
             assert_eq!(token.is_ally_aura_target(), selectable, "{id}");
-            assert!(!token.flag(Flag::Invulnerable), "{id}");
+            assert!(!token.flag(Flag::Untargetable) && !token.flag(Flag::Invulnerable), "{id}");
         }
     }
 

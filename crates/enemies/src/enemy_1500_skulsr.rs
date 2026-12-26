@@ -83,6 +83,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     spawn: Some(|battle, i, ability| {
         let p = ability.config::<Params>().unwrap();
         helpers::low_hp_buff(battle, i, p.ratio, "atkPct", p.attack);
+        helpers::low_hp_mode(battle, i, p.ratio);
     }),
     ..Hooks::EMPTY
 };

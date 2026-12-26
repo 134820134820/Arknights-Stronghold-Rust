@@ -137,7 +137,7 @@ fn v3_morphs_resolves_all_skills_and_executes_both_forms() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn v3_morphs_runs_native_field_to_settlement() {
+fn v3_morphs_fights_a_field_to_settlement() {
     let pack = support::pack();
     let mut spec = spec("chess_char_5_diy1_b", 2);
     spec["timeLimit"] = json!(15);
@@ -471,8 +471,8 @@ struct CarltonDeaths(Vec<Option<usize>>);
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn v3_morphs_s3_transfer_damage_has_no_source() {
-    // The damage S3 transfers is sourceless true damage, so it never counts as "felled by 莫菲丝": a Carlton
-    // it kills rolls the ordinary spawn chance.
+    // The damage S3 transfers is sourceless true damage, so its kills are not 莫菲丝's: a Carlton it kills
+    // rolls the ordinary spawn chance.
     let pack = support::pack();
     let mut b = field(pack, "chess_char_5_diy1_a", 2);
     step(&mut b, 10);

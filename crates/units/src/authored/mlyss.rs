@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 use simcore_model::combat::TriggerCondition;
 use simcore_engine::engine::{
-    Attr, Actor, Battle, Buff, DT, DamageEvent, DeathReason, RedeployCost,
+    Attr, Actor, Battle, Buff, DamageEvent, DeathReason, RedeployCost,
 };
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use std::collections::BTreeSet;
@@ -279,8 +279,7 @@ fn choose_card(b: &Battle, (r, c): (i32, i32), o: usize) -> Option<usize> {
     const HEIGHT: i32 = 36;
     const WIDTH: i32 = 55;
     let seat = b.actors()[o].field_seat()?;
-    // An operator waiting to redeploy still counts, and its home tile is used rather than its current position.
-    // Operators in hand do not count.
+    // An operator waiting to redeploy counts at its home tile. Operators in hand do not count.
     b.board_operators(seat)
         .min_by_key(|&j| {
             let (y, x) = b.actors()[j].home_tile();
@@ -852,6 +851,7 @@ fn install_mlyss(b: &mut Battle, i: usize) {
     b.hooks_mut()
         .on_skill_tick
         .on_owned(i, 0, false, |b, i, _| {
+            let dt = b.dt();
             if b.hook_owner() != Some(i) {
                 return;
             }
@@ -861,7 +861,7 @@ fn install_mlyss(b: &mut Battle, i: usize) {
                 .filter(|c| c.mode == 1)
             {
                 let f = field(b, i);
-                f.acc += DT;
+                f.acc += dt;
                 let mut add = 0.;
                 while f.acc + 1e-9 >= c.interval && f.paid < c.cap {
                     f.acc -= c.interval;

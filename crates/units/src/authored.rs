@@ -4,18 +4,22 @@ use simcore_engine::engine::{
     hooks::{Hooks, ON_CHANGE, Watch},
 };
 
+/// Stunned, palsied or disarmed; invulnerability lifts a disarm.
+fn cannot_attack(b: &Battle, unit: usize) -> bool {
+    use simcore_engine::engine::Flag;
+    let a = &b.actors()[unit];
+    a.flag(Flag::Stun)
+        || a.palsying_until() > b.time()
+        || (a.flag(Flag::Disarm) && !a.flag(Flag::Invulnerable))
+}
+
 // While the owner cannot attack, its idle funnels can still pick a target once the attack timer is ready.
 // Otherwise the owner's own shots assign the target.
 fn idle_funnel_target(b: &Battle, unit: usize, autonomous: bool) -> Option<usize> {
     use simcore_engine::engine::Flag;
     let owner = &b.actors()[unit];
-    if !autonomous {
-        let disabled = owner.flag(Flag::Stun)
-            || owner.palsying_until() > b.time()
-            || (owner.flag(Flag::Disarm) && !owner.flag(Flag::Invulnerable));
-        if !disabled || owner.attack_cooldown() > 1e-9 {
-            return None;
-        }
+    if !autonomous && (!cannot_attack(b, unit) || owner.attack_cooldown() > 1e-9) {
+        return None;
     }
     b.attack_candidates(unit, owner.unit_content()?.profile.priority)
         .into_iter()
@@ -184,9 +188,6 @@ fn allies_for(b: &Battle, by: usize) -> Vec<usize> {
         .collect()
 }
 
-// An ordinary attacker's targets are the enemies in range and those it blocks, then enemy-camp summons such as
-// 白铁's 铁钳号·原型机, which come after every enemy. `attack_candidates` alone stops at the enemies, so a kit
-// asking "is there anything to shoot" needs both.
 /// The target priority and target count of the unit's attack now, as the engine's StrikeProfile takes them (the active
 /// skill's, else the profile's): what an on_select_attack_targets hook (which gets no profile) works with.
 fn strike_targeting(b: &Battle, i: usize) -> (Option<TargetPriority>, usize) {
@@ -201,6 +202,7 @@ fn strike_targeting(b: &Battle, i: usize) -> (Option<TargetPriority>, usize) {
             .unwrap_or(u.profile.max_targets),
     )
 }
+// The enemies in range and those the unit blocks, then enemy-camp summons such as 白铁's 铁钳号·原型机.
 fn acquire_candidates(b: &Battle, i: usize, priority: Option<TargetPriority>) -> Vec<usize> {
     let mut all = b.attack_candidates(i, priority);
     all.extend(b.ally_targets_in_keys(i, b.actors()[i].range_keys()));

@@ -114,7 +114,7 @@ fn the_slash_silverash_stores_on_a_waiting_operator_has_no_source() {
         let mut b = scenario("chess_char_5_08_a", 1, 3, None, 20, |spec| {
             let mut other = spec["players"][0]["units"][0].clone();
             other["uid"] = json!(2);
-            other["chessId"] = json!("chess_char_1_05_a");
+            other["chessId"] = json!("chess_char_1_12_a");
             other["col"] = json!(6);
             spec["players"][0]["units"][0]["col"] = json!(5);
             spec["players"][0]["units"].as_array_mut().unwrap().push(other);

@@ -25,6 +25,10 @@ fn build(pack: &Pack, spec: &Value) -> Battle {
     b
 }
 
+fn leaks(b: &mut Battle) -> usize {
+    b.take_match_events().iter().filter(|e| e[0] == "enemyLeak").count()
+}
+
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn stationary_leaders_wait_at_the_exit_and_take_damage() {
@@ -65,9 +69,10 @@ fn stationary_leaders_wait_at_the_exit_and_take_damage() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn only_the_leader_is_protected_and_portals_still_transport_enemies() {
+fn only_the_leader_is_protected_and_an_escaped_enemy_comes_back_new() {
     let pack = support::pack();
     let mut spec = field("enemy_9035_acspider", false);
+    spec["waveId"] = json!("act3autochess_h07_09_s");
     // A mob shares the leader's wait and a part reaches its final leg.
     spec["routes"]
         .as_array_mut()
@@ -78,20 +83,17 @@ fn only_the_leader_is_protected_and_portals_still_transport_enemies() {
         json!({"enemyKey":"enemy_1007_slime","time":0,"count":1,"routeIndex":1,"tag":"part"}),
     ]);
     let mut b = build(pack, &spec);
-    // Three simultaneous actions at 0, 0.05 and 0.10 seconds.
-    for _ in 0..4 {
+    // Three simultaneous actions, a frame apart.
+    for _ in 0..3 {
         support::step(&mut b).unwrap();
     }
     assert!(b.actors().iter().any(|a| a.is_boss() && a.is_alive()));
-    let leaks = |b: &mut Battle| {
-        b.take_match_events()
-            .iter()
-            .filter(|e| e[0] == "enemyLeak")
-            .count()
-    };
-    assert_eq!(leaks(&mut b), 2);
-    // A summoned enemy reaching the portal must disappear for three seconds.
-    let summon = b
+    // The first exit costs no life, whichever tile it is: the enemy comes back at once on `boss_escaped_walk`, at full
+    // health.
+    assert_eq!(leaks(&mut b), 0);
+    let back = b.actors().iter().filter(|a| a.key() == "enemy_1007_slime" && a.is_alive() && a.tile() == (5, 10));
+    assert_eq!(back.count(), 2);
+    let first = b
         .spawn_boss_enemy(
             json!({
                 "enemyKey":"enemy_1007_slime","route":{"start":[1,3],"end":[1,3]}
@@ -99,15 +101,110 @@ fn only_the_leader_is_protected_and_portals_still_transport_enemies() {
             None,
         )
         .unwrap();
+    b.lose_hp(first, 100., None, &[]);
     support::step(&mut b).unwrap();
-    assert!(b.actors()[summon].is_hidden());
-    for _ in 0..92 {
+    assert!(!b.actors()[first].is_alive());
+    let second = b.actors().len() - 1;
+    let mob = &b.actors()[second];
+    assert!(mob.is_alive() && mob.key() == "enemy_1007_slime" && !mob.is_hidden());
+    assert_eq!((mob.tile(), mob.hp_ratio()), ((5, 10), 1.));
+    assert_eq!(leaks(&mut b), 0);
+    // The second exit does.
+    for i in 0..b.actors().len() {
+        if b.actors()[i].is_alive() && !b.actors()[i].is_boss() {
+            b.actor_mut(i).set_position((2., 2.));
+        }
+    }
+    for _ in 0..600 {
         support::step(&mut b).unwrap();
     }
-    let mob = &b.actors()[summon];
-    assert!(mob.is_alive() && !mob.is_hidden());
-    assert_eq!(mob.tile(), (5, 10));
+    assert!(!b.actors()[second].is_alive());
+    assert_eq!(b.actors().iter().filter(|a| a.key() == "enemy_1007_slime" && a.is_alive()).count(), 0);
+    assert_eq!(leaks(&mut b), 3);
+}
+
+// The cannon of map 10 shoots a passer-by over the wall, onto a way to the goal at (2, 2).
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn an_enemy_the_cannon_shoots_comes_back_from_its_first_exit_too() {
+    let mut spec = field("enemy_9035_acspider", false);
+    spec["stageId"] = json!("act3autochess_m10");
+    spec["modeId"] = json!("mode_single_20");
+    spec["waveId"] = json!("act3autochess_h07_09_s");
+    spec["routes"].as_array_mut().unwrap().push(json!({"motion":"WALK","start":[5,8],"end":[1,3],
+        "steps":[{"t":"move","p":[5,6]},{"t":"wait","s":60},{"t":"move","p":[1,3]}]}));
+    let slime = json!({"enemyKey":"enemy_1007_slime","routeIndex":1,"time":0,"count":1});
+    spec["spawns"].as_array_mut().unwrap().push(slime);
+    let mut b = build(support::pack(), &spec);
+    let mut shot = false;
+    let mut back = None;
+    while back.is_none() {
+        support::step(&mut b).unwrap();
+        assert!(b.time() < 60.);
+        let slimes: Vec<_> = b.actors().iter().filter(|a| a.key() == "enemy_1007_slime").collect();
+        shot |= slimes.iter().any(|a| a.tile() == (2, 6));
+        back = slimes.get(1).map(|a| (a.is_alive(), a.tile()));
+    }
+    assert!(shot);
+    assert_eq!((back, leaks(&mut b)), (Some((true, (5, 10))), 0));
+}
+
+// The tutorial level has no way back: an enemy at its first exit takes no life and is gone, summoned or not.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn nobody_comes_back_in_the_training_battle() {
+    let mut spec = field("enemy_9033_acdeer", false);
+    spec["modeId"] = json!("mode_training_2");
+    spec["waveId"] = json!("act1autochess_tr04");
+    spec["routes"].as_array_mut().unwrap().push(json!({"start":[2,2],"end":[2,2]}));
+    let slime = json!({"enemyKey":"enemy_1007_slime","routeIndex":1,"time":0,"count":1});
+    spec["spawns"].as_array_mut().unwrap().push(slime);
+    let mut b = build(support::pack(), &spec);
+    support::step(&mut b).unwrap();
+    let summoned = json!({"enemyKey":"enemy_1007_slime","route":{"start":[1,3],"end":[1,3]}});
+    b.spawn_boss_enemy(summoned, None).unwrap();
+    for _ in 0..90 {
+        support::step(&mut b).unwrap();
+    }
+    let enemies: Vec<_> = b.actors().iter().filter(|a| a.is_enemy()).map(|a| (a.is_boss(), a.is_alive())).collect();
+    assert_eq!(enemies, [(true, true), (false, false), (false, false)]);
     assert_eq!(leaks(&mut b), 0);
+}
+
+// The enemy comes back in the form it first entered with: the gargoyle on the ground, the bounty
+// hunter with its shot.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn an_escaped_enemy_comes_back_in_the_form_it_first_had() {
+    let pack = support::pack();
+    for key in ["enemy_1172_dugago", "enemy_1219_mtrbty"] {
+        let mut spec = field("enemy_9035_acspider", false);
+        spec["waveId"] = json!("act3autochess_h07_09_s");
+        let late = json!({"enemyKey":key,"time":900,"count":1,"routeIndex":0});
+        spec["spawns"].as_array_mut().unwrap().push(late);
+        let mut b = build(pack, &spec);
+        support::step(&mut b).unwrap();
+        let first = b
+            .spawn_boss_enemy(json!({"enemyKey":key,"route":{"start":[1,3],"end":[1,3]}}), None)
+            .unwrap();
+        let form = |b: &Battle, i: usize| {
+            let def = b.actors()[i].enemy_definition().unwrap();
+            (def.flying, def.melee, def.dmg_type)
+        };
+        let entered = form(&b, first);
+        assert!(!entered.0);
+        let a = b.actor_mut(first);
+        a.start_enemy_flight();
+        a.set_enemy_attack_form(DamageType::True, !entered.1);
+        let before = b.actors().len();
+        for _ in 0..3 {
+            support::step(&mut b).unwrap();
+        }
+        assert!(!b.actors()[first].is_alive(), "{key}");
+        let second = (before..b.actors().len()).find(|&i| b.actors()[i].key() == key).unwrap();
+        assert_eq!(form(&b, second), entered, "{key}");
+        assert_eq!(b.actors()[second].tile(), (5, 10), "{key} walks in");
+    }
 }
 
 #[test]
@@ -165,15 +262,14 @@ fn each_leader_hit_rounds_up_before_it_reaches_the_shared_pool() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn leader_escorts_yield_one_step_per_spawn_without_rounding_each_step_to_field_ticks() {
+fn leader_escorts_yield_one_frame_per_spawn() {
     for hidden in [false, true] {
         let mut spec = field("enemy_9035_acspider", hidden);
         spec["spawns"].as_array_mut().unwrap().push(json!({
             "enemyKey":"enemy_1007_slime","time":0,"count":3,"interval":0,"routeIndex":0
         }));
         let mut b = build(support::pack(), &spec);
-        // Deadlines 0.05, 0.10, 0.15 first become visible on ticks 2, 3, 5.
-        for expected in [0, 0, 1, 2, 2, 3] {
+        for expected in [0, 1, 2, 3, 3] {
             support::step(&mut b).unwrap();
             let escorts = b
                 .actors()
@@ -256,7 +352,7 @@ fn a_flyer_reaches_the_points_of_its_route_outside_the_field_and_a_walker_stays_
                 _ => {}
             }
         }
-        left |= b.take_match_events().iter().any(|e| e[0] == "enemyLeak");
+        left |= turned && b.actors().iter().all(|a| a.key() != "enemy_1005_yokai" || !a.is_alive());
     }
     assert!(turned && left);
 }

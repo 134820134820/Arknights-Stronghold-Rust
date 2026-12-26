@@ -5,6 +5,8 @@ use simcore_model::combat::DeathReason;
 const OVERLOAD_HP: f64 = 0.5; // HP ratio that triggers the overload.
 // Only the matching tail enemy qualifies for this kill effect.
 const TAIL: &str = "enemy_2123_dyjsww";
+/// How often the damage to allies and to enemies is dealt.
+const OUT_AFTER: f64 = 0.75;
 
 #[derive(Clone, Debug)]
 pub(super) struct Beast {
@@ -107,33 +109,34 @@ fn departure(b: &mut Battle, i: usize, _: DeathReason, _: Option<usize>, _: bool
     else {
         return;
     };
-    let scale = p.death_scale;
-    for j in 0..b.actors().len() {
-        let ally = &b.actors()[j];
-        if ally.is_enemy() || ally.is_device() || !ally.is_alive() || ally.is_hidden() {
-            continue;
-        }
-        let mut hit = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack() * scale);
-        hit.can_dodge = false;
-        hit.ignore_select = true;
-        hit.is_skill = true;
-        hit.tags.push("enemyAbility");
-        b.deal_damage(j, hit);
-    }
-    let others: Vec<_> = b
+    let amount = b.actors()[i].attack() * p.death_scale;
+    // Whoever is on the field as it goes is struck OUT_AFTER later.
+    let marked: Vec<_> = b
         .actors()
         .iter()
         .enumerate()
-        .filter(|&(j, a)| j != i && a.is_enemy() && a.is_alive() && a.key() != TAIL)
+        .filter(|&(j, a)| j != i && a.is_alive() && a.key() != TAIL && (a.is_enemy() || !a.is_device() && !a.is_hidden()))
         .map(|(j, _)| j)
         .collect();
-    for j in others {
-        let other = b.actor_mut(j);
-        if other.is_alive() {
-            other.exclude_from_wave_counts();
-            b.kill_wave_actor(j, None);
+    b.after_effect(OUT_AFTER, false, move |b| {
+        for j in marked {
+            let a = b.actor_mut(j);
+            if !a.is_alive() {
+                continue;
+            }
+            if a.is_enemy() {
+                a.exclude_from_wave_counts();
+                b.kill_wave_actor(j, None);
+                continue;
+            }
+            let mut hit = DamageEvent::new(Some(i), DamageType::Phys, amount);
+            hit.can_dodge = false;
+            hit.ignore_select = true;
+            hit.is_skill = true;
+            hit.tags.push("enemyAbility");
+            b.deal_damage(j, hit);
         }
-    }
+    });
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -157,6 +160,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     tick_hidden: true,
     tick: Some(|b, i, ability| {
+        let dt = b.dt();
         let Some(p) = ability.config::<Beast>() else {
             return;
         };
@@ -170,7 +174,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let state = actor.content_mut().get_or_default::<State>();
         // The beast waits for its first 0.1 s check and swaps the
         // two lasting damage reductions only on later checks.
-        state.resistance_timer += DT;
+        state.resistance_timer += dt;
         if state.resistance_timer + 1e-9 >= 0.1 {
             state.resistance_timer = 0.;
             state.damage_cut = if still {
@@ -181,7 +185,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         let overload = below_half && !state.overloaded;
         state.overloaded |= overload;
-        state.elapsed += DT;
+        state.elapsed += dt;
         let trample = state.elapsed + 1e-9 >= p.trample_interval;
         if trample {
             state.elapsed = 0.;
@@ -252,8 +256,8 @@ mod tests {
     }
 
     #[test]
-    fn beast_death_spares_the_real_tail_id() {
-        // The tail is 后兽, whose number differs from its neighbours'.
+    fn beast_death_spares_the_tail() {
+        // The tail is 后兽.
         assert_eq!(super::TAIL, "enemy_2123_dyjsww");
     }
 }

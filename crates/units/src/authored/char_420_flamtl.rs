@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Battle, Buff, DT, DamageEvent, Flag, InjuryDodge,
+    Attr, Battle, Buff, DamageEvent, Flag, InjuryDodge,
 };
 
 const S1: &str = "skchr_flamtl_1";
@@ -271,6 +271,7 @@ fn install_flametail(b: &mut Battle, i: usize) {
         }
     });
     h.on_skill_tick.on_owned(i, 0, false, |b, i, s| {
+        let dt = b.dt();
         if b.hook_owner() != Some(i) {
             return;
         }
@@ -280,9 +281,9 @@ fn install_flametail(b: &mut Battle, i: usize) {
         }
         let (total, dp) = (c.total, c.dp);
         let step = s.duration / total.max(1) as f64;
-        let expiring = b.actors()[i].time_left - DT <= 1e-9;
+        let expiring = b.actors()[i].time_left - dt <= 1e-9;
         let f = b.actor_mut(i).content_mut().get_or_default::<Flame>();
-        f.elapsed += DT;
+        f.elapsed += dt;
         let mut grants = 0;
         // At most 8 grants per tick. The interval is one second.
         while f.elapsed + 1e-9 >= step && f.given < total && grants < 8 {

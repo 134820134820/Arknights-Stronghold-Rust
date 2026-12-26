@@ -177,9 +177,8 @@ fn install_taraxa(b: &mut Battle, unit: usize) {
             {
                 targets.clear();
                 targets.push(target);
-                // When the primary target is airborne, heal another
-                // injured ally. The simulation chooses the next lowest HP
-                // fraction regardless of whether that ally is airborne.
+                // When the primary target is airborne, heal another injured ally: the one of the next lowest
+                // HP fraction, airborne or not.
                 if b.actors()[target].flag(Flag::BlockFly)
                     && let Some(&extra) = injured.iter().find(|&&j| j != target)
                 {

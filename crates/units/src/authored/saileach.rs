@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageEvent, HealFilter, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, HealFilter, StatusEvent};
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_model::{grid::Tile, unit_content::DeploymentPosition};
 
@@ -486,6 +486,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_tick.on_kit::<Saileach>(|b, i, skill| {
+        let dt = b.dt();
         let Some(cfg) = b.actors()[i].unit_config::<Saileach>() else {
             return;
         };
@@ -497,7 +498,7 @@ pub(super) fn install(h: &mut Hooks) {
             cfg.regen,
         );
         let s = b.actor_mut(i).content_mut().get_or_default::<State>();
-        s.elapsed += DT;
+        s.elapsed += dt;
         let mut pay = 0.;
         if step > 0. && interval > 0. {
             for _ in 0..STEP_PER_TICK {

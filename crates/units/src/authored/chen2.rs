@@ -58,6 +58,7 @@ pub(super) fn configure(
     u.profile.all_in_range = true;
     u.profile.front_scale = None;
     k.kind = SkillKind::Ammo;
+    k.ends_with_last_round = k.id == "skchr_chen2_1";
     k.attack.enabled = true;
     attack_bonus(k, bb);
     let (shot, rounds) = match k.id.as_str() {
@@ -129,7 +130,7 @@ fn holiday_lines(bb: &Value) -> (Mods, Mods, bool) {
     let common_aspd = n(bb, "chen2_t_2[common].attack_speed", 0.);
     let map_atk = n(bb, "chen2_t_2[map].atk", 0.);
     let map_aspd = n(bb, "chen2_t_2[map].attack_speed", 0.);
-    // backups.json: only the stage-3 RPR-Y talent has map ATK and sets the water tag.
+    // Only the stage-3 RPR-Y talent has map ATK, and it sets the water tag.
     let sets_water = map_atk != 0.;
     let (water_atk, water_aspd) = if sets_water {
         (

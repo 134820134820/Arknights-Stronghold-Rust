@@ -61,12 +61,13 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     tick_hidden: true,
     tick: Some(|b, i, ab| {
+        let dt = b.dt();
         let p = ab.config::<Params>().unwrap();
         let a = b.actor_mut(i);
         let held = held(a);
         let free = a.blocker().is_none();
         let s = a.content_mut().get_or_default::<Rush>();
-        s.listen += DT;
+        s.listen += dt;
         if s.listen < 0.1 - 1e-9 {
             return;
         }

@@ -23,10 +23,11 @@ pub(super) struct Params {
     pulse: f64,
     element: f64,
     supply_exempt: bool,
-    initial: f64,
-    cooldown: f64,
     cost: f64,
 }
+
+/// 合奏 is checked once a second against the echo's SP.
+const SP_POLL: f64 = 1.;
 
 pub(super) fn read(input: AbilityInput<'_>) -> Params {
     let skill = input.skill("Skill");
@@ -46,8 +47,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
         pulse: input.talent_or("3.atk_scale", 0.),
         element: input.talent_or("3.ep_damage_ratio", 0.),
         supply_exempt: input.record["supplyExempt"] == true,
-        initial: num(skill, "initCooldown", f64::INFINITY),
-        cooldown: num(skill, "cooldown", f64::INFINITY),
         cost: num(skill, "spCost", f64::INFINITY),
     }
 }
@@ -57,7 +56,7 @@ struct Echo {
     form: Form,
     strikes: f64,
     sp: f64,
-    left: f64,
+    poll: f64,
     pulses: VecDeque<f64>,
     pulsing: bool,
 }
@@ -85,6 +84,7 @@ pub(super) fn set_echo_form(actor: &mut Actor, form: Form) {
     let mut buff = Buff::new("boss:echoForm", mods);
     buff.persist = true;
     actor.put(buff);
+    actor.switch_enemy_mode(form as usize);
 }
 
 // Earned pulses resolve first in, first out, including the pulse earned by a lethal hit.
@@ -136,18 +136,23 @@ pub(super) fn echo_hit(b: &mut Battle, enemy: usize) {
     }
 }
 
-// 合奏: all living echoes fire in actor order.
+// 合奏: every living echo spends its SP, and those that can cast fire, in actor order.
 fn ensemble(b: &mut Battle, p: Params) {
+    let now = b.time();
     for i in 0..b.actors().len() {
         let a = b.actor_mut(i);
         if !a.is_alive() {
             continue;
         }
         let (x, y) = a.position();
+        let castable = a.can_cast_enemy_skill(now, false);
         let Some(echo) = a.content_mut().get_mut::<Echo>() else {
             continue;
         };
         echo.sp = 0.;
+        if !castable {
+            continue;
+        }
         let (radius, ratio) = match echo.form {
             Form::Gold => (0.8, p.gold.ensemble),
             Form::Dark => (1.6, p.dark.ensemble),
@@ -171,7 +176,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             form: Form::Gold,
             strikes: 0.,
             sp: 0.,
-            left: p.initial,
+            poll: 0.,
             pulses: VecDeque::new(),
             pulsing: false,
         });
@@ -188,19 +193,20 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     tick_hidden: true,
     tick: Some(|b, i, ability| {
+        let dt = b.dt();
         let Some(&p) = ability.config::<Params>() else {
             return;
         };
-        let now = b.time();
         let a = b.actor_mut(i);
-        let can_cast = a.can_cast_enemy_skill(now, false);
         let Some(echo) = a.content_mut().get_mut::<Echo>() else {
             return;
         };
-        echo.left -= DT;
-        if echo.left <= 1e-9 && can_cast && echo.sp >= p.cost {
-            echo.left = p.cooldown.max(DT);
-            ensemble(b, p);
+        echo.poll += dt;
+        if echo.poll + 1e-9 >= SP_POLL {
+            echo.poll -= SP_POLL;
+            if echo.sp >= p.cost {
+                ensemble(b, p);
+            }
         }
     }),
     ..Hooks::EMPTY

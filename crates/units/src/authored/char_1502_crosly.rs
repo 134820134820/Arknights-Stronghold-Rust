@@ -1,7 +1,7 @@
 use super::char_250_phatom::no_operator_beside;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DT, DamageCancellation, DamageEvent, Flag};
+use simcore_engine::engine::{Battle, Buff, DamageCancellation, DamageEvent, Flag};
 use std::collections::BTreeMap;
 
 const S1: &str = "skchr_crosly_1";
@@ -369,6 +369,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     // S2 ends with a blast only when it runs out its full duration.
     h.on_before_skill_cleanup.on(0, false, |b, i| {
+        let dt = b.dt();
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Crosly>() else {
             return;
@@ -378,7 +379,7 @@ pub(super) fn install(h: &mut Hooks) {
             || !a
                 .content()
                 .get::<State>()
-                .is_some_and(|state| b.time() + DT + 1e-9 >= state.skill_ends)
+                .is_some_and(|state| b.time() + dt + 1e-9 >= state.skill_ends)
             || !can_strike(a)
         {
             return;

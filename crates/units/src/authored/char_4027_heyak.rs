@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DT, DamageEvent, Flag, MASS_LOSS, SpGainOptions, SpSource, hooks::Hooks,
+    Battle, Buff, DamageEvent, Flag, MASS_LOSS, SpGainOptions, SpSource, hooks::Hooks,
 };
 
 const S1: &str = "skchr_heyak_1";
@@ -173,8 +173,11 @@ fn start_winds(b: &mut Battle, i: usize) {
         "LEFT" => (-1., 0.),
         _ => (1., 0.),
     };
-    let interval = a.attack_period();
-    b.actor_mut(i).set_attack_timing(interval, None);
+    // The clip lasts 3.2 s and is stretched to at most 1.2 times that. This runs before the frame's cooldown tick.
+    let interval = a.interval();
+    let spacing = a.attack_spacing(interval.min(3.2 * 1.2), false);
+    let wait = spacing - b.dt();
+    b.actor_mut(i).set_attack_timing(wait, None);
     b.record_skill_attack(i);
     // Three winds, one on her own lane and one on each side. Each lasts 5 s.
     for lane in [0., 1., -1.] {
@@ -206,6 +209,7 @@ fn start_winds(b: &mut Battle, i: usize) {
 }
 
 fn fly_winds(b: &mut Battle, i: usize, c: Hooleyak) {
+    let dt = b.dt();
     let Some(flights) = b.actor_mut(i).content_mut().get_mut::<Winds>() else {
         return;
     };
@@ -213,11 +217,11 @@ fn fly_winds(b: &mut Battle, i: usize, c: Hooleyak) {
     // Newer winds are resolved first. They travel one tile per second.
     for index in (0..winds.len()).rev() {
         let w = &mut winds[index];
-        let step = DT.min(w.left);
+        let step = dt.min(w.left);
         w.x += w.dx * step;
         w.y += w.dy * step;
         w.left -= step;
-        w.age += DT;
+        w.age += dt;
         if wind_hit(b, w, c) || w.left <= 1e-9 {
             winds.remove(index);
         }

@@ -40,7 +40,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let t1 = e.is_alive() && in_t1(e);
         let was = std::mem::replace(&mut e.content_mut().get_or_default::<HalfHealthMode>().0, t1);
         if was != t1 {
-            detach_skill(e, "C4");
+            switch_mode(e, usize::from(t1));
             let leaving = skill_timer(e, "C4").unwrap_or(initial);
             // T1's C4 was never attached before the first switch: it is still at its init cooldown, 0.
             let arriving = e.content().get::<OtherC4>().map_or(0., |c| c.0);

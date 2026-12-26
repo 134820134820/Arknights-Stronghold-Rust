@@ -159,6 +159,7 @@ fn death_branch(b: &mut Battle, i: usize) {
 }
 
 fn tick(b: &mut Battle, i: usize, ability: &EnemyAbility) {
+    let dt = b.dt();
     let Some(&p) = ability.config::<Params>() else { return };
     check_removed_shots(b, i);
     if !b.actors()[i].is_alive() {
@@ -181,7 +182,7 @@ fn tick(b: &mut Battle, i: usize, ability: &EnemyAbility) {
         board(b, i);
         let full = {
             let cannon = state(b, i);
-            cannon.sp = (cannon.sp + p.sp_recovery * DT).min(p.sp_cost);
+            cannon.sp = (cannon.sp + p.sp_recovery * dt).min(p.sp_cost);
             cannon.sp + 1e-9 >= p.sp_cost
         };
         if full && !stunned {
@@ -266,10 +267,9 @@ fn land(b: &mut Battle, i: usize, shot: u64, atk: f64, (x, y): (f64, f64)) {
             let a = &b.actors()[j];
             let (ty, tx) = (a.position().1.round() as i32, a.position().0.round() as i32);
             // Hit opposing ground or airborne units, including camouflaged units. Devices and untargetable units are excluded.
-            !a.is_enemy()
+            a.is_default_ally()
                 && a.is_alive()
                 && !a.is_hidden()
-                && !a.is_device()
                 && !a.flag(Flag::Untargetable)
                 && !a.flag(Flag::Invulnerable)
                 && !a.flag(Flag::Sleep)
@@ -335,8 +335,8 @@ fn release(b: &mut Battle, i: usize, passenger: usize, (x, y): (f64, f64)) {
 
 /// Release all remaining passengers on removal, including
 /// those assigned to shells still in flight. Those
-/// shells land empty. The simulation places the passengers
-/// at the cannon's position on the branch route.
+/// shells land empty. The passengers are placed at the
+/// cannon's position on the branch route.
 fn release_aboard(b: &mut Battle, i: usize) {
     let mut passengers: Vec<usize> = state(b, i).aboard.take().into_iter().collect();
     for flight in &mut state(b, i).flights {

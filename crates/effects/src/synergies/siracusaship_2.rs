@@ -410,10 +410,10 @@ mod tests {
     // after a status lands the member waits 0.2 s before the next roll.
     #[test]
     fn status_roll_has_a_create_cd() {
-        // One attack that hits five enemies in the same tick: one roll, not five.
+        // One attack that hits five enemies in the same tick makes one roll.
         assert_eq!(rolls(&[(1.0, true); 5]), 1);
         assert_eq!(rolls(&[(1.0, true), (1.1, true), (1.2, true), (1.4, true)]), 3);
-        // A miss does not start the window (the add comes after Dice).
+        // A miss does not start the window.
         assert_eq!(rolls(&[(1.0, false), (1.0, false), (1.0, true), (1.0, true)]), 3);
     }
 }

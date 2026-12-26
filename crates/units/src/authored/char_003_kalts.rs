@@ -168,7 +168,7 @@ fn rattle(b: &mut Battle, m: usize) {
         return;
     };
     let (value, stun) = (c.value, c.stun);
-    // The area is clipped to the map, not to the current field rectangle.
+    // The area is clipped to the map.
     for e in b.grid_targets_unsorted(m, &c.grid, false) {
         if !b.actors()[e].alive {
             continue;
@@ -360,9 +360,9 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    // Runs when S1 or S3 ends, before the skill's mods are removed, so it is not on_skill_end.
-    // Only S3 running its full duration inflicts the HP loss: when 绑定 ends it there is no live Mon3tr,
-    // and when she leaves she is no longer alive.
+    // Runs when S1 or S3 ends, before the skill's mods are removed. Only S3 running its full duration
+    // inflicts the HP loss: when 绑定 ends it there is no live Mon3tr, and when she leaves she is no longer
+    // alive.
     h.on_before_skill_cleanup.on(0, false, |b, o| {
         let Some(c) = b.actors()[o].unit_config::<Medic>().copied() else {
             return;

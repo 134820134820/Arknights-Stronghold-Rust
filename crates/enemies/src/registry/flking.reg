@@ -1,8 +1,5 @@
 abilities 2940 "flking" |e| vec![
     ground_only(),
     splash(1.5),
-    atk_down(0.5, 0.),
-    def_down(0.5, 0.),
-    cost_down(0.5),
     barrier(0., e.s("refreshshield", "hp_ratio"), e.cd("refreshshield")),
 ]

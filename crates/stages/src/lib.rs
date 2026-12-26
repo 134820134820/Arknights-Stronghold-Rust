@@ -352,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn nearest_tile_uses_javascript_ties() {
+    fn nearest_tile_rounds_halves_up() {
         assert_eq!(rounded_tile(0.5, -0.5), (0, 1));
         assert_eq!(
             rounded_tile(f64::from_bits(0.5f64.to_bits() - 1), 1.5),

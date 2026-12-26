@@ -53,10 +53,9 @@ fn death(battle: &mut Battle, enemy: usize, ability: &EnemyAbility, killer: Opti
 
 // The first cloud hit waits a full interval.
 // Each hit deals fixed damage credited to
-// the dead enemy, whose outgoing buffs have
-// expired. The simulation retains that source
-// throughout the cloud's lifetime. Area
-// selection is independent of the source.
+// the dead enemy throughout the cloud's
+// lifetime. Area selection is independent
+// of the source.
 fn poison_cloud(battle: &mut Battle, source: usize, cloud: Cloud, x: f64, y: f64, amount: f64) {
     let mut left = cloud.duration;
     battle.every_effect(cloud.interval, false, move |battle| {

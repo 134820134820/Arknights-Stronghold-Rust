@@ -84,7 +84,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn updated_dual_bond_trait_registers_a_skill_grant() {
+    fn dual_bond_trait_registers_a_skill_grant() {
         let params = json!({
             "garrison_type":"garrison_add_bond",
             "bond_type":"bond_by_id",

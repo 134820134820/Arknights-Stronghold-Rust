@@ -30,7 +30,7 @@ pub(super) fn configure(
         skill.max_targets = Some(val("attack@max_target", 2.0) as usize);
         // Both beams use the resting chain profile, including the module's falloff.
     }
-    // This deployment-relative clock starts over on redeploy; its buff is not persistent.
+    // This deployment-relative clock starts over on redeploy.
     let interval = n(t, "interval", 15.0);
     let step = n(t, "attack_speed", 0.0);
     if interval > 0.0 && step > 0.0 {

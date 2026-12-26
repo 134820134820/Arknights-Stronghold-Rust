@@ -5,7 +5,7 @@ use super::*;
 use super::channel::casting;
 
 /// Length of the mode-switch cast.
-const SWITCH_CLIP: f64 = 1.666667;
+const SWITCH_CLIP: f64 = 50. / 30.;
 /// Seconds between two checks for a mode switch.
 const RETRY: f64 = 0.1;
 

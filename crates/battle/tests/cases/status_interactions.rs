@@ -156,7 +156,7 @@ fn tocka_snow_dot_takes_the_attack_at_launch() {
 }
 
 // A second snow is a separate DoT that waits behind the running one, so the running DoT keeps its 1 s
-// clock instead of starting over.
+// clock.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_second_tocka_snow_keeps_the_running_dot_clock() {

@@ -46,12 +46,8 @@ pub(super) fn lend(b: &mut Battle, carrier: usize, tag: &str, p: &Value) -> Opti
     None
 }
 
-/// Each copy counts its carrier's
-/// outgoing hits before the target
-/// resolves dodge, block or shields.
-/// The simulation therefore counts
-/// even a hit that a shield later
-/// absorbs in full.
+/// Each copy counts its carrier's outgoing hits before the target resolves dodge, block or shields, so a hit
+/// that a shield absorbs in full counts too.
 #[derive(Debug, Default)]
 struct Listening;
 
@@ -65,7 +61,7 @@ pub(super) fn ensure_listener(b: &mut Battle) {
 
 fn output(b: &mut Battle, _target: usize, hit: &mut DamageEvent, _amount: &mut f64) {
     let Some(carrier) = hit.source else { return };
-    // The simulation excludes elemental buildup and direct HP loss.
+    // Elemental buildup and direct HP loss do not count.
     if hit.kind == DamageType::Element || hit.tags.contains(&"hpLoss") {
         return;
     }

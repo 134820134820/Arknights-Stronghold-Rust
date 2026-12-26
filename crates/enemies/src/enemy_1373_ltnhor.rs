@@ -22,7 +22,7 @@ pub(super) const HOOKS: Hooks = Hooks {
 };
 
 fn after_attack(battle: &mut Battle, i: usize, ability: &EnemyAbility, targets: &[(usize, u32)]) {
-    // the hook now passes every locked target; this kit only ever used the main one
+    // Only the main target counts.
     let target = targets.first().copied();
     if !ChargedStrike::strike(
         battle.actor_mut(i),
