@@ -490,4 +490,84 @@ mod tests {
         step_secs(&mut br, 2.0);
         assert_eq!(br.0.actors()[0].tile(), (10, 4), "Early-revived Raid unit with enemy in range must not unconditionally jump");
     }
+
+    #[test]
+    fn precision_scope_includes_exact_distance_3_and_arcane_circle_does_not_leak_silence_to_summons() {
+        let mut snp = op_def("snp0", "RANGED", 1000.0, json!([[0, 0], [0, 1], [0, 2], [0, 3], [0, 4]]), json!(["lethaniaShip"]));
+        snp["stats"]["bat"] = json!(1.0);
+        let eq = json!({
+            "chess_item_3_02_e_a": {"active": true, "tier": 3, "behavior": "eff_acarm063", "buffs": [{"key": "env_gbuff_new_with_verify", "bbKey": "act1autochess_equip_acarm063_global_buff", "p": {"radius": 3.0, "damage_scale": 1.3}}]},
+            "chess_item_3_07_e_a": {"active": true, "tier": 3, "buffs": [{"key": "env_gbuff_new_with_verify", "bbKey": "silence_attachment", "p": {"silence": 5.0}}]}
+        });
+        let wave = json!({
+            "mob_1k": {"key": "mob_1k", "maxHp": 1000, "atk": 0, "def": 0, "res": 0, "aspd": 100, "bat": 99.0, "moveSpeed": 0.0, "hooks": [], "ability": null},
+            "mob_50k": {"key": "mob_50k", "maxHp": 50000, "atk": 0, "def": 0, "res": 0, "aspd": 100, "bat": 99.0, "moveSpeed": 0.0, "hooks": [], "ability": null}
+        });
+        let pack = test_pack(
+            json!({"snp0": unit_entry(0)}),
+            json!([snp]),
+            json!({
+                "equipment": eq,
+                "synergies": {
+                    "lethaniaShip": {
+                        "core": true, "thresholds": [3, 6], "effect_id": "bondeffect_lethania",
+                        "summons": {
+                            "enemy_9025_aclts": {"key": "enemy_9025_aclts", "talents": {"bb": {"Bleeding.interval": 99.0, "Bleeding.hp_ratio": 0.0}}},
+                            "enemy_9026_acltm": {"key": "enemy_9026_acltm", "talents": {"bb": {"Bleeding.interval": 99.0, "Bleeding.hp_ratio": 0.0}}}
+                        },
+                        "buffs": [{"key": "env_gbuff_new", "bbKey": "act3autochess_bond_eff_lethania", "p": {"power_bond_char_cnt": 6, "atk_base": 0.0, "atk_per_stack": 0.0, "summon_prob_base": 1.0, "summon_prob_max": 1.0, "big_prob_base": 0.0, "summon_cnt_max_1": 10, "summon_cnt_max_2": 20}}]
+                    }
+                },
+                "units": {"snp0": {"position": "RANGED", "synergies": ["lethaniaShip"]}}
+            }),
+            wave,
+        );
+
+        // 1. Precision Scope 3_02 includes exact distance 3.0 (1.3x) while distance 2.0 stays 1.0x
+        let spec_s = json!({
+            "kind": "normal", "version": "act3autochess@V3_1_1", "seed": 1, "stageId": "test_stage",
+            "rect": {"r0": 0, "r1": 6, "c0": 0, "c1": 10}, "flags": {"startOpCooldown": 0.0, "leadIn": 0.0},
+            "players": [{"playerId": "p0", "coords": "field", "units": [
+                {"kind": "chess", "chessId": "snp0", "row": 2, "col": 2, "dir": "RIGHT", "items": ["chess_item_3_02_e_a"]}
+            ]}],
+            "spawns": [
+                {"time": 0.0, "enemyKey": "mob_50k", "route": {"motion": "WALK", "start": [2, 5], "end": [2, 0], "checkpoints": [{"type": "WAIT_FOR_SECONDS", "time": 99.0}]}},
+                {"time": 0.0, "enemyKey": "mob_50k", "route": {"motion": "WALK", "start": [2, 4], "end": [2, 0], "checkpoints": [{"type": "WAIT_FOR_SECONDS", "time": 99.0}]}}
+            ]
+        });
+        let mut bs = Battle::prepare(&spec_s, &pack).unwrap().build().unwrap();
+        step_secs(&mut bs, 0.2);
+        let e_dist3 = bs.0.actors().iter().position(|a| a.is_enemy() && (a.position().0 - 5.0).abs() < 0.1).unwrap();
+        let e_dist2 = bs.0.actors().iter().position(|a| a.is_enemy() && (a.position().0 - 4.0).abs() < 0.1).unwrap();
+        let dealt3 = bs.0.deal_damage(e_dist3, simcore_engine::engine::DamageEvent::new(Some(0), simcore_model::combat::DamageType::Phys, 1000.0));
+        let dealt2 = bs.0.deal_damage(e_dist2, simcore_engine::engine::DamageEvent::new(Some(0), simcore_model::combat::DamageType::Phys, 1000.0));
+        assert!((dealt3 - 1300.0).abs() < 1e-3, "3_02 scope at exact distance 3.0 must deal 1.3x (got {dealt3})");
+        assert!((dealt2 - 1000.0).abs() < 1e-3, "3_02 scope at distance 2.0 must stay 1.0x (got {dealt2})");
+
+        // 2. Arcane Circle 3_07 applies Silence on holder attacks, NOT on unrelated enemy_-prefixed ally summons
+        let spec_a = json!({
+            "kind": "normal", "version": "act3autochess@V3_1_1", "seed": 1, "stageId": "test_stage",
+            "rect": {"r0": 0, "r1": 6, "c0": 0, "c1": 10}, "flags": {"startOpCooldown": 0.0, "leadIn": 0.0},
+            "players": [{
+                "playerId": "p0", "coords": "field",
+                "bonds": {"lethaniaShip": {"active": true, "count": 3, "tier": 1, "layers": 0}},
+                "units": [
+                    {"kind": "chess", "chessId": "snp0", "row": 0, "col": 0, "dir": "RIGHT", "items": ["chess_item_3_07_e_a"]}
+                ]
+            }],
+            "spawns": [
+                {"time": 0.0, "enemyKey": "mob_1k", "route": {"motion": "WALK", "start": [2, 5], "end": [2, 0], "checkpoints": [{"type": "WAIT_FOR_SECONDS", "time": 99.0}]}},
+                {"time": 0.0, "enemyKey": "mob_50k", "route": {"motion": "WALK", "start": [2, 5], "end": [2, 0], "checkpoints": [{"type": "WAIT_FOR_SECONDS", "time": 99.0}]}},
+                {"time": 0.0, "enemyKey": "mob_50k", "route": {"motion": "WALK", "start": [0, 2], "end": [0, 9], "checkpoints": [{"type": "WAIT_FOR_SECONDS", "time": 99.0}]}}
+            ]
+        });
+        let mut ba = Battle::prepare(&spec_a, &pack).unwrap().build().unwrap();
+        step_secs(&mut ba, 0.2);
+        ba.0.deal_damage(1, simcore_engine::engine::DamageEvent::new(Some(0), simcore_model::combat::DamageType::True, 5000.0));
+        step_secs(&mut ba, 2.0);
+        assert!(ba.0.actors().iter().any(|a| a.key() == "enemy_9025_aclts"), "Friendly Note summon must spawn");
+        assert!(ba.0.actors()[2].hp() < 50000.0, "Note summon must have attacked mob_50k at (2,5)");
+        assert!(!ba.0.actors()[2].flag(simcore_engine::engine::Flag::Silence), "3_07 must not leak Silence to unrelated enemy_-prefixed summons");
+        assert!(ba.0.actors()[3].flag(simcore_engine::engine::Flag::Silence), "3_07 holder attack must still apply Silence");
+    }
 }

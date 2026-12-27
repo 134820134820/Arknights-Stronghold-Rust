@@ -17,7 +17,6 @@ pub(super) fn apply(i: usize, tag: &str, key: &str, p: &Value, effects: &mut Pla
     if key == "silence_attachment" {
         let duration = n(&p["silence"]);
         if duration > 0. {
-            effects.add_seat_hook(Silence { unit: i, duration });
             effects.add_seat_hook(DamageRegistration(i, DamageProc::Silence(duration)));
         }
         return;
@@ -105,31 +104,6 @@ struct SideAspd {
     speed: f64,
 }
 
-fn silence_from_summon(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64) {
-    let Some(unit) = hit.source else { return };
-    let source = &b.actors()[unit];
-    let foe = &b.actors()[target];
-    if hit.kind == DamageType::Element
-        || source.is_enemy()
-        || !source.key().starts_with("enemy_")
-        || !foe.is_enemy()
-        || !foe.alive
-    {
-        return;
-    }
-    // The first active carrier grants silence once per damage instance.
-    let carrier = b
-        .player_effect_rosters()
-        .flat_map(|(effects, roster)| {
-            effects.seat_hooks::<Silence>().iter().copied()
-                .map(move |item| (roster.start + item.unit, item))
-        })
-        .find(|(carrier, _)| *carrier != unit && b.actors()[*carrier].alive);
-    if let Some((_, item)) = carrier {
-        b.status(unit, target, Status::Silence, item.duration);
-    }
-}
-
 pub(super) fn install(hooks: &mut Hooks) {
     hooks.on_roster_setup.on(0, false, |battle| name_hammers(battle, Landing::Opening));
     hooks.on_fatal.on(-99, false, hold_undying);
@@ -138,12 +112,6 @@ pub(super) fn install(hooks: &mut Hooks) {
         start_damage(battle, Landing::Opening);
         if may_have_item::<Pegasus>(battle) {
             battle.hooks_mut().on_damage_taken.on(0, false, pegasus);
-        }
-        if may_have_item::<Silence>(battle) {
-            battle
-                .hooks_mut()
-                .on_damage_taken
-                .on(0, false, silence_from_summon);
         }
         start_timers(battle, Landing::Opening);
     });
@@ -767,12 +735,6 @@ fn pegasus(b: &mut Battle, target: usize, hit: &DamageEvent, amount: f64) {
             b.deal_damage(target, event);
         }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Silence {
-    unit: usize,
-    duration: f64,
 }
 
 #[cfg(test)]

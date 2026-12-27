@@ -134,7 +134,7 @@ impl ItemHit {
             Condition::Distant(radius) => {
                 let (sx, sy) = source.position();
                 let (tx, ty) = foe.position();
-                if foe.is_enemy() && simcore_model::math::hypot(tx - sx, ty - sy) > radius + 1e-6 {
+                if foe.is_enemy() && simcore_model::math::hypot(tx - sx, ty - sy) + 1e-6 >= radius {
                     self.scale
                 } else {
                     1.0
