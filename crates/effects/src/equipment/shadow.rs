@@ -179,13 +179,14 @@ struct ShadowGrant {
 impl ShadowItem {
     pub(crate) fn read(id: &str, item: &Value) -> Result<Option<Self>, String> {
         let tier = number(&item["tier"]).or_else(|| id.split('_').nth(2)?.parse().ok());
-        if !enabled(&item["active"]) || tier.is_none_or(|tier| tier > 5.) {
+        if !enabled(&item["active"]) || tier.is_none_or(|tier| tier > 6.) {
             return Ok(None);
         }
         // Only the effects that can be taken back when the loan ends.
         if !matches!(
             s(&item["behavior"]),
-            "" | "eff_acarm118"
+            "" | "eff_acarm117"
+                | "eff_acarm118"
                 | "eff_acarm131"
                 | "eff_acgarm131"
                 | "eff_acarm063"
@@ -200,6 +201,7 @@ impl ShadowItem {
                 | "eff_acarm067"
                 | "eff_acarm068"
                 | "eff_acarm140"
+                | "eff_acarm155"
         ) {
             return Err(unsupported("shadow equipment", id));
         }
@@ -261,6 +263,8 @@ impl ShadowItem {
                 "act3autochess_equip_acarm141_global_buff" => Some(chess_item_5_08_e_a::lend),
                 "act3autochess_equip_acarm147_global_buff" => Some(acarm147::lend),
                 "act3autochess_equip_acarm137_global_buff" => Some(acarm137::lend),
+                "act3autochess_equip_acarm153_global_buff" => Some(chess_item_6_09_e_a::lend),
+                "act1autochess_equip_acarm079_global_buff" => Some(attributes::lend_ultimate_hammer),
                 _ => None,
             };
             if let Some(start) = timer {
@@ -301,8 +305,16 @@ impl ShadowItem {
                 }
                 "act3autochess_equip_acarm134_ability"
                 | "act3autochess_equip_acarm144_global_buff"
+                | "act3autochess_equip_acarm145_ability"
+                | "act3autochess_equip_acarm145_global_buff"
+                | "act3autochess_equip_acarm148_global_buff"
+                | "act3autochess_equip_acarm148_ability"
+                | "act3autochess_equip_acarm149_global_buff"
                 | "act3autochess_equip_acarm150_global_buff"
+                | "act3autochess_equip_acarm151_ability"
                 | "act3autochess_equip_acarm152_global_buff"
+                | "act3autochess_equip_acarm154_global_buff"
+                | "act3autochess_equip_acarm156_global_buff"
                 | "act3autochess_equip_acarm158_global_buff"
                 | "act1autochess_equip_acarm059_global_buff"
                 | "act3autochess_equip_acarm143_ability"
@@ -319,8 +331,16 @@ impl ShadowItem {
                             | "act1autochess_equip_acarm049_global_buff"
                             | "silence_attachment"
                             | "act3autochess_equip_acarm144_global_buff"
+                            | "act3autochess_equip_acarm145_ability"
+                            | "act3autochess_equip_acarm145_global_buff"
+                            | "act3autochess_equip_acarm148_global_buff"
+                            | "act3autochess_equip_acarm148_ability"
+                            | "act3autochess_equip_acarm149_global_buff"
                             | "act3autochess_equip_acarm150_global_buff"
+                            | "act3autochess_equip_acarm151_ability"
                             | "act3autochess_equip_acarm152_global_buff"
+                            | "act3autochess_equip_acarm154_global_buff"
+                            | "act3autochess_equip_acarm156_global_buff"
                             | "act3autochess_equip_acarm158_global_buff"
                     ) {
                         &mut result.seat_listeners
@@ -331,6 +351,9 @@ impl ShadowItem {
                     match key {
                         "act1vautochess_equip_acarm024_global_buff" => {
                             result.tracks.push(format!("{}:stacks", result.tag));
+                        }
+                        "act3autochess_equip_acarm149_global_buff" => {
+                            result.tracks.push(format!("{}:kine", result.tag));
                         }
                         "act1autochess_equip_acarm049_global_buff" => {
                             result

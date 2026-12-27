@@ -72,11 +72,20 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
         if power && !share {
             let normal = n(&bb["atk_normal_equip"]);
             let golden = normal + n(&bb["atk_golden_equip"]);
+            let is_golden_item = |id: &str| {
+                if let Some(flag) = ctx.equipment[id]["isGolden"].as_bool() {
+                    return flag;
+                }
+                if let Some(arr) = ctx.player["goldenItems"].as_array() {
+                    return arr.iter().any(|v| v.as_str() == Some(id));
+                }
+                id.ends_with("_b")
+            };
             let bonus = number(&bb["power_atk"]).unwrap_or_else(|| {
                 items
                     .iter()
                     .map(|item| {
-                        if s(item).ends_with("_b") {
+                        if is_golden_item(s(item)) {
                             golden
                         } else {
                             normal

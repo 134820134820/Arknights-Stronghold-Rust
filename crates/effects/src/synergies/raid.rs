@@ -291,10 +291,6 @@ fn poll_seat(b: &mut Battle, start: usize, members: Vec<(usize, bool)>, delay: f
         if revived {
             b.actor_mut(i).content_mut().insert(EarlyRevive(None));
             b.search_blockees(i);
-            if !b.actors()[i].is_blocking() {
-                jump(b, i, ranged, Sp::Keep);
-            }
-            continue;
         }
         skill_bonus(b, i, now, &buff);
         // [trig]: an AUTO skill that started unblocked before any jump retries every 0.3 s while it lasts.

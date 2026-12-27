@@ -57,3 +57,40 @@ pub(super) fn start(b: &mut Battle, landing: Landing) {
         }
     }
 }
+
+pub(super) fn lend(
+    b: &mut Battle,
+    unit: usize,
+    tag: &str,
+    p: &Value,
+    scope: &shadow::ItemScope,
+) {
+    let atk = n(&p["atk"]);
+    let aspd = n(&p["attack_speed"]);
+    let ratio = n(&p["hp_ratio_base"]);
+    let can_double = n(&p["can_double"]) != 0.;
+    let core = format!("{tag}:core");
+    if atk != 0. || aspd != 0. {
+        scope.track(unit, &core);
+        scope.hold(b, unit, move |b, _| {
+            let doubled = can_double && b.actors()[unit].active;
+            let mul = if doubled { 2. } else { 1. };
+            let mut mods = modifiers(atk * mul, 0., 0.);
+            if aspd != 0. {
+                mods.insert("aspd".into(), json!(aspd * mul));
+            }
+            let mut buff = Buff::new(&core, Value::Object(mods));
+            buff.persist = true;
+            b.hold_own_buff(unit, &core, Some(buff));
+        });
+    }
+    if ratio > 0. {
+        scope.every(b, unit, 1., false, move |b, _| {
+            let a = &b.actors()[unit];
+            if a.alive {
+                let mul = if can_double && a.active { 2. } else { 1. };
+                b.pay_nonlethal_hp_cost(unit, a.max_hp() * ratio * mul);
+            }
+        });
+    }
+}

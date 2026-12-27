@@ -425,6 +425,57 @@ pub(super) fn lend_hammer(
     });
 }
 
+pub(super) fn lend_ultimate_hammer(
+    b: &mut Battle,
+    unit: usize,
+    _: &str,
+    p: &Value,
+    scope: &shadow::ItemScope,
+) {
+    let ground = b.actors()[unit].unit_content().is_some_and(|op| {
+        op.deployment_position == Some(simcore_model::unit_content::DeploymentPosition::Melee)
+    });
+    let Some((_, local)) = b.owner_effects(unit) else {
+        return;
+    };
+    let seat = b.field_slot(unit);
+    let h = hammer(local, b.field_effects_mut(seat));
+    h.ground = ground;
+    let prev_steam = h.steam;
+    h.ultimate += 1;
+    h.steam = Some(Steam {
+        burn: n(&p["damage_scale"]),
+        window: n(&p["undeadable_duration"]),
+        haste: n(&p["attack_speed"]),
+        prob: n(&p["prob"]),
+        duration: n(&p["disarmed_duration"]),
+        electric: electric_params(p),
+        atk: n(&p["atk_per_hammer"]),
+    });
+    register_hammer_damage(b, unit);
+    refresh_hammer(b, unit);
+    scope.hold(b, unit, move |b, _| refresh_hammer(b, unit));
+    scope.on_dispose(move |b| {
+        let h = hammer(local, b.field_effects_mut(seat));
+        h.ultimate = h.ultimate.saturating_sub(1);
+        if h.ultimate == 0 {
+            h.steam = prev_steam;
+        }
+        if h.ultimate + h.burn_count + h.undying + h.haste_count + h.tremble + h.palsy == 0
+            && let Some(HammerDamage(listeners)) = b
+                .actor_mut(unit)
+                .content_mut()
+                .get_mut::<Option<HammerDamage>>()
+                .and_then(Option::take)
+        {
+            for listener in listeners {
+                listener.remove();
+            }
+        }
+        refresh_hammer(b, unit);
+    });
+}
+
 fn hammers(effects: &PlayerEffects) -> &[Hammer] {
     effects
         .seat_state

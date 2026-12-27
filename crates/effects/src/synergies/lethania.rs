@@ -149,8 +149,8 @@ pub(super) fn aura(b: &mut Battle, seat: usize, gone: Option<usize>) {
     let members = lethania.members.clone();
     for local in members {
         let i = roster.start + local;
-        if count > 0 && b.actors()[i].bonds.iter().any(|bond| bond == BOND) {
-            // +20 attack speed for each summon counted.
+        if count > 0 {
+            // +20 attack speed for each summon counted (includes Harmony members in `lethania.members`).
             passive(b, i, AURA, json!({"aspd":20 * count}), Value::Null);
         } else {
             b.actor_mut(i).remove(AURA);
