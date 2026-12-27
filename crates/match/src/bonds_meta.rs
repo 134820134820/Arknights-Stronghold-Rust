@@ -172,6 +172,23 @@ pub fn compute_bonds(gd: &GameData, ps: &PlayerState) -> BondStates {
         .collect()
 }
 
+/// Recompute bonds using an alternate battle-only board slice (e.g. after temporary
+/// battle-only command elites or temporary bond equips are applied) without mutating `ps`.
+pub fn compute_bonds_with_board(
+    gd: &GameData,
+    ps: &PlayerState,
+    board: &[Piece],
+) -> BondStates {
+    let pieces = board
+        .iter()
+        .map(|p| (true, p))
+        .chain(ps.hand.iter().flatten().map(|p| (false, p)));
+    compute_bonds_from_pieces(gd, ps, pieces)
+        .into_iter()
+        .map(|(rule, bond)| (rule.id.clone(), bond))
+        .collect()
+}
+
 /// Keep the seat's map and its keys across preparation steps. Membership is
 /// always read *after* eviction and refilling the hand, even for nested hooks.
 /// The active prefix of the rule book follows bond_ids, skipping disabled IDs.
@@ -212,15 +229,23 @@ pub(crate) fn refresh_bonds<'g>(
     (activated, deactivated)
 }
 
-fn current_bonds<'g>(
+fn current_bonds<'g: 'a, 'a>(
     gd: &'g GameData,
-    ps: &PlayerState,
-) -> impl Iterator<Item = (&'g BondRule, BondState)> {
+    ps: &'a PlayerState,
+) -> std::vec::IntoIter<(&'g BondRule, BondState)> {
     let pieces = ps
         .board
         .iter()
         .map(|(_, p)| (true, p))
         .chain(ps.hand.iter().flatten().map(|p| (false, p)));
+    compute_bonds_from_pieces(gd, ps, pieces).into_iter()
+}
+
+fn compute_bonds_from_pieces<'g: 'a, 'a>(
+    gd: &'g GameData,
+    ps: &'a PlayerState,
+    pieces: impl Iterator<Item = (bool, &'a Piece)>,
+) -> Vec<(&'g BondRule, BondState)> {
     let (members, golden) = membership(gd, ps, pieces, false);
     let book = &gd.bond_rules;
     let harmony = book
@@ -264,6 +289,7 @@ fn current_bonds<'g>(
             },
         )
     })
+    .collect()
 }
 
 pub fn activated_layers(bonds: &BondStates) -> f64 {

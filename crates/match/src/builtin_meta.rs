@@ -248,8 +248,13 @@ fn item_event(
             },
             ("equip_destory_first_bond_char","onEquip") => if let Some(p) = holder {
                 if let Some(first) = bonds_of(m,p).first() {
+                    let self_base = gd.base_id_of(&p.id).into_owned();
                     for _ in 0..count(1).max(1) {
-                        if let Some(id) = m.roll_meta_chess_options(seat,level,None,Some(first),None,false,&[&gd.base_id_of(&p.id)]) {
+                        let not_self = |id: &str| gd.base_id_of(id) != self_base.as_str();
+                        let rolled = m
+                            .roll_meta_chess_options(seat,level,None,Some(first),Some(&not_self),false,&[self_base.as_str()])
+                            .or_else(|| m.roll_meta_chess_options(seat,level,None,Some(first),None,false,&[self_base.as_str()]));
+                        if let Some(id) = rolled {
                             m.grant_chess(seat,&id,&source,false,true);
                         }
                     }
@@ -1426,6 +1431,69 @@ fn visi_discount(record: &Value) -> Value {
     buff_params(record, "bond_goods_disc_tier2")
 }
 
+/// If the player has a pending Pepe special bond refresh (`band:pepe:special > 0`),
+/// return the active command skill's configured special price (0 for `aceffect_band_29`),
+/// falling back to `ps.band_id` identically to `band_event`.
+pub(crate) fn special_refresh_price(m: &Match, seat: usize) -> Option<f64> {
+    if counter(m, seat, "band:pepe:special") <= 0. {
+        return None;
+    }
+    let ps = &m.players[seat];
+    let band_id = ps.band_id.as_deref()?;
+    let band = m.gd.band(band_id).unwrap_or(&Value::Null);
+    let skill = crate::band_commands::command_skill(&m.gd, ps).unwrap_or(band);
+    array(&skill["buffs"]).iter().find_map(|b| {
+        matches!(
+            b["key"].as_str(),
+            Some("up_shop_next_refresh_must_present_bond_char" | "shop_up_bond_refresh_once")
+        )
+        .then(|| {
+            let p = crate::band_commands::params_of(b);
+            p.get("price")
+                .map(number)
+                .filter(|n| n.is_finite())
+                .or_else(|| b["p"]["price"].as_f64())
+                .unwrap_or(0.)
+                .max(0.)
+        })
+    })
+}
+
+/// Apply Miracle (`miraShip`) 100-layer same-tier pity slot replacement while protecting
+/// the first `protected` chess slots (e.g., slots explicitly overwritten by a command refresh).
+pub(crate) fn apply_miracle_same_tier_pity_after(m: &mut Match, seat: usize, protected: usize) {
+    let gd = m.gd.clone();
+    let Some(record) = gd.bond("miraShip") else {
+        return;
+    };
+    let active = m.players[seat].bonds.get("miraShip").is_some_and(|b| b.active);
+    if !active {
+        return;
+    }
+    let layers = m.players[seat].layers.get("miraShip").copied().unwrap_or(0.);
+    let force = buff_params(record, "bond_layer_shop_same_tier");
+    if !force["layer"].as_f64().is_some_and(|n| layers >= n) {
+        return;
+    }
+    let lvl = m.players[seat].shop.level;
+    let slots = chess_slots(m, seat);
+    if protected > 0
+        && slots.iter().any(|&i| {
+            m.players[seat].shop.slots[i]["id"]
+                .as_str()
+                .is_some_and(|id| gd.tier_of(id) == lvl)
+        })
+    {
+        return;
+    }
+    if let Some(&i) = slots.get(protected) {
+        let frozen = m.players[seat].shop.slots[i]["frozen"].as_bool();
+        if let Some(id) = m.roll_meta_chess(seat, 6, Some(lvl), None, None) {
+            m.set_shop_slot(seat, i, "chess", Some(&id), None, frozen);
+        }
+    }
+}
+
 /// How many price cuts of visiShip this many layers have reached.
 fn visi_cuts(record: &Value, layers: f64) -> f64 {
     strings(&visi_discount(record)["layer_list"])
@@ -1569,16 +1637,7 @@ fn bond_event(m: &mut Match, seat: usize, hook: &str, id: &str, ev: &mut Value) 
             }
         }
         ("miraShip", "onRefresh") if active.is_some() && !truthy(&ev["trigger"]) => {
-            let force = buff("bond_layer_shop_same_tier");
-            if force["layer"].as_f64().is_some_and(|n| layers >= n)
-                && let Some(&i) = chess_slots(m, seat).first()
-            {
-                let lvl = m.players[seat].shop.level;
-                let frozen = m.players[seat].shop.slots[i]["frozen"].as_bool();
-                if let Some(id) = m.roll_meta_chess(seat, 6, Some(lvl), None, None) {
-                    m.set_shop_slot(seat, i, "chess", Some(&id), None, frozen);
-                }
-            }
+            apply_miracle_same_tier_pity_after(m, seat, 0);
             roll_next_refresh_free(m, seat);
         }
         ("visiShip" | "miraShip", _) if catch_up && active.is_some() => {

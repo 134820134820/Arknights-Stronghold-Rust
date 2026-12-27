@@ -236,11 +236,23 @@ impl Match {
         let piece = ps.piece_at_mut(loc).unwrap();
         piece.pool_copies += taken;
         piece.id = golden;
+        let returned: Vec<_> = piece.items.take().unwrap_or_default();
         let piece = piece.clone();
+        let is_prep = self.state.is_prep();
+        for item in returned {
+            let _ = ps.stow(item, is_prep, Stow::default());
+        }
+        self.check_item_merges(player, false);
         self.recompute_player(player);
         if self.players[player].board.iter().any(|(_, p)| p.uid == uid) {
             grant_tokens_for(&self.gd, &mut self.state, &mut self.players[player], &piece);
         }
+        self.dispatch_effect(
+            player,
+            "onPromote",
+            Some(piece.clone()),
+            json!({"kind":"chess","piece":piece}),
+        );
         true
     }
 

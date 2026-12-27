@@ -73,6 +73,7 @@ pub const PLAYER: &[&str] = &[
     "deviceOverrides",
     "contentInfo",
     "bench",
+    "goldenItems",
 ];
 pub const UNIT: &[&str] = &[
     "uid",

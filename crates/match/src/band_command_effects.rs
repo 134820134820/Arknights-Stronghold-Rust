@@ -425,10 +425,12 @@ impl Match {
                 }
             }
             CommandAction::Refresh(ids) => {
+                let protected = ids.len();
                 self.roll_shop(seat, false);
                 for (i, id) in slots_of(&self.players[seat]).into_iter().zip(ids) {
                     self.set_shop_slot(seat, i, "chess", Some(&id), None, None);
                 }
+                crate::builtin_meta::apply_miracle_same_tier_pity_after(self, seat, protected);
             }
             CommandAction::TagEquip(i, data) => {
                 self.set_shop_slot(seat, i, "item", None, None, None);
@@ -610,7 +612,7 @@ impl Match {
                     }
                 }
             }
-            "onMerge" if ev["kind"] == "chess" => {
+            "onMerge" | "onPromote" if ev["kind"] == "chess" => {
                 for p in buffs("promote_char_extra_award") {
                     let ps = &mut self.players[seat];
                     bump(&mut ps.round, "command:promote", 1.);

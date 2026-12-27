@@ -219,10 +219,13 @@ impl Match {
                                 .and_then(|id| self.gd.item(id))
                                 .is_some_and(|r| {
                                     r["itemType"] == "EQUIP"
-                                        && !r["desc"]
-                                            .as_str()
-                                            .unwrap_or_default()
-                                            .contains("装备时销毁")
+                                        && match r["kind"].as_str() {
+                                            Some("consume_on_equip") => false,
+                                            Some("consume_on_equip_or_delayed") => {
+                                                !truthy(&r["isGolden"])
+                                            }
+                                            _ => true,
+                                        }
                                 })
                     })
                     .map(|(i, _)| json!({"slot":i}))
@@ -489,7 +492,13 @@ impl Match {
         if self.players[seat].command.is_null() {
             return false;
         }
+        let mode_id = self.gd.mode_id();
         let mut cards: Vec<_> = entries(&self.gd.raw()["bands"])
+            .filter(|(_, band)| {
+                !array(&band["inactiveModeIds"])
+                    .iter()
+                    .any(|m| m.as_str() == Some(mode_id))
+            })
             .filter_map(|(_, band)| self.draft_skill(seat, array(&band["skills"])))
             .map(|skill| skill["effectId"].clone())
             .collect();
@@ -514,20 +523,12 @@ impl Match {
             .get(idx)
             .and_then(Value::as_str)
             .ok_or(BAD_TARGET)?;
-        let (rows, skill) = entries(&self.gd.raw()["bands"])
+        let skill = entries(&self.gd.raw()["bands"])
             .map(|(_, band)| array(&band["skills"]))
-            .find_map(|rows| {
-                rows.iter()
-                    .find(|row| row["effectId"] == effect)
-                    .map(|skill| (rows, skill))
-            })
+            .find_map(|rows| rows.iter().find(|row| row["effectId"] == effect))
             .ok_or(BAD_TARGET)?;
-        let records = ps.command["records"].as_object_mut().unwrap();
-        for row in rows {
-            if let Some(id) = row["effectId"].as_str() {
-                records.remove(id);
-            }
-        }
+        // Preserve per-effectId records (ALL_LIMIT totalUsed, currentCost, readyRound) across command swaps;
+        // `activate` resets per-round `used` when entering a new round.
         activate(ps, skill, self.state.round);
         ps.command["swapped"] = json!(true);
         ps.command_drafts.remove(0);

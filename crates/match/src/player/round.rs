@@ -168,6 +168,67 @@ impl Match {
             }
         }
         let extra = self.command_battle_input(seat, units);
+        // Recompute battle-only bonds after command_battle_input applies temporary elites
+        // (e.g. eff_band14) and temporary bond equips (e.g. eff_band24), without mutating prep ps.bonds.
+        let ps = &self.players[seat];
+        let mut temp_board = Vec::new();
+        let mut golden_items: Vec<String> = Vec::new();
+        let make_piece = |uid: u64, kind: PieceKind, id: &str| crate::player_state::Piece {
+            uid,
+            kind,
+            id: id.to_owned(),
+            pool_copies: 0,
+            bought_round: 0,
+            meta: serde_json::Map::new(),
+            items: None,
+            count: None,
+            owner_uid: None,
+            dir: None,
+            extra: serde_json::Map::new(),
+        };
+        for u in units.iter() {
+            if u["kind"] != "chess" || !u["commandReserveFor"].is_null() {
+                continue;
+            }
+            let Some(chess_id) = u["chessId"].as_str() else {
+                continue;
+            };
+            let mut p = make_piece(u["uid"].as_u64().unwrap_or(0), PieceKind::Chess, chess_id);
+            let items: Vec<_> = u["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .map(|id| {
+                    if self
+                        .gd
+                        .item(id)
+                        .is_some_and(|r| crate::truthy(&r["isGolden"]))
+                        && !golden_items.iter().any(|g| g == id)
+                    {
+                        golden_items.push(id.to_owned());
+                    }
+                    make_piece(0, PieceKind::Item, id)
+                })
+                .collect();
+            if !items.is_empty() {
+                p.items = Some(items);
+            }
+            temp_board.push(p);
+        }
+        let mut battle_bonds =
+            bond_snapshot(&crate::bonds_meta::compute_bonds_with_board(&self.gd, ps, &temp_board));
+        if reached {
+            for (id, n) in ps.pending_temp_layers.iter().flatten() {
+                if battle_bonds[id]["active"] == true && *n > 0. {
+                    battle_bonds[id]["tempLayers"] = json!(n);
+                }
+            }
+        }
+        input["bonds"] = battle_bonds;
+        if !golden_items.is_empty() {
+            input["goldenItems"] = json!(golden_items);
+        }
         input.as_object_mut().unwrap().extend(extra);
         if self.board_needs_bench(seat) || self.bonds_need_bench(&input) {
             input["bench"] = json!(self.regulation_bench(seat));

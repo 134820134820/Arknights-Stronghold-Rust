@@ -238,7 +238,16 @@ impl Match {
             .as_str()
             .is_some_and(|k| k.starts_with("consume_on_equip"))
         {
-            let off = self.take_replaced(seat, target_uid, replace);
+            // Immediate upgrade consumables (e.g. golden Doctor Projection 5_04_e_b) return all
+            // existing items on promotion; do not prematurely destroy a worn item before `promote`.
+            let promotes_immediately = crate::builtin_meta::item_handler_keys(&self.gd, &item.id)
+                .iter()
+                .any(|k| *k == "use_equip_upgrade_char");
+            let off = if promotes_immediately {
+                None
+            } else {
+                self.take_replaced(seat, target_uid, replace)
+            };
             let holder = map_piece(&self.players[seat], target_uid)
                 .cloned()
                 .unwrap_or(target.clone());

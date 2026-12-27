@@ -147,7 +147,9 @@ pub(super) fn menu(game: &Match, seat: usize) -> Menu<'_> {
         }
         command["usable"] = Value::Bool(!targets.is_empty());
     }
-    let refresh = if shop.free_refreshes > 0 {
+    let refresh = if let Some(special) = crate::builtin_meta::special_refresh_price(game, seat) {
+        special
+    } else if shop.free_refreshes > 0 {
         0.
     } else {
         game.gd.refresh_price()

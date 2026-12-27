@@ -378,14 +378,23 @@ impl Match {
     pub fn refresh(&mut self, player: usize) -> MoveResult {
         self.gate(player)?;
         self.reward_page(player)?;
+        let special = crate::builtin_meta::special_refresh_price(self, player);
         let ps = &mut self.players[player];
-        let free = ps.shop.free_refreshes > 0;
-        let price = if free { 0. } else { self.gd.refresh_price() };
-        if free {
-            ps.shop.free_refreshes -= 1;
-        } else if !ps.spend(price) {
-            return Err(NO_FUNDS);
-        }
+        let (free, price) = if let Some(sp) = special {
+            if sp > 0. && !ps.spend(sp) {
+                return Err(NO_FUNDS);
+            }
+            (sp == 0., sp)
+        } else {
+            let free = ps.shop.free_refreshes > 0;
+            let price = if free { 0. } else { self.gd.refresh_price() };
+            if free {
+                ps.shop.free_refreshes -= 1;
+            } else if !ps.spend(price) {
+                return Err(NO_FUNDS);
+            }
+            (free, price)
+        };
         ps.shop.frozen = false;
         self.roll_shop(player, false);
         self.apply_bond_refresh(player);
