@@ -263,6 +263,11 @@ fn item_event(
                             .or_else(|| m.roll_meta_chess_options(seat,level,None,Some(first),None,false,&[&base]));
                         if let Some(id) = drawn {
                             m.grant_chess(seat,&id,&source,false,true);
+                        } else if m.pool.has(&base) {
+                            // #3: no eligible recruit. Give the carrier's normal form even above shop level.
+                            // Assume an extra copy at zero stock returns nothing on sale until merged.
+                            let from_pool = m.pool.left(&base) > 0;
+                            m.acquire_chess(seat, &base, from_pool, &source);
                         }
                     }
                 }
