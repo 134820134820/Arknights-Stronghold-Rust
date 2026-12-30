@@ -263,6 +263,11 @@ fn item_event(
                             .or_else(|| m.roll_meta_chess_options(seat,level,None,Some(first),None,false,&[&base]));
                         if let Some(id) = drawn {
                             m.grant_chess(seat,&id,&source,false,true);
+                        } else if m.pool.has(&base) || m.players[seat].diy_stock.has(&base) {
+                            // Issue #3: even above shop level or out of copies, grant the holder's
+                            // normal form. Keep bans and hidden exceptions intact; use the usual
+                            // overdraw accounting until in-game resale behavior is verified.
+                            m.grant_chess(seat,&base,&source,false,false);
                         }
                     }
                 }

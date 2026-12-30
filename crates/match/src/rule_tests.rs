@@ -15,6 +15,7 @@ use std::{
 mod account_skills;
 mod battle_loadouts;
 mod bench;
+mod communicator;
 mod electrify;
 mod item_slot;
 mod layout_moves;
