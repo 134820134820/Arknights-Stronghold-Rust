@@ -1,3 +1,4 @@
+use simcore_engine::engine::{Beat, Cadence};
 use super::*;
 use serde_json::{Map, json};
 use simcore_engine::engine::{Battle, Buff, hooks::Hooks};
@@ -20,7 +21,7 @@ struct Engineering {
 struct CastState {
     cast_once: bool,
     periodic: bool,
-    elapsed: f64,
+    elapsed: Beat,
 }
 
 pub(super) fn configure(
@@ -85,7 +86,7 @@ fn start_engineering(battle: &mut Battle, i: usize, skill: &SkillContent) {
     let variant = usize::from(state.cast_once);
     state.periodic = state.cast_once;
     state.cast_once = true;
-    state.elapsed = 0.0;
+    state.elapsed.reset();
     if state.periodic {
         actor.set_skill_time_left(None);
     }
@@ -118,13 +119,7 @@ fn tick_engineering(battle: &mut Battle, i: usize, skill: &SkillContent) {
     if !state.periodic || interval <= 0.0 || packet <= 0.0 {
         return;
     }
-    state.elapsed += dt;
-    let mut packets = 0;
-    while state.elapsed + 1e-9 >= interval && packets < 8 {
-        state.elapsed -= interval;
-        packets += 1;
-    }
-    // Each DP packet is clamped to the limit on its own.
+    let packets = state.elapsed.advance_many(dt, Cadence::delayed(interval), 8);
     for _ in 0..packets {
         battle.add_dp(i, packet);
     }
@@ -134,7 +129,7 @@ fn clear_engineering(battle: &mut Battle, i: usize) {
     let actor = battle.actor_mut(i);
     if let Some(state) = actor.content_mut().get_mut::<CastState>() {
         state.periodic = false;
-        state.elapsed = 0.0;
+        state.elapsed.reset();
         actor.remove(SKILL_BUFF);
     }
 }

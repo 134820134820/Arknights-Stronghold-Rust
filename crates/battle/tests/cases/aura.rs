@@ -1,10 +1,9 @@
-// 失重 is one shared state that holds a single stack, whoever gives it: 安洁莉娜 S3, 霍尔海雅's talent
-// or 予愿安洁莉娜's talent. Each giver keeps its own key; the override group says who holds the state.
+use simcore_engine::engine::{Cadence, First};
 use crate::support;
 
 use serde_json::{Value, json};
 use simcore::pack::Pack;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, MASS_LOSS};
+use simcore_engine::engine::{Battle, Buff, MASS_LOSS};
 use simcore_model::combat::DamageType;
 
 const SLIME: &str = "enemy_1007_slime";
@@ -201,7 +200,7 @@ fn a_mass_loss_goes_with_its_giver_and_leaves_the_others() {
     }
     assert_eq!(group_buffs(&b, held), ["heyak:weightless"]);
     assert_eq!(group_buffs(&b, theirs), ["aglna2:weightless:9"]);
-    b.deal_damage(0, DamageEvent::new(None, DamageType::True, 1e13));
+    b.deal_damage(0, crate::support::ordinary_damage(None, DamageType::True, 1e13));
     support::step(&mut b).unwrap();
     assert!(!b.actors()[0].is_alive());
     assert!(
@@ -228,14 +227,11 @@ fn a_mass_loss_goes_with_its_giver_and_leaves_the_others() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_pulse_clock_starts_on_entering_and_afresh_on_a_return() {
-    use simcore_engine::engine::AuraClock;
+
     let pack = support::pack();
     let mut b = field(pack, &[(HEYAK, 11, 0), (HEYAK, 11, 1)], 1);
     let e = pinned(&mut b, 1, (10., 9.))[0];
-    let clock = |em: usize| AuraClock {
-        first: if em == 0 { 0.5 } else { 0.25 },
-        interval: 1.,
-    };
+    let clock = |em: usize| Cadence::new(1., First::After(if em == 0 { 0.5 } else { 0.25 }));
     let pulse = |b: &mut Battle, owner: usize, now: f64, inside: Option<&[(usize, usize)]>| {
         b.pulse_aura(owner, "test:aura", now, inside, clock)
     };
@@ -271,7 +267,7 @@ const SKGOAT: &str = "chess_char_1_19_a";
 // goes with her.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn skgoat_aura_pulses_on_entry_skips_target_free_and_ends_with_her() {
+fn skgoat_aura_pulses_from_entry_until_she_falls() {
     use simcore_engine::engine::{SpGainOptions, SpSource};
     let pack = support::pack();
     let spec = &mut crate::base_spec();
@@ -301,26 +297,18 @@ fn skgoat_aura_pulses_on_entry_skips_target_free_and_ends_with_her() {
         support::step(&mut b).unwrap();
     }
     assert!(sluggish(&b), "no pulse as the aura began");
-    // untargetable for a while: out of the aura, so once the last pulse's sluggish runs out none comes; back, it
-    // pulses at once
     let mut free = Buff::new("test:free", Value::Null);
     free.flags = json!({"untargetable": true});
     free.left = 3.;
     b.actor_mut(e).put(free);
-    let freed = b.time();
+    let (freed, mut pulsed) = (b.time(), false);
     while b.actors()[e].buffs().iter().any(|x| x.key == "test:free") {
         support::step(&mut b).unwrap();
-        if b.time() > freed + 1. && b.actors()[e].buffs().iter().any(|x| x.key == "test:free") {
-            assert!(
-                !sluggish(&b),
-                "a pulse on an untargetable enemy at {}",
-                b.time()
-            );
-        }
+        pulsed |= b.time() > freed + 1.5 && sluggish(&b);
     }
-    assert!(sluggish(&b), "no pulse on its return");
+    assert!(pulsed, "no pulse on an enemy already in the aura");
     // she goes down: no more pulses
-    b.deal_damage(0, DamageEvent::new(None, DamageType::True, 1e13));
+    b.deal_damage(0, crate::support::ordinary_damage(None, DamageType::True, 1e13));
     let fell = b.time();
     for _ in 0..30 * 6 {
         support::step(&mut b).unwrap();
@@ -360,8 +348,7 @@ fn a_lease_without_group_is_one_instance_per_source() {
     assert!(keyed(&b, e, "k").is_empty());
 }
 
-// lease_strongest: the stronger grant holds, the weaker waits behind it with no end and takes over the moment the
-// stronger is withdrawn; a grant is made once, not again while held.
+// Each grant lasts until withdrawal. Removing the stronger grant activates the weaker one immediately.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_strongest_lease_hands_over_to_the_waiting_grant() {

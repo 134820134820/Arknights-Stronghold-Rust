@@ -1,7 +1,9 @@
+use simcore_engine::engine::{Cadence, First};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DamageEvent, DeathReason, SkillActivation, stage::COLS,
+    AttackType, Battle, Buff, DamageEvent, DeathReason, Flag, SkillActivation,
+    stage::COLS,
 };
 use std::collections::HashSet;
 
@@ -94,12 +96,12 @@ pub(super) fn configure(
 
 fn bleed_tick(b: &mut Battle, j: usize, buff: &Buff) {
     if let (Some(i), Some(clock)) = (buff.source, buff.ticker) {
-        let mut damage = DamageEvent::from_tags(
-            Some(i),
-            DamageType::Arts,
-            clock.data,
-            vec!["skill", "dot"],
+        let mut damage = DamageEvent::classified(
+            Some(i), DamageType::Arts, clock.data,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
         );
+        damage.tags = vec!["skill", "dot"];
         damage.is_skill = true;
         b.deal_damage(j, damage);
     }
@@ -113,14 +115,10 @@ fn bleed(b: &mut Battle, i: usize, j: usize, c: Ines) {
     // one bleed, at the ATK of the stab that opened it
     let mut buff = Buff::new("ines:bleed", Value::Null);
     buff.left = c.bleed_duration;
-    buff.source = Some(i);
-    buff.ticker = Some(BuffTicker {
-        interval: 1.,
-        acc: 0.,
-        data: b.actors()[i].attack() * c.bleed_scale,
-        tick: bleed_tick,
-    });
-    b.actor_mut(j).put_or_extend(buff);
+    let held = b.actors()[j].buffs().iter().find(|held| held.key == buff.key);
+    buff.source = held.and_then(|held| held.source).or(Some(i));
+    buff.ticker = Some(Cadence::new(1., First::After(0.9)).ticker(b.actors()[i].attack() * c.bleed_scale, bleed_tick));
+    b.actor_mut(j).extend_periodic(buff);
 }
 
 fn clear_aspd(b: &mut Battle, i: usize) {
@@ -221,7 +219,7 @@ fn sentry_aura(b: &mut Battle, i: usize, c: Ines) {
         keys.extend_from_slice(a.range_keys());
     }
     let key = format!("ines:sentry:{}", i + 1);
-    let foes = b.operator_count()..b.actors().len();
+    let foes = b.spawned_indices();
     b.lease_aura(
         foes,
         &key,
@@ -253,7 +251,11 @@ fn recall(b: &mut Battle, i: usize, c: Ines) {
     let length_sq = dx * dx + dy * dy;
     let mut hits = Vec::new();
     for (j, e) in b.actors().iter().enumerate() {
-        if !b.can_target_with_profile(i, j) {
+        if !e.is_enemy()
+            || !e.is_alive()
+            || e.is_hidden()
+            || [Flag::Untargetable, Flag::Invulnerable, Flag::Sleep].into_iter().any(|flag| e.flag(flag))
+        {
             continue;
         }
         let (x, y) = e.position();
@@ -262,9 +264,9 @@ fn recall(b: &mut Battle, i: usize, c: Ines) {
         } else {
             0.
         };
-        let distance = e.body_distance(ax + t * dx, ay + t * dy);
-        if distance <= c.recall_width + 1e-9 {
-            hits.push((j, t, distance));
+        let (x, y) = (ax + t * dx, ay + t * dy);
+        if e.overlaps_circle(x, y, c.recall_width) {
+            hits.push((j, t, e.body_distance(x, y)));
         }
     }
     hits.sort_by(|a, z| {
@@ -274,7 +276,11 @@ fn recall(b: &mut Battle, i: usize, c: Ines) {
     });
     let amount = b.actors()[i].attack() * c.recall_scale;
     for (j, _, _) in hits.into_iter().take(c.recall_targets) {
-        let mut damage = DamageEvent::new(Some(i), DamageType::Phys, amount);
+        let mut damage = DamageEvent::classified(
+            Some(i), DamageType::Phys, amount,
+            DamagePath::Ranged,
+            AttackType::Normal,
+        );
         damage.is_skill = true;
         damage.tags = vec!["skill", "sentryRecall"];
         b.deal_damage(j, damage);
@@ -285,10 +291,8 @@ fn install_ines(b: &mut Battle, owner: usize) {
     let c = *b.actors()[owner].unit_config::<Ines>().unwrap();
     let h = b.hooks_mut();
     h.on_damaged
-        .on_owned(owner, 0, false, |b, source, j, kind, _, _, _| {
-            let i = b.hook_owner().unwrap();
-            if source == Some(i)
-                && kind != DamageType::Element
+        .from_unit(owner, 0, false, |b, i, j, kind, _, _, _| {
+            if kind != DamageType::Element
                 && b.actors()[j].is_enemy()
                 && b.actors()[i].is_alive()
             {
@@ -351,10 +355,8 @@ fn install_ines(b: &mut Battle, owner: usize) {
                     return;
                 }
                 let state = b.actor_mut(i).content_mut().get_or_default::<Shadows>();
-                if std::mem::take(&mut state.leaves) {
+                if state.leaves {
                     b.retreat(i, DeathReason::Retreat, false, false);
-                    let now = b.time();
-                    b.actor_mut(i).scale_redeployment_delay(now, 0.);
                 }
             });
         let h = b.hooks_mut();
@@ -368,16 +370,26 @@ fn install_ines(b: &mut Battle, owner: usize) {
                         .sentry_point = Some(point);
                 }
             });
+        // Leaving the sentry allows immediate redeployment at the same cost.
+        h.on_death_context
+            .on_owned(owner, -20, false, |b, i, _, _, _| {
+                if b.hook_owner() == Some(i) {
+                    let now = b.time();
+                    let a = b.actor_mut(i);
+                    if std::mem::take(&mut a.content_mut().get_or_default::<Shadows>().leaves) {
+                        a.scale_redeployment_delay(now, 0.);
+                        a.forgive_recycle();
+                    }
+                }
+            });
         h.on_damaged
-            .on_owned(owner, 0, false, |b, source, j, kind, amount, _, _| {
-                let i = b.hook_owner().unwrap();
+            .from_unit(owner, 0, false, |b, i, j, kind, amount, _, _| {
                 let a = &b.actors()[i];
-                if source == Some(i)
-                    && kind != DamageType::Element
+                if kind != DamageType::Element
                     && amount > 0.
                     && b.actors()[j].is_enemy()
                     && a.active
-                    && a.time_left > 0.
+                    && a.time_left() > 0.
                 {
                     b.add_dp(i, a.unit_config::<Ines>().unwrap().dp);
                 }
@@ -391,7 +403,7 @@ fn install_ines(b: &mut Battle, owner: usize) {
                     return;
                 }
                 let s = b.actor_mut(i).content_mut().get_or_default::<Shadows>();
-                if !s.first_retreat {
+                if !s.first_retreat && !s.leaves {
                     s.first_retreat = true;
                     let now = b.time();
                     let mul = b.actors()[i].unit_config::<Ines>().unwrap().respawn_mul;
@@ -449,7 +461,7 @@ fn install_ines(b: &mut Battle, owner: usize) {
             b.add_dp(i, c.dp);
         }
     });
-    h.on_main_attack_hit
+    h.on_attack_buffs
         .on_owned(owner, 0, false, |b, i, j, impact| {
             if b.hook_owner() != Some(i) {
                 return;

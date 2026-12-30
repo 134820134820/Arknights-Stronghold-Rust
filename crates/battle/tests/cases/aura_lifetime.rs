@@ -3,7 +3,7 @@ use crate::attack_field::{
 };
 use crate::summon_field::{enemies, token};
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageEvent, Flag};
+use simcore_engine::engine::{Battle, Flag};
 use simcore_engine::unit_content::DamageType;
 
 #[test]
@@ -26,7 +26,7 @@ fn styler_withdrawal_removes_both_shields_and_defense() {
         }
         let before = b.actors()[2].hp();
         for _ in 0..2 {
-            b.deal_damage(2, DamageEvent::new(None, DamageType::Arts, 100.));
+            b.deal_damage(2, crate::support::ordinary_damage(None, DamageType::Arts, 100.));
         }
         assert_eq!(b.actors()[2].hp() < before, remove);
         assert_eq!(b.actors()[2].defense() < def, remove);
@@ -184,7 +184,7 @@ fn styler_detaches_from_a_freeling_created_during_combat() {
         .iter()
         .position(|a| a.alive && a.key() == "token_10015_dusk_drgn")
         .unwrap();
-    assert!(t >= b.operator_count());
+    assert!(!b.in_initial_roster(t));
     let has_def = |b: &Battle| b.actors()[t].buffs().iter().any(|f| f.key == "robrta:def");
     assert!(has_def(&b));
     b.withdraw_token(1);
@@ -209,7 +209,7 @@ fn shade_covers_a_freeling_created_after_deployment() {
         .iter()
         .position(|a| a.alive && a.key() == "token_10015_dusk_drgn")
         .unwrap();
-    assert!(dragon >= b.operator_count());
+    assert!(!b.in_initial_roster(dragon));
     let block = b.actors()[dragon].block_capacity();
     b.actor_mut(shade).set_position((12., 9.));
     step(&mut b, 2);
@@ -250,4 +250,118 @@ fn graf_weaken_needs_the_mark_from_its_own_aura() {
     assert!(attacks[0] < base, "{attacks:?} {base}");
     assert_eq!(attacks[1], base, "{attacks:?}");
     assert_eq!(attacks[2], base);
+}
+
+const MACHINE: &str = "token_10018_robrta_mach";
+
+fn styled(b: &Battle, j: usize) -> (bool, i32) {
+    let buffs = b.actors()[j].buffs();
+    let shield = buffs.iter().find(|f| f.key == "robrta:shield:2").map_or(0, |f| f.shield);
+    (buffs.iter().any(|f| f.key == "robrta:def"), shield)
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn styler_stays_twenty_five_seconds_and_is_placed_again_from_the_stock() {
+    let mut b = field(
+        vec![op("chess_char_3_19_b", 0, 5), token(MACHINE, 7), defender(8)],
+        12,
+        1,
+    );
+    let machine = 1;
+    assert_eq!(b.actors()[machine].key(), MACHINE);
+    assert!(b.actors()[machine].flag(Flag::Invulnerable));
+    let hp = b.actors()[machine].hp();
+    b.deal_damage(machine, crate::support::ordinary_damage(None, DamageType::True, 50.));
+    assert_eq!(b.actors()[machine].hp(), hp);
+    let stock = b.summon_stock(0);
+    b.add_dp(0, 50.);
+    b.deal_damage(2, crate::support::ordinary_damage(None, DamageType::Arts, 100.));
+    assert_eq!(styled(&b, 2), (true, 1));
+    let start = b.time();
+    while b.summon_stock(0) == stock {
+        assert!(b.time() - start < 40., "it never left");
+        step(&mut b, 1);
+    }
+    let stay = b.time() - start;
+    assert!((24.0..=26.5).contains(&stay), "{stay}");
+    step(&mut b, 1);
+    assert!(b.actors()[machine].alive);
+    assert_eq!(b.summon_stock(0), stock - 1.);
+    assert_eq!(styled(&b, 2), (true, 2));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn styler_shields_whoever_stands_in_front_with_its_own_layers() {
+    let mut b = field(
+        vec![op("chess_char_3_19_b", 0, 5), token(MACHINE, 7), defender(8), defender(4)],
+        12,
+        1,
+    );
+    assert_eq!(styled(&b, 2), (true, 2));
+    assert_eq!(styled(&b, 3), (false, 0));
+    b.deal_damage(2, crate::support::ordinary_damage(None, DamageType::Arts, 100.));
+    assert_eq!(styled(&b, 2), (true, 1));
+    let (front, away) = (b.actors()[2].position(), b.actors()[3].position());
+    b.actor_mut(2).set_position(away);
+    b.actor_mut(3).set_position(front);
+    step(&mut b, 1);
+    assert_eq!(styled(&b, 2), (false, 0));
+    assert_eq!(styled(&b, 3), (true, 1));
+    b.deal_damage(3, crate::support::ordinary_damage(None, DamageType::Arts, 100.));
+    step(&mut b, 1);
+    assert_eq!(styled(&b, 3), (true, 0));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn styler_skill_end_only_adds_to_the_stock() {
+    let mut b = field(vec![op("chess_char_3_19_b", 1, 5)], 12, 1);
+    assert!(b.summon_stock(0) >= 3.);
+    let count = b.actors().iter().filter(|a| a.key() == MACHINE).count();
+    cast(&mut b);
+    step(&mut b, 1500);
+    assert_eq!(b.actors().iter().filter(|a| a.key() == MACHINE).count(), count);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn vulpis_camouflage_after_her_third_skill_stops_while_she_blocks() {
+    let mut b = field(vec![op("chess_char_3_13_a", 2, 6)], 11, 3);
+    let foes = enemies(&b);
+    cast(&mut b);
+    step(&mut b, 5);
+    b.kill_wave_actor(foes[0], Some(0));
+    for _ in 0..3000 {
+        if !b.actors()[0].active {
+            break;
+        }
+        step(&mut b, 1);
+    }
+    assert!(!b.actors()[0].active);
+    step(&mut b, 1);
+    assert!(b.actors()[0].flag(Flag::Camou));
+    let pos = b.actors()[0].position();
+    b.actor_mut(foes[1]).set_position(pos);
+    step(&mut b, 18);
+    assert!(b.actors()[0].is_blocking());
+    assert!(!b.actors()[0].flag(Flag::Camou));
+    b.kill_wave_actor(foes[1], None);
+    step(&mut b, 18);
+    assert!(b.actors()[0].flag(Flag::Camou));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn nasti_protects_melee_operators_placeable_on_ranged_tiles() {
+    let mut b = scenario(
+        vec![op("char_4212_nasti", 0, 4), op("chess_char_4_05_b", 0, 5), defender(7)],
+        "enemy_1023_jmage",
+        11,
+        1,
+    );
+    step(&mut b, 5);
+    let protected = |i: usize| b.actors()[i].buffs().iter().any(|f| f.key == "protect");
+    assert_eq!([0, 1, 2].map(protected), [true, true, false]);
 }

@@ -1,4 +1,4 @@
-//! Follow one seat of simulated four-player games through its views alone.
+//! One live seat in a four-player match. The ordinary and rescue fields share a receipt.
 use super::*;
 use simcore_match::{
     flow::phases::{Boundary, Flow},
@@ -82,7 +82,7 @@ fn pick(source: &Value, kind: DecisionKind, seed: u32, idle: bool) -> Value {
     }
     find("end").unwrap_or(&legal[0]).clone()
 }
-fn shown(o: &Value, kind: DecisionKind) -> Value {
+fn screen(o: &Value, kind: DecisionKind, team_life: f64) -> Value {
     let mut v = json!({"round":o["round"],"map":o["map"],"choice":o["choice"]});
     // Each boss field names its leader. The hidden round has another one.
     if o["self"]["deployField"]
@@ -97,10 +97,10 @@ fn shown(o: &Value, kind: DecisionKind) -> Value {
         }
     }
     if kind == DecisionKind::Card {
-        // A view names the card. Whether it is a team card comes from the season data.
         for card in v["choice"]["cards"].as_array_mut().unwrap() {
             card.as_object_mut().unwrap().remove("team");
         }
+        v["self"] = json!({"lp":o["self"]["lp"],"funds":o["self"]["funds"]});
     }
     if kind != DecisionKind::Prep {
         return v;
@@ -119,6 +119,10 @@ fn shown(o: &Value, kind: DecisionKind) -> Value {
         "shop",
     ] {
         page[k] = me[k].clone()
+    }
+    // A leader's rest shows the life of the whole team.
+    if me["deployField"] != "normal" {
+        page["lp"] = json!(team_life);
     }
     for slot in page["shop"]["slots"].as_array_mut().into_iter().flatten() {
         if slot["sold"] == true {
@@ -150,7 +154,6 @@ fn shown(o: &Value, kind: DecisionKind) -> Value {
     v
 }
 
-/// The projected preview is the seat's whole field.
 fn check_preview(got: &Value, o: &Value, c: &mut Counts) -> Result<(), String> {
     let obs = &got["observation"];
     let field = o["self"]["deployField"].as_str().unwrap();
@@ -166,7 +169,15 @@ fn check_preview(got: &Value, o: &Value, c: &mut Counts) -> Result<(), String> {
         .filter(|e| e["source"] != "bounty")
         .collect();
     let rows: Vec<_> = obs["nextEnemies"].as_array().unwrap().iter().collect();
-    if rows != truth {
+    let spaced = o["activeBounties"].as_array().is_some_and(|b| !b.is_empty());
+    let units = |rows: &[&Value]| {
+        let mut sums = std::collections::BTreeMap::new();
+        for r in rows {
+            *sums.entry(format!("{} {}", r["enemyKey"], r["gate"])).or_insert(0.) += r["count"].as_f64().unwrap();
+        }
+        sums
+    };
+    if if spaced { units(&rows) != units(&truth) } else { rows != truth } {
         return Err(format!(
             "r{} {field} preview {} vs {}",
             o["round"], obs["nextEnemies"], o["nextEnemies"]
@@ -218,6 +229,7 @@ fn check_frame(
     source: &Value,
     kind: DecisionKind,
     exchange: bool,
+    team_life: f64,
     c: &mut Counts,
 ) -> Result<(), String> {
     let o = &source["observation"];
@@ -275,6 +287,13 @@ fn check_frame(
             check_bonds(got, o, c)?;
             continue;
         }
+        if p == "/self/lp" && o["self"]["deployField"] != "normal" {
+            assert!(obs["self"]["lp"].is_null());
+            assert_eq!(obs["teamLp"], team_life);
+            assert_eq!(o["teamLp"], team_life);
+            bump(c, "teamLife");
+            continue;
+        }
         if obs.pointer(p) != o.pointer(p) {
             return Err(format!(
                 "{:?} {p}: {} vs {}",
@@ -301,7 +320,6 @@ fn run(season: &Season, mode: &str, seed: u32, seat: usize, c: &mut Counts) -> R
     let mut live = Live::default();
     let mut pending = Value::Null;
     let mut projection = Value::Null;
-    let mut frozen = Value::Null;
     let mut previous_choice = Value::Null;
     let mut turned = 0;
     let mut old_side = None;
@@ -342,16 +360,6 @@ fn run(season: &Season, mode: &str, seed: u32, seat: usize, c: &mut Counts) -> R
                     .unwrap()
                     .1;
                 let leaks = simcore_match::fields::count_leaks(battle);
-                let state = frozen.take();
-                if !state.is_null() {
-                    assert_eq!(state["seat"], seat);
-                    assert_eq!(state["round"], round);
-                    if phase != Phase::Combat {
-                        assert!(state["wave"].is_null());
-                    } else if !state["wave"].is_null() {
-                        bump(c, "replay.wave");
-                    }
-                }
                 let mut req = json!({"op":"live_battle","game_id":"team","seat":seat,"round":round,"result":{"leaks":leaks}});
                 if phase != Phase::Combat {
                     req["victory"] = json!(flow.game.state.boss_pool["hp"].as_f64().unwrap() <= 0.)
@@ -363,7 +371,7 @@ fn run(season: &Season, mode: &str, seed: u32, seat: usize, c: &mut Counts) -> R
                     result["unknown"]
                         .as_array()
                         .unwrap()
-                        .contains(&json!("/self/lp"))
+                        .contains(&json!(if phase == Phase::Combat { "/self/lp" } else { "/teamLp" }))
                 );
                 bump(c, "lpReadback");
                 bump(c, "battles");
@@ -390,11 +398,18 @@ fn run(season: &Season, mode: &str, seed: u32, seat: usize, c: &mut Counts) -> R
                 log.clear()
             }
             let o = &source["observation"];
-            let mut req = json!({"op":"live_view","game_id":"team","seats":4,"seat":seat,"mode":mode,"view":shown(o,turn.kind)});
+            let mut req = json!({"op":"live_view","game_id":"team","seats":4,"seat":seat,"mode":mode,"view":screen(o,turn.kind,flow.game.team_life())});
             if !pending.is_null() {
                 super::paired::check_projection(&pending, &projection, o, &previous_choice)?;
                 bump(c, "checked");
                 req["confirm"] = pending.take()
+            }
+            if req["confirm"].is_null()
+                && turn.kind == DecisionKind::Prep
+                && !o["choice"].is_null()
+            {
+                let known = super::paired::check_covered_choice(season, &mut live, &req, o)?;
+                bump(c, format!("coveredBonds.{}.{known}", o["choice"]["kind"].as_str().unwrap()));
             }
             let mut got = live
                 .request(season, &req)
@@ -404,7 +419,7 @@ fn run(season: &Season, mode: &str, seed: u32, seat: usize, c: &mut Counts) -> R
             }
             if !req["confirm"].is_null() {
                 assert_eq!(got["status"], "confirmed");
-                bump(c, "confirmed")
+                bump(c, "receipts")
             }
             let snapshot =
                 live.request(season, &json!({"op":"live_export","game_id":"team"}))?["snapshot"]
@@ -425,13 +440,12 @@ fn run(season: &Season, mode: &str, seed: u32, seat: usize, c: &mut Counts) -> R
             }
             got = resumed;
             bump(c, "resumes");
-            // A draft joined midway shows who has picked and what they took, not who went first.
             let picked = o["choice"]["idx"].as_u64().unwrap_or_default() as usize;
             if picked > 0 && (seed as i32 + round) % 2 == 0 {
                 for turn in 0..picked {
                     req["view"]["choice"]["order"][turn] = Value::Null;
                 }
-                // The opening draft needs no earlier view.
+                // The opening draft needs no ledger at all.
                 live = if round == 0 {
                     Live::default()
                 } else {
@@ -453,28 +467,20 @@ fn run(season: &Season, mode: &str, seed: u32, seat: usize, c: &mut Counts) -> R
             let obs = &got["observation"];
             let exchange = turn.kind == DecisionKind::Prep
                 && o["self"]["command"]["effectId"] == "aceffect_band_94";
-            // A draft can cover a newly rolled shop. Its command availability
-            // stays unknown until the preparation shows that roll.
+            // A draft can hide the availability of a newly rolled command.
             let covered = turn.kind != DecisionKind::Prep
-                && live
-                    .book
-                    .as_ref()
-                    .unwrap()
-                    .unread
-                    .contains("/self/command/usable");
+                && live.book.as_ref().unwrap().unread.contains("/self/command/usable");
             assert_eq!(
                 got["unknown"]
                     .as_array()
                     .unwrap()
                     .contains(&json!("/self/command/usable")),
                 exchange || covered,
-                "round {round}, {:?}, seat {seat}",
-                turn.kind
+                "round {round}, {:?}, seat {seat}", turn.kind
             );
             if covered {
                 assert!(obs["self"]["command"]["usable"].is_null());
             }
-            // With the complete panel, on a copy, the command is available again.
             if exchange {
                 let mut panel = req.clone();
                 panel["view"]["allies"] = flow
@@ -499,10 +505,19 @@ fn run(season: &Season, mode: &str, seed: u32, seat: usize, c: &mut Counts) -> R
             if exchange && o["self"]["command"]["usable"] == true {
                 bump(c, "noAllies");
             }
-            check_frame(&got, &source, turn.kind, exchange, c)
+            check_frame(&got, &source, turn.kind, exchange, flow.game.team_life(), c)
                 .map_err(|e| format!("r{round} {log} {e}"))?;
             if turn.kind == DecisionKind::Prep {
                 check_preview(&got, o, c).map_err(|e| format!("r{round} {log} {e}"))?;
+            }
+            if turn.kind == DecisionKind::Card {
+                for key in ["lp", "funds"] {
+                    if obs["self"][key] != o["self"][key] {
+                        return Err(format!("card {key} r{round} {log}: {}", obs["self"][key]));
+                    }
+                }
+                let known = super::paired::check_card_bonds(&got, o)?;
+                bump(c, format!("cardBonds.{known}"));
             }
             if turn.kind == DecisionKind::Card || turn.kind == DecisionKind::Band {
                 assert_eq!(
@@ -615,13 +630,13 @@ fn run(season: &Season, mode: &str, seed: u32, seat: usize, c: &mut Counts) -> R
                 }
                 bump(c, "stale");
                 if a[0] == "end" {
+                    assert_eq!(projection["replay"]["seat"], seat);
                     let v = json!({"op":"live_view","game_id":"team","seats":4,"seat":seat,"mode":mode,"view":{"round":round,"battle":true},"confirm":pending.take()});
                     assert_eq!(projection["checks"], json!(["/battle"]));
-                    frozen = projection["replay"].take();
                     bump(c, "checked");
                     let done = live.request(season, &v)?;
                     assert_eq!(done["status"], "confirmed");
-                    bump(c, "confirmed");
+                    bump(c, "receipts");
                 }
             }
             bump(c, "decisions");
@@ -636,9 +651,9 @@ fn run(season: &Season, mode: &str, seed: u32, seat: usize, c: &mut Counts) -> R
     Err("loop".into())
 }
 fn verify_counts(c: &Counts) {
-    assert_eq!(c["confirmed"] + c["timeout"], c["decisions"]);
-    assert_eq!(c["stale"], c["confirmed"]);
-    assert_eq!(c["checked"], c["confirmed"]);
+    assert_eq!(c["receipts"] + c["timeout"], c["decisions"]);
+    assert_eq!(c["stale"], c["receipts"]);
+    assert_eq!(c["checked"], c["receipts"]);
     assert_eq!(c["resumes"], c["decisions"]);
 }
 
@@ -655,6 +670,7 @@ fn four_seats_through_rescue_and_elimination() {
                 errors += 1
             }
         }
+
         for path in [
             "eliminated",
             "spectating",
@@ -668,7 +684,6 @@ fn four_seats_through_rescue_and_elimination() {
             "picked",
             "unite",
             "noAllies",
-            "replay.wave",
         ] {
             assert!(c[path] > 0, "missing {path}");
         }
@@ -681,7 +696,7 @@ fn four_seats_through_rescue_and_elimination() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn paired_boss_sides() {
-    // Lower the loss cap, leader HP and hidden round threshold to reach both pair draws with every seat alive.
+    // Lower the loss cap, boss HP and hidden threshold in this test so both pairings occur with four seats alive.
     let mut raw = season().raw().as_ref().clone();
     raw["config"]["lpCapPerRound"] = json!(1);
     raw["config"]["hiddenCore"]["multi"] = json!(0);
@@ -702,10 +717,13 @@ fn paired_boss_sides() {
                 eprintln!("STOP boss {mode} seat{seat} {:.400}", e);
             }
         }
+
         assert_eq!(c["games"], 4);
         verify_counts(&c);
         assert_eq!(c["round.15"], 4);
         assert!(c["switched"] > 0);
+        assert!(c["teamLife"] > 0);
+
         for round in [14, 15] {
             for side in ["bossL", "bossR"] {
                 assert_eq!(c.get(&format!("turn.{round}.{side}")), Some(&2));

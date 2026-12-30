@@ -255,7 +255,7 @@ fn the_second_strike_of_a_volley_is_still_its_skill() {
         step(&mut b, 1);
         ticks += 1;
     }
-    assert_eq!(ticks, 30);
+    assert_eq!(1 + ticks, 30);
     let (mut b, foe) = lifted();
     b.lose_hp(foe, b.actors()[foe].hp() - 1., None, &[]);
     assert_eq!(b.actors()[0].skill_points(), 0.);

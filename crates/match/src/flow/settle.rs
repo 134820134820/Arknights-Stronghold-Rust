@@ -127,7 +127,7 @@ impl Match {
     }
 
     /// Layers a seat gained in an ordinary or leader battle, with the rewards their steps pay.
-    pub(crate) fn apply_battle_layers(&mut self, seat: usize, result: &Value) {
+    fn apply_battle_layers(&mut self, seat: usize, result: &Value) {
         for (bond, n) in entries(&result["layerGains"]) {
             if self.gd.bond(bond).is_none() || self.gd.no_stack(bond) {
                 continue;
@@ -144,6 +144,27 @@ impl Match {
                 json!({"bondId":bond,"from":before,"to":before+add,"reason":"battle"}),
             );
         }
+    }
+
+    /// What a seat's own battle leaves behind, in an ordinary round or against a leader: its layers, then the
+    /// effects at the end of a battle, which may turn part of its temporary layers into fixed ones. The rest is gone.
+    pub(crate) fn settle_battle_effects(&mut self, seat: usize, event: Value) -> Value {
+        self.apply_battle_layers(seat, &event["result"]);
+        let temp: serde_json::Map<_, _> = entries(&event["result"]["tempLayerGains"])
+            .filter_map(|(bond, n)| {
+                self.gd.bond(bond).filter(|_| !self.gd.no_stack(bond))?;
+                let add = n.as_f64()?.floor().min(1e4);
+                (add > 0.).then(|| (bond.to_owned(), json!(add)))
+            })
+            .collect();
+        if !temp.is_empty() {
+            self.players[seat]
+                .deferred
+                .insert("tempLayers".into(), Value::Object(temp));
+        }
+        let event = self.emit_effect(seat, "onBattleResult", event);
+        self.players[seat].deferred.shift_remove("tempLayers");
+        event
     }
 
     pub fn settle(
@@ -224,29 +245,15 @@ impl Match {
             ps.credited_kills += credited_kills_of(up);
             settle_bounties(ps, round_coins(&r, up), perfect);
 
-            self.apply_battle_layers(seat, &r);
-            let temp: serde_json::Map<_, _> = entries(&r["tempLayerGains"])
-                .filter_map(|(bond, n)| {
-                    self.gd.bond(bond).filter(|_| !self.gd.no_stack(bond))?;
-                    let add = n.as_f64()?.floor().min(1e4); // bounds one temporary layer gain
-                    (add > 0.).then(|| (bond.to_owned(), json!(add)))
-                })
-                .collect();
-            if !temp.is_empty() {
-                self.players[seat]
-                    .deferred
-                    .insert("tempLayers".into(), Value::Object(temp));
-            }
             let mut event = json!({"result":null,"lpLoss":loss,"perfect":perfect,"unite":null});
             event["result"] = r;
             if let Some(extra) = unite_result {
                 event["unite"] = extra.to_value();
             }
-            let mut event = self.emit_effect(seat, "onBattleResult", event);
+            let mut event = self.settle_battle_effects(seat, event);
             if let Some(i) = index {
                 self.state.last_results[i].1 = event["result"].take();
             }
-            self.players[seat].deferred.shift_remove("tempLayers");
             self.recompute_player(seat);
         }
         self.eliminate_broken();

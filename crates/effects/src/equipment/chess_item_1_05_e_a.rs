@@ -1,6 +1,6 @@
-// 源石溶剂: periodic damage.
+use simcore_engine::engine::Cadence;
 use super::*;
-use simcore_engine::engine::{Battle, Buff, BuffTicker, DamageEvent};
+use simcore_engine::engine::{AttackType, DamagePath, Battle, Buff, DamageEvent};
 
 #[derive(Clone, Debug)]
 struct Solvent {
@@ -8,9 +8,6 @@ struct Solvent {
     key: String,
     amount: f64,
 }
-
-#[derive(Debug)]
-struct SolventAt(f64);
 
 pub(super) fn apply(bearer: usize, tag: &str, _: &str, p: &Value, effects: &mut PlayerEffects) {
     let amount = n(&p["damage"]);
@@ -51,37 +48,12 @@ pub(super) fn lend(b: &mut Battle, unit: usize, tag: &str, p: &Value, scope: &sh
 fn drain_buff(key: &str, amount: f64) -> Buff {
     let mut buff = Buff::new(key, Value::Null);
     buff.persist = true;
-    buff.ticker = Some(BuffTicker {
-        interval: 1.,
-        acc: 0.,
-        data: amount,
-        tick: periodic_damage,
-    });
+    buff.ticker = Some(Cadence::delayed(1.).ticker(amount, periodic_damage));
     buff
 }
 
 // Hurt the bearer, then the allied units that use enemy records.
 fn periodic_damage(battle: &mut Battle, bearer: usize, buff: &Buff) {
     let Some(ticker) = buff.ticker else { return };
-    battle.deal_damage(bearer, DamageEvent::periodic(ticker.data, Some(bearer)));
-    let now = battle.time();
-    for target in 0..battle.actors().len() {
-        let ally = &battle.actors()[target];
-        if target == bearer
-            || ally.is_enemy()
-            || !ally.is_alive()
-            || ally.is_device()
-            || !ally.key().starts_with("enemy_")
-            || ally.content().get::<SolventAt>().is_some_and(|last| {
-                now - last.0 < 1. - 1e-6 // At most one hit per second on each unit.
-            })
-        {
-            continue;
-        }
-        battle
-            .actor_mut(target)
-            .content_mut()
-            .insert(SolventAt(now));
-        battle.deal_damage(target, DamageEvent::periodic(ticker.data, None));
-    }
+    battle.deal_damage(bearer, DamageEvent::periodic(ticker.data, Some(bearer), DamagePath::NotApplicable, AttackType::Buff));
 }

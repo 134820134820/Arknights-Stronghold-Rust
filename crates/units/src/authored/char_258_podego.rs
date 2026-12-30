@@ -1,6 +1,7 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageEvent, EnemyShotTarget, SkillActivation};
+use simcore_engine::engine::{AttackType, Battle, EnemyShotTarget, Payload, SkillActivation, StatusEvent, StatusLeases};
 use std::collections::BTreeMap;
 
 pub(super) const SKILLS: &[&str] = &["skchr_podego_1", "skchr_podego_2"];
@@ -27,7 +28,6 @@ pub(super) fn configure(
         k.attack.enabled = true;
         k.attack.damage = Some(DamageType::Heal);
         k.attack.heal_count = Some(1);
-        k.trigger_heal = Some(true);
     } else {
         k.kind = SkillKind::Instant;
     }
@@ -44,24 +44,26 @@ pub(super) fn configure(
 
 fn aura(b: &mut Battle, i: usize, value: f64) {
     let on = b.actors()[i].alive && !b.actors()[i].hidden;
+    let allies = b.aura_allies(i, GARDEN, on, |b, j| {
+        let a = &b.actors()[j];
+        a.is_operator() && a.profession() == Some("SUPPORT")
+    });
     let all = 0..b.actors().len();
     b.lease_strongest(
         all,
         GARDEN,
         i,
         value,
-        |b, j| {
-            let a = &b.actors()[j];
-            on && a.alive
-                && !a.is_enemy()
-                && !a.is_device()
-                && (j == i || !a.is_isolated())
-                && a.is_operator()
-                && a.profession() == Some("SUPPORT")
-        },
+        |_, j| allies.contains(&j),
         |_, _| json!({"atkPct":value}),
     );
 }
+
+const TRAIT_RANGE: &[[i32; 2]] = &[
+    [1, -1], [1, 0], [1, 1], [1, 2], [0, -1], [0, 0], [0, 1], [0, 2], [-1, -1], [-1, 0], [-1, 1], [-1, 2],
+];
+#[derive(Debug)]
+struct EnemyNear(bool);
 
 fn install_podego(b: &mut Battle, i: usize) {
     let c = b.actors()[i].unit_config::<Podego>().unwrap();
@@ -69,7 +71,14 @@ fn install_podego(b: &mut Battle, i: usize) {
     if value != 0. {
         b.hold_aura_on(i, Watch::ALLIES, move |b| aura(b, i, value));
     }
-    super::tier1::sp_time_bonus(b, i, sp, super::tier1::enemy_in_range);
+    if sp > 0. {
+        b.schedule_periodic(Cadence::delayed(0.2), Some(i), move |b| {
+            let near = b.actors()[i].alive && b.aura_has(i, Some(TRAIT_RANGE), false, 1);
+            b.actor_mut(i).content_mut().insert(EnemyNear(near));
+            true
+        });
+        super::tier1::sp_time_bonus(b, i, sp, |b, i| b.actors()[i].content().get::<EnemyNear>().is_some_and(|n| n.0));
+    }
     let h = b.hooks_mut();
     if healing {
         h.on_tick.on_owned(i, 0, false, |b, _| {
@@ -94,8 +103,9 @@ fn install_podego(b: &mut Battle, i: usize) {
             let targets = b.spell_targets(i);
             let a = &b.actors()[i];
             let c = a.unit_config::<Podego>().unwrap();
-            let amount = a.attack() * c.scale;
+            let shot = b.payload(i);
             let duration = c.duration.round().max(1.);
+            let scale = c.scale;
             let from = a.position();
             let target = match targets.first() {
                 // If the target died before the bottle is thrown, it goes to where the target was.
@@ -114,40 +124,52 @@ fn install_podego(b: &mut Battle, i: usize) {
                     }
                 }
             };
-            // The bottle chases its target, or flies to the last place it stood if it dies. The spores act only after
-            // the bottle lands.
-            b.projectile_from(i, from, target, BOTTLE_SPEED, true, move |b, _, x, y| {
-                spores(b, i, (x, y), amount, duration)
+            shot.fly_from(b, from, target, BOTTLE_SPEED, true, move |b, _, x, y| {
+                spores(b, shot, (x - 0.03, y + 0.02), scale, duration)
             });
         });
     }
 }
 
-/// Tiles per second.
 const BOTTLE_SPEED: f64 = 10.;
 
-// Each enemy is hit the frame it first touches the cloud, then again 1 s after its own last hit while it
-// stays: there is no common clock for the whole cloud. The cloud lasts `duration` from the landing.
-fn spores(b: &mut Battle, i: usize, (x, y): (f64, f64), amount: f64, duration: f64) {
+fn spores(b: &mut Battle, shot: Payload, (x, y): (f64, f64), scale: f64, duration: f64) {
     let dt = b.dt();
     let until = b.time() + duration;
     let mut hit_until: BTreeMap<usize, f64> = BTreeMap::new();
-    b.every_effect(dt, true, move |b| {
+    let mut held = Vec::new();
+    let mut leases = StatusLeases::default();
+    b.schedule_periodic(Cadence::immediate(dt), None, move |b| {
         let now = b.time();
-        if now > until - 1e-9 {
+        let live = now <= until - 1e-9;
+        let inside = if live { b.foes_overlapping_circle((x, y), 0.9) } else { Vec::new() };
+        held.retain(|j| inside.contains(j));
+        for &j in &inside {
+            if !held.contains(&j) && hit_until.get(&j).is_none_or(|&t| now + 1e-9 >= t) {
+                held.push(j);
+            }
+        }
+        for status in [Status::Sluggish, Status::Silence] {
+            b.update_status_leases(
+                &mut leases, shot.source(b), 0..b.actors().len(),
+                StatusEvent::new(status, 0.), |_, j| held.contains(&j),
+            );
+        }
+        if !live {
             return false;
         }
-        for j in b.foes_overlapping_circle((x, y), 0.9) {
+        for j in inside {
             if hit_until.get(&j).is_some_and(|&t| now + 1e-9 < t) {
                 continue;
             }
             hit_until.insert(j, now + 1.);
-            b.status(i, j, Status::Sluggish, 1.05);
-            b.status(i, j, Status::Silence, 1.05);
-            let mut hit =
-                DamageEvent::from_tags(Some(i), DamageType::Arts, amount, vec!["dot", "zone"]);
+            let mut hit = shot.hit(
+                b, DamageType::Arts, shot.attack(b) * scale,
+                DamagePath::Ranged,
+                AttackType::Buff,
+            );
+            hit.tags = vec!["dot", "zone"];
             hit.is_skill = true;
-            hit.can_dodge = false;
             b.deal_damage(j, hit);
         }
         true

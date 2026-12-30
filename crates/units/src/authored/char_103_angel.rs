@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Attr, Battle, Buff};
+use simcore_engine::engine::{Battle, Buff};
 
 const S1: &str = "skchr_angel_1";
 const S2: &str = "skchr_angel_2";
@@ -33,7 +33,7 @@ pub(super) fn configure(
         ("atk_scale", "times")
     } else {
         if skill.id == S3 {
-            push_mod(&mut skill.mods, "batPct", n(bb, "base_attack_time", 0.));
+            push_mod(&mut skill.mods, "batFlat", 2. * n(bb, "base_attack_time", 0.));
         }
         ("attack@atk_scale", "attack@times")
     };
@@ -71,57 +71,79 @@ pub(super) fn configure(
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct Blessings {
+    given: usize,
+    collecting: bool,
+}
+
 fn bless_ally(b: &mut Battle, i: usize, cfg: Angel) {
     if !b.actors()[i].alive {
         return;
     }
-    let seat = b.actors()[i].field_seat();
+    let state = b.actor_mut(i).content_mut().get_or_default::<Blessings>();
+    state.collecting = false;
+    let left = cfg.blessing_count.saturating_sub(state.given);
+    if left == 0 {
+        return;
+    }
     let mut candidates: Vec<_> = (0..b.actors().len())
         .filter(|&j| {
             let a = &b.actors()[j];
             j != i
                 && a.is_operator()
                 && a.alive
-                && a.field_seat() == seat
-                && !a.buffs().iter().any(|buff| buff.key == BLESS_ALLY)
         })
         .collect();
-    for _ in 0..cfg.blessing_count.min(candidates.len()) {
+    for _ in 0..left.min(candidates.len()) {
         let j = candidates.swap_remove((b.rng_draw() * candidates.len() as f64) as usize);
         let mut buff = Buff::new(BLESS_ALLY, json!({"atkPct": cfg.atk, "hpPct": cfg.hp}));
         buff.source = Some(i);
+        buff.independent_limit = Some(usize::MAX);
         b.actor_mut(j).put(buff);
+        b.actor_mut(i).content_mut().get_or_default::<Blessings>().given += 1;
     }
 }
 
-fn ground_aspd(b: &mut Battle, i: usize, cfg: Angel) {
-    let a = &b.actors()[i];
-    let want = a.alive && !a.hidden && b.range_has(i, true, cfg.ground_count);
-    b.hold_stats(i, GROUND, want.then(|| [(Attr::Aspd, cfg.ground_aspd)]));
-}
+const GROUND_RANGE: &[[i32; 2]] = &[
+    [1, 0], [1, 1], [1, 2], [1, 3], [0, 0], [0, 1], [0, 2], [0, 3], [-1, 0], [-1, 1], [-1, 2], [-1, 3],
+];
 
 fn install_angel(b: &mut Battle, owner: usize) {
     b.hooks_mut().on_death.on_owned(owner, 0, false, |b, i| {
-        detach_ally_aura(b, i, BLESS_ALLY);
+        if b.hook_owner() == Some(i) {
+            for a in b.actors_mut() {
+                if let Some(f) = a.buffs().iter().find(|f| f.key == BLESS_ALLY && f.source == Some(i)) {
+                    a.remove_by_seq(f.seq);
+                }
+            }
+        }
     });
     b.hooks_mut()
         .on_deploy
         .on_owned(owner, 0, false, |b, i, _| {
-            if b.hook_owner() == Some(i) {
-                let cfg = *b.actors()[i].unit_config::<Angel>().unwrap();
-                // The initial board must finish deploying before the random ally is selected.
-                b.after_effect(0., false, move |b| bless_ally(b, i, cfg));
+            let owner = b.hook_owner().unwrap();
+            let cfg = *b.actors()[owner].unit_config::<Angel>().unwrap();
+            if owner == i {
+                b.actor_mut(i).content_mut().insert(Blessings { given: 0, collecting: true });
+                let seq = b.actors()[i].deployment();
+                b.after_effect(0., false, move |b| {
+                    if b.actors()[i].deployment() == seq {
+                        bless_ally(b, i, cfg);
+                    }
+                });
+            } else if b.actors()[i].is_operator()
+                && b.actors()[owner].content().get::<Blessings>()
+                    .is_some_and(|s| !s.collecting && s.given < cfg.blessing_count)
+            {
+                bless_ally(b, owner, cfg);
             }
         });
     let cfg = *b.actors()[owner].unit_config::<Angel>().unwrap();
     if cfg.penetration_limit > 0 {
         // Triggers on damage after mitigation. A new layer helps the next
         // bullet, even against a different enemy in the same volley.
-        b.hooks_mut().on_damage_output.on_owned(owner, 0, false, |b, _, hit, _| {
-            let Some(i) = hit.source else { return };
-            if b.hook_owner() != Some(i) {
-                return;
-            }
+        b.hooks_mut().on_damage_output.from_unit(owner, 0, false, |b, i, _, _, _| {
             let a = &b.actors()[i];
             let cfg = a.unit_config::<Angel>().unwrap();
             let key = "angel:penetration";
@@ -132,7 +154,5 @@ fn install_angel(b: &mut Battle, owner: usize) {
             b.actor_mut(i).put(buff);
         });
     }
-    if cfg.ground_aspd > 0. {
-        b.hold_aura_on(owner, Watch::ANYONE, move |b| ground_aspd(b, owner, cfg));
-    }
+    install_ground_aspd(b, owner, GROUND, Some(GROUND_RANGE), cfg.ground_count, cfg.ground_aspd);
 }

@@ -146,9 +146,8 @@ impl Match {
             }
         }
         self.check_operators(seat, spots)?;
-        let mut best = self.follow_rules(seat, spots, summons);
-        // Summons come and go with their owners and compete for the bench, so a detour can be
-        // the shorter way: with a summoner about, try every opening before the rules as well.
+        let mut best = self.clone().follow_rules(seat, spots, summons);
+        // With a summoner, a different first move can free bench space and shorten the plan.
         let ps = &self.players[seat];
         let summoner = |p: &Piece| {
             ps.chess(&self.gd, &p.id).is_some_and(|rec| {
@@ -169,10 +168,10 @@ impl Match {
         }
         let now = Arrangement::read(self, seat, spots, summons);
         let least = now.least();
+        if best.as_ref().is_ok_and(|b| b.len() <= least) {
+            return best;
+        }
         for first in now.openings() {
-            if best.as_ref().is_ok_and(|b| b.len() <= least) {
-                break;
-            }
             let mut copy = self.clone();
             if copy.play_moves(seat, std::slice::from_ref(&first)).is_err() {
                 continue;
@@ -180,26 +179,29 @@ impl Match {
             if let Ok(rest) = copy.follow_rules(seat, spots, summons)
                 && best.as_ref().map_or(true, |b| rest.len() + 1 < b.len())
             {
-                best = Ok(std::iter::once(first).chain(rest).collect());
+                let steps: Vec<_> = std::iter::once(first).chain(rest).collect();
+                if steps.len() <= least {
+                    return Ok(steps);
+                }
+                best = Ok(steps);
             }
         }
         best
     }
 
     fn follow_rules(
-        &self,
+        mut self,
         seat: usize,
         spots: &[Spot],
         summons: &[SummonSpot],
     ) -> Result<Vec<MoveStep>, String> {
         let limit = 4 * (spots.len() + summons.len() + self.players[seat].board.len());
-        let mut copy = self.clone();
         let mut steps = Vec::new();
-        while let Some(step) = Arrangement::read(&copy, seat, spots, summons).next()? {
+        while let Some(step) = Arrangement::read(&self, seat, spots, summons).next()? {
             if steps.len() > limit {
                 return Err("arrangement: no order of moves reaches the layout".into());
             }
-            copy.play_moves(seat, std::slice::from_ref(&step))?;
+            self.play_moves(seat, std::slice::from_ref(&step))?;
             steps.push(step);
         }
         Ok(steps)
@@ -403,7 +405,20 @@ impl<'a> Arrangement<'a> {
 
     /// One move settles at most two pieces: the dragged one and the one it displaces.
     fn least(&self) -> usize {
-        (self.goals().count() + self.departing().count()).div_ceil(2)
+        let pairs = (self.goals().count() + self.departing().count()).div_ceil(2);
+        // A chain of n operators takes n drags. A cycle takes n - 1 swaps. Each turn costs one move.
+        // Withdrawing an owner can recall several summons at once.
+        let mut moves = self.operators.len();
+        let mut links: Vec<_> = self.away().map(|g| (g.from.unwrap(), g.to)).collect();
+        while let Some((start, mut to)) = links.pop() {
+            while let Some(i) = links.iter().position(|&(from, _)| from == to) {
+                to = links.swap_remove(i).1;
+            }
+            if to == start {
+                moves -= 1;
+            }
+        }
+        pairs.max(moves)
     }
 
     /// Any piece that is not home yet to a tile that must change hands, to one spare tile or
@@ -687,6 +702,73 @@ impl<'a> Arrangement<'a> {
 impl Goal<'_> {
     fn drag(&self) -> MoveStep {
         MoveStep::drag(self.piece, self.from, self.to, self.dir)
+    }
+}
+
+#[cfg(test)]
+impl Match {
+    // Search the possible first moves using the bound of two placements per drag.
+    pub(crate) fn pair_bound_plan(
+        &self,
+        seat: usize,
+        spots: &[Spot],
+        summons: &[SummonSpot],
+    ) -> Result<Vec<MoveStep>, String> {
+        let mut best = self.pair_bound_steps(seat, spots, summons);
+        let ps = &self.players[seat];
+        let summoner = |p: &Piece| {
+            ps.chess(&self.gd, &p.id).is_some_and(|rec| {
+                let loadout = ps.loadout_for(&self.gd, rec);
+                !ps.placeable_tokens(&self.gd, &p.id, &loadout).is_empty()
+            })
+        };
+        let arriving = ps.hand.iter().chain(ps.visible_temp()).flatten();
+        let arriving = arriving.filter(|p| spots.iter().any(|s| s.0 == p.uid));
+        if !ps
+            .board
+            .iter()
+            .map(|(_, p)| p)
+            .chain(arriving)
+            .any(summoner)
+        {
+            return best;
+        }
+        let now = Arrangement::read(self, seat, spots, summons);
+        let least = (now.goals().count() + now.departing().count()).div_ceil(2);
+        for first in now.openings() {
+            if best.as_ref().is_ok_and(|b| b.len() <= least) {
+                break;
+            }
+            let mut copy = self.clone();
+            if copy.play_moves(seat, std::slice::from_ref(&first)).is_err() {
+                continue;
+            }
+            if let Ok(rest) = copy.pair_bound_steps(seat, spots, summons)
+                && best.as_ref().map_or(true, |b| rest.len() + 1 < b.len())
+            {
+                best = Ok(std::iter::once(first).chain(rest).collect());
+            }
+        }
+        best
+    }
+
+    fn pair_bound_steps(
+        &self,
+        seat: usize,
+        spots: &[Spot],
+        summons: &[SummonSpot],
+    ) -> Result<Vec<MoveStep>, String> {
+        let limit = 4 * (spots.len() + summons.len() + self.players[seat].board.len());
+        let mut copy = self.clone();
+        let mut steps = Vec::new();
+        while let Some(step) = Arrangement::read(&copy, seat, spots, summons).next()? {
+            if steps.len() > limit {
+                return Err("arrangement: no order of moves reaches the layout".into());
+            }
+            copy.play_moves(seat, std::slice::from_ref(&step))?;
+            steps.push(step);
+        }
+        Ok(steps)
     }
 }
 

@@ -44,7 +44,7 @@ impl Match {
         );
         let seed = derive(self.state.seed, &format!("u:{}", self.state.round));
         let overrides = self.state.wave.parsed(0).map_or_else(|_| json!({}), |w| w.overrides.clone());
-        let mut flags = self.gd.dp();
+        let mut flags = self.gd.help_flags();
         flags["layerGainsEnabled"] = json!(false);
         let header = self.battle_header(json!({
             "fieldId":"u","kind":"unite","seed":seed,

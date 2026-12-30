@@ -1,6 +1,7 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, BuffTicker, DamageEvent, Flag, HealOptions};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, HealOptions};
 use std::collections::BTreeSet;
 
 const S1: &str = "skchr_hodrer_1";
@@ -16,7 +17,6 @@ struct Hodrer {
     first_stun: f64,
     held: f64,
     free: f64,
-    blocked: f64,
     protect: f64,
     boost: f64,
     area: Range,
@@ -88,7 +88,6 @@ pub(super) fn configure(
         first_stun: n(&d["moduleTalents"], "stun", 0.),
         held: n(t0, "atk_scale", 1.),
         free: n(t0, "atk_scale_2", 1.),
-        blocked: n(tb, "damage_scale", 1.),
         protect: n(t1, "damage_resistance", 0.),
         boost: n(t1, "damage_scale", 1.),
         area: grid(&d["namedTalents"][1]["rangeGrid"]).unwrap_or_else(|| vec![[0, -1], [0, 0]]),
@@ -105,17 +104,8 @@ fn aura(b: &mut Battle, i: usize) {
     };
     let on = source.alive && !source.hidden;
     let (protect, boost) = (c.protect, c.boost);
-    let targets: Vec<_> = (0..b.actors().len())
-        .filter(|&j| {
-            let a = &b.actors()[j];
-            on && a.alive
-                && !a.hidden
-                && !a.is_enemy()
-                && !a.is_device()
-                && (i == j || !a.flag(Flag::Isolated))
-                && b.inside_range(i, j, &c.area)
-        })
-        .collect();
+    let area = c.area.clone();
+    let targets = b.aura_allies(i, "hodrer:shelter", on, |b, j| b.inside_range(i, j, &area));
     let all = 0..b.actors().len();
     if protect > 0. {
         b.lease_protect(all, i, |_, j| targets.contains(&j).then_some(protect));
@@ -144,17 +134,12 @@ fn mark(b: &mut Battle, i: usize, j: usize) {
     }
     let mut buff = Buff::new(&smoke_key(i), Value::Null);
     buff.source = Some(i);
-    buff.ticker = Some(BuffTicker {
-        interval: 1.,
-        acc: 0.,
-        data: damage,
-        tick: |b, j, buff| {
-            if let Some(tick) = buff.ticker.filter(|t| t.data > 0.) {
-                let hit = DamageEvent::periodic(tick.data, buff.source);
-                b.deal_damage(j, hit);
-            }
-        },
-    });
+    buff.ticker = Some(Cadence::delayed(1.).ticker(damage, |b, j, buff| {
+        if let Some(tick) = buff.ticker.filter(|t| t.data > 0.) {
+            let hit = DamageEvent::periodic(tick.data, buff.source, DamagePath::NotApplicable, AttackType::Buff);
+            b.deal_damage(j, hit);
+        }
+    }));
     b.actor_mut(j).put(buff);
 }
 
@@ -193,7 +178,7 @@ pub(super) fn install(h: &mut Hooks) {
         state.activation += 1;
         state.marks = Some(BTreeSet::new());
         let activation = state.activation;
-        b.every_owned_effect(i, 1., false, move |b| {
+        b.schedule_periodic(Cadence::delayed(1.), Some(i), move |b| {
             let a = &b.actors()[i];
             if !a.alive
                 || a.hidden
@@ -220,14 +205,14 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_damage_hit.on(10, false, |b, j, hit| {
+    h.on_damage_hit.either_kit::<Hodrer>(10, false, |b, j, hit| {
         let Some(i) = hit.source else { return };
         if let Some(c) = b.actors()[i].unit_config::<Hodrer>()
             && b.actors()[j].is_enemy()
         {
             let a = &b.actors()[i];
-            let (stun, chance, first, held, free, blocked) =
-                (c.stun, c.chance, c.first_stun, c.held, c.free, c.blocked);
+            let (stun, chance, first, held, free) =
+                (c.stun, c.chance, c.first_stun, c.held, c.free);
             let active = a.active;
             let id = a
                 .unit_content()
@@ -236,10 +221,7 @@ pub(super) fn install(h: &mut Hooks) {
                 .unwrap_or("");
             let s2 = active && id == S2;
             let s3 = active && id == S3;
-            if b.actors()[j].blocker() == Some(i) {
-                hit.multiplier *= blocked;
-            }
-            if hit.is_attack && !hit.cancel {
+            if hit.is_attack() && !hit.cancel {
                 if s2 || (s3 && b.actors()[j].alive && b.rng_draw() < chance) {
                     b.status(i, j, Status::Stun, stun);
                 }
@@ -257,7 +239,7 @@ pub(super) fn install(h: &mut Hooks) {
                 hit.amount *= if b.actors()[j]
                     .buffs()
                     .iter()
-                    .any(|x| matches!(x.key.as_str(), "stun" | "bind"))
+                    .any(|x| matches!(x.status_key(), "stun" | "bind"))
                 {
                     held
                 } else {

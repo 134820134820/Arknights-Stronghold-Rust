@@ -3,7 +3,7 @@
 use crate::equipment_field;
 use crate::operator_field::{advance, cast, enemy, scenario};
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, DamageEvent, DeathReason};
+use simcore_engine::engine::{Battle, DeathReason};
 use simcore_model::combat::DamageType;
 
 #[derive(Debug)]
@@ -28,13 +28,13 @@ fn killer(b: &Battle) -> Option<usize> {
 }
 
 fn strike(b: &mut Battle, i: usize) {
-    let mut hit = DamageEvent::new(Some(i), DamageType::True, 1.);
-    hit.is_attack = true;
+    let mut hit = crate::support::ordinary_damage(Some(i), DamageType::True, 1.);
+    hit = b.unit_attack(i).bind(hit);
     b.deal_damage(enemy(b), hit);
 }
 
 fn fill(b: &mut Battle, element: &'static str) {
-    let mut gauge = DamageEvent::new(Some(0), DamageType::Element, 5000.);
+    let mut gauge = crate::support::ordinary_damage(Some(0), DamageType::Element, 5000.);
     gauge.element = Some(element);
     b.deal_damage(enemy(b), gauge);
 }
@@ -131,6 +131,9 @@ fn a_kill_by_a_buff_nobody_is_the_source_of_is_nobodys() {
     advance(&mut b, 60);
     lethal(&mut b, "svash2");
     assert!(b.redeploy_operator(1, None, None));
+    advance(&mut b, 30);
+    assert!(b.content().get::<Lethal>().unwrap().1.is_empty());
+    advance(&mut b, 1);
     assert_eq!(killer(&b), None, "stored slash");
     // the burst of a full elemental gauge
     for element in ["burn", "neural", "erosion", "apoptosis", "rampage"] {

@@ -129,11 +129,15 @@ fn yiyin(b: &mut Battle, i: usize, j: usize, c: Config) {
     let atk = b.actors()[i].s.atk;
     if others.len() <= c.nearby_limit {
         if c.isolated > 0. {
-            b.damage_non_attack(i, j, DamageType::Arts, atk * c.isolated);
+            b.deal_skill_damage(
+                i, j, DamageType::Arts, atk * c.isolated,
+                DamagePath::NotApplicable,
+                AttackType::Normal,
+            );
         }
     } else if c.splash > 0. {
         for e in others {
-            b.damage_non_attack(i, e, DamageType::Arts, atk * c.splash);
+            b.deal_damage(e, echo_splash(i, atk * c.splash));
         }
     }
     if c.elemental > 0.
@@ -143,7 +147,11 @@ fn yiyin(b: &mut Battle, i: usize, j: usize, c: Config) {
             .iter()
             .any(|x| x.key == "apoptosisBurst")
     {
-        let mut event = DamageEvent::new(Some(i), DamageType::Elemental, atk * c.elemental);
+        let mut event = DamageEvent::classified(
+            Some(i), DamageType::Elemental, atk * c.elemental,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
+        );
         event.element = Some("apoptosis");
         b.deal_damage(j, event);
     }
@@ -219,7 +227,11 @@ fn flash(b: &mut Battle, i: usize) {
         let Some(owner) = a.summon_owner() else { return };
         let atk = b.actors()[owner].s.atk;
         for e in flash_targets(b, i).collect::<Vec<_>>() {
-            let mut dmg = DamageEvent::new(Some(i), DamageType::Arts, atk * scale);
+            let mut dmg = DamageEvent::classified(
+                Some(i), DamageType::Arts, atk * scale,
+                DamagePath::Melee,
+                AttackType::Normal,
+            );
             dmg.is_skill = true;
             dmg.tags = vec!["summon", "ebnhlz:flashback"];
             b.deal_damage(e, dmg);
@@ -299,12 +311,12 @@ pub(super) fn install(h: &mut Hooks) {
                     break;
                 }
                 let a = &b.actors()[i];
-                let mut dmg = DamageEvent::new(
-                    Some(i),
+                let mut dmg = b.unit_attack(i).damage(
                     DamageType::Arts,
                     a.s.atk * scale * a.mul(Attr::AtkScaleMul),
+                    DamagePath::Ranged,
+                    AttackType::Normal,
                 );
-                dmg.is_attack = true;
                 dmg.is_skill = impact.is_skill();
                 dmg.tags.push("ebnhlz:energy");
                 b.deal_damage(j, dmg);
@@ -313,7 +325,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_damaged
-        .on(0, false, |b, source, j, kind, amount, _, _| {
+        .from_actor(|b, i| b.actors()[i].key() == REMNANT || b.actors()[i].unit_config::<Config>().is_some(), 0, false, |b, source, j, kind, amount, _, _| {
             let Some(i) = source else { return };
             if kind != DamageType::Arts
                 || amount <= 0.
@@ -332,7 +344,11 @@ pub(super) fn install(h: &mut Hooks) {
                 .unit_config::<Config>()
                 .filter(|c| c.decay > 0.)
             {
-                let mut dmg = DamageEvent::new(Some(i), DamageType::Element, amount * c.decay);
+                let mut dmg = DamageEvent::classified(
+                    Some(i), DamageType::Element, amount * c.decay,
+                    DamagePath::NotApplicable,
+                    AttackType::None,
+                );
                 dmg.element = Some("apoptosis");
                 b.deal_damage(j, dmg);
             }
@@ -415,4 +431,25 @@ fn refresh_stored(b: &mut Battle, i: usize) {
     } else if !want && has {
         a.remove(key);
     }
+}
+
+fn echo_splash(source: usize, amount: f64) -> DamageEvent {
+    let mut hit = DamageEvent::classified(
+        Some(source),
+        DamageType::Arts,
+        amount,
+        DamagePath::NotApplicable,
+        AttackType::Splash,
+    );
+    hit.is_skill = true;
+    hit
+}
+
+#[test]
+fn echo_splash_classification() {
+    let hit = echo_splash(1, 10.);
+    assert_eq!(
+        (hit.path, hit.attack_type),
+        (DamagePath::NotApplicable, AttackType::Splash),
+    );
 }

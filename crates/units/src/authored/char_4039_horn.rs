@@ -1,5 +1,7 @@
-// 号角.
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::*;
+use simcore_engine::engine::Landing;
 use serde_json::json;
 use simcore_engine::engine::{AttackType, Attr, Battle, Buff, DamageEvent, HealOptions, UnitImpact};
 
@@ -24,7 +26,6 @@ struct Horn {
     blood_heal: f64,
     blood_speed: f64,
     blood_def: f64,
-    blocked_scale: f64,
     module_speed: f64,
     initial_speed: f64,
     initial_def: f64,
@@ -43,15 +44,8 @@ struct Horn {
 struct State {
     blood: bool,
     elapsed: f64,
-    accumulated: f64,
+    accumulated: Beat,
     overload: bool,
-    flares: Vec<Flare>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Flare {
-    position: (f64, f64),
-    until: f64,
 }
 
 pub(super) fn configure(
@@ -72,6 +66,7 @@ pub(super) fn configure(
             skill.kind = instant_kind(skill.charges);
             skill.attack.enabled = true;
             skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
+            skill.attack.splash_hits_invisible = true;
             S1
         }
         S2 => {
@@ -93,6 +88,7 @@ pub(super) fn configure(
             S3
         }
     };
+    unit.on_landing = Some(land);
     unit.kit_config = Some(std::sync::Arc::new(Horn {
         selected,
         defense_aura: n(t0, "atk", 0.),
@@ -100,7 +96,6 @@ pub(super) fn configure(
         blood_heal: n(t1, "hp_ratio", 1.),
         blood_speed: n(t1, "attack_speed", 0.),
         blood_def: n(t1, "def", 0.),
-        blocked_scale: n(&d["traitBb"], "atk_scale", 1.),
         initial_speed: n(&d["moduleTalents"], "horn_e_003_t[attr].attack_speed", 0.),
         initial_def: n(&d["moduleTalents"], "horn_e_003_t[attr].def", 0.),
         module_speed: n(&d["moduleTalents"], "attack_speed", 0.),
@@ -116,25 +111,6 @@ pub(super) fn configure(
     }));
     unit.install_owned_hooks = Some(install_owned);
     Ok(())
-}
-
-fn reveal(b: &mut Battle, i: usize, radius: f64) {
-    let now = b.time();
-    let state = b.actor_mut(i).content_mut().get_or_default::<State>();
-    state.flares.retain(|flare| flare.until > now + 1e-9);
-    let flares = state.flares.clone();
-    for flare in flares {
-        for j in 0..b.actors().len() {
-            let a = &b.actors()[j];
-            if a.is_enemy()
-                && a.is_alive()
-                && !a.is_hidden()
-                && a.overlaps_circle(flare.position.0, flare.position.1, radius)
-            {
-                b.status(i, j, Status::Reveal, FLARE_REVEAL);
-            }
-        }
-    }
 }
 
 fn burn(b: &mut Battle, i: usize, c: Horn) {
@@ -158,14 +134,7 @@ fn burn(b: &mut Battle, i: usize, c: Horn) {
     if !state.overload {
         return;
     }
-    state.accumulated += dt;
-    while b.actors()[i].is_alive() {
-        let a = b.actor_mut(i);
-        let state = a.content_mut().get_or_default::<State>();
-        if state.accumulated < c.overload_interval {
-            break;
-        }
-        state.accumulated -= c.overload_interval;
+    if state.accumulated.at_frame_start(dt, Cadence::delayed(c.overload_interval)) {
         let rate = c.overload_peak * ((state.elapsed - c.overload_start) / c.overload_ramp).min(1.);
         if rate > 0. {
             b.apply_skipped_loss(
@@ -183,12 +152,13 @@ fn arts(b: &mut Battle, i: usize, j: usize, impact: UnitImpact) {
     if impact.bonus_arts_scale <= 0. || !target.is_enemy() || !target.is_alive() {
         return;
     }
-    let mut hit = DamageEvent::new(
+    let mut hit = DamageEvent::classified(
         Some(i),
         DamageType::Arts,
         b.actors()[i].attack() * impact.bonus_arts_scale,
+        DamagePath::Ranged,
+        AttackType::Splash,
     );
-    hit.attack_type = AttackType::Splash;
     hit.off_target = true;
     hit.is_skill = true;
     hit.tags = vec!["skill", "hornOverload"];
@@ -228,7 +198,7 @@ fn install_owned(b: &mut Battle, i: usize) {
     });
     b.hooks_mut()
         .on_fatal
-        .on_owned(i, -40, false, |b, i, _, _, prevented| {
+        .on_owned(i, fatal_order::TALENT, false, |b, i, _, _, outcome| {
             if b.hook_owner() != Some(i) {
                 return;
             }
@@ -237,13 +207,12 @@ fn install_owned(b: &mut Battle, i: usize) {
                 return;
             };
             let state = a.content_mut().get_or_default::<State>();
-            if *prevented || state.blood {
+            if !outcome.is_lethal() || state.blood {
                 return;
             }
             state.blood = true;
             a.remove("horn:beforeRevival");
-            *prevented = true;
-            // The buff comes first, since its max-HP cut rescales current HP at once; then HP is kept at 1 or more.
+            outcome.hold();
             a.put(Buff::new(
                 "horn:bloodBattle",
                 json!({
@@ -259,11 +228,7 @@ fn install_owned(b: &mut Battle, i: usize) {
             );
         });
     if c.module_speed != 0. {
-        b.hold_block_aura_on(i, Watch::ANYONE, move |b| {
-            let a = &b.actors()[i];
-            let on = a.is_alive() && a.blocked_enemies().is_empty();
-            b.hold_stats(i, "horn:moduleY", on.then(|| [(Attr::Aspd, c.module_speed)]));
-        });
+        b.block_stats(i, "horn:moduleY", move |holding| (!holding).then_some([(Attr::Aspd, c.module_speed)]));
     }
     if c.selected != S3 {
         b.hooks_mut()
@@ -287,12 +252,6 @@ fn install_owned(b: &mut Battle, i: usize) {
                 }
             });
     }
-    if c.selected == S1 {
-        b.every_owned_effect(i, FLARE_EVERY, false, move |b| {
-            reveal(b, i, c.flare_radius);
-            true
-        });
-    }
     if c.selected == S3 {
         b.hooks_mut()
             .on_skill_open
@@ -300,15 +259,14 @@ fn install_owned(b: &mut Battle, i: usize) {
                 if b.hook_owner() == Some(i) && skill.id == S3 {
                     let state = b.actor_mut(i).content_mut().get_or_default::<State>();
                     state.elapsed = 0.;
-                    state.accumulated = 0.;
+                    state.accumulated.reset();
                     state.overload = false;
                 }
             });
         b.hooks_mut()
             .on_skill_tick
-            .on_owned(i, 0, false, |b, i, skill| {
-                if b.hook_owner() == Some(i)
-                    && skill.id == S3
+            .for_unit(i, |b, i, skill| {
+                if skill.id == S3
                     && let Some(c) = b.actors()[i].unit_config::<Horn>().copied()
                 {
                     burn(b, i, c);
@@ -325,33 +283,24 @@ fn install_owned(b: &mut Battle, i: usize) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_damage_hit.on(0, false, |b, j, hit| {
-        let Some(i) = hit
-            .source
-            .filter(|_| hit.is_attack && !hit.off_target)
-        else {
-            return;
-        };
-        if let Some(c) = b.actors()[i].unit_config::<Horn>()
-            && c.blocked_scale > 1.
-            && b.actors()[j].blocker().is_some()
-        {
-            hit.amount *= c.blocked_scale;
-        }
-    });
     h.on_main_attack_hit.on(0, false, arts);
     h.on_splash_attack_hit.on(0, false, arts);
-    h.on_attack_landed.on(0, false, |b, i, position, impact| {
-        let Some(c) = b.actors()[i].unit_config::<Horn>().copied() else {
-            return;
-        };
-        if c.selected == S1 && impact.is_skill() && impact.is_ranged() {
-            let until = b.time() + c.flare_duration;
-            b.actor_mut(i)
-                .content_mut()
-                .get_or_default::<State>()
-                .flares
-                .push(Flare { position, until });
+}
+
+fn land(b: &mut Battle, shot: Landing) {
+    let Some(c) = shot.config::<Horn>(b).copied().filter(|c| c.selected == S1) else { return };
+    if !shot.is_skill() || !shot.is_ranged() { return; }
+    let until = b.time() + c.flare_duration;
+    b.schedule_periodic(Cadence::delayed(FLARE_EVERY), None, move |b| {
+        if b.time() + 1e-9 >= until { return false; }
+        for j in 0..b.actors().len() {
+            let a = &b.actors()[j];
+            if a.is_enemy() && a.is_alive() && !a.is_hidden()
+                && a.overlaps_circle(shot.point.0, shot.point.1, c.flare_radius)
+            {
+                shot.status(b, j, Status::Reveal, FLARE_REVEAL);
+            }
         }
+        true
     });
 }

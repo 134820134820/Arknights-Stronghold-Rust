@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, Flag, HealFilter};
+use simcore_engine::engine::{Actor, Battle, Buff, Flag, HealFilter, HealOptions};
 use simcore_model::projectile_flight::flight;
 
 pub(super) const SKILLS: &[&str] = &["skchr_taraxa_1", "skchr_taraxa_2"];
@@ -16,6 +16,8 @@ struct Taraxa {
     block: f64,
 }
 
+const TAKEOFF: &str = "taraxa:takeoff";
+const LANDING: &str = "taraxa:landing";
 const S1_BAT: &str = "taraxa:s1:bat";
 /// Both the buff key and its override group: only one instance applies at a time.
 const BLOCK: &str = "taraxa:block";
@@ -51,19 +53,6 @@ fn selectable(ally: &Actor, self_target: bool) -> bool {
         && (self_target || !ally.is_isolated())
 }
 
-// Allies in the current range that block fliers, in the order they entered the battle.
-fn air_allies(b: &Battle, source: usize) -> impl Iterator<Item = usize> + '_ {
-    let keys = b.actors()[source].range_keys();
-    b.actors().iter().enumerate().filter_map(move |(j, a)| {
-        let (r, c) = a.tile();
-        (keys.contains(&((r * 21 + c) as u16))
-            && selectable(a, j == source)
-            && a.flag(Flag::BlockFly))
-        .then_some(j)
-    })
-}
-
-// Heals up to `splash_count` allies on the eight tiles around the patient.
 fn splash_heal(b: &mut Battle, i: usize, j: usize, c: Taraxa) {
     if c.splash_scale <= 0. || c.splash_count == 0 {
         return;
@@ -84,11 +73,12 @@ fn splash_heal(b: &mut Battle, i: usize, j: usize, c: Taraxa) {
     // S2's splash throws one from the healed unit to each; the heal reads her ATK when it lands.
     let from = b.actors()[j].position();
     let speed = flight("projectile_chr_taraxa_s2_2").speed;
+    let shot = b.payload(i);
     for j in nearby.into_iter().take(c.splash_count) {
         b.projectile_from(i, from, j, speed, false, move |b, target, _, _| {
             if let Some(j) = target {
-                let amount = b.actors()[i].attack() * c.splash_scale;
-                b.heal(i, j, amount, false);
+                let amount = shot.attack(b) * c.splash_scale;
+                b.heal_with_options(shot.source(b), j, amount, HealOptions { self_heal: false, ..HealOptions::SELF });
             }
         });
     }
@@ -108,10 +98,10 @@ pub(super) fn install(h: &mut Hooks) {
         let mut buff = Buff::new(&format!("skill:{}", i + 1), mods);
         buff.flags = json!({"liftoff": true, "blockFly": true});
         let a = b.actor_mut(i);
+        a.remove(LANDING);
         a.put(buff);
-        // The takeoff of S1 and S2 makes no attack. The heal loop starts only when the takeoff ends,
-        // after its full 30 frames.
-        let mut start = Buff::new("taraxa:takeoff", Value::Null);
+        // Healing starts after the 30-frame takeoff.
+        let mut start = Buff::new(TAKEOFF, Value::Null);
         start.flags = json!({"disarm": true});
         start.left = 1.;
         a.put(start);
@@ -130,16 +120,24 @@ pub(super) fn install(h: &mut Hooks) {
         if b.actors()[i].unit_config::<Taraxa>().is_none() {
             return;
         }
-        b.actor_mut(i).remove("taraxa:takeoff");
+        b.actor_mut(i).remove(TAKEOFF);
         b.actor_mut(i).remove(S1_BAT);
-        b.release_held(i);
+        if !b.actors()[i].alive {
+            b.release_held(i);
+            return;
+        }
+        let mut landing = Buff::new(LANDING, Value::Null);
+        landing.flags = json!({"liftoff": true, "blockFly": true, "disarm": true});
+        landing.left = 1.;
+        landing.on_expire = Some(|b, i, _| b.release_held(i));
+        b.actor_mut(i).put(landing);
     });
     h.on_attack_heal.on(0, false, |b, i, j, _, _, _| {
         let a = &b.actors()[i];
         if let Some(c) = a
             .unit_config::<Taraxa>()
             .copied()
-            .filter(|c| !c.first && a.active)
+            .filter(|c| !c.first && a.active && a.buffs().iter().all(|f| f.key != TAKEOFF))
         {
             splash_heal(b, i, j, c);
         }
@@ -198,7 +196,8 @@ fn install_taraxa(b: &mut Battle, unit: usize) {
     }
     b.hooks_mut().on_tick.watch(unit, Watch::ALLIES, move |b, _| {
         let on = b.actors()[i].alive && !b.actors()[i].hidden;
-        let air: Vec<usize> = if on { air_allies(b, i).collect() } else { Vec::new() };
+        let mut air = b.aura_allies(i, "taraxa:aura", on, |b, j| b.in_current_range(i, j));
+        air.retain(|&j| b.actors()[j].flag(Flag::BlockFly));
         let allies: Vec<usize> = b.ally_indices().collect();
         if c.protect > 0. {
             let m = 1. - c.protect;

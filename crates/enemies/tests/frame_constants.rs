@@ -56,7 +56,7 @@ fn enemy_animation_times_are_whole_frames() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut bad = Vec::new();
     scan(&root.join("src"), &mut bad);
-    // data fallbacks, not animation times
+    // Unbalanced bleed uses these constants as fallback values.
     bad.retain(|b| !b.contains("unbalanced_bleed.rs"));
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

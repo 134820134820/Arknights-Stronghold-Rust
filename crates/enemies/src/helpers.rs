@@ -1,8 +1,8 @@
 use super::*;
-use simcore_engine::engine::StatusEvent;
+use simcore_engine::engine::{AttackType, NO_COMBAT, Payload, StatusEvent};
 
 // Losing control during an attack interrupts it even if control returns before the attack event.
-// Silence is tested only when a skill is chosen, not during its cast.
+// Silence is checked when the enemy chooses its skill.
 #[derive(Debug)]
 struct AttackInterruptedAt(f64);
 
@@ -21,6 +21,16 @@ pub(super) fn attack_event_pending(actor: &Actor, now: f64, started: f64) -> boo
             .content()
             .get::<AttackInterruptedAt>()
             .is_none_or(|last| last.0 < started)
+}
+
+/// Consume up to `amount` Arts damage and pass the remainder on to the next shield.
+pub(super) fn arts_shield(key: &'static str, mods: Value, amount: f64) -> Buff {
+    let mut shield = Buff::new(key, mods);
+    shield.persist = true;
+    shield.set_absorption(amount);
+    shield.injury.shield_types = Some(&[DamageType::Arts]);
+    shield.injury.scripted_barrier = true;
+    shield
 }
 
 #[derive(Debug, Default)]
@@ -85,7 +95,21 @@ pub(super) fn most_hated(battle: &Battle, source: usize) -> Vec<usize> {
     targets
 }
 
-/// Allies whose centre lies within the circle, with the same eligibility as a projectile hit.
+/// Highest taunt first, then latest deployment.
+pub(super) fn by_hatred_alone(battle: &Battle, targets: &mut [usize]) {
+    let hatred = |j: usize| battle.actors()[j].enemy_target_priority();
+    targets.sort_by(|&p, &q| hatred(q).0.total_cmp(&hatred(p).0).then(hatred(q).1.cmp(&hatred(p).1)));
+}
+
+/// Compare squared distances in steps of 0.1.
+pub(super) fn nearest(battle: &Battle, source: usize, targets: impl IntoIterator<Item = usize>) -> Option<usize> {
+    let (x, y) = battle.actors()[source].position();
+    targets.into_iter().min_by_key(|&j| {
+        let (tx, ty) = battle.actors()[j].position();
+        ((((tx - x).powi(2) + (ty - y).powi(2)) * 10.).floor() as i64, j)
+    })
+}
+
 pub(super) fn ally_centres_in_circle(
     battle: &Battle,
     source: usize,
@@ -114,6 +138,19 @@ pub(super) fn area_allies(
                 |i| battle.enemy_area_selectable(i, target),
             )
     })
+}
+
+pub(super) fn circle_aura(battle: &mut Battle, source: usize, name: &'static str, on: bool, radius: f64) -> Vec<usize> {
+    let (x, y) = battle.actors()[source].position();
+    battle.aura_members(
+        source,
+        name,
+        |b, j| {
+            let a = &b.actors()[j];
+            on && a.is_default_ally() && a.is_alive() && !a.is_hidden() && a.overlaps_circle(x, y, radius)
+        },
+        |b, j| !b.actors()[j].is_target_free(),
+    )
 }
 
 /// Multiply by a nonnegative final factor directly. For a
@@ -147,8 +184,14 @@ pub(super) fn cross_target(b: &Battle, i: usize) -> Option<usize> {
         })
 }
 
-/// The flight direction of a 直击 shot from the owner at the target `cross_target` chose: each axis's
-/// offset rounded to whole tiles, then its sign.
+/// Enemies tied at the same priority keep their arrival order.
+pub(super) fn by_hatred(b: &Battle, p: usize, q: usize) -> std::cmp::Ordering {
+    let step = |j| (-b.enemy_hatred(j) * 10.).floor();
+    step(p).total_cmp(&step(q)).then(p.cmp(&q))
+}
+
+/// The flight direction of a 直击 shot from the owner at the target `cross_target` chose: each axis's offset
+/// rounded to whole tiles, then its sign.
 pub(super) fn cross_direction(b: &Battle, i: usize, target: usize) -> (i32, i32) {
     let direction = |delta: f64| ((delta + 0.5).floor() as i32).signum();
     let (x, y) = b.actors()[i].position();
@@ -169,12 +212,25 @@ pub(super) fn hurt(
     target: usize,
     amount: f64,
     kind: DamageType,
+    path: DamagePath,
+    attack_type: AttackType,
 ) {
-    enemy_hit(battle, source, target, amount, kind, &[]);
+    ability_hit(battle, source, target, amount, kind, path, attack_type, &[]);
 }
 
 /// Contact with the bolt or bomb deals ranged ability
 /// damage. Melee-only defenses do not intercept it.
+pub(super) fn missile(
+    b: &mut Battle,
+    shot: Payload,
+    target: usize,
+    scale: f64,
+    kind: DamageType,
+) {
+    let hit = shot.hit(b, kind, shot.attack(b) * scale, DamagePath::Ranged, AttackType::Normal);
+    deliver(b, target, hit, &[]);
+}
+
 pub(super) fn projectile_hit(
     battle: &mut Battle,
     source: usize,
@@ -182,43 +238,75 @@ pub(super) fn projectile_hit(
     amount: f64,
     kind: DamageType,
 ) {
-    if amount <= 0. || !battle.actors()[target].is_alive() {
-        return;
-    }
-    let mut hit = DamageEvent::new(Some(source), kind, amount);
-    hit.is_skill = true;
-    hit.can_dodge = false;
-    hit.path = Some(simcore_engine::engine::AttackPath::Ranged);
-    hit.tags.push("enemyAbility");
-    battle.deal_damage(target, hit);
+    ranged_hit(battle, source, target, amount, kind, &[]);
 }
 
-pub(super) fn enemy_hit(
+pub(super) fn ranged_hit(
     battle: &mut Battle,
-    source: Option<usize>,
+    source: usize,
     target: usize,
     amount: f64,
     kind: DamageType,
     tags: &[&'static str],
 ) {
-    if amount <= 0. || !battle.actors()[target].is_alive() {
+    ability_hit(battle, Some(source), target, amount, kind, DamagePath::Ranged, AttackType::Normal, tags);
+}
+
+pub(super) fn shell_hit(b: &mut Battle, shot: Landing, j: usize, kind: DamageType, ty: AttackType) {
+    let mut hit = shot.area_effect(b, kind, DamagePath::Ranged, ty);
+    if hit.amount > 0. && b.actors()[j].is_alive() {
+        hit.off_target = ty == AttackType::Splash;
+        hit.tags = vec!["enemyAbility", "splash"];
+        b.deal_damage(j, hit);
+    }
+}
+
+pub(super) fn ranged_splash(
+    battle: &mut Battle,
+    source: usize,
+    target: usize,
+    amount: f64,
+    kind: DamageType,
+    tag: &'static str,
+) {
+    let mut hit = DamageEvent::classified(Some(source), kind, amount, DamagePath::Ranged, AttackType::Splash);
+    hit.off_target = true;
+    deliver(battle, target, hit, &[tag]);
+}
+
+pub(super) fn bomb(b: &mut Battle, shot: Payload, target: usize, scale: f64, tag: &'static str) {
+    let mut hit = shot.hit(b, DamageType::Phys, shot.attack(b) * scale, DamagePath::Ranged, AttackType::Splash);
+    hit.off_target = true;
+    deliver(b, target, hit, &[tag]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ability_hit(
+    battle: &mut Battle,
+    source: Option<usize>,
+    target: usize,
+    amount: f64,
+    kind: DamageType,
+    path: DamagePath,
+    attack_type: AttackType,
+    tags: &[&'static str],
+) {
+    let hit = DamageEvent::classified(source, kind, amount, path, attack_type);
+    deliver(battle, target, hit, tags);
+}
+
+pub(super) fn deliver(battle: &mut Battle, target: usize, mut hit: DamageEvent, tags: &[&'static str]) {
+    if hit.amount <= 0. || !battle.actors()[target].is_alive() {
         return;
     }
-    let mut hit = DamageEvent::new(source, kind, amount);
     hit.is_skill = true;
-    hit.can_dodge = false;
     hit.tags.push("enemyAbility");
     hit.tags.extend_from_slice(tags);
     battle.deal_damage(target, hit);
 }
 
-// Children spawn centred on `x`, 0.2 tiles apart.
-pub(super) fn child_row(x: f64, count: usize) -> impl Iterator<Item = f64> {
-    (0..count).map(move |index| x + (index as f64 - (count - 1) as f64 / 2.) * 0.2)
-}
-
 pub(super) fn unblockable(actor: &mut Actor) {
-    let mut buff = Buff::new("ab:unblockable", Value::Null);
+    let mut buff = Buff::new(NO_COMBAT, Value::Null);
     buff.persist = true;
     buff.flags = json!({"unblockable": true});
     actor.put(buff);
@@ -283,12 +371,20 @@ fn apply_elem(
     element: &'static str,
     ignore_select: bool,
 ) {
-    if !(amount > 0.) || !battle.actors()[target].is_alive() {
+    let mut damage = DamageEvent::classified(
+        Some(source), DamageType::Element, amount,
+        DamagePath::NotApplicable,
+        AttackType::None,
+    );
+    damage.ignore_select = ignore_select;
+    element_hit(battle, target, damage, element);
+}
+
+pub(super) fn element_hit(battle: &mut Battle, target: usize, mut damage: DamageEvent, element: &'static str) {
+    if !(damage.amount > 0.) || !battle.actors()[target].is_alive() {
         return;
     }
-    let mut damage = DamageEvent::new(Some(source), DamageType::Element, amount);
     damage.element = Some(element);
-    damage.ignore_select = ignore_select;
     damage.tags.push("enemyAbility");
     battle.deal_damage(target, damage);
 }
@@ -353,9 +449,10 @@ pub(super) fn by_defense(b: &Battle, enemy: usize, mut targets: Vec<usize>) -> V
 // Allies on the given tile and its four neighbours.
 pub(super) fn area_allies_in_cross(
     battle: &Battle,
-    source: usize,
+    source: impl Into<Option<usize>>,
     (row, col): (i32, i32),
 ) -> impl Iterator<Item = usize> + '_ {
+    let source = source.into();
     (0..battle.actors().len()).filter(move |&i| {
         let (y, x) = battle.actors()[i].tile();
         (y - row).abs() + (x - col).abs() <= 1 && battle.enemy_area_selectable(source, i)
@@ -389,7 +486,7 @@ pub(super) fn front_guard(
     if cut > 0.
         && !attacker.is_enemy()
         && matches!(damage.kind, DamageType::Phys | DamageType::Arts)
-        && (attacker.position().0 - enemy.position().0) * direction > 1e-6
+        && f64::from(attacker.tile().1 - enemy.tile().1) * direction > 0.
     {
         damage.multiplier *= (1. - cut).max(0.);
     }
@@ -401,22 +498,6 @@ pub(super) fn taunt(actor: &mut Actor, value: f64) {
         buff.persist = true;
         actor.put(buff);
     }
-}
-
-pub(super) fn double_hit(
-    battle: &mut Battle,
-    source: usize,
-    target: usize,
-    kind: DamageType,
-    penetration: f64,
-) {
-    if !battle.actors()[target].is_alive() {
-        return;
-    }
-    let mut event = DamageEvent::new(Some(source), kind, battle.actors()[source].attack());
-    event.tags = vec!["enemyAbility", "secondHit"];
-    event.def_ignore_pct = penetration;
-    battle.deal_damage(target, event);
 }
 
 // A unit that skips route waits keeps moving through

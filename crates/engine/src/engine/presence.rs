@@ -21,6 +21,7 @@ pub struct Shared {
     allies: Cell<u64>,
     health: Cell<u64>,
     places: Cell<u64>,
+    pub(super) pending_index: std::cell::RefCell<Vec<usize>>,
     /// The enemy index of this frame is built: an enemy moved from here on is not in it.
     pub(super) indexed: Cell<bool>,
     /// See `Battle::audit`.
@@ -74,9 +75,7 @@ pub struct Watch(u8);
 impl Watch {
     /// The part of `ANYONE` that is about allies, summons and devices included, and not about enemies.
     pub const ALLIES: Self = Self(1);
-    /// `Battle::revision`: units joining; `alive`, `hidden`, `active` and `blocker`; the entrance running out; the tile a
-    /// unit is on and the tiles an enemy's body reaches; the attack range; buffs coming, going or changing what they give,
-    /// and with them the stats and flags; an element gauge leaving zero or coming back to it.
+    /// Invalidate cached selections when membership, positions, ranges, stats or targeting flags change.
     pub const ANYONE: Self = Self(2);
     /// Anyone's HP. Max HP is in `ANYONE`.
     pub const HEALTH: Self = Self(4);
@@ -115,8 +114,8 @@ impl std::ops::BitOr for Watch {
     }
 }
 
-/// Read through any `Actor`. Writing one here instead of through its setter would leave the auras asleep, so it does not
-/// compile:
+/// Any actor can read these fields. Setters notify auras when a value changes.
+/// Direct assignment fails to compile.
 ///
 /// ```compile_fail,E0594
 /// fn shove(b: &mut simcore_engine::engine::Battle) {
@@ -125,6 +124,9 @@ impl std::ops::BitOr for Watch {
 /// ```
 #[derive(Debug, Default)]
 pub struct Presence {
+    slot: usize,
+    pub(super) dirty: bool,
+    bounds: [f64; 4],
     pub x: f64,
     pub y: f64,
     /// The tile `(x, y)` is on.
@@ -135,6 +137,18 @@ pub struct Presence {
     pub blocker: Option<usize>,
     pub enemy: bool,
     pub buff_seq: Rc<Shared>,
+}
+
+impl Presence {
+    pub(super) fn registered(&self) -> bool {
+        self.slot != 0
+    }
+
+    #[inline]
+    fn covers(&self, x: f64, y: f64) -> bool {
+        let [x0, x1, y0, y1] = self.bounds;
+        x0 < x && x < x1 && y0 < y && y < y1
+    }
 }
 
 /// The only way to a `Presence` from outside this file is to read it.
@@ -178,7 +192,68 @@ impl Tracked {
         shared.bump(enemy);
     }
 
-    setters!(set_alive alive bool, set_hidden hidden bool, set_active active bool, set_blocker blocker Option<usize>);
+    pub(super) fn register_late(&mut self, index: usize) {
+        self.0.slot = index + 1;
+        self.mark_pending();
+    }
+
+    #[inline]
+    pub(super) fn mark_pending(&mut self) {
+        if self.0.slot != 0 && !self.0.dirty {
+            self.0.dirty = true;
+            self.0.buff_seq.pending_index.borrow_mut().push(self.0.slot - 1);
+        }
+    }
+
+    pub(super) fn indexed(&mut self) {
+        self.0.dirty = false;
+        self.0.bounds = [0.; 4];
+    }
+
+    pub(super) fn cache_bounds(&mut self, c: i32, r: i32, margin: f64) {
+        let (x, y) = (self.x, self.y);
+        let (c, r) = (f64::from(c), f64::from(r));
+        if (x - c).abs() >= margin && (y - r).abs() >= margin {
+            return;
+        }
+        let span = |center: f64, p: f64| {
+            let (lo, hi) = if p < center - margin {
+                (center - 0.5, center - margin)
+            } else if p > center + margin {
+                (center + margin, center + 0.5)
+            } else {
+                (center - margin, center + margin)
+            };
+            (lo + 1e-8, hi - 1e-8)
+        };
+        let (x0, x1) = span(c, x);
+        let (y0, y1) = span(r, y);
+        if x0 < x && x < x1 && y0 < y && y < y1 {
+            self.0.bounds = [x0, x1, y0, y1];
+        }
+    }
+
+    pub(super) fn set_alive(&mut self, alive: bool) {
+        if self.0.alive != alive {
+            self.0.alive = alive;
+            self.0.buff_seq.bump(self.0.enemy);
+            if self.enemy || !alive {
+                self.mark_pending();
+            }
+        }
+    }
+
+    pub(super) fn set_hidden(&mut self, hidden: bool) {
+        if self.0.hidden != hidden {
+            self.0.hidden = hidden;
+            self.0.buff_seq.bump(self.0.enemy);
+            if self.enemy {
+                self.mark_pending();
+            }
+        }
+    }
+
+    setters!(set_active active bool, set_blocker blocker Option<usize>);
 }
 
 impl Actor {
@@ -192,6 +267,9 @@ impl Actor {
         (spot.x, spot.y) = (x, y);
         spot.buff_seq.places.set(spot.buff_seq.places.get() + 1);
         let before = std::mem::replace(&mut spot.tile, movement::position_tile((x, y)));
+        if spot.enemy && !self.dirty && !self.covers(x, y) {
+            self.fields.presence.mark_pending();
+        }
         if self.tile() != before || self.is_enemy() && self.buff_seq.indexed.get() {
             self.buff_seq.bump(self.is_enemy());
         }

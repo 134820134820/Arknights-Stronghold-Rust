@@ -4,7 +4,7 @@ use crate::support;
 
 use serde_json::json;
 use simcore::pack::Pack;
-use simcore_engine::engine::{AttackType, Battle, DamageEvent};
+use simcore_engine::engine::{AttackType, Battle};
 use simcore_model::combat::DamageType;
 
 const BRANCH: &str = "chess_char_1_01_a"; // 折桠 S1: 受击回复, 20 SP
@@ -30,7 +30,7 @@ fn battle(pack: &Pack) -> Battle {
 struct Ticks(Vec<(usize, DamageType, AttackType, bool, bool)>);
 
 fn fill_rampage(b: &mut Battle, target: usize) {
-    let mut hit = DamageEvent::new(None, DamageType::Element, 1_000_000.);
+    let mut hit = crate::support::ordinary_damage(None, DamageType::Element, 1_000_000.);
     hit.element = Some("rampage");
     b.deal_damage(target, hit);
 }

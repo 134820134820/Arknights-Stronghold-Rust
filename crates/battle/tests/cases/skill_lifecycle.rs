@@ -4,7 +4,7 @@ use crate::support;
 use serde_json::{Value, json};
 use simcore::pack::Pack;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, DamageEvent, SpGainOptions, SpSource, StatusEvent,
+    AttackType, Battle, Buff, SpGainOptions, SpSource, StatusEvent,
 };
 use simcore_model::combat::{DamageType, Status};
 
@@ -135,6 +135,7 @@ fn a_skill_lasts_until_its_root_ability_finishes_with_no_sp_meanwhile_unless_the
     hold_enemy(&mut b);
     let t = cast(&mut b);
     let sp0 = b.actors()[0].skill_points();
+    crate::spell_field::probe_sp_unlock(&mut b);
     until(&mut b, t + 0.9);
     assert!(
         b.actors()[0].in_skill_state(),
@@ -318,7 +319,7 @@ fn a_spell_with_no_target_ends_the_cast_at_the_spell() {
     until(&mut b, t + 0.1);
     for j in 0..b.actors().len() {
         if b.actors()[j].is_enemy() && b.actors()[j].is_alive() {
-            b.deal_damage(j, DamageEvent::new(None, DamageType::True, 1e13));
+            b.deal_damage(j, crate::support::ordinary_damage(None, DamageType::True, 1e13));
         }
     }
     until(&mut b, t + 0.333 + 3. * TICK);
@@ -337,7 +338,7 @@ fn a_spell_with_no_target_ends_the_cast_at_the_spell() {
 // 2 s taunt leaves every other enemy and goes to the target.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn algas_taunt_moves_with_a_new_target_and_is_not_renewed_by_later_hits() {
+fn algas_taunt_goes_to_the_latest_target_for_its_whole_time() {
     let taunt = |b: &Battle, j: usize| -> f64 {
         b.actors()[j]
             .buffs()
@@ -346,7 +347,7 @@ fn algas_taunt_moves_with_a_new_target_and_is_not_renewed_by_later_hits() {
             .sum()
     };
     let hit = |b: &mut Battle, j: usize| {
-        let mut event = DamageEvent::new(Some(0), DamageType::Phys, 1000.);
+        let mut event = crate::support::ordinary_damage(Some(0), DamageType::Phys, 1000.);
         event.attack_type = AttackType::Normal;
         b.deal_damage(j, event);
     };
@@ -362,11 +363,14 @@ fn algas_taunt_moves_with_a_new_target_and_is_not_renewed_by_later_hits() {
     assert_eq!(taunt(&b, first), 1.);
     until(&mut b, start + 1.);
     hit(&mut b, first);
-    until(&mut b, start + 2.2);
-    assert_eq!(taunt(&b, first), 0., "a later hit renewed the taunt");
+    until(&mut b, start + 2.8);
+    assert_eq!(taunt(&b, first), 1.);
     assert!(b.actors()[first].has_catalogue_status("sluggish"));
-    until(&mut b, start + 4.);
+    until(&mut b, start + 3.2);
+    assert_eq!(taunt(&b, first), 0.);
     hit(&mut b, first);
     hit(&mut b, second);
     assert_eq!((taunt(&b, first), taunt(&b, second)), (0., 1.));
+    hit(&mut b, first);
+    assert_eq!((taunt(&b, first), taunt(&b, second)), (1., 0.));
 }

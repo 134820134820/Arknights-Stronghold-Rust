@@ -1,7 +1,9 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Battle, Buff, BuffTicker, DamageEvent, Flag, HealOptions, SkillActivation, WaveTimer,
+    AttackType, Attr, Battle, Buff, DamageEvent, Flag, HealOptions, SkillActivation,
+    First,
 };
 
 const S1: &str = "skchr_texas2_1";
@@ -47,8 +49,8 @@ struct Texas {
 #[derive(Debug, Default)]
 struct Deployment {
     killed: bool,
-    casting: bool,
-    recast_pending: bool,
+    pending: bool,
+    opening: bool,
     rain: u64,
 }
 
@@ -131,46 +133,56 @@ fn attack(b: &Battle, i: usize) -> f64 {
     a.attack()
 }
 
-fn deal(b: &mut Battle, i: usize, j: usize, amount: f64, tag: &'static str) {
-    let mut event = DamageEvent::from_tags(Some(i), DamageType::Arts, amount, vec!["skill", tag]);
+fn deal(
+    b: &mut Battle,
+    i: usize,
+    j: usize,
+    amount: f64,
+    attack_type: AttackType,
+    tag: &'static str,
+    path: DamagePath,
+) {
+    let mut event = DamageEvent::classified(
+        Some(i), DamageType::Arts, amount,
+        path,
+        attack_type,
+    );
+    event.tags = vec!["skill", tag];
     event.is_skill = true;
     b.deal_damage(j, event);
 }
 
-#[derive(Debug)]
-struct SwordRain {
-    owner: usize,
-    generation: u64,
-    interval: f64,
-}
-
-impl WaveTimer for SwordRain {
-    fn fire(&mut self, b: &mut Battle) -> Option<f64> {
-        let i = self.owner;
-        let actor = &b.actors()[i];
-        if !actor.alive || !actor.active || state(b, i).rain != self.generation {
-            return None;
-        }
-        let cfg = b.actors()[i].unit_config::<Texas>()?;
-        let Cast::Rain {
-            targets,
-            scale,
-            brief_stun,
-            ..
-        } = cfg.cast
-        else {
-            return None;
-        };
-        let mut list = targets_in_grid(b, i, &cfg.area);
-        b.sort_enemy_targets(i, &mut list, None);
-        for j in list.into_iter().take(targets) {
-            deal(b, i, j, attack(b, i) * scale, "swordRain");
-            if b.actors()[j].alive {
-                b.status(i, j, Status::Stun, brief_stun);
-            }
-        }
-        Some(self.interval)
+fn sword_rain(b: &mut Battle, i: usize, generation: u64) -> Option<()> {
+    let actor = &b.actors()[i];
+    if !actor.alive || !actor.active || state(b, i).rain != generation {
+        return None;
     }
+    let cfg = b.actors()[i].unit_config::<Texas>()?;
+    let Cast::Rain {
+        targets,
+        scale,
+        brief_stun,
+        ..
+    } = cfg.cast
+    else {
+        return None;
+    };
+    let mut list = targets_in_grid(b, i, &cfg.area);
+    b.sort_enemy_targets(i, &mut list, None);
+    for j in list.into_iter().take(targets) {
+        let target = b.deployed_ref(j);
+        let delay = 0.3 * b.rng_draw() + 0.1;
+        let point = b.actors()[j].position();
+        b.after_projectile("projectile_chr_texas2_s3_sword_rain", i, delay, point, false, move |b, shot| {
+            if let Some(j) = target.live(b) {
+                shot.status(b, j, Status::Stun, brief_stun);
+                let mut hit = shot.damage(b, DamageType::Arts, scale, DamagePath::Ranged, AttackType::Normal);
+                hit.tags = vec!["skill", "swordRain"];
+                b.deal_damage(j, hit);
+            }
+        });
+    }
+    Some(())
 }
 
 fn targets_in_grid(b: &Battle, i: usize, area: &[[i32; 2]]) -> Vec<usize> {
@@ -183,15 +195,19 @@ fn targets_in_grid(b: &Battle, i: usize, area: &[[i32; 2]]) -> Vec<usize> {
         .collect()
 }
 
-fn cast(b: &mut Battle, i: usize) {
-    let dt = b.dt();
+fn opening(b: &Battle, i: usize, generation: u64) -> bool {
+    let a = &b.actors()[i];
+    a.alive
+        && a.active
+        && a.content()
+            .get::<Deployment>()
+            .is_some_and(|s| s.rain == generation)
+}
+
+fn cast(b: &mut Battle, i: usize, generation: u64) {
     let Some(cfg) = b.actors()[i].unit_config::<Texas>() else {
         return;
     };
-    if matches!(cfg.cast, Cast::Drizzle { .. }) {
-        return;
-    }
-    let targets = targets_in_grid(b, i, &cfg.area);
     match cfg.cast {
         Cast::Drizzle { .. } => {}
         Cast::Storm {
@@ -199,19 +215,31 @@ fn cast(b: &mut Battle, i: usize) {
             res,
             duration,
         } => {
-            for j in targets {
-                deal(b, i, j, attack(b, i) * scale, "burst");
-                if b.actors()[j].alive && res != 0. {
-                    let mods = if res.abs() < 1. {
-                        json!({"resMul": (1. + res).max(0.)})
-                    } else {
-                        json!({"resFlat": res})
-                    };
-                    // one for each source
-                    let key = format!("texas2:resDown:{}", i + 1);
-                    b.apply_strongest(j, &key, duration, res, mods, Some(i));
+            let mut targets = targets_in_grid(b, i, &cfg.area);
+            targets.retain(|&j| !b.actors()[j].is_flying());
+            let locked = b.snapshot_targets(i, &targets);
+            b.after_effect(0.16667, false, move |b| {
+                if !opening(b, i, generation) {
+                    return;
                 }
-            }
+                for t in locked.targets {
+                    let j = t.actor;
+                    if !b.actors()[j].alive || b.actors()[j].deployment() != t.deployment {
+                        continue;
+                    }
+                    if res != 0. {
+                        let mods = if res.abs() < 1. {
+                            json!({"resMul": (1. + res).max(0.)})
+                        } else {
+                            json!({"resFlat": res})
+                        };
+                        let key = format!("texas2:resDown:{}", i + 1);
+                        b.apply_strongest(j, &key, duration, res, mods, Some(i));
+                    }
+                    deal(b, i, j, attack(b, i) * scale, AttackType::Normal, "burst", DamagePath::Melee);
+                }
+                finish_opening(b, i, generation);
+            });
         }
         Cast::Rain {
             burst,
@@ -219,32 +247,38 @@ fn cast(b: &mut Battle, i: usize) {
             interval,
             ..
         } => {
-            for j in targets {
-                for _ in 0..2 {
-                    if !b.actors()[j].alive {
-                        break;
+            for (delay, last) in [(0.6, false), (0.8, true)] {
+                b.after_effect(delay, false, move |b| {
+                    if !opening(b, i, generation) {
+                        return;
                     }
-                    deal(b, i, j, attack(b, i) * burst, "burst");
-                }
-                if b.actors()[j].alive {
-                    b.status(i, j, Status::Stun, stun);
-                }
+                    let Some(cfg) = b.actors()[i].unit_config::<Texas>() else {
+                        return;
+                    };
+                    for j in targets_in_grid(b, i, &cfg.area) {
+                        b.status(i, j, Status::Stun, stun);
+                        deal(b, i, j, attack(b, i) * burst, AttackType::Normal, "burst", DamagePath::Melee);
+                    }
+                    if last && finish_opening(b, i, generation) {
+                        b.schedule_periodic(
+                        Cadence::new(interval, First::After(0.4)), None,
+                        move |b| sword_rain(b, i, generation).is_some(),
+                    );
+                    }
+                });
             }
-            // One frame early, so the final wave comes before the skill expires.
-            let deployment = state(b, i);
-            deployment.rain += 1;
-            let generation = deployment.rain;
-            b.schedule_wave(
-                interval - dt,
-                SwordRain {
-                    owner: i,
-                    generation,
-                    interval,
-                },
-                false,
-            );
         }
     }
+}
+
+fn finish_opening(b: &mut Battle, i: usize, generation: u64) -> bool {
+    if !opening(b, i, generation) {
+        return false;
+    }
+    state(b, i).opening = false;
+    let duration = b.actors()[i].skill_definition().unwrap().duration;
+    b.actor_mut(i).set_skill_time_left(Some(duration));
+    true
 }
 
 fn recast(b: &mut Battle, i: usize) {
@@ -256,7 +290,7 @@ fn recast(b: &mut Battle, i: usize) {
 
 fn drizzle(b: &mut Battle, target: usize, buff: &Buff) {
     if let (Some(source), Some(ticker)) = (buff.source, buff.ticker) {
-        deal(b, source, target, ticker.data, "dot");
+        deal(b, source, target, ticker.data, AttackType::Buff, "dot", DamagePath::NotApplicable);
     }
 }
 
@@ -282,32 +316,21 @@ fn install_texas(b: &mut Battle, owner: usize) {
             else {
                 return;
             };
-            let actor = &b.actors()[i];
-            let Some(ratio) = actor
-                .unit_config::<Texas>()
-                .map(|c| c.heal)
-                .filter(|_| actor.alive)
-            else {
-                return;
-            };
-            if state(b, i).killed {
+            if !b.actors()[i].alive || state(b, i).killed {
                 return;
             }
-            state(b, i).killed = true;
-            let a = b.actor_mut(i);
-            a.remove(SWORDPLAY);
-            let heal = a.max_hp() * ratio;
-            b.heal_with_options(i, i, heal, HealOptions::SELF);
-            if state(b, i).casting {
-                // A deploy burst recasts synchronously, then completes the lifecycle after the outer start.
-                state(b, i).recast_pending = true;
-                cast(b, i);
-            } else {
-                recast(b, i);
-            }
+            let s = state(b, i);
+            s.killed = true;
+            s.pending = true;
+            b.actor_mut(i).remove(SWORDPLAY);
         });
-    h.on_skill_start.on_owned(owner, -2000, false, |b, i, _| {
-        if b.hook_owner() == Some(i) && state(b, i).recast_pending {
+    h.on_tick.on_owned(owner, 0, false, |b, _| {
+        let i = b.hook_owner().unwrap();
+        let a = &b.actors()[i];
+        if a.content().get::<Deployment>().is_some_and(|s| s.pending && !s.opening)
+            && a.alive && !a.hidden && a.can_act() && !a.flag(Flag::Silence)
+        {
+            state(b, i).pending = false;
             recast(b, i);
         }
     });
@@ -324,10 +347,9 @@ fn install_texas(b: &mut Battle, owner: usize) {
         }
     });
     if drizzle_selected {
-        h.on_damage_taken.on_owned(owner, 0, false, |b, j, hit, _| {
-            let i = b.hook_owner().unwrap();
-            if hit.source != Some(i)
-                || !hit.is_attack
+        // The attack puts both effects on its target before it deals the damage.
+        h.on_damage_output.from_unit(owner, 0, false, |b, i, j, hit, _| {
+            if !hit.is_attack()
                 || !b.actors()[j].alive
                 || !b.actors()[j].is_enemy()
             {
@@ -359,12 +381,7 @@ fn install_texas(b: &mut Battle, owner: usize) {
                 .unwrap_or_else(|| {
                     let mut buff = Buff::new(&key, Value::Null);
                     buff.source = Some(i);
-                    buff.ticker = Some(BuffTicker {
-                        interval,
-                        acc: 0.,
-                        data: damage,
-                        tick: drizzle,
-                    });
+                    buff.ticker = Some(Cadence::delayed(interval).ticker(damage, drizzle));
                     buff.left = 0.;
                     buff
                 });
@@ -373,10 +390,8 @@ fn install_texas(b: &mut Battle, owner: usize) {
         });
     }
     if storm_selected {
-        h.on_damage_hit.on_owned(owner, 50, false, |b, _, event| {
-            let i = b.hook_owner().unwrap();
-            if event.source == Some(i)
-                && event.is_attack
+        h.on_damage_hit.from_unit(owner, 50, false, |b, i, _, event| {
+            if event.is_attack()
                 && event.kind == DamageType::Phys
                 && b.actors()[i].active
             {
@@ -388,19 +403,32 @@ fn install_texas(b: &mut Battle, owner: usize) {
         if b.hook_owner() != Some(i) {
             return;
         }
-        if state(b, i).recast_pending {
-            state(b, i).recast_pending = false;
-            return;
+        if state(b, i).killed {
+            let a = &b.actors()[i];
+            let heal = a.max_hp() * a.unit_config::<Texas>().unwrap().heal;
+            b.heal_with_options(i, i, heal, HealOptions::SELF);
         }
-        state(b, i).casting = true;
-        cast(b, i);
-        state(b, i).casting = false;
+        if !matches!(b.actors()[i].unit_config::<Texas>().unwrap().cast, Cast::Drizzle { .. }) {
+            let s = state(b, i);
+            s.rain += 1;
+            s.opening = true;
+            let generation = s.rain;
+            b.after_effect(b.dt(), false, move |b| {
+                if opening(b, i, generation) {
+                    cast(b, i, generation);
+                }
+            });
+        }
     });
     h.on_before_skill_cleanup.on_owned(owner, 0, false, |b, i| {
-        if b.hook_owner() == Some(i) && !state(b, i).recast_pending {
+        if b.hook_owner() == Some(i) {
             state(b, i).rain += 1;
+            state(b, i).opening = false;
         }
     });
+    if !drizzle_selected {
+        b.set_attack_action(owner, |b, i| !state(b, i).opening);
+    }
     if atk == 0. {
         return;
     }

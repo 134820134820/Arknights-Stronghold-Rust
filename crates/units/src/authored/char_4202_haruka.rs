@@ -1,8 +1,11 @@
+use simcore_engine::engine::First;
+use simcore_engine::engine::Schedule;
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DamageEvent, Flag, HealFilter, RadiusOrder, SpGainOptions, SpSource,
-    StatusEvent,
+    AttackType, Battle, Buff, DamageEvent, Flag, HealFilter, RadiusOrder, SpGainOptions,
+    SpSource, StatusEvent,
 };
 use std::collections::HashMap;
 
@@ -41,7 +44,7 @@ struct Bubble {
 struct Uses(u32);
 
 #[derive(Debug, Default)]
-struct FloatAttack(HashMap<usize, f64>);
+struct FloatAttack(HashMap<usize, (f64, Schedule)>);
 
 pub(super) fn configure(
     u: &mut UnitContent,
@@ -137,22 +140,15 @@ fn candidates(b: &Battle, i: usize, around: Option<usize>) -> Vec<usize> {
     out
 }
 
-fn shelter_buff(i: usize, c: Haruka, active: bool) -> Buff {
-    let m = 1.
-        - c.shelter
-            * if c.mode == 2 && active {
-                c.shelter_scale
-            } else {
-                1.
-            };
-    let mut f = Buff::new(BUBBLE, json!({"physTakenMul": m, "artsTakenMul": m}));
-    f.source = Some(i);
-    f
+fn shelter(b: &mut Battle, i: usize, j: usize, c: Haruka) {
+    let scale = if c.mode == 2 && b.actors()[i].active { c.shelter_scale } else { 1. };
+    b.lease_protect([j], i, |_, _| Some(c.shelter * scale));
 }
 
 // The bubble keeps the ATK at the time it was granted for its delayed heal.
 fn bubble(b: &mut Battle, i: usize, j: usize, c: Haruka) {
-    let mut f = shelter_buff(i, c, b.actors()[i].active);
+    let mut f = Buff::new(BUBBLE, Value::Null);
+    f.source = Some(i);
     let state = Bubble {
         seq: b.actors()[j].assign_buff_seq(&mut f),
         attack: b.actors()[i].attack(),
@@ -161,6 +157,7 @@ fn bubble(b: &mut Battle, i: usize, j: usize, c: Haruka) {
     let a = b.actor_mut(j);
     a.content_mut().insert(state);
     a.put(f);
+    shelter(b, i, j, c);
 }
 
 fn grant(b: &mut Battle, i: usize, c: Haruka) {
@@ -177,32 +174,22 @@ fn grant(b: &mut Battle, i: usize, c: Haruka) {
 
 // Rescale in place: the buff keeps its seq, so a pending break still finds it.
 fn rescale(b: &mut Battle, i: usize, c: Haruka) {
-    let active = b.actors()[i].active;
     for j in 0..b.actors().len() {
-        if let Some(seq) = b.actors()[j]
-            .buffs()
-            .iter()
-            .find(|f| f.key == BUBBLE && f.source == Some(i))
-            .map(|f| f.seq)
-        {
-            let mut replacement = shelter_buff(i, c, active);
-            replacement.seq = seq;
-            b.actor_mut(j).put(replacement);
+        if b.actors()[j].buffs().iter().any(|f| f.key == BUBBLE && f.source == Some(i)) {
+            shelter(b, i, j, c);
         }
     }
 }
 
 fn float_tick(b: &mut Battle, enemy: usize, f: &Buff) {
-    let (Some(i), Some(mut timer)) = (f.source, f.ticker) else {
+    let Some(i) = f.source else {
         return;
     };
     if !b.actors()[enemy].flag(Flag::Levitate) {
         b.actor_mut(enemy).remove_by_seq(f.seq);
         return;
     }
-    if b.time() + 1e-9 < timer.data {
-        return;
-    }
+    let now = b.time();
     let Some(c) = config(b, i) else {
         return;
     };
@@ -213,22 +200,17 @@ fn float_tick(b: &mut Battle, enemy: usize, f: &Buff) {
         .content_mut()
         .get_or_default::<FloatAttack>()
         .0;
-    if alive {
-        store.insert(i, atk);
-    }
-    let atk = store.get(&i).copied().unwrap_or(atk);
-    timer.data += c.dot_interval;
-    let mut next = f.clone();
-    next.ticker = Some(timer);
-    b.actor_mut(enemy).put(next);
-    let mut damage = DamageEvent::from_tags(
-        alive.then_some(i),
-        DamageType::Arts,
-        atk * c.dot_scale,
-        vec!["skill", "dot", "haruka:float"],
+    let Some((cached, clock)) = store.get_mut(&i) else { return };
+    if !clock.due(now) { return; }
+    if alive { *cached = atk; }
+    let atk = *cached;
+    let mut damage = DamageEvent::classified(
+        alive.then_some(i), DamageType::Arts, atk * c.dot_scale,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
     );
+    damage.tags = vec!["skill", "dot", "haruka:float"];
     damage.is_skill = true;
-    damage.can_dodge = false;
     b.deal_damage(enemy, damage);
 }
 
@@ -245,18 +227,14 @@ fn levitate(b: &mut Battle, i: usize, enemy: usize, c: Haruka) {
     let mut f = Buff::new(&format!("haruka:float#{}", i + 1), Value::Null);
     f.source = Some(i);
     f.left = c.float + 0.05;
-    f.ticker = Some(BuffTicker {
-        interval: b.dt(),
-        acc: 0.,
-        data: b.time() + 0.5,
-        tick: float_tick,
-    });
+    f.ticker = Some(Cadence::delayed(b.dt()).ticker(0., float_tick));
+    let clock = Cadence::new(c.dot_interval, First::After(0.5)).starting(b.time());
     let atk = b.actors()[i].attack();
     b.actor_mut(enemy)
         .content_mut()
         .get_or_default::<FloatAttack>()
         .0
-        .insert(i, atk);
+        .insert(i, (atk, clock));
     b.actor_mut(enemy).put(f);
 }
 
@@ -303,7 +281,7 @@ fn install_haruka(b: &mut Battle, unit: usize) {
     });
     // Damage from an enemy or an element burst schedules one break per bubble, and breaks only that instance.
     h.on_damaged
-        .on_owned(unit, 0, false, |b, source, j, kind, amount, _, _| {
+        .from_owned_sources(unit, |b, _, i| b.actors()[i].is_enemy(), 0, false, |b, source, j, kind, amount, _, _| {
             let Some(src) = source.filter(|&src| b.actors()[src].is_enemy()) else {
                 return;
             };
@@ -345,8 +323,10 @@ fn install_haruka(b: &mut Battle, unit: usize) {
                     return;
                 }
                 b.actor_mut(j).remove_by_seq(state.seq);
+                b.lease_protect([j], i, |_, _| None);
                 if c.heal > 0. {
-                    b.heal(i, j, state.attack * c.heal, false);
+                    let attack = if up(b, i) { b.actors()[i].attack() } else { state.attack };
+                    b.heal(i, j, attack * c.heal, false);
                     if c.prob > 0. && c.sp > 0. && b.rng_draw() < c.prob {
                         b.gain_skill_points(j, c.sp, SpSource::Talent, SpGainOptions::default());
                     }
@@ -389,9 +369,8 @@ fn install_haruka(b: &mut Battle, unit: usize) {
             rescale(b, i, c);
         }
     });
-    h.on_skill_tick.on_owned(unit, 0, false, |b, i, skill| {
-        if b.hook_owner() == Some(i)
-            && config(b, i).is_some_and(|c| c.mode == 1)
+    h.on_skill_tick.for_unit(unit, |b, i, skill| {
+        if config(b, i).is_some_and(|c| c.mode == 1)
             && b.actors()[i]
                 .content()
                 .get::<Uses>()
@@ -415,7 +394,7 @@ fn install_haruka(b: &mut Battle, unit: usize) {
     if mode == 1 {
         // 幽隙栖萤: the splash is taken from the heal amount before HP is restored.
         h.on_heal
-            .on_owned(unit, -1000, false, |b, source, j, amount, opts| {
+            .modifier(unit, -1000, |b, source, j, amount, opts| {
                 let i = b.hook_owner().unwrap();
                 if source != Some(i) {
                     return;
@@ -429,15 +408,20 @@ fn install_haruka(b: &mut Battle, unit: usize) {
                 if opts.regen || opts.self_heal || *amount <= 0. {
                     return;
                 }
-                let foes = b.ordered_overlapping_foes(
+                let mut foes = b.ordered_overlapping_foes(
                     b.actors()[j].position(),
                     c.retaliate_radius,
                     &[],
-                    RadiusOrder::Center,
+                    RadiusOrder::Nearest,
                 );
+                foes.sort_by_key(|&e| ((-b.enemy_hatred(e) * 10.).floor() as i64, b.actors()[e].deployment()));
                 for enemy in foes.into_iter().take(c.retaliate_count) {
                     let mut damage =
-                        DamageEvent::new(Some(i), DamageType::Arts, *amount * c.retaliate);
+                        DamageEvent::classified(
+                            Some(i), DamageType::Arts, *amount * c.retaliate,
+                            DamagePath::NotApplicable,
+                            AttackType::Normal,
+                        );
                     damage.is_skill = true;
                     damage.tags = vec!["skill", "haruka:s2"];
                     b.deal_damage(enemy, damage);

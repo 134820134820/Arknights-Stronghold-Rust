@@ -15,7 +15,7 @@ pub(super) fn register(battle: &mut Battle, rules: Vec<ColdOnDamage>) {
     }
     let len = rules.len();
     let rules = RefCell::new(rules);
-    battle.hooks_mut().on_damage_taken.on(0, false, move |b, j, hit, amount| {
+    battle.hooks_mut().on_damage_output.on(0, false, move |b, j, hit, amount| {
         let event = simcore_model::effect_content::DamageEvent {
             source: hit.source,
             credit: hit.credit,
@@ -24,7 +24,7 @@ pub(super) fn register(battle: &mut Battle, rules: Vec<ColdOnDamage>) {
             target_alive: b.actors()[j].alive,
             enemy: b.actors()[j].is_enemy(),
             has_hp: b.has_hp(j),
-            amount,
+            amount: *amount,
             is_gauge: hit.kind == simcore_model::combat::DamageType::Element,
             is_hp_loss: hit.tags.contains(&"hpLoss"),
         };

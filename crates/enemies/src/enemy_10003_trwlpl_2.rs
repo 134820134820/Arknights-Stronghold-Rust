@@ -1,4 +1,4 @@
-//! Its normal attack deals no damage: the bite devours the selected unit instead.
+//! The bite devours the selected unit and deals zero damage.
 use super::*;
 
 const BITE: &str = "Attack_Begin";
@@ -76,8 +76,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         if any_cast_running(&b.actors()[i]) {
             return None;
         }
-        // The bite takes one target within radius 1.
-        let j = *b.enemy_skill_targets(i, 1.).first()?;
+        let mut targets = b.enemy_skill_targets(i, 1.);
+        helpers::by_hatred_alone(b, &mut targets);
+        let j = *targets.first()?;
         let deployment = b.actors()[j].deployment();
         let a = b.actor_mut(i);
         let clip = Cast::Clip(1.5);

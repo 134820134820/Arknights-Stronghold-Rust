@@ -29,7 +29,7 @@ fn attack_amounts(pack: &Pack) -> (f64, Vec<f64>) {
     b.hooks_mut()
         .on_damage_taken
         .on(0, false, |b: &mut Battle, _, d, _| {
-            if d.is_attack && d.source.is_some_and(|s| b.actors()[s].key() == KEY) {
+            if d.is_attack() && d.source.is_some_and(|s| b.actors()[s].key() == KEY) {
                 b.content_mut().get_or_default::<Hits>().0.push(d.amount);
             }
         });

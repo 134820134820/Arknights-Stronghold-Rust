@@ -38,9 +38,24 @@ impl DamageType {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a projectile gets to its target: it chases at `speed` tiles a second, or (speed 0) hits after `wait` seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Throw {
+    pub speed: f64,
+    pub wait: f64,
+}
+
+impl From<f64> for Throw {
+    fn from(speed: f64) -> Self {
+        Self { speed, wait: 0. }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Projectile {
     None,
+    /// Projectile used by this attack. An empty entry means an instant hit.
+    Thrown(Throw),
     Beam,
     Arrow,
     Bolt,
@@ -71,9 +86,10 @@ impl Projectile {
         })
     }
 
-    pub const fn speed(self) -> Option<f64> {
-        Some(match self {
+    pub const fn throw(self) -> Option<Throw> {
+        let speed = match self {
             Self::None | Self::Beam => return None,
+            Self::Thrown(throw) => return Some(throw),
             Self::Arrow => 14.,
             Self::Bolt => 11.,
             Self::Bomb | Self::Lob => 8.,
@@ -81,7 +97,8 @@ impl Projectile {
             Self::Orb => 10.,
             Self::Drone => 16.,
             Self::Boomerang => Self::BOOMERANG_SPEED,
-        })
+        };
+        Some(Throw { speed, wait: 0. })
     }
 }
 
@@ -99,6 +116,9 @@ pub enum TargetPriority {
     Heaviest,
     NotBurst,
     Ranged,
+    /// Whoever is blocked, by anyone.
+    Blocked,
+    Forward,
 }
 
 impl TargetPriority {
@@ -370,6 +390,34 @@ impl Status {
             _ => None,
         }
     }
+}
+
+/// After each miss, increase the chance by this constant. Reset on success for a long-run rate of `probability`.
+pub fn prd_constant(probability: f64) -> f64 {
+    let probability = (probability * 100.).round_ties_even() / 100.;
+    if !(0. < probability && probability < 1.) {
+        return if probability >= 1. { 1. } else { 0. };
+    }
+    let mut lo = 0.;
+    let mut hi = probability;
+    for _ in 0..50 {
+        let mid = (lo + hi) / 2.;
+        let (mut expected, mut not_yet) = (0., 1.);
+        for roll in 1..=((1_f64 / mid).ceil() as u64).saturating_add(1) {
+            if not_yet <= 0. {
+                break;
+            }
+            let chance = (roll as f64 * mid).min(1.);
+            expected += roll as f64 * not_yet * chance;
+            not_yet *= 1. - chance;
+        }
+        if expected.recip() < probability {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo + hi) / 2.
 }
 
 #[cfg(test)]

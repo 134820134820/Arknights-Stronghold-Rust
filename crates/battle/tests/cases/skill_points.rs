@@ -1,8 +1,22 @@
 use crate::equipment_field::{enemy, setup, start};
 use crate::support;
 use serde_json::{Value, json};
-use simcore_engine::engine::{Buff, DamageEvent, SkillActivation};
+use simcore_engine::engine::{Buff, SkillActivation};
 use simcore_model::combat::DamageType;
+
+/// 绝技 with that many elites on the board.
+fn elites(spec: &mut Value, count: usize) {
+    let player = &mut spec["players"][0];
+    for i in 1..count {
+        player["units"].as_array_mut().unwrap().push(json!({
+            "uid":i + 1,"kind":"chess","chessId":"chess_char_1_04_b","row":12,"col":i + 5,"dir":"LEFT",
+            "items":[],"skillIndex":0,"potential":6
+        }));
+    }
+    player["bonds"] = json!({"suntShip":{
+        "active":true,"tier":if count >= 5 { 2 } else { 1 },"count":count,"layers":0
+    }});
+}
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
@@ -10,8 +24,7 @@ fn watch_respects_the_current_cost_threshold_with_five_elites() {
     let cost = |id, items: &[&str], sunt| {
         let mut spec = setup(id, items);
         if sunt {
-            spec["players"][0]["bonds"] =
-                json!({"suntShip":{"active":true,"tier":2,"count":5,"layers":0}});
+            elites(&mut spec, 5);
         }
         start(&spec).actors()[0].current_sp_cost().unwrap()
     };
@@ -61,12 +74,12 @@ fn hurt_sp_precedes_target_dodge_but_not_early_rejection() {
         } else {
             DamageType::Phys
         };
-        let mut hit = DamageEvent::new(Some(enemy(&b)), kind, 500.);
+        let mut hit = crate::support::ordinary_damage(Some(enemy(&b)), kind, 500.);
         hit.no_sp = condition == "ignoreSp";
         hit.cancel = condition == "cancelled";
         let sp = b.actors()[0].skill_points();
         assert_eq!(sp, 4.);
-        b.hooks_mut().on_dodge.on(0, false, |b, target, _, _| {
+        b.hooks_mut().on_dodge.on(0, false, |b, target, _| {
             assert_eq!(b.actors()[target].skill_points(), 5.);
         });
         assert_eq!(b.deal_damage(0, hit) > 0., loss, "{condition}");
@@ -96,8 +109,7 @@ fn watch_rounds_before_five_elites_on_deployed_chess() {
         let single = start(&spec);
         assert_eq!(single.actors()[0].base_sp_cost(), Some(base), "{id}");
         assert_eq!(single.actors()[0].current_sp_cost(), Some(watch), "{id}");
-        spec["players"][0]["bonds"] =
-            json!({"suntShip":{"active":true,"tier":2,"count":5,"layers":0}});
+        elites(&mut spec, 5);
         assert_eq!(
             start(&spec).actors()[0].current_sp_cost(),
             Some(both),
@@ -111,8 +123,8 @@ fn watch_rounds_before_five_elites_on_deployed_chess() {
 fn blemishine_can_trigger_on_the_dodge_that_fills_her_bar() {
     use simcore_engine::engine::{SpGainOptions, SpSource};
 
-    // The season data gives both skills their own auto-cast rule. With the chess data's single rule
-    // instead, only S2 still casts on taking damage.
+    // The season gives each skill its own trigger. With the single rule on the chess record,
+    // only S2 casts on taking damage.
     for (index, official) in [(1, true), (2, true), (1, false)] {
         for (dodge, missing) in [(true, 1.), (true, 2.), (false, 1.)] {
             let mut spec = setup("chess_char_3_12_b", &[]);
@@ -145,7 +157,7 @@ fn blemishine_can_trigger_on_the_dodge_that_fills_her_bar() {
                     .put(Buff::new("test:dodge", json!({"dodgePhys":1.})));
             }
             assert!(!b.skill_ready(0));
-            let hit = DamageEvent::new(Some(enemy(&b)), DamageType::Phys, 500.);
+            let hit = crate::support::ordinary_damage(Some(enemy(&b)), DamageType::Phys, 500.);
             assert_eq!(b.deal_damage(0, hit) == 0., dodge);
             assert_eq!(
                 b.actors()[0].skill_casts(),
@@ -163,8 +175,7 @@ fn sp_timing_sunt_keeps_prescheduled_points_through_the_first_cast() {
         let mut spec = setup("chess_char_3_03_b", &[]);
         spec["flags"]["leadIn"] = json!(3.8);
         spec["players"][0]["units"][0]["skillIndex"] = json!(1);
-        spec["players"][0]["bonds"] =
-            json!({"suntShip":{"active":true,"tier":tier,"count":5,"layers":0}});
+        elites(&mut spec, if tier == 2 { 5 } else { 4 });
         let mut b = start(&spec);
         assert_eq!(b.actors()[0].current_sp_cost(), Some(39.));
         for _ in 5..150 {
@@ -178,7 +189,7 @@ fn sp_timing_sunt_keeps_prescheduled_points_through_the_first_cast() {
         }
         assert!(b.activate_ready_skill(0, SkillActivation::StoredCharge));
         let carry = b.actors()[0].skill_points();
-        assert!((carry - 5.8).abs() < 0.05, "{carry}");
+        assert_eq!(carry, 5.);
         for _ in 0..40 {
             support::step(&mut b).unwrap();
         }
@@ -244,4 +255,59 @@ fn excess_sp_survives_time_but_not_an_applied_positive_modifier() {
             "{source:?}"
         );
     }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn natural_sp_banks_seconds_not_fractional_points() {
+    use crate::spell_field::{field, step};
+    use simcore_engine::engine::{SpGainOptions, SpSource};
+    let mut b = field("chess_char_4_07_a", 2);
+    let start = b.actors()[0].skill_points();
+    step(&mut b, 8);
+    assert_eq!(b.actors()[0].skill_points(), start);
+    b.gain_skill_points(0, 0.5, SpSource::Init, SpGainOptions::IGNORE_LOCK);
+    b.actor_mut(0)
+        .put(Buff::new("test:sp-rate", json!({"spRecoveryFinal":1.})));
+    step(&mut b, 1);
+    assert_eq!(b.actors()[0].skill_points(), start + 1.5);
+    step(&mut b, 13);
+    assert_eq!(b.actors()[0].skill_points(), start + 1.5);
+    step(&mut b, 1);
+    assert_eq!(b.actors()[0].skill_points(), start + 2.5);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_late_sp_listener_preserves_the_recovery_schedule() {
+    use crate::spell_field::{field, step};
+    use simcore_engine::engine::SpSource;
+    #[derive(Debug, Default)]
+    struct Gains(Vec<u32>);
+    let mut b = field("chess_char_4_07_a", 2);
+    let mut plain = field("chess_char_4_07_a", 2);
+    b.audit(false);
+    plain.audit(false);
+    step(&mut b, 8);
+    step(&mut plain, 8);
+    b.hooks_mut().on_sp_gain.on(0, false, |b, i, _, source, _| {
+        if i == 0 && source == SpSource::Time {
+            let tick = b.tick;
+            b.content_mut().get_or_default::<Gains>().0.push(tick);
+        }
+    });
+    let mut expected = vec![];
+    for _ in 0..65 {
+        let before = plain.actors()[0].skill_points();
+        let tick = plain.tick;
+        step(&mut plain, 1);
+        step(&mut b, 1);
+        let after = plain.actors()[0].skill_points();
+        if after > before {
+            expected.push(tick);
+        }
+        assert_eq!(b.actors()[0].skill_points(), after);
+    }
+    assert!(expected.len() >= 2);
+    assert_eq!(b.content().get::<Gains>().unwrap().0, expected);
 }

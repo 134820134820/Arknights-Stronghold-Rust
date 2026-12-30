@@ -104,7 +104,7 @@ fn ray_replays_her_opening_after_the_reloaded_shot() {
     // The first engagement keeps its opening and continuation.
     assert_eq!(shots[..3], [18, 63, 111]);
     // The second target arrives at 601 (one prior spawn). After the reloaded
-    // shot the next one raises the gun again, 48 rather than 45 ticks later.
+    // shot the next one raises the gun again, 48 ticks later.
     assert_eq!(shots[3..6], [616, 664, 709]);
 }
 
@@ -228,14 +228,13 @@ fn the_last_attack_cut_short_ends_the_ammo_skill() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn no_counter_after_the_last_round() {
     use crate::attack_field::{cast, field, op, step};
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::unit_content::DamageType;
+        use simcore_model::unit_content::DamageType;
     let mut b = field(vec![op("char_4194_rmixer", 2, 4)], 5, 1);
     cast(&mut b);
     crate::cast_field::open(&mut b);
     let hurt = |b: &mut simcore_engine::engine::Battle| {
         let before = b.actors()[0].attack_count();
-        b.deal_damage(0, DamageEvent::new(Some(1), DamageType::True, 1.));
+        b.deal_damage(0, crate::support::ordinary_damage(Some(1), DamageType::True, 1.));
         b.actors()[0].attack_count() - before
     };
     b.spend_skill_ammo(0, b.actors()[0].skill_rounds() - 1, None);
@@ -273,8 +272,7 @@ fn opened(id: &str, skill: usize, foe: i32, rounds: usize) -> simcore_engine::en
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_last_counter_holds_the_skill_for_its_interval_even_without_a_target() {
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::unit_content::DamageType;
+        use simcore_model::unit_content::DamageType;
     for foe in [5, 12] {
         let mut b = opened("char_4194_rmixer", 2, foe, 1);
         let k = b.actors()[0].skill_definition().unwrap();
@@ -283,7 +281,7 @@ fn a_last_counter_holds_the_skill_for_its_interval_even_without_a_target() {
         let interval = b.actors()[0].interval() * 0.3;
         let volleys = b.actors()[0].attack_count();
         b.after_effect(0.1, false, |b| {
-            b.deal_damage(0, DamageEvent::new(Some(1), DamageType::True, 1.));
+            b.deal_damage(0, crate::support::ordinary_damage(Some(1), DamageType::True, 1.));
         });
         while b.actors()[0].skill_rounds() > 0 {
             crate::attack_field::step(&mut b, 1);
@@ -300,11 +298,10 @@ fn a_last_counter_holds_the_skill_for_its_interval_even_without_a_target() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn rounds_paid_for_a_fatal_hit_end_the_skill_on_its_next_tick() {
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::unit_content::DamageType;
+        use simcore_model::unit_content::DamageType;
     let fatal = |b: &mut simcore_engine::engine::Battle| {
         let hp = b.actors()[0].max_hp() * 100.;
-        b.deal_damage(0, DamageEvent::new(Some(1), DamageType::True, hp));
+        b.deal_damage(0, crate::support::ordinary_damage(Some(1), DamageType::True, hp));
         assert!(b.actors()[0].alive && b.actors()[0].active);
         b.actor_mut(0).add_ammo(5);
         assert_eq!(b.actors()[0].skill_rounds(), 0);
@@ -325,12 +322,11 @@ fn rounds_paid_for_a_fatal_hit_end_the_skill_on_its_next_tick() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn the_last_salvo_ends_the_skill_two_frames_after_its_launch() {
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::unit_content::DamageType;
+        use simcore_model::unit_content::DamageType;
     let mut b = opened("chess_char_6_04_a", 2, 5, 1);
     assert_eq!(b.actors()[0].skill_definition().unwrap().id, "skchr_clemnt_3");
     let burst = |b: &mut simcore_engine::engine::Battle| {
-        let mut hit = DamageEvent::new(Some(0), DamageType::Element, 2000.);
+        let mut hit = crate::support::ordinary_damage(Some(0), DamageType::Element, 2000.);
         hit.element = Some("erosion");
         b.deal_damage(1, hit);
     };
@@ -346,15 +342,14 @@ fn the_last_salvo_ends_the_skill_two_frames_after_its_launch() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn rounds_stolen_by_an_enemy_end_the_skill_on_its_next_tick() {
     use crate::attack_field::{cast, op, scenario};
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::unit_content::DamageType;
+        use simcore_model::unit_content::DamageType;
     let mut b = scenario(vec![op("char_4194_rmixer", 1, 4)], "enemy_10084_hlegle", 12, 1);
     cast(&mut b);
     crate::cast_field::open(&mut b);
     b.spend_skill_ammo(0, b.actors()[0].skill_rounds() - 1, None);
     let frames = frames_to_end(&mut b, |b| {
-        let mut hit = DamageEvent::new(Some(enemy(b)), DamageType::Phys, 1.);
-        hit.is_attack = true;
+        let mut hit = crate::support::ordinary_damage(Some(enemy(b)), DamageType::Phys, 1.);
+        hit = b.begin_enemy_attack(enemy(b), hit.kind).bind(hit);
         b.deal_damage(0, hit);
         assert_eq!(b.actors()[0].skill_rounds(), 0);
         assert!(b.actors()[0].active);

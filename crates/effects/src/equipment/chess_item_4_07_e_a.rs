@@ -19,12 +19,12 @@ pub(super) fn apply(i: usize, p: Option<&Value>, effects: &mut PlayerEffects) {
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_heal.on(
+    hooks.on_heal.modifier(
+        None,
         0,
-        false,
         |battle, source, target, amount, options: HealOptions| {
             let Some(source) = source else { return };
-            if options.regen || options.self_heal || *amount <= 0.0 {
+            if options.regen || *amount <= 0.0 {
                 return;
             }
             let key = "item:shield_drone";

@@ -1,6 +1,7 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, Flag, StatusEvent};
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_sntlla_2"];
 
@@ -53,7 +54,7 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = b.actors()[i].unit_config::<Sntlla>().copied() else {
             return;
         };
-        b.every_owned_effect(i, 0.5, false, move |b| {
+        b.schedule_periodic(Cadence::delayed(0.5), Some(i), move |b| {
             let a = &b.actors()[i];
             if a.alive
                 && b.time() - a.deployed_at() >= c.after - 1e-9
@@ -79,10 +80,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.actor_mut(i).content_mut().insert(Ice::default());
         }
     });
-    h.on_skill_tick.on(0, false, |b, i, k| {
-        if k.id != SKILLS[1] {
-            return;
-        }
+    h.on_skill_tick.when(|_, k| k.id == SKILLS[1], |b, i, _| {
         let a = b.actor_mut(i);
         let dt = a.dt();
         let ice = a.content_mut().get_or_default::<Ice>();
@@ -95,7 +93,6 @@ pub(super) fn install(h: &mut Hooks) {
             || a.hidden
             || a.flag(Flag::Stun)
             || a.flag(Flag::Disarm)
-            || !b.range_has(i, false, 1)
         {
             return;
         }
@@ -124,7 +121,7 @@ pub(super) fn install(h: &mut Hooks) {
             let (y, x) = cells[(b.rng_draw() * cells.len() as f64) as usize];
             b.actor_mut(i).content_mut().get_or_default::<Ice>().row = (line + 1) % 3;
             b.record_skill_attack(i);
-            b.after_effect(0.3, false, move |b| impact(b, i, x as f64, y as f64));
+            b.after_effect(0.6, false, move |b| impact(b, i, x as f64, y as f64));
             break;
         }
     });
@@ -133,19 +130,19 @@ fn impact(b: &mut Battle, i: usize, x: f64, y: f64) {
     let cfg = *b.actors()[i].unit_config::<Sntlla>().unwrap();
     let mut hit = vec![];
     for j in b.foes_overlapping_circle((x, y), 1.5) {
-        let mut d = DamageEvent::new(
-            Some(i),
+        let mut d = b.unit_attack(i).damage(
             DamageType::Arts,
             b.actors()[i].attack() * cfg.scale,
+            DamagePath::Ranged,
+            AttackType::Normal,
         );
-        d.is_attack = true;
         d.is_skill = true;
         d.off_target = true;
         d.tags = vec!["skill", "iceSpike"];
-        b.deal_damage(j, d);
-        if b.actors()[j].alive && cfg.cold > 0. {
+        if cfg.cold > 0. {
             b.apply_status(Some(i), j, StatusEvent::new(Status::Cold, cfg.cold));
         }
+        b.deal_damage(j, d);
         if b.actors()[j].alive {
             hit.push(j);
         }

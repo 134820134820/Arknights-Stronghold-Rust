@@ -43,10 +43,16 @@ fn located_enemy(actor: &Actor) -> bool {
     actor.is_enemy() && actor.alive && !actor.is_hidden()
 }
 
-/// Bonds and items count an active skill cast when it emits a skill-start
-/// event. Passive skills and suppressed events do not qualify.
-fn cast_succeeds(skill: &simcore_model::unit_content::SkillContent) -> bool {
-    skill.kind != simcore_model::unit_content::SkillKind::Passive && !skill.no_events
+fn starts_skill(skill: &simcore_model::unit_content::SkillContent) -> bool {
+    skill.kind != simcore_model::unit_content::SkillKind::Passive && !skill.cast_event_only
+}
+
+fn skill_running(actor: &Actor) -> bool {
+    actor.active
+        && actor
+            .unit_content()
+            .and_then(|content| content.skill.as_ref())
+            .is_some_and(starts_skill)
 }
 
 /// Arcane, Kazimierz, Iberia and Yan share this damage rule. Ordinary hits, splash and damage over time
@@ -287,9 +293,6 @@ pub fn prepare_player_rows(
     if data.is_null() {
         return Err(unsupported("content data", "missing"));
     }
-    if !list(&player["commandReserves"]).is_empty() {
-        return Err(unsupported("reserve units", ""));
-    }
     if units.len() != resolved.len() {
         return Err(unsupported("content data", "unit count"));
     }
@@ -329,7 +332,7 @@ pub fn prepare_player_rows(
     }
     let definitions: Vec<_> = definitions.iter().map(Cow::as_ref).collect();
     traits::opening_temp_layers(player, &definitions, data, layer_gains, &mut effects);
-    synergies::install(player, data, &positions, &elite, &definitions, &mut effects)?;
+    synergies::install(0, player, data, &positions, &elite, &definitions, &mut effects)?;
     traits::install(player, &definitions, data, layer_gains, &mut effects)?;
     equipment::install(
         units.iter().zip(&positions).enumerate().map(|(i, (input, position))| (i, input, *position)),

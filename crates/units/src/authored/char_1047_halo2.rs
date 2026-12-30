@@ -1,6 +1,9 @@
+use simcore_engine::engine::{Cadence, Schedule};
 use super::*;
+use simcore_engine::engine::Landing;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, StatusEvent};
+use simcore_model::math::hypot;
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, Pull, StatusEvent};
 use std::collections::BTreeMap;
 
 const S1: &str = "skchr_halo2_1";
@@ -36,14 +39,14 @@ struct State {
     checks: BTreeMap<usize, Check>,
     /// The enemies linked.
     locked: Vec<usize>,
-    next_link: f64,
+    next_link: Option<Schedule>,
 }
 
 /// The check on an enemy: when it next looks for her aura, since when it runs, whether the fragility has
 /// reached damage_scale_max.
 #[derive(Clone, Copy, Debug)]
 struct Check {
-    next: f64,
+    next: Schedule,
     since: f64,
     maxed: bool,
 }
@@ -91,6 +94,11 @@ pub(super) fn configure(
         }
     }
     unit.install_owned_hooks = Some(install_halo);
+    unit.on_landing = match k.id.as_str() {
+        S1 => Some(chain),
+        S2 => Some(link),
+        _ => None,
+    };
     unit.kit_config = Some(std::sync::Arc::new(Halo {
         modeling: n(t0, "attack_speed", 0.),
         cap: n(t0, "max_stack_cnt", 18.).max(1.) as usize,
@@ -128,7 +136,7 @@ fn fragile(b: &mut Battle, i: usize) -> f64 {
     let c = a.unit_config::<Halo>().unwrap();
     let (base, max, dwell) = (c.fragile, c.fragile_max, c.dwell);
     let now = b.time();
-    let covered = if on { b.aura_enemies_in_range(i, true) } else { Vec::new() };
+    let covered = b.aura_foes(i, "halo2:fragile", on, |e| !e.is_target_free());
     let mut checks = std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<State>().checks);
     let mut ended = Vec::new();
     checks.retain(|&j, check| {
@@ -136,14 +144,11 @@ fn fragile(b: &mut Battle, i: usize) -> f64 {
             return false;
         }
         // The checks slept through found nothing new.
-        while on && check.next <= now - dt + 1e-9 {
-            check.next += CHECK_EVERY;
-        }
-        if on && now + 1e-9 < check.next {
+        while on && check.next.due(now - dt) {}
+        if on && !check.next.due(now) {
             return true;
         }
         if on && covered.contains(&j) {
-            check.next += CHECK_EVERY;
             return true;
         }
         ended.push(j);
@@ -161,7 +166,7 @@ fn fragile(b: &mut Battle, i: usize) -> f64 {
     };
     for &j in &covered {
         if let std::collections::btree_map::Entry::Vacant(new) = checks.entry(j) {
-            new.insert(Check { next: now + CHECK_EVERY, since: now, maxed: false });
+            new.insert(Check { next: Cadence::delayed(CHECK_EVERY).starting(now), since: now, maxed: false });
             grant(b, j, base);
         }
     }
@@ -175,7 +180,7 @@ fn fragile(b: &mut Battle, i: usize) -> f64 {
     let next = checks
         .iter()
         .map(|(j, check)| {
-            let leaves = if covered.contains(j) { ON_CHANGE } else { check.next };
+            let leaves = if covered.contains(j) { ON_CHANGE } else { check.next.next_at() };
             if check.maxed { leaves } else { leaves.min(check.since + dwell) }
         })
         .fold(ON_CHANGE, f64::min);
@@ -207,11 +212,15 @@ fn arcane(b: &mut Battle, i: usize) {
     }
 }
 
-fn candidates(b: &Battle, prev: usize, radius: f64) -> impl Iterator<Item = (usize, f64)> + '_ {
-    let (x, y) = b.actors()[prev].position();
+fn candidates(
+    b: &Battle,
+    (x, y): (f64, f64),
+    prev: Option<usize>,
+    radius: f64,
+) -> impl Iterator<Item = (usize, f64)> + '_ {
     b.foes_overlapping_circle((x, y), radius).into_iter().filter_map(move |j| {
         let actor = &b.actors()[j];
-        (j != prev && !actor.flag(Flag::Sleep)).then(|| (j, actor.body_distance(x, y)))
+        (Some(j) != prev && !actor.flag(Flag::Sleep)).then(|| (j, hypot(actor.position().0 - x, actor.position().1 - y)))
     })
 }
 
@@ -220,13 +229,13 @@ fn candidates(b: &Battle, prev: usize, radius: f64) -> impl Iterator<Item = (usi
 fn link_enemies(b: &mut Battle, i: usize) {
     let (priority, limit) = super::strike_targeting(b, i);
     let found = b.attack_candidates(i, priority);
-    let next = b.time() + LINK_EVERY;
+    let next = Cadence::delayed(LINK_EVERY).starting(b.time());
     let state = b.actor_mut(i).content_mut().get_or_default::<State>();
     let (mut links, fresh): (Vec<_>, Vec<_>) = found.into_iter().partition(|j| state.locked.contains(j));
     links.extend(fresh);
     links.truncate(limit);
     state.locked = links;
-    state.next_link = next;
+    state.next_link = Some(next);
 }
 
 /// The linked enemies the attack can reach now, in its order.
@@ -241,7 +250,6 @@ fn install_halo(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
     let c = a.unit_config::<Halo>().unwrap();
     let s2 = a.skill_definition().is_some_and(|k| k.id == S2);
-    let s1 = a.skill_definition().is_some_and(|k| k.id == S1);
     let (chains, share, sp) = (c.chains, c.share, c.sp);
     let h = b.hooks_mut();
     if chains {
@@ -251,9 +259,8 @@ fn install_halo(b: &mut Battle, i: usize) {
                 link_enemies(b, i);
             }
         });
-        h.on_skill_tick.on_owned(i, 0, false, |b, i, _| {
-            if b.hook_owner() == Some(i)
-                && b.actors()[i].content().get::<State>().is_none_or(|s| b.time() + 1e-9 >= s.next_link)
+        h.on_skill_tick.for_unit(i, |b, i, _| {
+            if b.actors()[i].content().get::<State>().and_then(|s| s.next_link).is_none_or(|s| b.time() + 1e-9 >= s.next_at())
             {
                 link_enemies(b, i);
             }
@@ -265,22 +272,23 @@ fn install_halo(b: &mut Battle, i: usize) {
             }
         });
         if share > 0. {
-            // Arts damage that has a source is dealt on, without one, to the other linked enemies the attack can reach
-            // at that moment: a share of the hit's final attack, before resistance, whether or not the hit then lands.
-            h.on_damage_before_apply.on_owned(i, 0, false, |b, j, hit, _| {
+            let linked = |b: &Battle, owner: usize, target| {
+                b.actors()[owner].content().get::<State>().is_some_and(|s| s.locked.contains(&target))
+            };
+            h.on_damage_before_apply.to_owned_targets(i, linked, 0, false, |b, j, hit, _| {
                 let i = b.hook_owner().unwrap();
                 let a = &b.actors()[i];
-                if hit.kind != DamageType::Arts
-                    || hit.source.is_none()
-                    || !a.active
-                    || !a.content().get::<State>().is_some_and(|s| s.locked.contains(&j))
-                {
+                if hit.kind != DamageType::Arts || hit.source.is_none() || !a.active {
                     return;
                 }
                 let amount = hit.amount * a.unit_config::<Halo>().unwrap().share;
                 for k in linked_targets(b, i) {
                     if k != j && b.actors()[k].alive {
-                        let mut rider = DamageEvent::sourceless(DamageType::Arts, amount, None, Some(i));
+                        let mut rider = DamageEvent::classified_sourceless(
+                            DamageType::Arts, amount, None, Some(i),
+                            DamagePath::NotApplicable,
+                            AttackType::Normal,
+                        );
                         rider.is_skill = true;
                         rider.tags = vec!["skill", "link"];
                         b.deal_damage(k, rider);
@@ -347,7 +355,7 @@ fn install_halo(b: &mut Battle, i: usize) {
                     *targets = vec![j];
                 }
             });
-        h.on_main_attack_hit
+        h.on_attack_buffs
             .on_owned(i, 20, false, |b, i, j, impact| {
                 if b.hook_owner() != Some(i) {
                     return;
@@ -370,54 +378,37 @@ fn install_halo(b: &mut Battle, i: usize) {
                 }
             });
     }
-    if s1 || s2 {
-        h.on_attack_hit.on_owned(i, 0, false, |b, i, j, impact| {
-            if b.hook_owner() != Some(i) || !impact.is_skill() {
-                return;
-            }
-            let a = &b.actors()[i];
-            let Some(c) = a.unit_config::<Halo>() else {
-                return;
-            };
-            let (links, radius, slug, pull, scale) =
-                (c.links, c.radius, c.slug, c.pull, c.link_scale);
-            let skill = a.unit_content().unwrap().skill.as_ref().unwrap();
-            if skill.id == S1 {
-                let mut prev = j;
-                for _ in 0..links {
-                    let Some(k) = nearest_by_distance(candidates(b, prev, radius)) else {
-                        break;
-                    };
-                    let mut hit =
-                        DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack());
-                    hit.is_attack = true;
-                    hit.is_skill = true;
-                    hit.tags = vec!["chain"];
-                    b.deal_damage(k, hit);
-                    if slug > 0. && b.actors()[k].alive {
-                        b.status(i, k, Status::Sluggish, slug);
-                    }
-                    prev = k;
-                }
-            } else if skill.id == S2 {
-                let at = b.actors()[j].position();
-                let mut near: Vec<_> = candidates(b, j, radius).collect();
-                near.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-                for (k, _) in near.into_iter().take(links) {
-                    b.pull_enemy(k, pull, at, at, 0.3);
-                    b.release_hook(i, k);
-                    if b.actors()[k].alive {
-                        let mut hit = DamageEvent::new(
-                            Some(i),
-                            DamageType::Arts,
-                            b.actors()[i].attack() * scale,
-                        );
-                        hit.is_skill = true;
-                        hit.tags = vec!["skill", "link"];
-                        b.deal_damage(k, hit);
-                    }
-                }
-            }
-        });
+}
+
+fn chain(b: &mut Battle, shot: Landing) {
+    let Some(c) = shot.config::<Halo>(b).filter(|_| shot.is_skill()) else { return };
+    let (links, radius, slug) = (c.links, c.radius, c.slug);
+    let (mut from, mut prev) = (shot.point, shot.main_target());
+    for _ in usize::from(prev.is_some())..links {
+        let Some(k) = nearest_by_distance(candidates(b, from, prev, radius)) else { break };
+        let mut hit = shot.strike(b, DamageType::Arts, 1., DamagePath::Ranged, AttackType::Normal);
+        hit.tags.push("chain");
+        b.deal_damage(k, hit);
+        if slug > 0. && b.actors()[k].alive {
+            shot.status(b, k, Status::Sluggish, slug);
+        }
+        (from, prev) = (b.actors()[k].position(), Some(k));
+    }
+}
+
+fn link(b: &mut Battle, shot: Landing) {
+    let Some(c) = shot.config::<Halo>(b).filter(|_| shot.is_skill()) else { return };
+    let (links, pull, scale) = (c.links, c.pull, c.link_scale);
+    let mut near: Vec<_> = candidates(b, shot.point, shot.main_target(), c.radius).collect();
+    near.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    for (k, _) in near.into_iter().take(links) {
+        if let Some(i) = shot.source(b) {
+            b.pull_enemy(i, k, Pull { reach: 0.25, ..Pull::hook(pull, shot.point) });
+        }
+        if b.actors()[k].alive {
+            let mut hit = shot.damage(b, DamageType::Arts, scale, DamagePath::NotApplicable, AttackType::Normal);
+            hit.tags = vec!["skill", "link"];
+            b.deal_damage(k, hit);
+        }
     }
 }

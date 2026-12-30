@@ -12,6 +12,9 @@ pub(super) struct LayerGrant {
     cap_factor: f32,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct CapChanges(pub(super) std::collections::HashMap<usize, (f64, f32)>);
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum CapChange {
     Add(f64),
@@ -63,26 +66,34 @@ impl LayerGrant {
     }
 
     pub fn give(b: &mut Battle, index: usize, source: usize, bonds: Option<Vec<String>>) {
-        Self::give_to(b, index, source, source, bonds);
-    }
-
-    pub fn give_to(
-        b: &mut Battle,
-        index: usize,
-        source: usize,
-        recipient: usize,
-        bonds: Option<Vec<String>>,
-    ) {
         let Some((effects, local)) = b.owner_effects(source) else {
             return;
         };
         let grant = effects.seat_hooks::<Self>()[index].clone();
         debug_assert_eq!(grant.unit, local);
+        grant.pay(b, source, bonds);
+    }
+
+    pub fn pass_on(b: &mut Battle, index: usize, holder: usize, source: usize) {
+        let Some((effects, _)) = b.owner_effects(holder) else {
+            return;
+        };
+        let mut grant = effects.seat_hooks::<Self>()[index].clone();
+        let Some((effects, local)) = b.owner_effects(source) else {
+            return;
+        };
+        let changes = effects.seat_state.get::<CapChanges>().and_then(|all| all.0.get(&local));
+        (grant.cap_add, grant.cap_factor) = changes.copied().unwrap_or_default();
+        grant.pay(b, source, None);
+    }
+
+    fn pay(self, b: &mut Battle, source: usize, bonds: Option<Vec<String>>) {
+        let grant = self;
         let cap = grant.effective_cap();
         let bonds = bonds
             .or(grant.bonds)
-            .unwrap_or_else(|| b.actors()[recipient].bonds.clone());
-        let key = format!("gar:{}:{recipient}", grant.id);
+            .unwrap_or_else(|| b.actors()[source].bonds.clone());
+        let key = format!("gar:{}:{source}", grant.id);
         for bond in bonds {
             b.gain_layers(
                 &bond,
@@ -106,7 +117,18 @@ impl LayerGrant {
         scaled + self.cap_add
     }
 
-    pub fn change_caps(effects: &mut PlayerEffects, unit: usize, change: CapChange) {
+    pub fn change_caps(
+        effects: &mut PlayerEffects,
+        unit: usize,
+        change: CapChange,
+    ) {
+        {
+            let (add, factor) = effects.seat_state.get_or_default::<CapChanges>().0.entry(unit).or_default();
+            match change {
+                CapChange::Add(amount) => *add += amount,
+                CapChange::Multiply(by) => *factor += (by - 1.) as f32,
+            }
+        }
         for grant in effects.seat_hooks_mut::<Self>() {
             if grant.unit == unit && grant.cap.is_finite() {
                 match change {

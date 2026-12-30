@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DamageEvent, Flag, MASS_LOSS, SpGainOptions, SpSource, hooks::Hooks,
+    Battle, Buff, DamageEvent, Flag, MASS_LOSS, hooks::Hooks,
 };
 
 const S1: &str = "skchr_heyak_1";
@@ -50,6 +50,7 @@ pub(super) fn configure(
     d: &Value,
     k: &mut SkillContent,
 ) -> Result<(), String> {
+    unit.mode_auras = &[WEIGHTLESS];
     let bb = &d["skill"]["bb"];
     let t0 = &d["namedTalents"][0]["bb"];
     let t1 = &d["namedTalents"][1]["bb"];
@@ -126,23 +127,17 @@ fn same_deployment(b: &Battle, w: &Wind) -> bool {
 }
 
 fn wind_hit(b: &mut Battle, w: &Wind, c: Hooleyak) -> bool {
-    // The wind catches enemies overlapping a 1 x 1 box around it.
-    let candidates = b.actors().iter().enumerate().filter(|&(j, a)| {
-        a.overlaps_box(w.x, w.y, 0.5, 0.5) && b.can_target_with_profile(w.owner, j)
-    });
-    let target = nearest_by_distance(candidates.map(|(j, a)| (j, a.body_distance(w.x, w.y))));
-    let Some(j) = target else { return false };
+    let mut targets: Vec<_> = (0..b.actors().len())
+        .filter(|&j| b.actors()[j].overlaps_box(w.x, w.y, 0.5, 0.5) && b.can_target_with_profile(w.owner, j))
+        .collect();
+    b.sort_enemy_targets(w.owner, &mut targets, None);
+    let Some(&j) = targets.first() else { return false };
     let away = !same_deployment(b, w);
     b.status(w.owner, j, Status::Levitate, c.lift);
     if b.actors()[j].alive {
         // A wind's damage grows during its first 1.77 s.
         let scale = c.wind_min + (c.wind_max - c.wind_min) * (w.age / 1.77).min(1.);
-        let mut hit = DamageEvent::new(
-            Some(w.owner),
-            DamageType::Arts,
-            b.actors()[w.owner].attack() * scale,
-        );
-        hit.is_attack = true;
+        let mut hit = b.unit_attack(w.owner).bind(wind_strike(w.owner, b.actors()[w.owner].attack() * scale));
         hit.is_skill = true;
         if away {
             hit.res_ignore_flat = -c.penetration;
@@ -233,11 +228,8 @@ fn fly_winds(b: &mut Battle, i: usize, c: Hooleyak) {
 /// stops qualifying. An enemy holds only one 失重, whoever gives it.
 fn update_weightless(b: &mut Battle, i: usize, c: Hooleyak) {
     let a = &b.actors()[i];
-    let in_range = if a.alive && !a.hidden {
-        b.range_targets_in_index_order(i, false)
-    } else {
-        vec![]
-    };
+    let on = a.alive && !a.hidden;
+    let in_range = b.aura_foes(i, WEIGHTLESS, on, |e| !e.is_target_free());
     // Outside the range only one that still holds the state matters.
     let enemies: Vec<_> = b
         .field_foes()
@@ -251,7 +243,7 @@ fn update_weightless(b: &mut Battle, i: usize, c: Hooleyak) {
         Some(i),
         |b, j| {
             let a = &b.actors()[j];
-            in_range.contains(&j) && !a.flag(Flag::Sleep) && a.hp_ratio() > c.weightless_above + 1e-9
+            in_range.contains(&j) && a.hp_ratio() > c.weightless_above + 1e-9
         },
         || {
             let mut buff = Buff::new(WEIGHTLESS, json!({"massFlat": -1}));
@@ -268,10 +260,8 @@ pub(super) fn install(h: &mut Hooks) {
         };
         b.hooks_mut()
             .on_damage_hit
-            .on_owned(i, 0, false, |b, j, hit| {
-                let i = b.hook_owner().unwrap();
-                if hit.source == Some(i)
-                    && hit.is_attack
+            .from_unit(i, 0, false, |b, i, j, hit| {
+                if hit.is_attack()
                     && !hit.tags.contains(&AWAY)
                     && b.actors()[j].is_enemy()
                     && b.actors()[j].is_flying()
@@ -291,12 +281,8 @@ pub(super) fn install(h: &mut Hooks) {
         if c.fragile > 0. {
             b.hold_aura_on(i, Watch::ANYONE | Watch::HEALTH, move |b| {
                 let on = b.actors()[i].alive && !b.actors()[i].hidden;
-                let mut foes =
-                    if on { b.range_targets_in_index_order(i, false) } else { Vec::new() };
-                foes.retain(|&j| {
-                    let e = &b.actors()[j];
-                    !e.flag(Flag::Sleep) && e.hp_ratio() < c.fragile_below - 1e-9
-                });
+                let mut foes = b.aura_foes(i, "heyak:fragile", on, |e| !e.is_target_free());
+                foes.retain(|&j| b.actors()[j].hp_ratio() < c.fragile_below - 1e-9);
                 b.lease_status_on(&foes, Status::ArtsFragile, i, c.fragile);
             });
         }
@@ -355,10 +341,10 @@ pub(super) fn install(h: &mut Hooks) {
                 .get_or_default::<SingleShot>()
                 .0 = (targets.len() == 1).then(|| targets[0]);
         });
-    h.on_damage_hit.on(10, false, |b, j, hit| {
+    h.on_damage_hit.from_kit::<Hooleyak>(10, false, |b, j, hit| {
         let Some(i) = hit
             .source
-            .filter(|_| hit.is_attack && hit.is_skill && b.actors()[j].is_enemy())
+            .filter(|_| hit.is_attack() && hit.is_skill && b.actors()[j].is_enemy())
         else {
             return;
         };
@@ -384,18 +370,11 @@ pub(super) fn install(h: &mut Hooks) {
             b.status(i, j, Status::Levitate, c.lift);
         }
     });
-    h.on_damage_taken.on(0, false, |b, j, hit, _| {
-        let Some(i) = hit.source.filter(|_| {
-            hit.is_attack
-                && !hit.off_target
-                && !hit.tags.contains(&AWAY)
-        }) else {
-            return;
-        };
-        if b.actors()[j].elite_or_boss()
-            && let Some(c) = b.actors()[i].unit_config::<Hooleyak>()
+    h.on_damage_calculate.from_kit::<Hooleyak>(0, false, |b, j, hit| {
+        if let Some(i) = hit.source
+            && let Some(sp) = b.actors()[i].unit_config::<Hooleyak>().map(|c| c.sp)
         {
-            b.gain_skill_points(i, c.sp, SpSource::Trait, SpGainOptions::default());
+            super::char_180_amgoat::add_elite_sp(b, i, j, sp);
         }
     });
     h.on_skill_tick.on_kit::<Hooleyak>(|b, i, k| {
@@ -403,4 +382,23 @@ pub(super) fn install(h: &mut Hooks) {
             start_winds(b, i);
         }
     });
+}
+
+fn wind_strike(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::Arts,
+        amount,
+        DamagePath::Ranged,
+        AttackType::Normal,
+    )
+}
+
+#[test]
+fn wind_strike_classification() {
+    let hit = wind_strike(1, 10.);
+    assert_eq!(
+        (hit.kind, hit.path, hit.attack_type),
+        (DamageType::Arts, DamagePath::Ranged, AttackType::Normal),
+    );
 }

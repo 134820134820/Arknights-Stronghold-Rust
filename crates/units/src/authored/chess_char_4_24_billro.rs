@@ -51,13 +51,6 @@ pub(super) fn configure(
             skill.ally_targets = Some(false);
             attack_bonus(skill, bb);
             push_mod(&mut skill.mods, "defPct", n(bb, "def", 0.));
-            unit.attack_condition = Some(|b, i, check| {
-                matches!(check, AttackCheck::Target(_))
-                    || !b.actors()[i]
-                        .content
-                        .get::<Cast>()
-                        .is_some_and(|cast| cast.charged)
-            });
         }
         S3 => skill.range = grid(&raw["rangeGrid"]),
         _ => {
@@ -104,11 +97,11 @@ fn mark_hit(b: &mut Battle, i: usize, target: usize, hit: &mut DamageEvent, k: B
         .find(|v| v.key == MARK)
         .cloned();
     let a = &b.actors()[i];
-    if hit.is_attack && a.active && a.content().get::<Cast>().is_some_and(|cast| cast.charged) {
+    if hit.is_attack() && a.active && a.content().get::<Cast>().is_some_and(|cast| cast.charged) {
         let new = mark.is_none();
         let mut updated = mark.unwrap_or_else(|| {
             let mut v = Buff::new(MARK, Value::Null);
-            v.left = (a.time_left + 0.1).max(0.1); // the mark outlasts the skill by 0.1 s
+            v.left = (a.time_left() + 0.1).max(0.1);
             v.source = Some(i);
             v
         });
@@ -129,17 +122,12 @@ fn mark_hit(b: &mut Battle, i: usize, target: usize, hit: &mut DamageEvent, k: B
     }
 }
 
-// S2: one bind or slow for each enemy that survives the hit.
-fn bind_or_slow(b: &mut Battle, target: usize, hit: &DamageEvent) {
-    let i = b.hook_owner().unwrap();
-    if hit.source != Some(i) {
-        return;
-    }
+fn bind_or_slow(b: &mut Battle, i: usize, target: usize, hit: &DamageEvent, _: f64) {
     let Some(k) = kit(b, i) else {
         return;
     };
     if b.actors()[i].skill_definition().is_none_or(|s| s.id != S2)
-        || !hit.is_attack
+        || !hit.is_attack()
         || !b.actors()[target].is_enemy()
         || !b.actors()[target].alive
         || !b.actors()[i].active
@@ -200,9 +188,8 @@ fn install_owner(b: &mut Battle, owner: usize) {
         });
     }
     if k.crowd_scale > 0. {
-        h.on_damage_hit.on_owned(owner, 0, false, |b, j, hit| {
-            let i = b.hook_owner().unwrap();
-            if hit.source != Some(i) || !b.actors()[j].is_enemy() {
+        h.on_damage_hit.from_unit(owner, 0, false, |b, i, j, hit| {
+            if !b.actors()[j].is_enemy() {
                 return;
             }
             let k = kit(b, i).unwrap();
@@ -221,17 +208,14 @@ fn install_owner(b: &mut Battle, owner: usize) {
         });
     }
     if s3 {
-        h.on_damage_hit.on_owned(owner, 0, false, |b, j, hit| {
-            let i = b.hook_owner().unwrap();
-            if hit.source == Some(i) && b.actors()[j].is_enemy() {
+        h.on_damage_hit.from_unit(owner, 0, false, |b, i, j, hit| {
+            if b.actors()[j].is_enemy() {
                 mark_hit(b, i, j, hit, kit(b, i).unwrap());
             }
         });
     }
     if s2 {
-        h.on_damage_taken.on_owned(owner, 0, false, |b, j, hit, _| {
-            bind_or_slow(b, j, hit);
-        });
+        h.on_damage_taken.from_unit(owner, 0, false, bind_or_slow);
     }
     h.on_skill_open.on_owned(owner, 0, false, |b, i, sk| {
         if b.hook_owner() != Some(i) {
@@ -262,12 +246,8 @@ fn install_owner(b: &mut Battle, owner: usize) {
             a.put(Buff::new("billro:charged", json!({"atkPct": k.atk})));
         }
     });
-    // S3: ATK is updated once per full second.
-    h.on_skill_tick.on_owned(owner, 0, false, |b, i, sk| {
+    h.on_skill_tick.for_unit(owner, |b, i, sk| {
         let dt = b.dt();
-        if b.hook_owner() != Some(i) {
-            return;
-        }
         if sk.id != S3 {
             return;
         }
@@ -310,8 +290,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
             }
         }
     });
-    // On-hit effect of the alternate S2 (`sand_chains`).
-    h.on_attack_hit.on_owned(owner, 0, false, |b, i, j, _| {
+    h.on_attack_buffs.on_owned(owner, 0, false, |b, i, j, _| {
         if b.hook_owner() != Some(i) {
             return;
         }

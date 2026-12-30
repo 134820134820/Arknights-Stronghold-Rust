@@ -17,7 +17,7 @@ impl Split {
     }
     pub(super) fn death(self, b: &mut Battle, i: usize) {
         if !b.actors()[i].flag(Flag::Silence) {
-            b.replace_on_tile(i, self.delay, self.count, self.offset);
+            b.replace_on_tile(i, self.delay, self.count, self.offset, true);
         }
     }
 }

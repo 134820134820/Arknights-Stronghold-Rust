@@ -316,7 +316,7 @@ fn structured_bounty<'a>(
     draw_weighted(rng, list, &weights, count)
 }
 
-fn bounty_draft_cards(
+pub(crate) fn bounty_draft_cards(
     gd: &GameData,
     rng: &mut Rng,
     n: usize,
@@ -330,19 +330,14 @@ fn bounty_draft_cards(
     let enemy = |c: &Value| {
         c["enemyKey"]
             .as_str()
-            .is_some_and(|id| gd.enemy(id).is_some())
+            .is_some_and(|id| gd.enemy(id).is_some() && !gd.inactive_enemies.contains(id))
     };
     // The perfect-defense bounty pool.
     if kind == "training" {
         let pool: Vec<_> = all
             .iter()
             .filter(|c| {
-                c["payout"] == "perfect"
-                    && !c["series"].is_null()
-                    && enemy(c)
-                    && c["enemyKey"]
-                        .as_str()
-                        .is_some_and(|id| !gd.inactive_enemies.contains(id))
+                c["payout"] == "perfect" && !c["series"].is_null() && enemy(c)
             })
             .collect();
         return (0..n)
@@ -836,7 +831,7 @@ impl Match {
                 .iter()
                 .filter_map(|r| Some((r[0].as_str().filter(|id| free(id))?, number(&r[1]))))
                 .collect();
-            weighted_pick(&mut self.rng.meta, &pairs).map(|id| (*id).to_owned())
+            self.weighted_id(pairs)
         } else if !list.is_empty() {
             let list: Vec<_> = list
                 .iter()

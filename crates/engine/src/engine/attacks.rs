@@ -1,7 +1,128 @@
+use simcore_model::wave_content::FollowTiming;
 use super::*;
 use hooks::StrikeProfile;
+use simcore_model::combat::Throw;
+use simcore_model::heal_flight::HealFlight;
 use simcore_model::replacement_skill::Register;
+use simcore_model::wave_content::{Retarget, ShotWait};
 use std::cell::Cell;
+
+pub(super) type ShotAction = Box<dyn FnOnce(&mut Battle, Landing)>;
+
+enum Contact {
+    Whole(Option<ShotAction>),
+    Opening,
+    Later { last: bool },
+}
+
+enum SpellTargets {
+    Locked(Vec<(usize, u32)>),
+    Select(Retarget, Option<(usize, u32)>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Payload {
+    owner: Deployment,
+    pub(super) atk: f64,
+}
+
+impl Battle {
+    pub fn payload(&self, i: usize) -> Payload {
+        Payload { owner: self.deployed_ref(i), atk: self.actors[i].attack() }
+    }
+}
+
+impl Payload {
+    pub fn fly_from(
+        self, b: &mut Battle, from: (f64, f64), target: impl Into<EnemyShotTarget>, speed: f64, hit_dead: bool,
+        on_hit: impl Fn(&mut Battle, Option<usize>, f64, f64) + 'static,
+    ) -> u64 {
+        b.projectile_from(self.owner.0, from, target, speed, hit_dead, on_hit)
+    }
+
+    pub fn source(self, b: &Battle) -> Option<usize> { self.owner.live(b) }
+
+    pub fn attack(self, b: &Battle) -> f64 {
+        self.source(b).map_or(self.atk, |i| b.actors[i].attack())
+    }
+
+    pub fn hit(self, b: &Battle, kind: DamageType, amount: f64, path: DamagePath, ty: AttackType) -> DamageEvent {
+        let mut hit = DamageEvent::classified(self.source(b), kind, amount, path, ty);
+        hit.credit = Some(self.owner.0);
+        hit
+    }
+
+    pub fn status(self, b: &mut Battle, j: usize, status: Status, span: f64) {
+        b.apply_status(self.source(b), j, StatusEvent::new(status, span));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Landing {
+    pub point: (f64, f64),
+    pub(super) impact: UnitImpact,
+}
+
+impl UnitImpact {
+    fn payload(self) -> Payload {
+        let cast = self.attack();
+        Payload {
+            owner: Deployment(cast.source, cast.deployment),
+            atk: self.launch.map_or(0., |l| l.atk),
+        }
+    }
+}
+
+impl Landing {
+    pub fn attack(self) -> AttackCast { self.impact.attack() }
+    pub fn payload(self) -> Payload { self.impact.payload() }
+    pub fn source(self, b: &Battle) -> Option<usize> { self.payload().source(b) }
+
+    pub fn config<T: std::any::Any>(self, b: &Battle) -> Option<&T> {
+        b.actors[self.impact.attack().source].unit_config()
+    }
+
+    pub fn main_target(self) -> Option<usize> { self.impact.main_target() }
+    pub fn is_skill(self) -> bool { self.impact.is_skill() }
+    pub fn is_ranged(self) -> bool { self.impact.is_ranged() }
+    pub fn attack_scale(self) -> f64 { self.impact.attack_scale() }
+
+    pub(super) fn hit(self, b: &Battle, kind: DamageType, amount: f64, path: DamagePath, ty: AttackType) -> DamageEvent {
+        let mut hit = self.payload().hit(b, kind, amount, path, ty);
+        hit.is_skill = self.is_skill();
+        hit
+    }
+
+    pub fn damage(self, b: &Battle, kind: DamageType, scale: f64, path: DamagePath, ty: AttackType) -> DamageEvent {
+        let atk = b.shot_atk(self.impact.attack().source, self.impact);
+        self.hit(b, kind, atk * scale, path, ty)
+    }
+
+    pub fn strike(self, b: &Battle, kind: DamageType, scale: f64, path: DamagePath, ty: AttackType) -> DamageEvent {
+        self.impact.attack().bind(self.damage(b, kind, scale, path, ty))
+    }
+
+    pub fn status(self, b: &mut Battle, j: usize, status: Status, span: f64) {
+        self.payload().status(b, j, status, span);
+    }
+}
+
+impl Battle {
+    fn on_attack_landed(&mut self, i: usize, point: (f64, f64), impact: UnitImpact) {
+        let contact = Landing { point, impact };
+        if let Some(land) = self.actors[i].op.as_ref().and_then(|op| op.on_landing) {
+            land(self, contact);
+        } else if let Some(land) = self.actors[i].wave.on_landing
+            && let Some(enemy) = self.actors[i].enemy.clone()
+            && let Some(ability) = &enemy.ability
+        {
+            land(self, contact, enemy.dmg_type, ability);
+        }
+        if contact.source(self).is_some() {
+            self.on_live_attack_landed(i, point, impact);
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct FlyingAttack {
@@ -12,17 +133,42 @@ pub(super) struct FlyingAttack {
 }
 
 impl FlyingAttack {
-    fn hit(self, battle: &mut Battle, source: usize, target: Option<usize>, (x, y): (f64, f64)) {
-        if let Some(target) = target {
-            battle.strike(
-                source,
-                target,
-                self.kind,
-                self.scale,
-                self.hits,
-                self.impact,
-                Default::default(),
-            );
+    fn record_launch(&mut self, b: &Battle, i: usize) {
+        let a = &b.actors[i];
+        self.impact.path = AttackPath::Ranged;
+        self.impact.launch = Some(unit_runtime::Launch {
+            atk: a.s.atk,
+            shock_gap: b.shock_gap(i),
+            fixed: self.impact.is_skill() && a.skill_definition().is_some_and(|k| k.attack.cached_atk),
+        });
+    }
+
+    fn hit(
+        self, battle: &mut Battle, source: usize, target: Option<usize>, (x, y): (f64, f64),
+        on_hit: Option<ShotAction>,
+    ) {
+        if let Some(splash) = battle.actors[source].wave.splash
+            && let Some(enemy) = battle.actors[source].enemy.clone()
+            && let Some(ability) = &enemy.ability
+        {
+            let mut impact = self.impact;
+            impact.attack_scale = self.scale;
+            impact.main_target = target;
+            splash(battle, Landing { point: (x, y), impact }, self.kind, ability);
+        }
+        let gone = battle.launcher_gone(source, self.impact);
+        if let Some(j) = target && !gone {
+            battle.strike(source, j, self.kind, self.scale, self.hits, self.impact, Contact::Whole(on_hit));
+            return;
+        }
+        if let Some(action) = on_hit {
+            let mut impact = self.impact;
+            impact.attack_scale = self.scale;
+            impact.main_target = target;
+            action(battle, Landing { point: (x, y), impact });
+        }
+        if gone {
+            self.hit_alone(battle, source, target, (x, y));
             return;
         }
         let mut impact = self.impact;
@@ -30,33 +176,48 @@ impl FlyingAttack {
         if impact.splash > 0. {
             battle.on_attack_begin(source);
             let actor = &battle.actors[source];
-            let amount = actor.s.atk * (self.scale * actor.mul(Attr::AtkScaleMul));
+            let scale = self.scale * actor.mul(Attr::AtkScaleMul);
+            let amount = battle.shot_atk(source, impact) * scale;
             battle.splash(source, None, (x, y), impact, self.kind, amount);
-            battle.schedule_aftershocks(source, (x, y));
+            battle.schedule_aftershocks(source, (x, y), impact);
         }
         // An arriving shot still triggers its landing effects when it has lost its target.
         impact.attack_scale = self.scale;
         battle.on_attack_landed(source, (x, y), impact);
+    }
+
+    /// A projectile whose owner left uses its launch ATK without the owner’s talents.
+    fn hit_alone(self, battle: &mut Battle, source: usize, target: Option<usize>, point: (f64, f64)) {
+        let mut impact = self.impact;
+        impact.attack_scale = self.scale;
+        impact.main_target = target;
+        let amount = battle.shot_atk(source, impact) * self.scale;
+        if let Some(j) = target {
+            let ranged = battle.actors[source].op.as_ref().is_some_and(|c| c.profile.ranged_scale.is_some());
+            let scale = if ranged { battle.unit_attack_scale(source, j, impact) } else { 1. };
+            for _ in 0..self.hits {
+                if !battle.actors[j].alive {
+                    break;
+                }
+                let damage = Landing { point, impact }.strike(
+                    battle, self.kind, self.scale * scale, DamagePath::Ranged, AttackType::Normal,
+                );
+                battle.deal_damage(j, damage);
+            }
+        }
+        if impact.splash > 0. {
+            battle.splash(source, target, point, impact, self.kind, amount);
+        }
+        battle.schedule_aftershocks(source, point, impact);
+        battle.on_attack_landed(source, point, impact);
     }
 }
 
 /// The originating attack and deployment are carried across every leg of a boomerang.
 #[derive(Clone)]
 pub struct ReturningAttack {
-    source: usize,
-    deployment: u32,
     damage: FlyingAttack,
     sent_back: Rc<Cell<bool>>,
-}
-
-/// Position of a return leg, retained through the tick in which it reaches home.
-#[derive(Clone, Debug)]
-pub struct ReturnProgress(Rc<Cell<((f64, f64), bool)>>);
-
-impl ReturnProgress {
-    pub fn position(&self) -> ((f64, f64), bool) {
-        self.0.get()
-    }
 }
 
 impl ReturningAttack {
@@ -64,49 +225,69 @@ impl ReturningAttack {
         self.damage.impact.is_skill()
     }
 
-    pub fn attack_id(&self) -> Option<u32> {
-        self.damage.impact.source_attack
+    pub fn attack(&self) -> AttackCast {
+        self.damage.impact.attack()
     }
 
+    pub fn payload(&self) -> Payload { self.damage.impact.payload() }
+
     pub fn home(&self, battle: &Battle) -> bool {
-        let actor = &battle.actors[self.source];
-        actor.alive && actor.seq == self.deployment
+        self.payload().source(battle).is_some()
     }
 
     pub fn hit(&self, battle: &mut Battle, target: usize, point: (f64, f64)) {
-        self.damage.hit(battle, self.source, Some(target), point);
+        self.damage.hit(battle, self.attack().source, Some(target), point, None);
     }
 
-    // Start the return flight, at most once per throw.
-    pub fn come_back(&self, battle: &mut Battle, point: (f64, f64)) -> Option<ReturnProgress> {
-        if !self.home(battle) || self.sent_back.replace(true) {
-            return None;
-        }
+    pub fn come_back(&self, battle: &mut Battle, point: (f64, f64)) {
+        self.start_return(battle, point, None);
+    }
+
+    pub fn return_through(
+        &self, battle: &mut Battle, point: (f64, f64), radius: f64,
+        hit: impl Fn(&mut Battle, usize) + 'static,
+    ) {
+        self.start_return(battle, point, Some(Sweep {
+            radius,
+            hit: Vec::new(),
+            on_meet: Rc::new(move |b, j, _, _| { hit(b, j); false }),
+        }));
+    }
+
+    fn start_return(&self, b: &mut Battle, point: (f64, f64), mut sweep: Option<Sweep>) {
+        let Some(source) = self.payload().source(b) else { return };
+        if self.sent_back.replace(true) { return }
         let flight = self.clone();
-        let progress = ReturnProgress(Rc::new(Cell::new((
-            point,
-            point == battle.actors[self.source].position(),
-        ))));
-        battle.projectile_from(
-            self.source,
-            point,
-            self.source,
-            3.75, // return speed, tiles per second
-            true,
-            move |battle, _, x, y| {
-                if flight.home(battle) {
-                    let out = &mut battle.actors[flight.source].boomerangs_out.1;
-                    if *out > 0 {
-                        *out -= 1;
-                        battle.on_boomerang_caught(flight.source, &flight, (x, y));
-                    }
-                }
-            },
-        );
-        if let Some(shot) = battle.shots.last_mut() {
-            shot.return_progress = Some(progress.clone());
+        if let Some(sweep) = &mut sweep {
+            sweep.foes(b, point);
+            if !self.home(b) { return }
         }
-        Some(progress)
+        self.payload().fly_from(b, point, source, 3.75, true, move |b, _, x, y| {
+            if flight.home(b) {
+                let out = &mut b.actors[source].boomerangs_out.1;
+                if *out > 0 {
+                    *out -= 1;
+                    b.on_boomerang_caught(source, &flight, (x, y));
+                }
+            }
+        });
+        if let ShotImpact::Skill { sweep: slot, .. } = &mut b.shots.last_mut().unwrap().impact {
+            *slot = sweep;
+        }
+    }
+}
+
+impl Sweep {
+    fn meet(&mut self, b: &mut Battle, j: usize, (x, y): (f64, f64)) -> bool {
+        if self.hit.contains(&j) || !b.actors[j].alive { return false }
+        self.hit.push(j);
+        (self.on_meet)(b, j, x, y)
+    }
+
+    fn foes(&mut self, b: &mut Battle, point: (f64, f64)) -> bool {
+        use super::targeting::Aim;
+        let aim = Aim { can_hit_fly: true, ..Aim::default() };
+        b.collider_targets(point, self.radius, aim).into_iter().any(|j| self.meet(b, j, point))
     }
 }
 
@@ -149,6 +330,8 @@ struct HealShot {
     sp: Option<f64>,
     /// A recovery cast: (camouflage and heal-over-time seconds, heal-over-time ATK scale).
     recovery: Option<(f64, f64)>,
+    /// The healer's deployment and ATK at launch.
+    launch: (u32, f64),
 }
 
 /// Which of its clips a unit's attack plays.
@@ -198,29 +381,26 @@ impl Actor {
             return;
         }
         if self.attack_cycle() {
-            self.cd_period = self.interval();
-            self.cd = if wait_first { self.cd_period } else { 0. };
+            self.cd.period = self.interval();
+            self.wait_for_attack(if wait_first { self.cd.period } else { 0. });
             return;
         }
         let wind = self.attack_lead();
-        self.cd = if wait_first {
-            self.attack_period() + wind
-        } else {
-            wind
-        };
+        self.wait_for_attack(if wait_first { self.attack_period() + wind } else { wind });
     }
     /// The basic attack, or a skill picked in its place, can begin on the enemy's coming turn. The clock is the one
     /// `enemy_attack_step` is about to advance.
     pub fn attack_due(&self, now: f64) -> bool {
         if !self.attack_cycle() {
             let (wind, dt) = (self.attack_lead(), self.dt());
-            return self.cd <= 1e-9 || (self.cd > wind + 1e-9 && self.cd - dt <= wind + 1e-9);
+            let cd = self.attack_cooldown();
+            return cd <= 1e-9 || (cd > wind + 1e-9 && cd - dt <= wind + 1e-9);
         }
         if self.swinging || !self.left_attack(now) {
             return false;
         }
-        let left = countdown(self.cd, self.dt());
-        self.cd <= 0.
+        let left = self.cd.wait.left(self.attack_turn + 1, self.dt());
+        self.cooldown_elapsed()
             || self.cast_ends(now)
                 && !self.swing_free
                 && (left <= 0. || left < HALF_FRAME && self.cast_timed && (self.cast_seconds - self.interval()).abs() < 1e-6)
@@ -258,17 +438,21 @@ impl Actor {
         self.attrs.slow_down.clamp(0.03, 4.)
     }
 
+    /// A feared enemy flees when it has no attack target.
     fn enemy_attack_disabled(&self) -> bool {
-        self.flag(Flag::Fear)
-            || self.flag(Flag::Disarm)
-            || (self.flag(Flag::Tremble) && self.blocker.is_some())
+        self.flag(Flag::Disarm)
+    }
+
+    /// 战栗 prevents a blocked enemy’s basic attacks. Skills remain available.
+    fn combat_barred(&self) -> bool {
+        self.blocker.is_some() && self.flag(Flag::Tremble)
     }
 
     /// Interrupt the enemy's basic attack under way: its strike does not come. As with a stun, the cooldown
     /// keeps its progress.
     pub fn interrupt_swing(&mut self) {
         self.swinging = false;
-        self.swing.clear();
+        self.swing = SwingTargets::default();
         self.cut_attack(f64::NEG_INFINITY);
         self.palsy_deadline = f64::INFINITY;
     }
@@ -295,6 +479,13 @@ fn selects_at_strike(timing: Option<&simcore_model::wave_content::AttackTiming>)
     timing.is_some_and(|t| t.select != 0)
 }
 
+fn keep_input(targets: &mut Vec<usize>, input: Option<usize>) {
+    if let Some(j) = input.filter(|j| !targets.contains(j)) {
+        targets.pop();
+        targets.push(j);
+    }
+}
+
 impl Battle {
     /// Visit the current flights in dispatch order. Write speed and max_age or return false to remove the shot.
     pub fn edit_projectiles(&mut self, mut edit: impl FnMut(&mut hooks::ProjectileStep) -> bool) {
@@ -317,8 +508,8 @@ impl Battle {
         }
         self.slide_to_stand(i);
         let now = self.time();
+        let unbalanced = self.balance_turn(i);
         let a = &self.actors[i];
-        let unbalanced = now < a.unbalance_until - 1e-9;
         let stunned = a.flag(Flag::Stun);
         let winding = self.enemy_attack_step(i, now, stunned, unbalanced);
         if !self.actors[i].alive {
@@ -332,6 +523,7 @@ impl Battle {
             if !self.actors[i].held_through_stun {
                 self.actors[i].held_turns = 0;
             }
+            self.advance(i, true);
             return;
         }
         // An enemy that cannot be blocked lets go of its blocker. The blocker's side (losing the ability to
@@ -344,24 +536,24 @@ impl Battle {
             {
                 self.unblock(i);
             } else {
+                self.advance(i, true);
                 return;
             }
         }
-        if now < self.actors[i].pause_until {
-            return;
-        }
-        if self.actors[i].flag(Flag::NoMove) {
-            self.actors[i].moving = false;
+        if now < self.actors[i].pause_until || self.actors[i].flag(Flag::NoMove) {
+            self.advance(i, true);
             return;
         }
         // Fear is checked after the attack: a retaliation can apply it before this same enemy
         // takes its movement step.
         if self.actors[i].flag(Flag::Fear) && !self.actors[i].hidden {
-            if unbalanced || self.actors[i].flag(Flag::Unbalanced) {
+            let a = &self.actors[i];
+            if winding || held || a.stand > now || unbalanced || a.flag(Flag::Unbalanced) {
                 self.actors[i].moving = false;
             } else {
                 self.move_feared(i);
             }
+            self.tick_astray(i);
             return;
         }
         if self.actors[i].fear_move.take().is_some() {
@@ -376,19 +568,18 @@ impl Battle {
         self.advance(i, standing);
     }
     /// Tick the attack clock even when no attack can start. Return whether a
-    /// ranged wind-up currently holds the enemy on its route.
+    /// wind-up currently holds the enemy on its route.
     fn enemy_attack_step(&mut self, i: usize, now: f64, stunned: bool, unbalanced: bool) -> bool {
         let a = &mut self.actors[i];
         // Most enemies on most frames: walking, the attack ready, and nobody blocking them to strike.
         if !(stunned || unbalanced || a.hidden || a.swinging || a.cast_timed)
-            && a.cd <= 0.
+            && a.cooldown_elapsed()
             && a.blocker.is_none()
             && a.wave.attack_profile.is_none()
             && a.wave.attack_turn.is_none()
             && a.pending_mode.is_none()
-            && a.swing.is_empty()
+            && a.swing.targets.is_empty()
             && a.palsy_deadline == f64::INFINITY
-            && a.palsy_cast_deadline == f64::INFINITY
             && a.enemy.as_ref().is_some_and(|d| {
                 d.melee && d.dmg_type != DamageType::Heal && !d.own_combat_cooldown(a.enemy_mode)
             })
@@ -399,31 +590,20 @@ impl Battle {
         let frame = self.frame();
         let a = &mut self.actors[i];
         let d = a.enemy.clone().unwrap();
-        let wave = a.enemy_attack_profile();
-        // The blocked and the unblocked attack each restart their own cooldown, and an attack under way ends before the
-        // enemy turns to the other.
-        let mut ready = a.cd <= 0.;
-        // The attack cooldown runs on through a stun. The stun drops the wind-up without resetting the cooldown.
-        let prev = a.cd;
-        if !a.hidden && a.cd > 0. {
-            a.cd = countdown(a.cd, a.dt());
-        }
-        if (prev > 0. || a.cast_timed) && !a.swinging && a.cast_ends(now) {
+        let mut wave = a.enemy_attack_profile();
+        // Hidden enemies pause both attack clocks. Stun interrupts the wind-up while both clocks advance.
+        let (previous, turn) = (a.cd.wait, a.attack_turn);
+        let (mut ready, other_ready) = a.advance_attacks(!a.hidden);
+        if (!ready || a.cast_timed) && !a.swinging && a.cast_ends(now) {
             a.end_cast_cooldown();
-            ready |= a.cd <= 0. && !a.swing_free;
+            ready |= a.cooldown_elapsed() && !a.swing_free;
         }
         if d.own_combat_cooldown(a.enemy_mode) {
-            let other_ready = a.other_cd.0 <= 0.;
-            if !a.hidden {
-                a.other_cd.0 = countdown(a.other_cd.0, a.dt());
-            }
             if a.blocker.is_some() != a.cd_of_combat
                 && (stunned || (!a.swinging && a.held_turns == 0 && now >= a.attack_state_until - 1e-9))
             {
                 a.cd_of_combat = !a.cd_of_combat;
-                let clock = (a.cd, a.cd_period);
-                (a.cd, a.cd_period) = a.other_cd;
-                a.other_cd = clock;
+                std::mem::swap(&mut a.cd, &mut a.other_cd);
                 ready = other_ready;
             }
         }
@@ -434,7 +614,7 @@ impl Battle {
         let settles = a.pending_mode.is_some();
         if settles {
             // The mode it is leaving says whether the attack can begin.
-            ready = if a.attack_cycle() { ready && a.left_attack(now) } else { a.cd <= a.attack_lead() + 1e-9 };
+            ready = if a.attack_cycle() { ready && a.left_attack(now) } else { a.attack_cooldown() <= a.attack_lead() + 1e-9 };
             a.settle_enemy_mode(now, ready);
         }
         if stunned || a.hidden || unbalanced || a.blocker.is_none() {
@@ -442,7 +622,7 @@ impl Battle {
         }
         if a.swinging && (stunned || a.hidden || unbalanced) {
             a.swinging = false;
-            a.swing.clear();
+            a.swing = SwingTargets::default();
         }
         if !stunned && !a.hidden && !unbalanced {
             if wave.suppress || d.dmg_type == DamageType::None || a.s.atk <= 0. {
@@ -453,19 +633,7 @@ impl Battle {
                     a.cut_attack(now);
                 }
                 a.swinging = false;
-                a.swing.clear();
-            }
-        }
-        // Palsy also catches a skill cast in the attack's place: if the cast still runs 2 s after it began,
-        // the palsy interrupts it.
-        if self.actors[i].palsy_cast_deadline.is_finite() {
-            if self.actors[i].held_turns == 0 {
-                self.actors[i].palsy_cast_deadline = f64::INFINITY;
-            } else if now + 1e-9 >= self.actors[i].palsy_cast_deadline {
-                self.actors[i].palsy_cast_deadline = f64::INFINITY;
-                if self.interrupt_palsy(i) {
-                    self.actors[i].set_held_turns(0);
-                }
+                a.swing = SwingTargets::default();
             }
         }
         let a = &self.actors[i];
@@ -492,7 +660,7 @@ impl Battle {
                     && a.blocker.is_none()
                     && d.dmg_type != DamageType::Heal
                     && !a.swinging
-                    && a.swing.is_empty()
+                    && a.swing.targets.is_empty()
                     && a.palsy_deadline == f64::INFINITY))
         {
             return false;
@@ -520,8 +688,14 @@ impl Battle {
         // the skill. One whose attack is empty while unblocked does the same, and its cooldown, which belongs
         // to the blocked attack, is left alone.
         let empty_attack = a.wave.empty_attack && a.blocker.is_none();
-        let attack_ready = empty_attack
-            || !a.swinging && if cycle.is_some() { ready } else { a.cd <= wind + 1e-9 };
+        let attack_ready = !a.swinging
+            && if empty_attack {
+                a.left_attack(now)
+            } else if cycle.is_some() {
+                ready
+            } else {
+                a.attack_cooldown() <= wind + 1e-9
+            };
         if let Some((attack_turn, ability)) = skill
             && a.held_turns == 0
             // the timed cycle starts its next attack on the frame it is ready whatever the stand after the last hit
@@ -532,51 +706,59 @@ impl Battle {
             let own_only = !may_attack
                 || empty_attack
                 || self
-                    .enemy_main_targets(i, radius, d.no_air_targets, wave)
+                    .enemy_main_targets(i, radius, self.attacks_ground_only(i), wave)
                     .next()
                     .is_none();
             if let Some(clip) = attack_turn(self, i, ability, own_only) {
                 let a = &mut self.actors[i];
                 if may_attack && !empty_attack {
                     let (iv, period) = (a.interval(), a.attack_period());
-                    (a.cd, a.cd_period) = if cycle.is_some() { (iv, iv) } else { (period + wind, period) };
+                    let (left, period) = if cycle.is_some() { (iv, iv) } else { (period + wind, period) };
+                    a.cd.period = period;
+                    a.wait_for_attack(left);
                 }
                 a.swinging = false;
-                a.swing.clear();
+                a.swing = SwingTargets::default();
                 a.hold_turns(cast_turns(a.frame(), clip));
-                let palsied = a.attrs.has_palsy;
-                a.palsy_cast_deadline = if palsied && clip > 0. {
-                    now + 2.
-                } else {
-                    f64::INFINITY
-                };
                 return false;
             }
             // A skill that declined to cast may still have changed its owner.
             let a = &self.actors[i];
             may_attack = !a.hidden && !a.enemy_attack_disabled() && has_attack(a);
+            wave = a.enemy_attack_profile();
         }
         let a = &self.actors[i];
-        if may_attack {
+        if may_attack && (a.swinging || !a.combat_barred()) {
             if d.dmg_type == DamageType::Heal {
-                if a.cd <= 0. && (ready || cycle.is_none()) {
+                if a.cooldown_elapsed() && (ready || cycle.is_none()) {
                     self.enemy_heal(i, d.range_radius);
                 }
             } else if if cycle.is_some() {
                 !a.swinging && !ready
             } else {
-                a.cd > wind + 1e-9
+                a.attack_cooldown() > wind + 1e-9
             } {
                 self.actors[i].swinging = false;
-                self.actors[i].swing.clear();
+                self.actors[i].swing = SwingTargets::default();
             } else {
                 // A skill cast occupies the attack turn: the main attack starts only once the cast is over.
                 if !a.swinging && a.held_turns == 0 {
                     let mut tg: Vec<_> = self
-                        .enemy_main_targets(i, radius, d.no_air_targets, wave)
+                        .enemy_main_targets(i, radius, self.attacks_ground_only(i), wave)
                         .collect();
-                    if !tg.is_empty() && !selects_at_strike(cycle) {
+                    if selects_at_strike(cycle) {
+                        // only the input target: the attack finds its targets at the strike
+                        self.sort_enemy_attack_targets(i, &mut tg);
+                        tg.truncate(1);
+                    } else if !tg.is_empty() {
                         self.lock_enemy_targets(i, wave, &mut tg);
+                    }
+                    if !tg.is_empty() && let Some(ability) = self.actors[i].enemy_ability().cloned() {
+                        let mode = self.actors[i].enemy_mode;
+                        (self.registry.waves.attack_begins)(self, i, &ability);
+                        if self.actors[i].enemy_mode != mode {
+                            return false;
+                        }
                     }
                     if let Some(t) = cycle.filter(|_| !tg.is_empty()) {
                         let t = if in_streak { t.continued() } else { *t };
@@ -584,17 +766,19 @@ impl Battle {
                         let a = &mut self.actors[i];
                         a.swing_timing = Some(t);
                         a.attack_streak = Some(a.seq);
-                        a.cd_period = iv;
-                        a.cd = a.cd.max(iv);
+                        a.cd.period = iv;
+                        a.wait_for_attack(a.attack_cooldown().max(iv));
                         a.strike_tick = self.tick + t.strike_ticks(frame, iv, slow);
                         a.cast_timed = !t.group;
                         a.cast_seconds = t.swing(iv, slow).1;
-                        a.swing_free = a.blocker.is_none() && !a.fixed_device;
                         a.attack_state_until = now + f64::from(t.cast_ticks(frame, iv, slow)) * frame.seconds;
-                    } else if !tg.is_empty() && prev < wind {
-                        self.actors[i].cd = wind;
+                    } else if !tg.is_empty() && previous.left(turn, frame.seconds) < wind {
+                        self.actors[i].wait_for_attack(wind);
                     }
-                    // An attack begun under palsy is interrupted after 2 s if its strike has not come first.
+                    if !tg.is_empty() {
+                        let a = &mut self.actors[i];
+                        a.swing_free = a.blocker.is_none() && !a.fixed_device;
+                    }
                     let palsied = self.actors[i].attrs.has_palsy;
                     self.actors[i].palsy_deadline = if palsied && !tg.is_empty() {
                         now + 2.
@@ -602,7 +786,10 @@ impl Battle {
                         f64::INFINITY
                     };
                     self.actors[i].swinging = !tg.is_empty();
-                    self.actors[i].swing = self.lock(&tg);
+                    self.actors[i].swing = SwingTargets {
+                        targets: self.lock(&tg),
+                        missed: !tg.is_empty() && self.roll_miss(i, d.dmg_type),
+                    };
                 }
                 if self.actors[i].swinging
                     && now + 1e-9 >= self.actors[i].palsy_deadline
@@ -610,29 +797,28 @@ impl Battle {
                 {
                     let a = &mut self.actors[i];
                     a.swinging = false;
-                    a.swing.clear();
+                    a.swing = SwingTargets::default();
                     a.palsy_deadline = f64::INFINITY;
                 }
                 // With known attack timing, end the pre-cast wait early if
                 // every locked target has already died.
                 if cycle.is_some_and(|t| t.interrupt)
                     && self.actors[i].swinging
-                    && !self.actors[i].swing.iter().any(|&target| self.stands(target))
+                    && !self.actors[i].swing.targets.iter().any(|&target| self.stands(target))
                 {
                     let a = &mut self.actors[i];
                     a.swinging = false;
-                    a.swing.clear();
+                    a.swing = SwingTargets::default();
                     a.cut_attack(now);
-                    a.cd = 0.;
+                    a.cd.wait = Deadline::default();
                 }
-                if !self.actors[i].swing.is_empty() {
+                if !self.actors[i].swing.targets.is_empty() {
                     if if cycle.is_some() {
                         self.tick < self.actors[i].strike_tick
                     } else {
-                        self.actors[i].cd > 0.
+                        !self.actors[i].cooldown_elapsed()
                     } {
-                        winding =
-                            radius > 0. && self.actors[i].blocker.is_none() && !d.attack_moves;
+                        winding = !d.attack_moves;
                     } else {
                         self.actors[i].swinging = false;
                         self.enemy_attack(i, radius, wave);
@@ -663,6 +849,11 @@ impl Battle {
         }
     }
 
+    fn attacks_ground_only(&self, i: usize) -> bool {
+        let a = &self.actors[i];
+        a.enemy_definition().is_some_and(|d| d.no_air_targets || d.ground_only_modes >> a.enemy_mode & 1 == 1)
+    }
+
     fn enemy_target_count(&self, i: usize, wave: EnemyAttackProfile) -> usize {
         let base = wave.max_targets.unwrap_or(1) as f64;
         (base + self.actors[i].add(Attr::MaxTargets).floor()).max(1.) as usize
@@ -670,32 +861,39 @@ impl Battle {
 
     fn enemy_attack(&mut self, i: usize, radius: f64, wave: EnemyAttackProfile) {
         let d = self.actors[i].enemy.clone().unwrap();
-        let locked = std::mem::take(&mut self.actors[i].swing);
-        // A target locked as the attack began is struck while it lives, out of reach or no longer selectable. An attack
-        // that takes its targets at the strike wants them selectable, except the blocker: an enemy swings at a unit
-        // still in its entrance and does it no harm.
-        let picks = selects_at_strike(self.actors[i].swing_timing.as_ref());
-        let still = |b: &Self, j: usize| {
-            b.actors[j].alive
-                && (!picks && !b.actors[j].hidden
-                    || (b.actors[i].blocker == Some(j) && !(radius > 0. && wave.block_free))
-                    || b.enemy_can_target(i, j, radius > 0.))
+        let SwingTargets { targets: mut locked, missed } = std::mem::take(&mut self.actors[i].swing);
+        locked.retain(|&target| self.stands(target));
+        let locked = locked.into_iter().map(|(j, _)| j);
+        let aim = self.actors[i].swing_timing.filter(|t| t.select != 0).map(|t| t.aim);
+        let mut tg: Vec<_> = match aim {
+            None => locked
+                .filter(|&j| {
+                    let blocks = self.actors[i].blocker == Some(j) && !(radius > 0. && wave.block_free);
+                    !self.actors[j].hidden || blocks
+                })
+                .collect(),
+            Some(aim @ (Retarget::Search | Retarget::Keep)) => {
+                let mut found: Vec<_> = self
+                    .enemy_main_targets(i, radius, self.attacks_ground_only(i), wave)
+                    .collect();
+                if !found.is_empty() {
+                    self.lock_enemy_targets(i, wave, &mut found);
+                }
+                if aim == Retarget::Keep {
+                    keep_input(&mut found, { locked }.next());
+                }
+                found
+            }
+            Some(_) => locked.collect(),
         };
-        let mut tg: Vec<_> = locked
-            .into_iter()
-            .filter(|&target| self.stands(target) && still(self, target.0))
-            .map(|(j, _)| j)
-            .collect();
-        if tg.is_empty() {
-            // If no target survives until impact, end the cast and
-            // clear its cooldown. The attack remains available.
-            let now = self.time();
-            self.actors[i].cut_attack(now);
-            self.actors[i].cd = 0.;
+        let fire_at_tile = tg.is_empty() && wave.no_target == NoTarget::FireAtTile;
+        if tg.is_empty() && !fire_at_tile {
+            if wave.no_target == NoTarget::Cancel {
+                let now = self.time();
+                self.actors[i].cut_attack(now);
+                self.actors[i].cd.wait = Deadline::default();
+            }
             return;
-        }
-        if picks {
-            self.lock_enemy_targets(i, wave, &mut tg);
         }
         self.on_enemy_attack_start(i, &mut tg);
         if !self.actors[i].alive || self.actors[i].flag(Flag::Stun) {
@@ -715,7 +913,7 @@ impl Battle {
             hits: 1,
             splash_radius: 0.,
             ranged: shot_speed.is_some(),
-            projectile: Projectile::Orb,
+            projectile: Projectile::None,
             priority: None,
             max_targets: self.enemy_target_count(i, wave),
             defer_hit: false,
@@ -724,12 +922,12 @@ impl Battle {
             bonus_arts_scale: 0.,
         };
         self.on_before_attack(i, &mut tg, false, &mut profile);
-        if tg.is_empty() || !self.actors[i].alive {
+        if (tg.is_empty() && !fire_at_tile) || !self.actors[i].alive {
             return;
         }
-        tg.retain(|&j| still(self, j));
+        tg.retain(|&j| self.actors[j].alive);
         self.record_skill_attack(i);
-        let volley = Some(self.actors[i].attacks);
+        let cast = self.released_attack(i, missed);
         let deployments = self.lock(&tg);
         for &j in &tg {
             if profile.defer_hit {
@@ -737,7 +935,7 @@ impl Battle {
             }
             if let Some(speed) = shot_speed {
                 let mut impact = UnitImpact::default();
-                impact.source_attack = volley;
+                impact.cast = Some(cast);
                 impact.splash = profile.splash_radius;
                 self.launch(
                     i,
@@ -754,21 +952,40 @@ impl Battle {
                         break;
                     }
                     self.attack_damage_with_skill(
-                        i,
+                        cast,
                         j,
                         profile.damage,
                         self.actors[i].s.atk * profile.attack_scale,
                         AttackPath::Melee,
                         false,
-                        volley,
                     );
                 }
             }
         }
-        self.on_attack(i, &tg, false, Some(&deployments));
+        self.on_attack(i, &tg, false, Some((cast, &deployments)));
+        let a = &self.actors[i];
+        let second = a.swing_timing.filter(|_| a.attack_cycle()).map_or(0, |t| {
+            t.follow_ticks(self.frame(), a.interval(), a.slow_down()).delay(1)
+        });
+        if second > 0 {
+            let (owner, mode, scale) = (a.seq, a.enemy_mode, profile.attack_scale);
+            self.after_effect(f64::from(second) * self.dt(), false, move |b| {
+                let a = &b.actors[i];
+                if !a.alive || a.seq != owner || a.enemy_mode != mode || a.attack_state_until < b.time() - 1e-9 {
+                    return;
+                }
+                for target in deployments {
+                    if b.stands(target) && b.actors[i].alive {
+                        let amount = b.actors[i].s.atk * scale;
+                        b.attack_damage_with_skill(cast, target.0, profile.damage, amount, AttackPath::Melee, false);
+                    }
+                }
+            });
+        }
         if !self.actors[i].attack_cycle() {
-            // without attack timing the cooldown restarts at the strike; otherwise it started with the attack
-            self.actors[i].cd = self.actors[i].attack_period();
+            // This attack starts its cooldown on the strike.
+            let a = &mut self.actors[i];
+            a.wait_for_attack(a.attack_period());
         }
         if d.attack_moves {
             return;
@@ -845,7 +1062,7 @@ impl Battle {
         if !a.is_default_ally() || !a.alive || a.hidden {
             return false;
         }
-        if a.flag(Flag::Untargetable) || a.flag(Flag::Sleep) {
+        if a.flag(Flag::Untargetable) || a.flag(Flag::Invulnerable) || a.flag(Flag::Sleep) {
             return false;
         }
         if ranged
@@ -856,6 +1073,34 @@ impl Battle {
         }
         !a.flag(Flag::Liftoff) || self.actors[i].is_flying()
     }
+    pub fn linked_projectile(
+        &mut self,
+        source: usize,
+        target: usize,
+        speed: f64,
+        hit: impl Fn(&mut Battle, usize, usize, (f64, f64)) + 'static,
+    ) -> u64 {
+        self.linked_projectile_from(source, self.actors[source].position(), target, speed, hit)
+    }
+
+    pub fn linked_projectile_from(
+        &mut self,
+        source: usize,
+        from: (f64, f64),
+        target: usize,
+        speed: f64,
+        hit: impl Fn(&mut Battle, usize, usize, (f64, f64)) + 'static,
+    ) -> u64 {
+        let owner = self.deployed_ref(source);
+        let id = self.projectile_from(source, from, target, speed, false, move |b, target, x, y| {
+            if let (Some(i), Some(j)) = (owner.live(b), target) {
+                hit(b, i, j, (x, y));
+            }
+        });
+        self.shots.last_mut().unwrap().bound = Some(owner.1);
+        id
+    }
+
     /// Kit projectile fired from an actor or a previous landing point.
     pub fn projectile_from(
         &mut self,
@@ -879,7 +1124,7 @@ impl Battle {
         &mut self,
         i: usize,
         j: usize,
-        speed: f64,
+        throw: impl Into<Throw>,
         scale: f64,
         kind: DamageType,
         hits: usize,
@@ -889,7 +1134,7 @@ impl Battle {
             i,
             Some(j),
             self.actors[j].position(),
-            speed,
+            throw.into(),
             FlyingAttack {
                 kind,
                 scale,
@@ -906,7 +1151,7 @@ impl Battle {
         let Some(k) = c.skill.as_ref().filter(|k| k.attack.emit_to_input_position) else {
             return;
         };
-        let Some(speed) = k.attack.projectile.unwrap_or(c.profile.projectile).speed() else {
+        let Some(throw) = self.attack_projectile(i, k.attack.projectile, false).throw() else {
             return;
         };
         let mut damage = FlyingAttack {
@@ -917,8 +1162,8 @@ impl Battle {
         };
         self.end_attack_cast(i);
         self.record_skill_attack(i);
-        damage.impact.source_attack = Some(self.actors[i].attacks);
-        self.launch_attack(i, None, point, speed, damage);
+        damage.impact.cast = Some(self.released_attack(i, false));
+        self.launch_attack(i, None, point, throw, damage);
         self.emit_skill_attack(i, &[]);
         self.on_skill_attack_performed(i, &[]);
         self.on_attack_end(i);
@@ -929,19 +1174,22 @@ impl Battle {
         i: usize,
         target: Option<usize>,
         (tx, ty): (f64, f64),
-        speed: f64,
+        Throw { speed, wait }: Throw,
         mut damage: FlyingAttack,
     ) {
+        damage.record_launch(self, i);
         let a = &self.actors[i];
-        damage.impact.path = AttackPath::Ranged;
         self.next_skill_shot += 1;
-        let bound = damage.impact.is_skill()
-            && a.skill_definition().is_some_and(|k| k.stops_with_source);
+        let bound = damage.impact.is_skill() && a.skill_definition().is_some_and(|k| k.stops_with_source)
+            || self.attack_state(i).is_some_and(|(_, t)| t.is_some_and(|t| t.bound))
+            || a.enemy.as_ref().is_some_and(|d| d.shot_bound(a.enemy_mode, a.cd_of_combat));
         self.shots.push(Shot {
             bound: bound.then_some(a.seq),
+            launched: self.tick,
             source: Some(i),
             removable: true,
-            hit_dead: damage.impact.splash > 0.,
+            // Resolve the impact at a lost target’s last position.
+            hit_dead: true,
             tx,
             ty,
             a: i,
@@ -952,12 +1200,13 @@ impl Battle {
             speed,
             base_speed: speed,
             age: 0.,
-            max_age: DEFAULT_PROJECTILE_AGE,
-            return_progress: None,
-            sweep: None,
+            max_age: if speed > 0. { DEFAULT_PROJECTILE_AGE } else { wait },
+            linger: 0.,
+            landed: false,
             impact: ShotImpact::Attack {
                 id: self.next_skill_shot,
                 damage,
+                on_hit: None,
             },
         });
     }
@@ -970,6 +1219,7 @@ impl Battle {
         speed: f64,
         mut damage: FlyingAttack,
     ) {
+        damage.record_launch(self, source);
         let actor = &mut self.actors[source];
         let deployment = actor.seq;
         if actor.boomerangs_out.0 != deployment {
@@ -977,10 +1227,7 @@ impl Battle {
         }
         actor.boomerangs_out.1 += 1;
         let from = actor.position();
-        damage.impact.path = AttackPath::Ranged;
         let flight = ReturningAttack {
-            source,
-            deployment,
             damage,
             sent_back: Rc::new(Cell::new(false)),
         };
@@ -993,10 +1240,7 @@ impl Battle {
             move |battle, target, x, y| {
                 let point = (x, y);
                 if target.is_some() || flight.damage.impact.splash > 0. {
-                    flight.damage.hit(battle, source, target, point);
-                }
-                if !flight.home(battle) {
-                    return;
+                    flight.damage.hit(battle, source, target, point, None);
                 }
                 let mut handled = false;
                 battle.on_boomerang_onward(source, &flight, target, point, &mut handled);
@@ -1005,6 +1249,18 @@ impl Battle {
                 }
             },
         );
+    }
+
+    pub(super) fn launcher_gone(&self, i: usize, impact: UnitImpact) -> bool {
+        let a = &self.actors[i];
+        impact.launch.is_some() && (!a.alive || a.seq != impact.attack().deployment)
+    }
+
+    pub fn shot_atk(&self, i: usize, impact: UnitImpact) -> f64 {
+        match impact.launch {
+            Some(l) if l.fixed || self.launcher_gone(i, impact) => l.atk,
+            _ => self.actors[i].s.atk,
+        }
     }
 
     fn read_splash_radius(&self, source: usize, impact: &mut UnitImpact) {
@@ -1018,7 +1274,7 @@ impl Battle {
         }
     }
 
-    pub(super) fn strike(
+    fn strike(
         &mut self,
         i: usize,
         j: usize,
@@ -1026,28 +1282,26 @@ impl Battle {
         scale: f64,
         hits: usize,
         mut impact: unit_runtime::UnitImpact,
-        follow: simcore_model::wave_content::FollowTiming,
+        contact: Contact,
     ) {
-        self.on_attack_begin(i);
+        if !matches!(contact, Contact::Later { .. }) {
+            self.on_attack_begin(i);
+        }
         let c = self.actors[i].op.clone();
         impact.attack_scale = scale;
         impact.main_target = Some(j);
+        self.put_attack_buffs(i, j, impact);
         let scale = scale * self.actors[i].mul(Attr::AtkScaleMul);
         let profile_scale = self.unit_attack_scale(i, j, impact);
-        // The tactician multiplier is read once, before the volley.
-        let reinforcement_scale = self.reinforcement_scale(i, j);
-        let atk = self.actors[i].s.atk;
+        let atk = self.shot_atk(i, impact);
         let funnel = self.unit_funnel_scale(i, j, impact);
         let hits = c
             .as_ref()
-            .filter(|_| !impact.is_skill())
+            .filter(|_| !impact.is_skill() && !matches!(contact, Contact::Later { .. }))
             .and_then(|unit| unit.attack_hit_count)
             .map_or(hits, |count| count(self.actors[i].content(), hits));
         let body_hits = match impact.funnel {
-            // The body's hit count is independent of the drone's.
-            Some(unit_runtime::FunnelImpact::Primary) => impact
-                .funnel_body_hits
-                .map_or(1, std::num::NonZeroUsize::get),
+            Some(unit_runtime::FunnelImpact::Primary) => 1,
             Some(unit_runtime::FunnelImpact::Secondary) => 0,
             Some(unit_runtime::FunnelImpact::Released) | None => hits,
         };
@@ -1057,8 +1311,15 @@ impl Battle {
         } else {
             profile_scale
         };
-        let deal = move |b: &mut Battle| {
-            let mut amt = atk * scale * profile_scale;
+        // Each strike uses current ATK and blocking. The volley shares one critical roll.
+        let rereads = c.as_ref().is_some_and(|unit| unit.profile.ranged_scale.is_some());
+        let deal = move |b: &mut Battle, later: bool| {
+            let mut amt = if later {
+                let profile_scale = if rereads { b.unit_attack_scale(i, j, impact) } else { profile_scale };
+                b.shot_atk(i, impact) * impact.attack_scale * b.actors[i].mul(Attr::AtkScaleMul) * profile_scale
+            } else {
+                atk * scale * profile_scale
+            };
             let mut stun = None;
             // These bonuses only apply to damage against enemies.
             if let Some(c) = b.actors[i].op.as_ref().filter(|_| b.actors[j].is_enemy()) {
@@ -1075,7 +1336,6 @@ impl Battle {
                     if let Some(s) = talent.outgoing_hit(
                         &mut amt,
                         t.hp.get() / t.s.hp,
-                        t.blocker.is_some(),
                         true,
                         front,
                         &mut b.rng,
@@ -1085,56 +1345,35 @@ impl Battle {
                 }
             }
             let amount = b.attack_damage_with_skill(
-                i,
+                impact.attack(),
                 j,
                 kind,
-                amt * reinforcement_scale,
+                amt,
                 impact.path,
                 impact.is_skill(),
-                impact.source_attack,
             );
             if let Some(s) = stun {
                 b.status(i, j, Status::Stun, s);
             }
             amount
         };
-        // Each additional strike waits for the next hit frame of the swing. Attack hooks, SP and ammo are
-        // handled once per swing; damage and on-hit talents run at each contact.
-        let owner = self.actors[i].seq;
-        let target = self.actors[j].seq;
-        let mode = self.actors[i].attack_mode;
-        let attack = self.actors[i].attacks;
-        // a forced attack has no cast to be cut short
-        let casting = self.actors[i].cast_open.is_some();
-        // The effects a multi-strike attack puts on its target come with the last strike
-        let last = body_hits.saturating_sub(1);
-        let feeds_later = follow.delay(last) > 0;
+        let first = impact.strike;
         for n in 0..body_hits {
             if !self.actors[j].alive {
                 break;
             }
-            let frames = follow.delay(n);
-            if frames == 0 {
-                impact.main_damage_dealt += deal(self);
-            } else {
-                self.after_effect(f64::from(frames) * self.dt(), false, move |b| {
-                    let a = &b.actors[i];
-                    if a.alive
-                        && a.seq == owner
-                        && a.attack_mode == mode
-                        && a.attacks == attack
-                        && (!casting || a.cast_open == Some(owner))
-                        && !a.cannot_use_abilities()
-                        && b.actors[j].alive
-                        && b.actors[j].seq == target
-                    {
-                        deal(b);
-                        if n == last {
-                            b.on_attack_hit(i, j, impact);
-                        }
-                    }
-                });
+            impact.strike = first + n;
+            if n > 0 {
+                self.put_attack_buffs(i, j, impact);
             }
+            impact.main_damage_dealt += deal(self, n > 0);
+            self.on_strike_hit(i, j, impact);
+        }
+        if let Contact::Later { last } = contact {
+            if last {
+                self.on_attack_hit(i, j, impact);
+            }
+            return;
         }
         if let Some(addition) = funnel.filter(|_| !released) {
             for _ in 0..hits {
@@ -1142,25 +1381,21 @@ impl Battle {
                     break;
                 }
                 let mut damage =
-                    DamageEvent::new(Some(i), kind, atk * scale * profile_scale * addition);
-                damage.attack_type = AttackType::Addition;
+                    DamageEvent::classified(
+                        Some(i), kind, atk * scale * profile_scale * addition,
+                        DamagePath::Ranged,
+                        AttackType::Normal,
+                    );
+                damage = impact.attack().bind(damage);
                 damage.is_skill = impact.is_skill();
-                damage.source_attack = impact.source_attack;
-                damage.tags = vec!["addition", "funnel"];
-                self.deal_damage(j, damage);
+                damage.tags = vec!["funnel"];
+                self.deal_funnel_damage(j, damage);
             }
         }
-        if let Some(c) = &c {
-            let skill_status = c
-                .skill
-                .as_ref()
-                .filter(|_| impact.is_skill())
-                .and_then(|skill| skill.attack.hit_status.as_ref());
-            if let Some(s) = skill_status.or(c.profile.status.as_ref())
-                && self.actors[j].alive
-            {
-                self.status(i, j, s.status, s.duration);
-            }
+        impact.strike = first;
+        let whole = matches!(contact, Contact::Whole(_));
+        if let Contact::Whole(Some(action)) = contact {
+            action(self, Landing { point: self.actors[j].position(), impact });
         }
         self.on_main_attack_hit(i, j, impact);
         self.read_splash_radius(i, &mut impact);
@@ -1169,14 +1404,29 @@ impl Battle {
             self.splash(i, Some(j), (x, y), impact, kind, atk * scale);
         }
         if let Some(chain) = impact.chain {
-            self.chain_damage(i, j, kind, atk * scale, chain, impact.source_attack);
+            self.chain_damage(i, j, kind, atk * scale, chain, impact.attack());
         }
-        self.schedule_aftershocks(i, self.actors[j].position());
-        if !feeds_later {
+        self.schedule_aftershocks(i, self.actors[j].position(), impact);
+        if whole {
             self.on_attack_hit(i, j, impact);
         }
         self.on_attack_landed(i, self.actors[j].position(), impact);
     }
+    fn put_attack_buffs(&mut self, i: usize, j: usize, impact: UnitImpact) {
+        if let Some(c) = &self.actors[i].op {
+            let skill_status = c
+                .skill
+                .as_ref()
+                .filter(|_| impact.is_skill())
+                .and_then(|skill| skill.attack.hit_status.as_ref());
+            let status = skill_status.or(c.profile.status.as_ref()).map(|s| (s.status, s.duration));
+            if let Some((status, duration)) = status {
+                self.status(i, j, status, duration);
+            }
+        }
+        self.on_attack_buffs(i, j, impact);
+    }
+
     pub fn record_skill_attack(&mut self, unit: usize) {
         let now = self.time();
         self.actors[unit].record_attack(now);
@@ -1187,8 +1437,7 @@ impl Battle {
     }
 
     /// One tick of the skill clock: content tick, duration, time recovery, then the automatic cast rules.
-    fn skill_tick(&mut self, i: usize, k: &SkillContent) {
-        let now = self.time();
+    fn skill_tick(&mut self, i: usize, c: &UnitContent, k: &SkillContent) {
         let a = &mut self.actors[i];
         if a.charges < k.charges && a.sp > a.sp_cost(k) {
             a.normalize_sp(k);
@@ -1204,11 +1453,10 @@ impl Battle {
             // The duration still counts this tick down when the tick hook runs, and `active` is checked again
             // before the skill is ended.
             if matches!(k.kind, SkillKind::Duration | SkillKind::Ammo)
-                && self.actors[i].time_left.is_finite()
+                && self.actors[i].duration.finite()
                 && self.actors[i].closing_from != self.tick
             {
-                self.actors[i].fields.time_left -= self.dt();
-                if self.actors[i].time_left <= 1e-9 && self.actors[i].active {
+                if self.actors[i].advance_skill_time() && self.actors[i].active {
                     self.end_skill(i);
                 }
             } else if k.ends_on_landing
@@ -1221,18 +1469,14 @@ impl Battle {
             }
         }
         let a = &self.actors[i];
-        if k.sp_type == SpType::Time && recovering && a.alive {
-            let rate = a.s.sp_rate;
-            if rate > 0. {
-                self.gain_skill_points(
-                    i,
-                    rate * self.dt(),
-                    SpSource::Time,
-                    SpGainOptions::default(),
-                );
-            }
+        if k.sp_type == SpType::Time && a.alive {
+            self.tick_sp(i, c, k, recovering);
         }
-        // An official trigger casts only in the battle's poll (official_poll_pass).
+        let a = &self.actors[i];
+        if !k.trigger_allies && k.replacement.is_none() && (a.charges == 0 || a.active) {
+            return;
+        }
+        let now = self.time();
         if k.manual && self.actors[i].skill_trigger(k).0 == SkillTrigger::Official {
             return;
         }
@@ -1266,18 +1510,21 @@ impl Battle {
             self.actors[i].trigger_ready_tick = self.tick + r.search_period;
             if self.replacement_found(i, k)
                 && !self.actors[i].replacing
-                && self.actors[i].ready(k, now, false)
+                && self.actors[i].ready(k, now)
             {
                 self.register_replacement(i, k);
             }
             return;
         }
         let a = &self.actors[i];
-        if !a.ready(k, now, false) {
+        if !a.ready(k, now) {
             return;
         }
         if !timed && !k.attack.enabled && now < a.next_cast - 1e-9 {
             return;
+        }
+        if k.casts_on_tick() {
+            self.sync_range(i);
         }
         match self.tick_rule_satisfied(i, k) {
             Some(true) => {
@@ -1285,7 +1532,6 @@ impl Battle {
             }
             Some(false) => {}
             None => {
-                let c = self.actors[i].op.clone().unwrap();
                 if self.actors[i].skill_trigger(k).0 == SkillTrigger::Default
                     && (c.profile.no_attack || c.profile.no_attack_unless_skill)
                 {
@@ -1364,7 +1610,7 @@ impl Battle {
             f64::INFINITY
         };
         if !a.alive
-            || !a.ready(k, ready_at, false)
+            || !a.ready(k, ready_at)
             || (!timed && !k.attack.enabled && now < a.next_cast - 1e-9)
         {
             return false;
@@ -1456,7 +1702,7 @@ impl Battle {
             .and_then(|h| h.swing(a.interval()))
             .unwrap_or(0.);
         a.start_attack_interval();
-        if swing > a.cd {
+        if swing > a.attack_cooldown() {
             a.set_kit_cooldown(swing);
         }
         a.cast_timed = true;
@@ -1467,8 +1713,9 @@ impl Battle {
     /// The cast that precedes an attack for skills without a tick rule.
     fn about_to_attack(&mut self, i: usize, k: &SkillContent) -> bool {
         let now = self.time();
-        if !self.actors[i].ready(k, now, false)
+        if !self.actors[i].ready(k, now)
             || self.actors[i].skill_trigger(k).0 != SkillTrigger::Default
+            || k.casts_on_tick() && self.cast_trigger_found(i, k).is_ok()
         {
             return false;
         }
@@ -1496,76 +1743,36 @@ impl Battle {
         };
         if stored {
             let actor = &mut self.actors[i];
-            actor.cd = actor.cd.max(actor.interval());
+            actor.wait_for_attack(actor.attack_cooldown().max(actor.interval()));
         }
     }
     pub(super) fn ally_turn(&mut self, i: usize) {
-        let dt = self.dt();
         let c = self.actors[i].op.clone().unwrap();
         if let Some(k) = &c.skill {
-            self.skill_tick(i, k);
+            self.skill_tick(i, &c, k);
         }
         if !self.actors[i].alive {
             return;
         }
+        if self.still_waiting(i) {
+            self.actors[i].ready = true;
+            return;
+        }
+        self.actors[i].target_wait = targeting::TargetWait::Awake;
         let stunned = self.actors[i].flag(Flag::Stun);
-        // The attack cooldown runs on through a stun, as for enemies.
-        let ready = self.actors[i].cd <= 0.;
+        // The cooldown continues during a stun.
         let casting = self.actors[i].attack_casting();
-        if !ready {
-            self.actors[i].cd = countdown(self.actors[i].cd, dt);
-        }
-        // A cast holds the skill state (set by cast_skill, running down from the next tick) while the attack
-        // cooldown runs on. An owner that cannot use abilities (stunned, frozen and the like) leaves that
-        // state and the cast is interrupted, unless it is uninterruptible in its pre-delay. Nothing else
-        // interrupts it: a cast that does not enter the skill state runs on through the stun.
-        let stopped = self.actors[i].cannot_use_abilities()
-            && !(c
-                .skill
-                .as_ref()
-                .and_then(|k| k.cast.as_ref().ok())
-                .is_some_and(|cast| cast.uninterruptible)
-                && self.actors[i].spell_pending);
-        // A replacement skill takes the attack's place even if its effect is a spell rather than a strike, so
-        // what stops an attack interrupts it, without an SP refund. A replacement that is only registered has
-        // no wind-up or pending spell to interrupt.
-        if (stopped || self.actors[i].flag(Flag::Disarm))
-            && self.actors[i].active
-            && (self.actors[i].windup_on || self.actors[i].spell_pending)
-            && c.skill.as_ref().is_some_and(|k| k.replacement.is_some())
-        {
-            self.interrupt_attack_for_skill(i);
-            self.finish_cast(i, super::skills::CastFinish::Interrupted);
-            if self.actors[i].active {
-                self.end_skill(i);
-            }
-        }
-        if stopped {
-            let switch = c
-                .skill
-                .as_ref()
-                .and_then(|k| k.cast.as_ref().ok())
-                .is_some_and(|cast| cast.switch);
-            if switch && self.actors[i].cast_live && self.actors[i].in_skill_state() {
-                self.finish_cast(i, super::skills::CastFinish::Interrupted);
-            }
-        }
-        if self.actors[i].skill_hold > 0. {
-            let a = &mut self.actors[i];
-            if stopped {
-                a.skill_hold = 0.;
-            } else if a.hold_tick != self.tick {
-                a.skill_hold = if a.skill_hold - dt > 1e-9 {
-                    a.skill_hold - dt
-                } else {
-                    0.
-                };
-            }
+        let (ready, other_ready) = self.actors[i].advance_attacks(true);
+        let a = &self.actors[i];
+        if a.skill_hold.active() || a.cast_live || a.active && (a.windup_on || a.spell_pending) {
+            self.advance_skill_hold(i, &c);
         }
         if !self.actors[i].held.is_empty() {
             self.enforce_capacity(i);
         }
-        self.finish_elapsed_attack(i);
+        if self.actors[i].attack_casting() {
+            self.finish_elapsed_attack(i);
+        }
         let a = &mut self.actors[i];
         a.ready = ready || casting && !a.attack_casting();
         if stunned {
@@ -1583,6 +1790,10 @@ impl Battle {
         if self.actors[i].in_skill_state() {
             self.interrupt_attack_for_skill(i);
             return;
+        }
+        let a = &self.actors[i];
+        if a.cd_of_combat || !a.held.is_empty() {
+            self.settle_combat(i, other_ready);
         }
         // Disarming a unit or disabling its attack interrupts an
         // unfinished strike. The cooldown retains its progress.
@@ -1636,10 +1847,71 @@ impl Battle {
             && !self.heals(i)
             && self.empty_attack_grid(a, false)
         {
+            if c.store_energy.is_none() && c.profile.stored_energy_cap == 0 {
+                self.actors[i].target_wait = targeting::TargetWait::Grid(self.buff_seq.revision());
+            }
             self.no_attack_target(i);
             return;
         }
         self.start_ready_attack(i, &c);
+    }
+
+    fn advance_skill_hold(&mut self, i: usize, c: &UnitContent) {
+        // Losing the ability to cast interrupts the hold unless the opening delay is protected.
+        let stopped = self.actors[i].cannot_use_abilities()
+            && !(c
+                .skill
+                .as_ref()
+                .and_then(|k| k.cast.as_ref().ok())
+                .is_some_and(|cast| cast.uninterruptible)
+                && self.actors[i].spell_pending);
+        if (stopped || self.actors[i].flag(Flag::Disarm))
+            && self.actors[i].active
+            && (self.actors[i].windup_on || self.actors[i].spell_pending)
+            && c.skill.as_ref().is_some_and(|k| k.replacement.is_some())
+        {
+            self.interrupt_attack_for_skill(i);
+            self.finish_cast(i, super::skills::CastFinish::Interrupted);
+            if self.actors[i].active {
+                self.end_skill(i);
+            }
+        }
+        if stopped {
+            let switch = c
+                .skill
+                .as_ref()
+                .and_then(|k| k.cast.as_ref().ok())
+                .is_some_and(|cast| cast.switch);
+            if switch && self.actors[i].cast_live && self.actors[i].in_skill_state() {
+                self.finish_cast(i, super::skills::CastFinish::Interrupted);
+            }
+        }
+        let hold = &mut self.actors[i].skill_hold;
+        if hold.active() && (stopped || hold.advance_to(self.tick)) {
+            *hold = CastPhase::default();
+        }
+    }
+
+    fn settle_combat(&mut self, i: usize, other_ready: bool) {
+        let combat = self.combat_attack(i).is_some();
+        let a = &self.actors[i];
+        if !combat && !a.cd_of_combat {
+            return;
+        }
+        let engaged = combat && self.combat_target(i).is_some();
+        if engaged == a.cd_of_combat {
+            return;
+        }
+        if engaged {
+            self.interrupt_attack_for_skill(i);
+        } else if combat && a.attack_casting() {
+            return;
+        }
+        let a = &mut self.actors[i];
+        a.cd_of_combat = engaged;
+        a.attack_streak = None;
+        a.ready = other_ready;
+        std::mem::swap(&mut a.cd, &mut a.other_cd);
     }
 
     fn no_attack_target(&mut self, i: usize) {
@@ -1682,6 +1954,7 @@ impl Battle {
                 .collect();
         }
         if targets.is_empty() {
+            self.wait_for_patient(i);
             self.no_attack_target(i);
             return;
         }
@@ -1710,6 +1983,7 @@ impl Battle {
         if let Some(t) = self.windup_record(i, kind) {
             self.cast_windup(i, t, targets, melee);
         } else {
+            self.on_ability_start(i);
             self.perform_ally_attack(i, targets, melee, false);
         }
     }
@@ -1741,7 +2015,7 @@ impl Battle {
             t.trigger_delta = Some((gap, count));
             prepared.profile.spell_targets = true;
         }
-        // A skill that picks its targets at the spell rolls the random target at release, not here.
+        // A spell that selects targets on release rolls its random target then.
         if !prepared.profile.spell_targets && !targets.is_empty() && self.actors[i].alive {
             self.select_attack_targets(i, &mut targets);
         }
@@ -1759,6 +2033,21 @@ impl Battle {
         &self,
         i: usize,
     ) -> Option<(Option<&str>, Option<&simcore_model::wave_content::AttackTiming>)> {
+        let (skill, attack, combat) = self.attack_records(i)?;
+        Some((skill, combat.filter(|_| self.actors[i].cd_of_combat).or(attack)))
+    }
+    pub(super) fn combat_attack(&self, i: usize) -> Option<&simcore_model::wave_content::AttackTiming> {
+        self.attack_records(i)?.2
+    }
+    #[allow(clippy::type_complexity)]
+    fn attack_records(
+        &self,
+        i: usize,
+    ) -> Option<(
+        Option<&str>,
+        Option<&simcore_model::wave_content::AttackTiming>,
+        Option<&simcore_model::wave_content::AttackTiming>,
+    )> {
         let a = &self.actors[i];
         let c = a.op.as_ref()?;
         let w = c.attack_windup.as_ref()?;
@@ -1769,20 +2058,19 @@ impl Battle {
                 a.uses_skill_attack(k) && c.skill_attack_mode.is_none_or(|active| active(a))
             })
             .and_then(|k| w.skills.iter().find(|(id, _)| *id == k.id));
-        Some(skill.map_or((None, w.default.as_ref()), |(id, t)| (Some(id.as_str()), t.as_ref())))
+        if let Some((id, t)) = skill {
+            return Some((Some(id), t.as_ref(), w.skill_combat.as_ref()));
+        }
+        fn of(rows: &[(usize, simcore_model::wave_content::AttackTiming)], mode: usize)
+            -> Option<&simcore_model::wave_content::AttackTiming> {
+            rows.iter().find(|(m, _)| *m == mode).map(|(_, t)| t)
+        }
+        Some(match of(&w.modes, a.attack_mode) {
+            Some(t) => (None, Some(t), of(&w.mode_combat, a.attack_mode)),
+            None => (None, w.default.as_ref(), w.combat.as_ref()),
+        })
     }
-    /// The unit is in a state that has no attack (`attack_state`).
-    pub(super) fn state_has_no_attack(&self, i: usize) -> bool {
-        self.actors[i]
-            .op
-            .as_ref()
-            .and_then(|c| c.attack_windup.as_ref())
-            .is_some_and(|w| w.some_state_idle)
-            && self.attack_state(i).is_some_and(|(_, t)| t.is_none())
-    }
-    /// The timing of the attack the unit makes in its present state, as it faces. Only a unit built without any
-    /// records strikes at once. An attack made in a state that has none has no timing to use: the battle reports
-    /// it.
+    /// Select attack timing by state and facing. An attack missing from the current state raises a battle error.
     fn windup_record(
         &mut self,
         i: usize,
@@ -1840,8 +2128,21 @@ impl Battle {
             self.start_windup(i, t, Vec::new(), false, WindupAction::Owner(release));
         }
     }
-    /// Seconds from the strike of the attack under way to the event the action on the unit itself waits for,
-    /// when both are played by one clip.
+    /// A closing mode plays the skill's attack clip after the skill buff has ended.
+    pub fn begin_finishing_action(&mut self, i: usize, release: fn(&mut Battle, usize)) {
+        let a = &self.actors[i];
+        let Some(c) = a.op.as_ref() else { return };
+        let Some(k) = c.skill.as_ref() else { return };
+        let Some(t) = c.attack_windup.as_ref()
+            .and_then(|w| w.skills.iter().find(|(id, _)| *id == k.id))
+            .and_then(|(_, t)| *t)
+        else { return };
+        let t = t.facing(&a.dir);
+        self.start_windup(i, t, Vec::new(), false, WindupAction::Owner(release));
+    }
+
+    /// Seconds from the spell of the attack under way to the event the action on the unit itself waits for, when
+    /// both are played by one clip.
     pub fn owner_action_after_strike(&mut self, i: usize) -> f64 {
         let frame = self.frame();
         let (iv, slow) = (self.actors[i].interval(), self.actors[i].slow_down());
@@ -1879,13 +2180,14 @@ impl Battle {
         let tick = self.tick;
         let locked = self.lock(&targets);
         let a = &mut self.actors[i];
-        a.cd = a.cd.max(iv);
-        a.cd_period = iv;
+        a.wait_for_attack(a.attack_cooldown().max(iv));
+        a.cd.period = iv;
         a.cast_timed = !t.group;
+        a.shot_wait = t.shot_wait;
         a.cast_seconds = t.swing(iv, slow).1;
         a.strike_tick = tick + ticks;
         a.attack_state_until = now + f64::from(cast_ticks) * frame.seconds;
-        a.swing = locked;
+        a.swing = SwingTargets { targets: locked, missed: false };
         a.swinging = true;
         let three = t
             .three_playback(frame, iv)
@@ -1903,48 +2205,51 @@ impl Battle {
             melee,
             action,
             interrupt: t.interrupt,
+            no_target: t.no_target,
             seq: a.seq,
             select: t.select,
+            aim: t.aim,
             three,
         };
         a.cast_open = Some(a.seq);
         a.attack_streak = Some(a.seq);
         self.set_windup(i, Some(w));
+        self.on_ability_start(i);
         if ticks == 0 {
             self.windup_tick(i);
         }
     }
     /// A wind-up under way: true once it is over (struck, or ended without a target), false while it runs on.
     fn windup_tick(&mut self, i: usize) -> bool {
-        let Some(w) = self.windup(i) else { return true };
+        let Some(w) = self.windups[i].as_ref() else { return true };
         if w.seq != self.actors[i].seq || !self.actors[i].alive {
             self.cancel_windup(i);
             return true;
         }
-        // The attack interval changed during a three-part wind-up
+        let lost = w.interrupt && !self.actors[i].swing.targets.iter().any(|&target| self.stands(target));
+        // Recalculate a three-part wind-up when its interval changes.
         if let Some(p) = w.three
             && (self.actors[i].interval() - p.iv).abs() > 1e-12
         {
             self.three_rescale(i, p);
         }
-        // Cancel the pre-cast wait if interrupt-on-target-death is enabled and no locked target survives.
-        let lost = w.interrupt && !self.actors[i].swing.iter().any(|&target| self.stands(target));
         if !lost && self.tick < self.actors[i].strike_tick {
             return false;
         }
-        // the wind-up is over; the attack state runs on to the cast's end — not cancel_windup, which cuts it.
-        // The locked targets still alive, in their order (the swing itself is left empty)
+        // The attack state lasts until the cast ends. Surviving targets keep their order.
+        let w = self.windups[i].expect("active wind-up");
         self.set_windup(i, None);
         let a = &mut self.actors[i];
         a.swinging = false;
-        let prepared = match w.action {
+        let mut prepared = match w.action {
             WindupAction::Strike(prepared) => prepared,
             WindupAction::Owner(release) => {
                 release(self, i);
                 return true;
             }
         };
-        let mut live = std::mem::take(&mut a.swing);
+        let mut live = std::mem::take(&mut a.swing.targets);
+        let input = live.first().copied();
         live.retain(|&target| self.stands(target));
         let live: Vec<_> = live.into_iter().map(|(j, _)| j).collect();
         // Keep surviving locked targets in mode zero. Modes
@@ -1955,16 +2260,17 @@ impl Battle {
             if lost || !(w.select == 1 || w.select == 3 || (w.select == 2 && live.is_empty())) {
                 live
             } else {
-                let (mut t, _) = self.target_selection(i);
-                t.retain(|&j| self.actors[j].alive);
-                if !t.is_empty() {
-                    self.select_attack_targets(i, &mut t);
+                if w.select == 1 && matches!(w.aim, Retarget::Search | Retarget::Keep) {
+                    prepared.reselect = Some((w.aim, input));
+                }
+                let t = self.retarget(i, w.aim, input);
+                if t.is_empty() {
+                    prepared.point = self.input_point(w.aim, input, prepared.profile.splash_radius);
                 }
                 t
             };
-        // A spell that selects its targets at release may go off with no recipient.
-        // Only a target lost before release refunds the charge.
-        if (lost || targets.is_empty())
+        let spell_less = targets.is_empty() && prepared.point.is_none();
+        if (lost || spell_less)
             && self.actors[i].active
             && let Some(k) = self.actors[i].op.as_ref().and_then(|c| c.skill.as_ref())
             && k.replacement.is_some()
@@ -1983,16 +2289,45 @@ impl Battle {
             }
             return true;
         }
+        if spell_less && !lost && w.no_target {
+            self.heal_volley_without_first(i, prepared);
+            return true;
+        }
         if lost
-            || targets.is_empty()
+            || spell_less
             || !self.ally_attack_with(i, targets, w.melee, false, None, Some(prepared))
         {
-            self.actors[i].cd = 0.;
+            self.actors[i].cd.wait = Deadline::default();
             self.actors[i].attack_state_until = f64::NEG_INFINITY;
             // the target is gone: the cast ends here
             self.end_attack_cast(i);
         }
         true
+    }
+    fn retarget(&mut self, i: usize, aim: Retarget, input: Option<(usize, u32)>) -> Vec<usize> {
+        let input = input.filter(|&t| self.stands(t)).map(|(j, _)| j);
+        if !matches!(aim, Retarget::Search | Retarget::Keep) {
+            return input.into_iter().collect();
+        }
+        let (mut targets, _) = self.target_selection(i);
+        targets.retain(|&j| self.actors[j].alive);
+        if !targets.is_empty() {
+            self.select_attack_targets(i, &mut targets);
+        }
+        if aim == Retarget::Keep {
+            keep_input(&mut targets, input);
+        }
+        targets
+    }
+    /// Where the spell goes off when its input target is gone, if it still does.
+    fn input_point(&self, aim: Retarget, input: Option<(usize, u32)>, radius: f64) -> Option<(f64, f64)> {
+        let (j, deployment) = input?;
+        let point = Some(&self.actors[j]).filter(|a| a.seq == deployment)?.position();
+        match aim {
+            Retarget::Point => Some(point),
+            Retarget::Around => (!self.foes_in_collider_radius(point, radius).is_empty()).then_some(point),
+            _ => None,
+        }
     }
     /// The engine selected an operator's attack targets (the cast, a strike's reselect): the target-choosing kits' hook
     /// on them; the living ones stay.
@@ -2010,12 +2345,12 @@ impl Battle {
             return;
         }
         let interrupt = modes.get(a.attack_mode) == Some(&Some(true));
-        let blocked = modes[mode].is_none()
-            || simcore_model::skill_cast_state::never_trigger(
-                a.character_id().unwrap_or_default(),
-                mode,
-            );
+        let blocked = modes[mode].is_none() || simcore_model::skill_cast_state::never_trigger(
+            a.character_id().unwrap_or_default(), mode,
+        );
+        self.actors[i].detach_mode_auras();
         self.actors[i].attack_mode = mode;
+        self.actors[i].buff_seq.bump(false);
         self.actors[i].mode_blocks_attack = blocked;
         if interrupt {
             self.interrupt_attack_for_skill(i);
@@ -2028,8 +2363,10 @@ impl Battle {
             a.attack_state_until = f64::NEG_INFINITY;
             a.attack_streak = None;
         }
+        let a = &mut self.actors[i];
+        a.other_cd = Cooldown::default();
         if modes[mode].is_some() {
-            self.actors[i].reset_attack_cooldown();
+            a.reset_attack_cooldown();
         }
     }
 
@@ -2046,6 +2383,7 @@ impl Battle {
             && !self.actors[i].windup_on
             && self.time() >= self.actors[i].attack_state_until - 1e-9
             && !self.last_round_flying(i)
+            && !(self.actors[i].shot_wait != ShotWait::No && self.shots.iter().any(|p| self.shot_of_cast(i, p)))
         {
             self.end_attack_cast(i);
         }
@@ -2084,14 +2422,6 @@ impl Battle {
         }
         ok
     }
-    /// The operator's wind-up under way (Battle::windups).
-    fn windup(&self, i: usize) -> Option<Windup> {
-        if self.actors[i].windup_on {
-            self.windups.get(i).copied().flatten()
-        } else {
-            None
-        }
-    }
     /// Set or clear an operator's wind-up (the table grows on the first one set at that index).
     pub(crate) fn set_windup(&mut self, i: usize, w: Option<Windup>) {
         if self.windups.len() <= i {
@@ -2117,7 +2447,7 @@ impl Battle {
             self.set_windup(i, None);
             let a = &mut self.actors[i];
             a.swinging = false;
-            a.swing.clear();
+            a.swing = SwingTargets::default();
             a.attack_state_until = f64::NEG_INFINITY;
         }
     }
@@ -2133,7 +2463,8 @@ impl Battle {
         // profile now, without letting the immediate attack choose again.
         let prepared = preselected.then(|| self.prepare_ally_attack(i, &mut targets, melee));
         let struck = self.ally_attack_with(i, targets, melee, false, None, prepared);
-        self.actors[i].cd = self.actors[i].cd.max(self.actors[i].interval());
+        let a = &mut self.actors[i];
+        a.wait_for_attack(a.attack_cooldown().max(a.interval()));
         // no wind-up: the cast ends on the strike's tick
         if struck {
             self.on_attack_end(i);
@@ -2190,6 +2521,11 @@ impl Battle {
     fn end_attack_cast(&mut self, i: usize) {
         let dt = self.dt();
         if let Some(seq) = self.actors[i].cast_open.take() {
+            if self.actors[i].shot_wait == ShotWait::Clear {
+                let mut shots = std::mem::take(&mut self.shots);
+                shots.retain(|p| !self.shot_of_cast(i, p));
+                self.shots = shots;
+            }
             // the cast is over: so is the attack state, the rest after the strike included (an interruption then)
             self.actors[i].attack_state_until = f64::NEG_INFINITY;
             self.actors[i].end_cast_cooldown();
@@ -2230,7 +2566,7 @@ impl Battle {
             .strike_ticks(frame, iv, slow)
         } else if forced {
             // it has no cast of its own whose end would come
-            (t.swing(iv, slow).1 / self.dt() + 1e-7).round() as u32
+            frame.wait(t.swing(iv, slow).1 as f32)
         } else {
             return Some(None);
         };
@@ -2239,7 +2575,26 @@ impl Battle {
         ))
     }
 
-    /// Whether the cast goes on because its last round is in the air, past the end of the clip too.
+    /// `shot` comes from the attack unit `i` made last.
+    fn shot_of_cast(&self, i: usize, shot: &Shot) -> bool {
+        let a = &self.actors[i];
+        shot.a == i
+            && matches!(&shot.impact, ShotImpact::Attack { damage, .. }
+                if damage.impact.source_attack() == Some(a.attacks)
+                    && damage.impact.launch.is_some() && damage.impact.attack().deployment == a.seq)
+    }
+
+    pub fn on_shot_hit(&mut self, i: usize, target: usize, action: impl FnOnce(&mut Battle, Landing) + 'static) {
+        let slot = self.shots.iter().rposition(|p| {
+            p.target == Some(target) && self.shot_of_cast(i, p)
+                && matches!(p.impact, ShotImpact::Attack { on_hit: None, .. })
+        });
+        if let Some(k) = slot && let ShotImpact::Attack { on_hit, .. } = &mut self.shots[k].impact {
+            *on_hit = Some(Box::new(action));
+        }
+    }
+
+    /// Wait for the final projectile even after the attack clip ends.
     fn last_round_flying(&self, i: usize) -> bool {
         self.actors[i].last_round
             && self.actors[i].skill_definition().is_some_and(|k| k.ends_on_landing)
@@ -2281,7 +2636,11 @@ impl Battle {
         }
         let (targets, melee) =
             targets.map_or_else(|| self.target_selection(i), |v| (v.to_vec(), false));
-        !targets.is_empty() && self.ally_attack(i, targets, melee, no_ammo, None)
+        if targets.is_empty() {
+            return false;
+        }
+        self.on_ability_start(i);
+        self.ally_attack(i, targets, melee, no_ammo, None)
     }
 
     pub(super) fn ally_attack(
@@ -2300,15 +2659,34 @@ impl Battle {
     pub fn heal_shot_is_skill(&self) -> Option<bool> {
         self.heal_shot_skill
     }
-    // Heal `count` times within one cast. Each pulse searches again and prefers an injured ally
-    // that has not been healed in this cast.
-    fn repeat_heal(&mut self, i: usize, first: usize, mut shot: HealShot, count: usize, gap: u32) {
+    fn heal_volley_without_first(&mut self, i: usize, prepared: PreparedAttack) {
+        let PreparedAttack { follow, profile, is_skill, skill_live, .. } = prepared;
+        if profile.damage != DamageType::Heal || follow.delay(1) == 0 {
+            return;
+        }
+        self.actors[i].attacks += 1;
+        let skill = self.actors[i].op.as_ref().and_then(|c| c.skill.as_ref()).filter(|_| skill_live);
+        let shot = HealShot {
+            scale: profile.attack_scale * profile.heal_scale,
+            element_ratio: profile.element_heal_ratio,
+            is_skill,
+            first: false,
+            sp: skill.map(|k| k.attack.heal_hit_sp),
+            recovery: None,
+            launch: (self.actors[i].seq, self.actors[i].s.atk),
+        };
+        let count = 1 + (1..).take_while(|&n| follow.delay(n) > 0).count();
+        self.repeat_heal(i, None, shot, count, follow.delay(1));
+    }
+
+    // Each pulse prefers an injured ally yet to be healed by this cast.
+    fn repeat_heal(&mut self, i: usize, first: Option<usize>, mut shot: HealShot, count: usize, gap: u32) {
         let (deployment, attack) = (self.actors[i].seq, self.actors[i].attacks);
         let mode = self.actors[i].attack_mode;
-        let mut healed = vec![first];
+        let mut healed: Vec<_> = first.into_iter().collect();
         let mut remaining = count.saturating_sub(1);
         shot.first = false;
-        self.every_owned_effect(i, f64::from(gap) * self.dt(), false, move |b| {
+        self.schedule_periodic(Cadence::delayed(f64::from(gap) * self.dt()), Some(i), move |b| {
             let a = &b.actors[i];
             if remaining == 0
                 || !a.alive
@@ -2346,14 +2724,15 @@ impl Battle {
             return;
         };
         let p = &c.profile;
-        let mut amt = self.actors[i].s.atk * shot.scale;
-        // A far heal (beyond 2 tiles, Chebyshev distance) is scaled down.
-        if let Some(far) = p.far_heal_scale {
-            let ((r0, c0), (r1, c1)) = (self.actors[i].tile(), self.actors[j].tile());
-            if (r1 - r0).abs().max((c1 - c0).abs()) > 2 {
-                amt *= far;
+        if !self.stands((i, shot.launch.0)) {
+            // After the healer leaves, use launch ATK without talent bonuses.
+            if shot.element_ratio != 0. {
+                self.heal_element(j, shot.launch.1 * shot.element_ratio, None);
             }
+            self.heal_with_options(None, j, shot.launch.1 * shot.scale, HealOptions { self_heal: false, ..HealOptions::SELF });
+            return;
         }
+        let amt = self.actors[i].s.atk * shot.scale;
         if shot.element_ratio != 0. {
             self.heal_element(j, self.actors[i].s.atk * shot.element_ratio, None);
         }
@@ -2361,13 +2740,13 @@ impl Battle {
         if p.heal_chain.is_some() {
             if let Some((duration, scale)) = shot.recovery {
                 let base = amt * self.actors[i].mul(Attr::AtkScaleMul);
-                let healed = self.heal_sequence(i, j, base);
+                let healed = self.heal_sequence(i, j, base, true);
                 for &target in &healed {
                     self.recovery_camouflage(i, target, duration);
                 }
                 self.recovery_over_time(i, healed, duration, scale);
             } else {
-                self.heal_sequence(i, j, amt);
+                self.heal_sequence(i, j, amt, false);
             }
         } else {
             self.heal(i, j, amt, false);
@@ -2377,6 +2756,13 @@ impl Battle {
         if let Some(sp) = shot.sp {
             self.gain_skill_points(j, sp, SpSource::Talent, SpGainOptions::default());
         }
+    }
+    fn attack_projectile(&self, i: usize, own: Option<Projectile>, melee: bool) -> Projectile {
+        let fallback = self.actors[i].op.as_ref().map_or(Projectile::None, |c| c.profile.projectile);
+        if melee || fallback == Projectile::Boomerang {
+            return own.unwrap_or(fallback);
+        }
+        own.or_else(|| self.attack_state(i)?.1?.projectile).unwrap_or(fallback)
     }
     /// The operator attack's profile and the attack hooks (`on_before_attack`) on TARGETS, which keep the living ones.
     fn prepare_ally_attack(
@@ -2399,6 +2785,7 @@ impl Battle {
         let kit_chance = c.double_attack_chance.map_or(0., |chance| chance(&self.actors[i]));
         self.actors[i].double_attack =
             double == Some(true) || kit_chance > 0. && self.rng.draw() < kit_chance;
+        let projectile = self.attack_projectile(i, at.and_then(|a| a.projectile), melee);
         let mut profile = StrikeProfile {
             damage: at.and_then(|a| a.damage).unwrap_or(p.damage),
             attack_scale: at.and_then(|a| a.attack_scale).unwrap_or(1.),
@@ -2413,8 +2800,8 @@ impl Battle {
                         .map_or(p.hits, |count| count(self.actors[i].content(), p.hits))
                 }),
             },
-            projectile: at.and_then(|a| a.projectile).unwrap_or(p.projectile),
-            ranged: p.attack == "ranged" && !melee,
+            projectile,
+            ranged: !melee && (p.attack == "ranged" || matches!(projectile, Projectile::Thrown(_))),
             splash_radius: if melee && !at.is_some_and(|attack| attack.fortress_melee_splash) {
                 0.
             } else {
@@ -2436,11 +2823,10 @@ impl Battle {
             is_skill,
             skill_live: sk.is_some(),
             double: self.actors[i].double_attack,
+            point: None,
+            reselect: None,
         }
     }
-    /// The attack on TARGETS: PREPARED is what the hooks made of it as its wind-up began (no hooks now); None runs them here.
-    /// An attack without a clip strikes at fixed delays. They pass alike when the unit's own code releases the
-    /// attack.
     fn forced_volley(&self, i: usize) -> simcore_model::wave_content::FollowTiming {
         let frame = self.frame();
         let a = &self.actors[i];
@@ -2467,6 +2853,8 @@ impl Battle {
             impacts,
             is_skill,
             skill_live,
+            point,
+            reselect,
             ..
         } = match prepared {
             Some(prepared) => prepared,
@@ -2480,11 +2868,22 @@ impl Battle {
             self.select_attack_targets(i, &mut targets);
         }
         targets.retain(|&j| self.actors[j].alive);
-        if targets.is_empty() || !self.actors[i].alive {
+        if targets.is_empty() && point.is_none() || !self.actors[i].alive {
             return false;
         }
         let c = self.actors[i].op.clone().unwrap();
         let p = &c.profile;
+        let follow = match follow {
+            FollowTiming::Single
+                if profile.hits > 1
+                    && self.actors[i].is_operator()
+                    && profile.damage != DamageType::Heal
+                    && !profile.spell_targets =>
+            {
+                FollowTiming::Interval { gap: 1, count: profile.hits - 1 }
+            }
+            told => told,
+        };
         let at = c.skill.as_ref().filter(|_| skill_live).map(|k| &k.attack);
         self.actors[i].last_attack_at = self.time();
         let kind = profile.damage;
@@ -2497,36 +2896,96 @@ impl Battle {
         self.actors[i].attacks += 1;
         let volley = self.actors[i].attacks;
         self.unit_dispatch_released_funnel(i, targets.first().copied());
-        // A multi-hit heal selects one recipient per pulse, not all of them together.
+        // A multi-hit heal selects one recipient per pulse.
         // Keep the candidate limit but commit only the first.
         let repeated_heal = kind == DamageType::Heal && follow.delay(1) > 0;
         if repeated_heal {
             targets.truncate(1);
         }
-        for (index, &j) in targets.iter().enumerate() {
-            if profile.defer_hit {
-                continue;
-            }
+        let cast = self.released_attack(i, false);
+        let shaped = |index: usize| {
             let mut impact = impacts[index.min(1)];
-            impact.source_attack = Some(volley);
+            impact.cast = Some(cast);
             impact.splash = profile.splash_radius;
             // The splash follows the live profile unless a listener changed its radius.
             impact.live_splash = !is_skill && !melee && impact.splash == p.splash_radius;
             impact.bonus_arts_scale = profile.bonus_arts_scale;
             impact.energy = if index == 0 { energy } else { 0 };
-            let hits = profile.hits + impact.energy;
+            impact
+        };
+        if let Some(point) = point.filter(|_| targets.is_empty() && !profile.defer_hit) {
+            let damage = FlyingAttack { kind, scale, hits: 1, impact: shaped(0) };
+            match profile.projectile.throw().filter(|_| profile.ranged) {
+                Some(throw) => self.launch_attack(i, None, point, throw, damage),
+                None => damage.hit(self, i, None, point, None),
+            }
+        }
+        let throw = profile.projectile.throw().filter(|_| profile.ranged);
+        let mut opening = profile.hits;
+        if !profile.defer_hit && !profile.spell_targets && kind != DamageType::Heal
+            && profile.projectile != Projectile::Boomerang && !targets.is_empty()
+        {
+            for n in 1..profile.hits {
+                let frames = follow.delay(n);
+                if frames == 0 {
+                    continue;
+                }
+                opening -= 1;
+                let a = &self.actors[i];
+                let (owner, mode, casting) = (a.seq, a.attack_mode, a.cast_open.is_some());
+                let aim = match reselect {
+                    Some((aim, input)) => SpellTargets::Select(aim, input),
+                    None => SpellTargets::Locked(self.lock(&targets)),
+                };
+                let shots = [shaped(0), shaped(1)];
+                self.after_effect(f64::from(frames) * self.dt(), false, move |b| {
+                    let a = &b.actors[i];
+                    if !a.alive || a.seq != owner || a.attack_mode != mode || a.attacks != volley
+                        || (casting && a.cast_open != Some(owner)) || a.cannot_use_abilities()
+                    {
+                        return;
+                    }
+                    let group = match aim {
+                        SpellTargets::Locked(group) => group,
+                        SpellTargets::Select(aim, input) => {
+                            let selected = b.retarget(i, aim, input);
+                            b.lock(&selected)
+                        }
+                    };
+                    for (index, target) in group.into_iter().enumerate() {
+                        if !b.stands(target) {
+                            continue;
+                        }
+                        let j = target.0;
+                        let mut impact = shots[index.min(1)];
+                        impact.strike = n;
+                        if let Some(throw) = throw.filter(|_| b.actors[j].is_enemy() || b.is_registered_ally_target(j)) {
+                            b.launch(i, j, throw, scale, kind, 1, impact);
+                        } else {
+                            let last = n + 1 == profile.hits;
+                            b.strike(i, j, kind, scale, 1, impact, Contact::Later { last });
+                        }
+                    }
+                });
+            }
+        }
+        for (index, &j) in targets.iter().enumerate() {
+            if profile.defer_hit {
+                continue;
+            }
+            let impact = shaped(index);
+            let hits = opening + impact.energy;
             if profile.spell_targets
-                && let simcore_model::wave_content::FollowTiming::Interval { gap, count } = follow
+                && let FollowTiming::Interval { gap, count } = follow
                 && count > 0
             {
                 // Each further hit of the cast selects its targets again.
                 let owner = self.actors[i].seq;
-                let speed = profile.projectile.speed().filter(|_| profile.ranged);
                 let mode = self.actors[i].attack_mode;
                 let mut remaining = count;
                 let mut shot = impact;
                 shot.energy = 0;
-                self.every_owned_effect(i, f64::from(gap) * self.dt(), false, move |b| {
+                self.schedule_periodic(Cadence::delayed(f64::from(gap) * self.dt()), Some(i), move |b| {
                     let a = &b.actors[i];
                     if !a.alive
                         || !a.active
@@ -2544,8 +3003,8 @@ impl Battle {
                         b.end_attack_cast(i);
                         return false;
                     };
-                    match speed {
-                        Some(speed) => b.launch(i, target, speed, scale, kind, profile.hits, shot),
+                    match throw {
+                        Some(throw) => b.launch(i, target, throw, scale, kind, profile.hits, shot),
                         None => b.strike(
                             i,
                             target,
@@ -2553,7 +3012,7 @@ impl Battle {
                             scale,
                             profile.hits,
                             shot,
-                            Default::default(),
+                            Contact::Whole(None),
                         ),
                     }
                     remaining -= 1;
@@ -2568,11 +3027,12 @@ impl Battle {
                     first: index == 0,
                     sp: at.map(|attack| attack.heal_hit_sp),
                     recovery,
+                    launch: (self.actors[i].seq, self.actors[i].s.atk),
                 };
                 if repeated_heal {
                     // The spells of the timing record: the first and each follow-up.
                     let count = 1 + (1..).take_while(|&n| follow.delay(n) > 0).count();
-                    self.repeat_heal(i, j, shot, count, follow.delay(1));
+                    self.repeat_heal(i, Some(j), shot, count, follow.delay(1));
                 }
                 // the skill's own heal ability while it is live (a recovery cast is the skill's), else the default
                 let flight = c
@@ -2581,23 +3041,23 @@ impl Battle {
                     .filter(|_| skill_live || recovery.is_some())
                     .and_then(|k| k.heal_flight)
                     .or(p.heal_flight);
-                let (a, b) = (&self.actors[i], &self.actors[j]);
-                let delay = flight.map_or(0., |f| {
-                    f.seconds(crate::math::hypot(b.x - a.x, b.y - a.y), self.dt())
-                });
-                if delay > 0. {
-                    self.after_effect(delay, false, move |b| b.land_heal(i, j, shot));
+                if let Some(HealFlight::Projectile(speed)) = flight {
+                    self.enemy_projectile(i, EnemyShotTarget::Homing(j), speed, false, move |b, patient, _, _| {
+                        if let Some(j) = patient {
+                            b.land_heal(i, j, shot);
+                        }
+                    });
                 } else {
                     self.land_heal(i, j, shot);
                 }
-            } else if let Some(speed) = profile.projectile.speed().filter(|_| {
+            } else if let Some(throw) = profile.projectile.throw().filter(|_| {
                 profile.ranged && (self.actors[j].is_enemy() || self.is_registered_ally_target(j))
             }) {
                 if profile.projectile == Projectile::Boomerang {
                     self.throw_boomerang(
                         i,
                         j,
-                        speed,
+                        throw.speed,
                         FlyingAttack {
                             kind,
                             scale,
@@ -2606,36 +3066,11 @@ impl Battle {
                         },
                     );
                 } else {
-                    // A ranged unit can also make a multi-hit attack (Bacchus S1).
-                    // Each hit launches its own projectile and hit effects.
-                    let mut first = hits;
-                    let target = self.actors[j].seq;
-                    let mode = self.actors[i].attack_mode;
-                    let owner = self.actors[i].seq;
-                    for frames in (1..profile.hits)
-                        .map(|n| follow.delay(n))
-                        .filter(|&t| t > 0)
-                    {
-                        first -= 1;
-                        self.after_effect(f64::from(frames) * self.dt(), false, move |b| {
-                            let a = &b.actors[i];
-                            if a.alive
-                                && a.seq == owner
-                                && a.attack_mode == mode
-                                && a.attacks == volley
-                                && a.cast_open == Some(owner)
-                                && !a.cannot_use_abilities()
-                                && b.actors[j].alive
-                                && b.actors[j].seq == target
-                            {
-                                b.launch(i, j, speed, scale, kind, 1, impact);
-                            }
-                        });
-                    }
-                    self.launch(i, j, speed, scale, kind, first, impact);
+                    self.launch(i, j, throw, scale, kind, hits, impact);
                 }
             } else {
-                self.strike(i, j, kind, scale, hits, impact, follow);
+                let part = if opening == profile.hits { Contact::Whole(None) } else { Contact::Opening };
+                self.strike(i, j, kind, scale, hits, impact, part);
             }
         }
         self.on_attack(i, &targets, is_skill, None);
@@ -2745,6 +3180,14 @@ impl Battle {
             if p.bound.is_some_and(|seq| !source.alive || source.seq != seq) {
                 return true;
             }
+            if p.launched == self.tick {
+                return false;
+            }
+            if p.landed {
+                p.linger -= self.dt();
+                landed.set(p.linger <= 1e-9);
+                return landed.get();
+            }
             if let Some(j) = p.target {
                 let t = &self.actors[j];
                 if t.alive && !t.hidden && t.seq == p.seq {
@@ -2768,24 +3211,18 @@ impl Battle {
             let step = p.speed * self.dt();
             let expired = p.age >= p.max_age - 1e-9;
             // A straight projectile ends where it is when its life is over (it has no target to snap to); the others
-            // land on their target when theirs is over.
-            let lands = d <= step || (expired && p.sweep.is_none());
+            let line = matches!(p.impact, ShotImpact::Skill { sweep: Some(_), .. });
+            let lands = d <= step || (expired && !line);
             if lands {
                 (p.x, p.y) = (p.tx, p.ty);
             } else {
                 p.x += (dx / d) * step;
                 p.y += (dy / d) * step;
             }
-            if !self.hooks.on_projectile_step.is_empty() || p.return_progress.is_some() {
+            if !self.hooks.on_projectile_step.is_empty() {
                 let mut flight = p.view();
                 let mut cancel = false;
                 self.on_projectile_step(&mut flight, &mut cancel);
-                if let Some(progress) = &p.return_progress {
-                    let point = (flight.x, flight.y);
-                    progress
-                        .0
-                        .set((point, point == (flight.target_x, flight.target_y)));
-                }
                 if cancel {
                     return true;
                 }
@@ -2798,14 +3235,19 @@ impl Battle {
                 p.source = flight.source;
                 p.removable = flight.removable;
             }
-            if let Some(sweep) = p.sweep.as_mut()
-                && let Some(j) = self.sweep_target(sweep, p.x, p.y)
-            {
-                sweep.hit.push(j);
-                let meet = Rc::clone(&sweep.on_meet);
-                if meet(self, j, p.x, p.y) {
+            if let ShotImpact::Skill { sweep: Some(sweep), .. } = &mut p.impact {
+                let point = (p.x, p.y);
+                if self.actors[p.a].is_enemy() {
+                    if let Some(j) = self.sweep_target(sweep, p.x, p.y) && sweep.meet(self, j, point) {
+                        return true;
+                    }
+                } else if sweep.foes(self, point) {
                     return true;
                 }
+            }
+            if lands && p.linger > 0. {
+                p.landed = true;
+                return false;
             }
             landed.set(lands);
             lands || expired
@@ -2823,7 +3265,7 @@ impl Battle {
                 .filter(|&j| self.actors[j].alive && self.actors[j].seq == p.seq);
             match p.impact {
                 ShotImpact::Skill { on_hit, .. } => on_hit(self, target, p.x, p.y),
-                ShotImpact::Attack { damage, .. } => damage.hit(self, p.a, target, (p.x, p.y)),
+                ShotImpact::Attack { damage, on_hit, .. } => damage.hit(self, p.a, target, (p.x, p.y), on_hit),
             }
         }
         self.arrivals = arrivals;

@@ -41,7 +41,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
 }
 
 fn fire(b: &mut Battle, unit: usize, reason: DeathReason, late: bool) {
-    if reason != DeathReason::Killed {
+    if !matches!(reason, DeathReason::Killed | DeathReason::Retreat) {
         return;
     }
     let Some((effects, local)) = b.owner_effects(unit) else {
@@ -56,7 +56,7 @@ fn fire(b: &mut Battle, unit: usize, reason: DeathReason, late: bool) {
     for rule in rules {
         b.mark_bench_switch(unit, &rule.required);
         if let Some(grant) = rule.grant {
-            LayerGrant::give_to(b, grant, unit, unit, None);
+            LayerGrant::give(b, grant, unit, None);
         }
     }
 }
@@ -73,7 +73,7 @@ fn arrived(b: &mut Battle, left: usize, arrived: usize) {
         .filter_map(|rule| rule.grant)
         .collect();
     for grant in grants {
-        LayerGrant::give_to(b, grant, left, arrived, None);
+        LayerGrant::pass_on(b, grant, left, arrived);
     }
 }
 

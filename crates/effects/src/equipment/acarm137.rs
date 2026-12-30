@@ -78,7 +78,7 @@ impl Watch {
             scope.hold(b, self.unit, move |b, _| {
                 let a = &b.actors()[self.unit];
                 // Starting a skill reduces attack speed by 25%.
-                let on = a.active && a.alive;
+                let on = crate::skill_running(a) && a.alive;
                 b.hold_own(self.unit, &key, on.then(|| self.slow_mods()));
             });
         }

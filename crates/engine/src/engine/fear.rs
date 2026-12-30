@@ -8,7 +8,7 @@ const HALF_COS: f64 = std::f64::consts::FRAC_1_SQRT_2;
 const REACH: usize = 5;
 const JITTER: f64 = 0.5;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Stamp {
     pub hit: (f64, f64),
     pub source: (f64, f64),
@@ -16,6 +16,7 @@ pub(super) struct Stamp {
 
 #[derive(Debug, Default)]
 pub(super) struct Movement {
+    stamp: Option<Stamp>,
     tiles: Vec<Tile>,
     path: Vec<(f64, f64)>,
     next: usize,
@@ -25,8 +26,8 @@ pub(super) struct Movement {
     last: (f64, f64),
 }
 
-fn reachable_tiles(grid: &Grid, actor: &Actor) -> Vec<Tile> {
-    let Some(stamp) = actor.buffs.iter().find_map(|buff| buff.fear) else {
+fn reachable_tiles(grid: &Grid, actor: &Actor, stamp: Option<Stamp>) -> Vec<Tile> {
+    let Some(stamp) = stamp else {
         return Vec::new();
     };
     let (x, y) = stamp.hit;
@@ -163,8 +164,10 @@ impl Battle {
     pub(super) fn move_feared(&mut self, i: usize) {
         let dt = self.dt();
         let a = &mut self.actors[i];
-        let mut m = a.fear_move.take().unwrap_or_else(|| Movement {
-            tiles: reachable_tiles(&self.grid, a),
+        let stamp = a.buffs.iter().filter(|b| b.fear.is_some()).max_by_key(|b| b.seq).and_then(|b| b.fear);
+        let mut m = a.fear_move.take().filter(|m| m.stamp == stamp).unwrap_or_else(|| Movement {
+            stamp,
+            tiles: reachable_tiles(&self.grid, a, stamp),
             ..Movement::default()
         });
         let fly = a.enemy.as_ref().is_some_and(|d| d.flying);

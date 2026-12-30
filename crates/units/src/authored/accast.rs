@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle, Buff, DamageEvent};
 
 const S1: &str = "skchr_accast_1";
 const S2: &str = "skchr_accast_2";
@@ -66,25 +66,25 @@ pub(super) fn configure(
 
 fn caster_aura(b: &mut Battle, i: usize, key: &str, atk: f64, on: bool, adjacent: bool) {
     let (r, c) = b.actors()[i].tile();
+    let name = if adjacent { "accast:beside" } else { "accast:all" };
+    let allies = b.aura_allies(i, name, on, |b, j| {
+        let (ar, ac) = b.actors()[j].tile();
+        !adjacent || j == i || (r - ar).abs() + (c - ac).abs() == 1
+    });
     let all = 0..b.actors().len();
-    b.lease_strongest(
-        all,
-        key,
-        i,
-        atk,
-        |b, j| {
-            let a = &b.actors()[j];
-            let (ar, ac) = a.tile();
-            on && a.alive
-                && !a.is_enemy()
-                && !a.is_device()
-                && (j == i || !a.is_isolated())
-                && a.is_operator()
-                && a.profession() == Some("CASTER")
-                && (!adjacent || j == i || (r - ar).abs() + (c - ac).abs() == 1)
-        },
-        |_, _| json!({"atkPct": atk}),
-    );
+    let wants = |b: &Battle, j: usize| {
+        let a = &b.actors()[j];
+        allies.contains(&j) && a.is_operator() && a.profession() == Some("CASTER")
+    };
+    if adjacent {
+        b.lease_aura(all, key, None, Some(i), wants, || {
+            let mut buff = Buff::new(key, json!({"atkPct": atk}));
+            buff.source = Some(i);
+            buff
+        });
+    } else {
+        b.lease_strongest(all, key, i, atk, wants, |_, _| json!({"atkPct": atk}));
+    }
 }
 
 fn install_pith(b: &mut Battle, i: usize) {
@@ -118,7 +118,11 @@ fn install_pith(b: &mut Battle, i: usize) {
                     S3 => {
                         for target in b.unsorted_range_targets(i) {
                             let amount = b.actors()[i].s.atk * c.burst_scale;
-                            let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
+                            let mut hit = DamageEvent::classified(
+                                Some(i), DamageType::Arts, amount,
+                                DamagePath::NotApplicable,
+                                AttackType::Normal,
+                            );
                             hit.is_skill = true;
                             hit.tags = vec!["skill", "accast:aoe"];
                             b.deal_damage(target, hit);

@@ -1,6 +1,6 @@
 use crate::damage_field::{check, field, hit, loss, start, step};
 use serde_json::json;
-use simcore_engine::engine::Buff;
+use simcore_engine::engine::{Buff, DeathReason};
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
@@ -18,6 +18,24 @@ fn aosta_refresh_extends_duration_without_restarting_the_second() {
     hit(&mut b, 0, t);
     check(loss(&mut b, t, 18), 0.);
     check(loss(&mut b, t, 14), first);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn aosta_wounds_a_blocked_enemy_and_it_bleeds_once_free() {
+    let mut spec = field(&["2_08", "1_05"]);
+    spec["players"][0]["units"][1]["col"] = json!(5);
+    let (mut b, t) = start(&spec);
+    b.reposition_enemy(t, (5.4, 10.));
+    step(&mut b, 10);
+    assert_eq!(b.actors()[t].blocker(), Some(1));
+    for i in 0..2 {
+        b.actor_mut(i).set_no_attack(true);
+    }
+    hit(&mut b, 0, t);
+    check(loss(&mut b, t, 31), 0.);
+    b.retreat(1, DeathReason::Retreat, false, false);
+    assert!(loss(&mut b, t, 31) > 0.);
 }
 
 #[test]

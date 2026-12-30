@@ -126,6 +126,11 @@ fn sandbeast_kit(host: &UnitContent, u: &mut UnitContent, d: &Value) -> Result<b
 fn beast(b: &Battle, i: usize) -> Option<usize> {
     b.actors()[i].content.get::<Magazine>()?.beast
 }
+fn in_area(b: &Battle, j: usize) -> bool {
+    b.actors().iter().enumerate().any(|(t, a)| {
+        a.alive && !a.hidden && a.unit_config::<Beast>().is_some() && b.body_in_current_range(t, j)
+    })
+}
 fn area_keys(b: &Battle, i: usize) -> Vec<usize> {
     beast(b, i).into_iter().collect()
 }
@@ -273,15 +278,17 @@ pub(super) fn install(h: &mut Hooks) {
     // Choose fresh targets for each
     // strike in every attack mode.
     h.on_select_attack_targets.on(10, false, |b, i, targets| {
-        let Some(t) = beast(b, i) else { return };
+        if targets.is_empty() || b.actors()[i].unit_config::<Hunter>().is_none() {
+            return;
+        }
         let mut all = b.attack_candidates(i, super::strike_targeting(b, i).0);
-        if targets.is_empty() || !all.iter().any(|&j| b.body_in_current_range(t, j)) {
+        if !all.iter().any(|&j| in_area(b, j)) {
             return;
         }
         all.sort_by_key(|&j| {
             if b.actors()[j].blocker() == Some(i) {
                 0
-            } else if b.body_in_current_range(t, j) {
+            } else if in_area(b, j) {
                 1
             } else {
                 2
@@ -311,7 +318,7 @@ pub(super) fn install(h: &mut Hooks) {
         );
         b.actor_mut(i).put(v);
     });
-    h.on_attack_scale.on(0, false, |b, i, amount| {
+    h.on_attack_scale.from_kit::<Hunter>(0, false, |b, i, amount| {
         if let Some(c) = b.actors()[i].unit_config::<Hunter>() {
             *amount *= c.scale;
         }
@@ -331,33 +338,35 @@ pub(super) fn install(h: &mut Hooks) {
             b.actor_mut(i).restart_attack_streak();
         }
     });
-    h.on_damage_hit.on(0, false, |b, j, d| {
+    h.on_damage_hit.from_kit::<Hunter>(0, false, |b, j, d| {
         let Some(i) = d.source else { return };
-        if let Some(t) = beast(b, i)
+        if let Some(area_damage) = b.actors()[i].unit_config::<Hunter>().map(|c| c.area_damage)
             && b.actors()[j].is_enemy()
             && d.kind == DamageType::Phys
-            && b.body_in_current_range(t, j)
+            && in_area(b, j)
         {
-            d.multiplier *= 1. + b.actors()[i].unit_config::<Hunter>().unwrap().area_damage;
+            d.multiplier *= 1. + area_damage;
         }
     });
-    h.on_damage_taken.on(0, false, |b, j, d, _| {
+    h.on_damage_taken.from_kit::<Hunter>(0, false, |b, j, d, _| {
         let Some(i) = d.source else { return };
-        if d.is_attack
+        if d.is_attack()
+            && d.is_skill
             && b.actors()[j].is_enemy()
             && b.actors()[i]
                 .unit_config::<Hunter>()
                 .is_some_and(|c| c.mode == 2)
-            && beast(b, i).is_some_and(|t| b.body_in_current_range(t, j))
+            && beast(b, i).is_some()
+            && in_area(b, j)
         {
             let m = magazine(b, i);
-            if d.source_attack.is_none() || d.source_attack != m.last_volley {
-                m.last_volley = d.source_attack;
+            if d.source_attack().is_none() || d.source_attack() != m.last_volley {
+                m.last_volley = d.source_attack();
                 m.bullets += 1;
             }
         }
     });
-    h.on_attack_hit.on(0, false, |b, i, j, hit| {
+    h.on_attack_buffs.on(0, false, |b, i, j, hit| {
         if !hit.is_skill() {
             return;
         }

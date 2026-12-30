@@ -21,16 +21,13 @@ pub(super) fn apply(i: usize, _: &str, _: &str, p: &Value, effects: &mut PlayerE
 
 pub(super) fn install(h: &mut Hooks) {
     h.on_effect_setup.on(0, true, |b| {
-        // Triggers after damage is dealt, including lethal hits and equipment damage with a source,
-        // but not on direct HP loss or gauge changes.
-        b.hooks_mut().on_damage_applied.on(0, false, damaged);
+        b.hooks_mut().on_damage_applied.from_actor(|b, i| b.owner_effects(i).is_some_and(|(effects, local)| {
+            effects.seat_hooks::<Beak>().iter().any(|item| item.unit == local)
+        }), 0, false, damaged);
     });
 }
-fn damaged(b: &mut Battle, target: usize, hit: &DamageEvent, amount: f64, _hp_removed: f64) {
+fn damaged(b: &mut Battle, _target: usize, hit: &DamageEvent, amount: f64, _hp_removed: f64) {
     let Some(unit) = hit.source else { return };
-    if !b.actors()[target].is_enemy() {
-        return;
-    }
     let Some((effects, local)) = b.owner_effects(unit) else {
         return;
     };
@@ -38,7 +35,7 @@ fn damaged(b: &mut Battle, target: usize, hit: &DamageEvent, amount: f64, _hp_re
     for index in 0..effects.seat_hooks::<Beak>().len() {
         let item = b.field_effects(seat).seat_hooks::<Beak>()[index];
         if item.unit == local {
-            let mul = if item.can_double && b.actors()[unit].active {
+            let mul = if item.can_double && crate::skill_running(&b.actors()[unit]) {
                 2.
             } else {
                 1.

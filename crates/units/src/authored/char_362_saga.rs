@@ -1,7 +1,7 @@
-use super::char_4221_ju::{DYING, apply_dying};
+use simcore_engine::engine::{Beat, Cadence};
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag, SpGainOptions, SpSource};
+use simcore_engine::engine::{Actor, Attr, Battle, Buff, DamageEvent, SpGainOptions, SpSource};
 
 const S1: &str = "skcom_charge_cost[3]";
 const S2: &str = "skchr_saga_2";
@@ -41,9 +41,8 @@ struct Saga {
 #[derive(Debug, Default)]
 struct Cast {
     recovered: bool,
-    extra: bool,
     low_hp: Vec<usize>,
-    elapsed: f64,
+    elapsed: Beat,
     dp: f64,
     until: f64,
 }
@@ -122,7 +121,11 @@ fn cleanse(b: &mut Battle, i: usize, scale: f64) {
         if !b.actors()[j].alive {
             continue;
         }
-        let mut hit = DamageEvent::new(Some(i), DamageType::Phys, amount);
+        let mut hit = DamageEvent::classified(
+            Some(i), DamageType::Phys, amount,
+            DamagePath::Melee,
+            AttackType::Normal,
+        );
         hit.is_skill = true;
         hit.tags.push("saga:s2");
         b.deal_damage(j, hit);
@@ -143,16 +146,16 @@ pub(super) fn install(h: &mut Hooks) {
             b.actor_mut(i).content_mut().insert(Cast::default());
         }
     });
-    h.on_fatal.on(100, false, |b, target, hit, _, prevented| {
+    h.on_fatal.on(fatal_order::DAMAGE, false, |b, target, hit, _, outcome| {
         if b.actors()[target].is_enemy()
             && hit
                 .source
                 .is_some_and(|i| b.actors()[i].unit_config::<Saga>().is_some())
         {
-            *prevented = true;
+            *outcome = Fatal::Averted;
         }
     });
-    h.on_damage_hit.on(0, false, |b, target, hit| {
+    h.on_damage_hit.from_kit::<Saga>(0, false, |b, target, hit| {
         if let Some(config) = hit.source.and_then(|i| b.actors()[i].unit_config::<Saga>())
             && b.actors()[target].is_enemy()
             && b.actors()[target].hp_ratio() <= config.bonus_below
@@ -160,7 +163,7 @@ pub(super) fn install(h: &mut Hooks) {
             hit.multiplier *= config.bonus_damage;
         }
     });
-    h.on_damage_taken.on(0, false, |b, j, hit, _| {
+    h.on_damage_taken.from_kit::<Saga>(0, false, |b, j, hit, _| {
         let target = &b.actors()[j];
         if let Some((i, config)) = hit
             .source
@@ -229,7 +232,7 @@ pub(super) fn install(h: &mut Hooks) {
         } else if skill.id == S3 {
             let until = b.time() + skill.duration;
             let state = b.actor_mut(i).content_mut().get_or_default::<Cast>();
-            state.elapsed = 0.;
+            state.elapsed.reset();
             state.dp = 0.;
             state.until = until;
         }
@@ -254,14 +257,11 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let state = b.actor_mut(i).content_mut().get_or_default::<Cast>();
-        state.elapsed += dt;
         let mut gained = 0.;
-        for _ in 0..8 {
-            // At most 8 pulses are paid out in one tick.
-            if state.elapsed + 1e-9 < interval || state.dp + pulse > total + 1e-9 {
+        for _ in 0..state.elapsed.advance_many(dt, Cadence::delayed(interval), 8) {
+            if state.dp + pulse > total + 1e-9 {
                 break;
             }
-            state.elapsed -= interval;
             state.dp += pulse;
             gained += pulse;
         }
@@ -287,7 +287,6 @@ pub(super) fn install(h: &mut Hooks) {
         if let Some(c) = a.unit_config::<Saga>()
             && a.active
             && a.skill_definition().is_some_and(|s| s.id == S3)
-            && !a.content().get::<Cast>().is_some_and(|state| state.extra)
         {
             let low = targets
                 .iter()
@@ -298,47 +297,64 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_attack.on(0, false, |b, i, _, _, _| {
-        let a = &b.actors()[i];
-        if a.unit_config::<Saga>().is_none()
-            || !a
-                .content()
-                .get::<Cast>()
-                .is_some_and(|state| !state.extra && !state.low_hp.is_empty())
-        {
+        if b.actors()[i].unit_config::<Saga>().is_none() {
             return;
         }
-        let deployment = a.deployment();
-        let targets =
-            std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<Cast>().low_hp);
-        b.after_effect(0., false, move |b| {
+        for j in std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<Cast>().low_hp) {
+            if !b.actors()[j].alive || dying(&b.actors()[j]) {
+                continue;
+            }
             let a = &b.actors()[i];
-            if !a.alive
-                || a.hidden
-                || a.deployment() != deployment
-                || a.flag(Flag::Stun)
-                || a.flag(Flag::Disarm)
-            {
-                return;
-            }
-            let can_hit: Vec<_> = targets
-                .iter()
-                .copied()
-                .filter(|&j| {
-                    let target = &b.actors()[j];
-                    target.alive
-                        && !target.hidden
-                        && !target.stealthed()
-                        && !target.flag(Flag::Untargetable)
-                        && !target.flag(Flag::Sleep)
-                        && !target.is_flying()
-                        && !dying(target)
-                })
-                .collect();
-            if !can_hit.is_empty() {
-                b.actor_mut(i).content_mut().get_or_default::<Cast>().extra = true;
-                b.force_attack(i, Some(&can_hit), true);
-                b.actor_mut(i).content_mut().get_or_default::<Cast>().extra = false;
-            }
-        });
+            let mut hit = b.unit_attack(i).damage(
+                DamageType::Phys, a.attack() * a.mul(Attr::AtkScaleMul),
+                DamagePath::NotApplicable,
+                AttackType::Normal,
+            );
+            hit.tags = vec!["skill", "saga:s3"];
+            b.deal_damage(j, hit);
+        }
     });
+}
+
+const DYING: &str = "saga:dying";
+
+#[derive(Debug)]
+struct Dying {
+    until: f64,
+    hidden: bool,
+}
+
+fn apply_dying(
+    battle: &mut Battle,
+    source: usize,
+    target: usize,
+    life: f64,
+    speed: f64,
+) {
+    if battle.actors()[target].buffs().iter().any(|b| b.key == "cripple1") {
+        return;
+    }
+    let until = battle.time() + life;
+    let actor = battle.actor_mut(target);
+    let hidden = actor.is_hidden();
+    actor.content_mut().insert(Dying { until, hidden });
+    let mut buff = Buff::new(DYING, json!({"moveMul":speed,"hpRegen":-1.0e9}));
+    buff.flags = json!({"unblockable":true,"healFree":true,"noHeal":true});
+    buff.source = Some(source);
+    buff.ticker = Some(Cadence::each_frame().ticker(0., tick_dying));
+    actor.put(buff);
+}
+
+fn tick_dying(battle: &mut Battle, j: usize, _: &Buff) {
+    let now = battle.time();
+    let actor = battle.actor_mut(j);
+    let hidden = actor.is_hidden();
+    let Some(state) = actor.content_mut().get_mut::<Dying>() else {
+        return;
+    };
+    if !hidden && (state.hidden || now + 1e-9 >= state.until) {
+        battle.knock_out(j);
+    } else {
+        state.hidden = hidden;
+    }
 }

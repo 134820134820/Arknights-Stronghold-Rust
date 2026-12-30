@@ -1,4 +1,4 @@
-// 夕 and her summoned 小自在.
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, SpGainOptions, SpSource};
@@ -126,7 +126,7 @@ fn summon(b: &mut Battle, i: usize, p: (i32, i32), life: f64) {
     if let Some(t) = b
         .actors()
         .iter()
-        .position(|a| a.alive && a.tile() == p && a.key() == DRAGON && a.summon_owner() == Some(i))
+        .position(|a| a.alive && a.tile() == p && a.key() == DRAGON)
     {
         // A 小自在 already standing on this tile is restored and its time renewed; no second one is placed.
         b.actor_mut(t).set_full();
@@ -187,7 +187,7 @@ fn install_dragon(b: &mut Battle, i: usize) {
             if let Some((interval, sp)) = recovery
                 && let Some(host) = b.actors()[i].summon_owner()
             {
-                b.every_owned_effect(i, interval, false, move |b| {
+                b.schedule_periodic(Cadence::delayed(interval), Some(i), move |b| {
                     let token = &b.actors()[i];
                     if !token.is_alive() || token.deployment() != deployment {
                         return false;
@@ -265,10 +265,7 @@ fn install_dusk(b: &mut Battle, i: usize) {
         }
     });
     if second {
-        h.on_damage_hit.on_owned(i, 0, false, |b, j, d| {
-            let Some(i) = d.source.filter(|&i| b.hook_owner() == Some(i)) else {
-                return;
-            };
+        h.on_damage_hit.from_unit(i, 0, false, |b, i, j, d| {
             let a = &b.actors()[i];
             if let Some(c) = a.unit_config::<Dusk>() {
                 if a.active

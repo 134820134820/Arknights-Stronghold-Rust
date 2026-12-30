@@ -4,7 +4,7 @@ use super::aura::{field, pinned};
 use crate::support;
 
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, Buff, DamageEvent, DeathReason, SpGainOptions, SpSource, hooks::Watch};
+use simcore_engine::engine::{Battle, Buff, DeathReason, SpGainOptions, SpSource, hooks::Watch};
 use simcore_model::combat::DamageType;
 
 const HODRER: &str = "chess_char_4_21_b";
@@ -22,7 +22,7 @@ fn holds(b: &Battle, j: usize, key: &str, source: usize) -> bool {
 }
 
 fn fell(b: &mut Battle, i: usize) {
-    b.deal_damage(i, DamageEvent::new(None, DamageType::True, 1e13));
+    b.deal_damage(i, crate::support::ordinary_damage(None, DamageType::True, 1e13));
 }
 
 /// Out of the crates' way, `e` can be blocked by a unit (the slimes start next to one).
@@ -156,7 +156,7 @@ fn blocked_enemies_are_arts_fragile_exactly_while_blocked() {
     }
 }
 
-// A strike right after the block ends, still in the same frame, no longer meets it.
+// A strike after the block ends goes through even on the same frame.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn an_enemy_let_go_is_not_arts_fragile_for_the_rest_of_the_frame() {
@@ -169,7 +169,7 @@ fn an_enemy_let_go_is_not_arts_fragile_for_the_rest_of_the_frame() {
         }
         let strike = |b: &mut Battle| {
             let before = b.actors()[e].hp();
-            b.deal_damage(e, DamageEvent::new(None, DamageType::Arts, 1000.));
+            b.deal_damage(e, crate::support::ordinary_damage(None, DamageType::Arts, 1000.));
             before - b.actors()[e].hp()
         };
         let held = strike(&mut b);
@@ -243,15 +243,13 @@ fn a_block_makes_the_enemy_arts_fragile_before_the_frame_is_over() {
     assert_eq!(seen.get(), Some(true));
 }
 
-// An enemy's aura the same: the black fog slows exactly the operators within a tile of its source, frame by frame, and
-// goes with it.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn black_fog_follows_its_source_frame_by_frame() {
+fn black_fog_stays_where_it_was_laid() {
     const FOG: &str = "enemy_2048_smgrd";
     let pack = support::pack();
     let spec = &mut crate::base_spec();
-    spec["players"][0]["units"] = [(1, 5), (2, 8)]
+    spec["players"][0]["units"] = [(1, 2), (2, 6)]
         .map(|(uid, col)| {
             json!({"uid": uid, "potential": 6, "cultivate": 3, "kind": "chess", "chessId": SIDERO, "row": 9, "col": col, "dir": "RIGHT", "items": []})
         })
@@ -269,18 +267,22 @@ fn black_fog_follows_its_source_frame_by_frame() {
         }
         assert!(b.time() < 30.);
     };
-    for round in 0..40 {
-        let near = round % 2 == 0;
-        b.actor_mut(e).set_position(if near { (5., 9.) } else { (11., 9.) });
-        support::step(&mut b).unwrap();
-        assert_eq!([0, 1].map(|i| holds(&b, i, "ab:blackFog", e)), [near, false], "round {round}");
-    }
-    b.actor_mut(e).set_position((5., 9.));
-    support::step(&mut b).unwrap();
-    assert!(holds(&b, 0, "ab:blackFog", e));
+    let fogged = |b: &mut Battle, at: Option<(f64, f64)>| {
+        if let Some(at) = at {
+            b.actor_mut(e).set_position(at);
+        }
+        support::step(b).unwrap();
+        [0, 1].map(|i| b.actors()[i].buffs().iter().any(|v| v.key == "ab:blackFog"))
+    };
+    assert_eq!(fogged(&mut b, None), [false, false]);
+    assert_eq!(fogged(&mut b, Some((2., 9.))), [true, false]);
+    assert_eq!(fogged(&mut b, Some((9., 9.))), [true, false]);
+    assert_eq!(fogged(&mut b, Some((5., 9.))), [true, true]);
+    b.actor_mut(1).set_position((7., 9.));
+    assert_eq!(fogged(&mut b, None), [true, false]);
+    b.actor_mut(1).set_position((6., 9.));
     fell(&mut b, e);
-    support::step(&mut b).unwrap();
-    assert!(!holds(&b, 0, "ab:blackFog", e), "the fog outlived its source");
+    assert_eq!(fogged(&mut b, None), [true, true]);
 }
 
 // What new content may write. An effect that follows HP: left to `hold_aura` or a plain listener of every
@@ -304,7 +306,7 @@ fn an_aura_that_promises_too_much_is_a_fault_of_the_audited_battle() {
         // Injured already, so the second wound changes nothing but the amount.
         let part = 0.3 * b.actors()[0].max_hp();
         for _ in 0..2 {
-            b.deal_damage(0, DamageEvent::new(None, DamageType::True, part));
+            b.deal_damage(0, crate::support::ordinary_damage(None, DamageType::True, part));
             support::step(&mut b)?;
         }
         Ok(holds(&b, 0, "test:wounded", 0))

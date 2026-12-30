@@ -1,7 +1,7 @@
-use crate::damage_field::{check, field, hit, loss, overflow_shield, start, step, ursus};
+use crate::damage_field::{check, field, hit, loss, open_salt, overflow_shield, start, step, ursus};
 use crate::support;
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 #[derive(Default, Debug)]
@@ -33,17 +33,17 @@ fn skipped_equipment_drain_preserves_one_hp_without_a_hit() {
     b.actor_mut(0).set_current_hp(2.);
     step(&mut b, 31);
     check(b.actors()[0].hp(), 1.);
-    assert!(
-        !b.actors()[0]
-            .buffs()
-            .iter()
-            .any(|f| f.key == "varkis:barrier")
-    );
+    // The overflow barrier blocks hits, and the drain is none.
+    let barrier = |b: &Battle| {
+        b.actors()[0].buffs().iter().find(|f| f.key == "varkis:barrier").map(|f| f.absorption())
+    };
+    assert_eq!(barrier(&b), Some(5.));
     assert_eq!(taken_count(&b, 0), 0);
     check(
-        b.deal_damage(0, DamageEvent::new(Some(enemy), DamageType::True, 1.)),
+        b.deal_damage(0, crate::support::ordinary_damage(Some(enemy), DamageType::True, 6.)),
         1.,
     );
+    assert_eq!(barrier(&b), None);
     assert_eq!(taken_count(&b, 0), 1);
 }
 
@@ -69,11 +69,11 @@ fn skipped_rosesa_delay_reports_the_original_hit_once() {
     let mut spec = field(&["2_19", "1_16"]);
     spec["players"][0]["units"][0]["skillIndex"] = json!(1);
     let (mut b, enemy) = start(&spec);
-    b.actor_mut(0).resume_skill_without_events();
+    open_salt(&mut b);
     watch_taken(&mut b);
     let amount = b.actors()[1].defense() + 100.;
-    let direct = b.deal_damage(1, DamageEvent::new(Some(enemy), DamageType::Phys, amount));
-    assert!(direct > 0. && direct < 100.);
+    let direct = b.deal_damage(1, crate::support::ordinary_damage(Some(enemy), DamageType::Phys, amount));
+    check(direct, 80.);
     assert_eq!(taken_count(&b, 1), 1);
     let taken = |b: &Battle| b.dump()["actors"][1]["stats"]["taken"].as_f64().unwrap();
     let at_hit = taken(&b);
@@ -147,9 +147,10 @@ fn skipped_gavial_repayment_is_not_another_hit() {
     spec["players"][0]["units"][0]["diy"] = json!({"charId":"char_1026_gvial2","skillIndex":2});
     spec["players"][0]["units"][0]["skillIndex"] = json!(2);
     let (mut b, e) = start(&spec);
-    b.actor_mut(0).resume_skill_without_events();
+    b.add_skill_charge(0);
+    assert!(b.activate_ready_skill(0, simcore_engine::engine::SkillActivation::StoredCharge));
     watch_taken(&mut b);
-    let now = b.deal_damage(0, DamageEvent::new(Some(e), DamageType::True, 200.));
+    let now = b.deal_damage(0, crate::support::ordinary_damage(Some(e), DamageType::True, 200.));
     assert!(now > 0. && now < 200.);
     assert_eq!(taken_count(&b, 0), 1);
     b.end_skill(0);
@@ -237,4 +238,53 @@ fn nhstlk_bleed_spends_the_shield_before_stopping_at_one_hp() {
             .iter()
             .any(|f| f.key == "varkis:barrier")
     );
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_turbine_glove_is_only_lost_with_hp() {
+    let mut spec = field(&["1_08"]);
+    spec["players"][0]["units"][0]["items"] = json!(["chess_item_2_10_e_a"]);
+    let (mut b, enemy) = start(&spec);
+    step(&mut b, 95);
+    let gloved = |b: &Battle| b.actors()[0].buffs().iter().any(|buff| buff.key.ends_with(":glove"));
+    assert!(gloved(&b));
+    let mut gauge = crate::support::ordinary_damage(Some(enemy), DamageType::Element, 50.);
+    gauge.element = Some("burn");
+    b.deal_damage(0, gauge);
+    assert!(gloved(&b));
+    b.actor_mut(0).put(overflow_shield(1000.));
+    let hp = b.actors()[0].hp();
+    b.deal_damage(0, crate::support::ordinary_damage(Some(enemy), DamageType::True, 100.));
+    assert_eq!(b.actors()[0].hp(), hp);
+    assert!(gloved(&b));
+    b.deal_damage(0, crate::support::ordinary_damage(Some(enemy), DamageType::True, 2000.));
+    assert!(!gloved(&b));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn overflow_barrier_decays_by_the_second_after_the_skill() {
+    let mut spec = field(&["1_10"]);
+    spec["players"][0]["units"][0]["skillIndex"] = json!(1);
+    let (mut b, _) = start(&spec);
+    b.actor_mut(0).resume_skill_without_events();
+    b.heal(0, 0, 1000., false);
+    let left = |b: &Battle| {
+        b.actors()[0].buffs().iter().find(|f| f.key == "varkis:barrier").map_or(0., |f| f.absorption())
+    };
+    let full = left(&b);
+    b.end_skill(0);
+    let mut drops = Vec::new();
+    let mut last = full;
+    for frame in 0..75 {
+        step(&mut b, 1);
+        if left(&b) != last {
+            drops.push((frame, last - left(&b)));
+            last = left(&b);
+        }
+    }
+    assert!(matches!(drops.len(), 2 | 3), "{drops:?}");
+    assert!((drops[1].0 - drops[0].0 - 30i32).abs() <= 1, "{drops:?}");
+    assert!(drops.iter().all(|&(_, d)| d == drops[0].1 && d > 0.), "{drops:?}");
 }

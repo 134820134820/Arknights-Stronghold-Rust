@@ -1,10 +1,10 @@
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, StatusEvent};
+use simcore_engine::engine::{Cadence, First, Schedule};
+use simcore_engine::engine::{DamagePath, AttackType, Battle, Buff, DamageEvent, StatusEvent};
 use simcore_model::{
     combat::{DamageType, Status},
     unit_content::SkillContent,
 };
-use std::collections::BTreeMap;
 
 const BOND: &str = "sargonShip";
 const STACK: &str = "bond:sargon";
@@ -36,13 +36,14 @@ struct Quicksand {
 
 #[derive(Clone, Copy, Debug)]
 struct SandTimers {
-    check: f64,
-    damage: f64,
-    boosted: f64,
+    seat: usize,
+    check: Schedule,
+    damage: Schedule,
+    boosted: Schedule,
 }
 
 #[derive(Debug, Default)]
-struct OnSand(BTreeMap<usize, SandTimers>);
+struct OnSand(Option<SandTimers>);
 
 pub(super) fn members(effects: &mut PlayerEffects) -> Option<&mut Vec<usize>> {
     Some(&mut effects.seat_state.get_mut::<Sargon>()?.members)
@@ -209,7 +210,7 @@ fn make_sand(b: &mut Battle, seat: usize, unit: usize) {
     let best = b
         .range_tiles_of(unit)
         .filter(|&p| !sand.tiles.contains(&p) && b.battlefield().walkable(p))
-        .min_by_key(|&(r, c)| (r - row).abs() + (c - col).abs());
+        .min_by_key(|&(r, c)| ((r - row).abs() + (c - col).abs(), r, c));
     if let Some(best) = best
         && let Some(sand) = b
             .field_effects_mut(seat)
@@ -221,16 +222,21 @@ fn make_sand(b: &mut Battle, seat: usize, unit: usize) {
     }
 }
 
-fn boosted(b: &Battle, seat: usize, start: usize, enemy: usize) -> bool {
-    b.field_effects(seat)
-        .seat_state
-        .get::<Sargon>()
-        .is_some_and(|s| {
-            s.members.iter().map(|i| start + i).any(|i| {
-                let member = &b.actors()[i];
-                on_field(member) && member.active && b.body_in_current_range(i, enemy)
-            })
-        })
+const POWER: &str = "bond:sargon:range";
+
+fn power_members(b: &Battle) -> impl Iterator<Item = usize> {
+    b.player_effect_rosters().flat_map(|(effects, roster)| {
+        let powered = effects.seat_state.get::<Sargon>().filter(|s| s.sand.is_some());
+        powered.into_iter().flat_map(move |s| s.members.iter().map(move |i| roster.start + i))
+    })
+}
+
+fn boosted(b: &Battle, enemy: usize) -> bool {
+    power_members(b).any(|i| b.in_aura(i, POWER, enemy))
+}
+
+fn sand(b: &Battle, seat: usize) -> Option<&Quicksand> {
+    b.field_effects(seat).seat_state.get::<Sargon>()?.sand.as_ref()
 }
 
 fn slow(b: &mut Battle, enemy: usize, value: f64, boosted: bool) {
@@ -250,87 +256,70 @@ fn slow(b: &mut Battle, enemy: usize, value: f64, boosted: bool) {
 }
 
 fn hit(b: &mut Battle, enemy: usize, amount: f64) {
-    let mut damage = DamageEvent::sourceless(DamageType::Arts, amount, None, None);
-    damage.attack_type = AttackType::Buff;
+    let mut damage = DamageEvent::classified_sourceless(
+        DamageType::Arts, amount, None, None,
+        DamagePath::NotApplicable,
+        AttackType::Buff,
+    );
     damage.tags = vec!["bond:sargon", "periodic"];
     b.deal_damage(enemy, damage);
 }
 
-fn tick_seat(b: &mut Battle, time: f64, seat: usize, start: usize) {
-    let effects = b.field_effects(seat);
-    let Some(sand) = effects
-        .seat_state
-        .get::<Sargon>()
-        .and_then(|s| s.sand.as_ref())
-        .filter(|s| !s.tiles.is_empty())
-    else {
+fn tick(b: &mut Battle, time: f64) {
+    let seats = b.player_effect_rosters().count();
+    if (0..seats).all(|seat| sand(b, seat).is_none_or(|s| s.tiles.is_empty())) {
         return;
-    };
-    let layers = effects.layers.live(BOND);
-    let (base_slow, boosted_damage, damage) = (
-        sand.slow.value(layers),
-        sand.boosted.value(layers),
-        sand.damage.value(layers),
-    );
-    let (interval, first, bind) = (sand.interval, sand.first_damage, sand.bind);
+    }
+    for i in power_members(b).collect::<Vec<_>>() {
+        let on = on_field(&b.actors()[i]) && b.actors()[i].active;
+        b.aura_foes(i, POWER, on, |e| !e.is_target_free());
+    }
     let now = time + 1e-9;
     for i in 0..b.actors().len() {
         let e = &b.actors()[i];
         if !e.is_enemy() || !e.alive {
             continue;
         }
-        let timers = e
-            .content()
-            .get::<OnSand>()
-            .and_then(|s| s.0.get(&seat).copied());
-        // Flight is read on entry and at the scheduled checks only.
-        let on_sand = timers.is_none_or(|timers| now >= timers.check)
-            && !e.is_flying()
-            && center_tile(e).is_some_and(|p| {
-                b.field_effects(seat)
-                    .seat_state
-                    .get::<Sargon>()
-                    .and_then(|s| s.sand.as_ref())
-                    .is_some_and(|s| s.tiles.contains(&p))
-            });
-        let Some(mut timers) = timers else {
-            if on_sand {
-                b.actor_mut(i)
-                    .content_mut()
-                    .get_or_default::<OnSand>()
-                    .0
-                    .insert(
-                        seat,
-                        SandTimers {
-                            check: time + CHECK,
-                            damage: time + first,
-                            boosted: time + BOOSTED_INTERVAL,
-                        },
-                    );
-                slow(b, i, base_slow, boosted(b, seat, start, i));
-            }
+        let timers = e.content().get::<OnSand>().and_then(|s| s.0);
+        // Flight is read on entry and at the scheduled checks.
+        let under = timers
+            .is_none_or(|timers| now >= timers.check.next_at())
+            .then(|| center_tile(e).filter(|_| !e.is_flying()))
+            .flatten()
+            .and_then(|p| (0..seats).find(|&seat| sand(b, seat).is_some_and(|s| s.tiles.contains(&p))));
+        let entered = timers.is_none();
+        let Some(mut timers) = timers.or_else(|| {
+            let seat = under?;
+            Some(SandTimers {
+                seat,
+                check: Cadence::immediate(CHECK).starting(time),
+                damage: Cadence::new(sand(b, seat)?.interval, First::After(sand(b, seat)?.first_damage)).starting(time),
+                boosted: Cadence::delayed(BOOSTED_INTERVAL).starting(time),
+            })
+        }) else {
             continue;
         };
-        if now >= timers.check {
-            if !on_sand {
-                b.actor_mut(i)
-                    .content_mut()
-                    .get_or_default::<OnSand>()
-                    .0
-                    .remove(&seat);
+        let layers = b.field_effects(timers.seat).layers.live(BOND);
+        let sand = sand(b, timers.seat).expect("the seat whose sand it stepped on");
+        let (base_slow, boosted_damage, damage) = (
+            sand.slow.value(layers),
+            sand.boosted.value(layers),
+            sand.damage.value(layers),
+        );
+        let (interval, bind) = (sand.interval, sand.bind);
+        if timers.check.due(time) {
+            if under.is_none() {
+                b.actor_mut(i).content_mut().insert(OnSand(None));
                 continue;
             }
-            timers.check += CHECK;
-            slow(b, i, base_slow, boosted(b, seat, start, i));
+            slow(b, i, base_slow, boosted(b, i));
         }
-        if now >= timers.boosted {
-            timers.boosted += BOOSTED_INTERVAL;
-            if boosted_damage > 0. && boosted(b, seat, start, i) {
+        if !entered && timers.boosted.due(time) {
+            if boosted_damage > 0. && boosted(b, i) {
                 hit(b, i, boosted_damage)
             }
         }
-        if b.actors()[i].alive && interval > 0. && now >= timers.damage {
-            timers.damage += interval;
+        if !entered && b.actors()[i].alive && interval > 0. && timers.damage.due(time) {
             if bind > 0. {
                 b.apply_status(None, i, StatusEvent::new(Status::Bind, bind));
             }
@@ -338,11 +327,7 @@ fn tick_seat(b: &mut Battle, time: f64, seat: usize, start: usize) {
                 hit(b, i, damage)
             }
         }
-        b.actor_mut(i)
-            .content_mut()
-            .get_or_default::<OnSand>()
-            .0
-            .insert(seat, timers);
+        b.actor_mut(i).content_mut().insert(OnSand(Some(timers)));
     }
 }
 
@@ -354,12 +339,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
         {
             let hooks = b.hooks_mut();
             hooks.on_skill_start.on(0, false, skill_start);
-            hooks.on_tick.on(0, false, |b, time| {
-                for seat in 0..b.player_effect_rosters().count() {
-                    let (_, roster) = b.player_effect_roster(seat);
-                    tick_seat(b, time, seat, roster.start);
-                }
-            });
+            hooks.on_tick.on(0, false, tick);
         }
     });
 }

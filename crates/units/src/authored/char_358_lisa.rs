@@ -1,6 +1,7 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Attr, Battle, Buff, BuffTicker};
+use simcore_engine::engine::{Attr, Battle, Buff};
 
 pub(super) const SKILLS: &[&str] = &["skchr_lisa_1", "skchr_lisa_2", "skchr_lisa_3"];
 
@@ -22,6 +23,7 @@ pub(super) fn configure(
     d: &Value,
     skill: &mut SkillContent,
 ) -> Result<(), String> {
+    unit.mode_auras = &["lisa:fragile"];
     let raw = &d["skill"];
     let bb = &raw["bb"];
     let val = |key, default| n(bb, key, default);
@@ -71,10 +73,6 @@ fn kit(b: &Battle, i: usize) -> Option<Lisa> {
     b.actors()[i].unit_config::<Lisa>().cloned()
 }
 
-fn isolated(a: &simcore_engine::engine::Actor) -> bool {
-    a.buffs.iter().any(|x| x.flags["isolated"] == true)
-}
-
 fn timed(key: &str, left: f64, source: Option<usize>, mods: Value) -> Buff {
     let mut buff = Buff::new(key, mods);
     buff.left = left;
@@ -89,7 +87,7 @@ fn fox_key(i: usize) -> String {
 /// 技力光环·辅助: SP recovery for Supporters, held each frame while she is up. The strongest source counts.
 fn sp_aura(b: &mut Battle, i: usize, value: f64) {
     let on = b.actors()[i].alive && !b.actors()[i].hidden;
-    let allies = if on { allies_for(b, i) } else { Vec::new() };
+    let allies = b.aura_allies(i, SP_AURA, on, |_, _| true);
     let candidates: Vec<usize> = b.ally_indices().collect();
     b.lease_strongest(
         candidates,
@@ -111,14 +109,12 @@ fn fragile_aura(b: &mut Battle, i: usize, k: &Lisa) {
     let a = &b.actors()[i];
     let on = a.alive && !a.hidden;
     let v = k.fragile * if a.active { k.boost } else { 1.0 };
+    let foes = b.aura_foes(i, "lisa:fragile", on, |e| !e.is_target_free());
+    first_aura(b, i, "lisa:fragile", &foes);
     let enemies: Vec<usize> = (0..b.actors().len()).filter(|&j| b.actors()[j].is_enemy()).collect();
     b.lease_status(enemies, Status::Fragile, i, v, |b, e| {
-        let x = &b.actors()[e];
-        on && x.alive
-            && !x.hidden
-            && !x.is_target_free()
-            && b.in_current_range(i, e)
-            && x.buffs.iter().any(|f| f.status_key() == "sluggish")
+        b.actors()[e].buff("lisa:fragile").is_some_and(|p| p.source == Some(i))
+            && b.actors()[e].buffs.iter().any(|f| f.status_key() == "sluggish")
     });
 }
 
@@ -128,42 +124,33 @@ fn fragile_aura(b: &mut Battle, i: usize, k: &Lisa) {
 fn fox_tick(b: &mut Battle, i: usize, k: &Lisa, grid: &Range) {
     let a = &b.actors()[i];
     let on = a.alive && !a.hidden && a.active;
+    let foes = b.aura_foes(i, "lisa:fox", on, |e| !e.is_target_free());
     let enemies: Vec<usize> = (0..b.actors().len()).filter(|&j| b.actors()[j].is_enemy()).collect();
-    b.lease_timed_status(i, enemies, Status::Sluggish, |b, e| {
-        let x = &b.actors()[e];
-        on && x.alive && !x.hidden && !x.is_target_free() && b.in_current_range(i, e)
-    });
+    b.lease_timed_status(i, enemies, Status::Sluggish, |_, e| foes.contains(&e));
     if !(k.heal_ratio > 0.0) {
         return;
     }
     let key = fox_key(i);
+    let covered = b.aura_allies(i, "lisa:foxHeal", on, |b, j| b.inside_range(i, j, grid));
     let allies: Vec<usize> = b.ally_indices().collect();
     b.lease_aura(
         allies,
         &key,
         None,
         Some(i),
-        |b, j| {
-            let a = &b.actors()[j];
-            on && a.alive && !a.hidden && !a.device && (j == i || !isolated(a)) && b.inside_range(i, j, grid)
-        },
+        |_, j| covered.contains(&j),
         || {
             // The heal over time does nothing at once. Each recipient waits
             // one full interval, including after leaving and re-entering.
             let mut buff = timed(&key, f64::INFINITY, Some(i), Value::Null);
-            buff.ticker = Some(BuffTicker {
-                interval: 1.,
-                acc: 0.,
-                data: k.heal_ratio,
-                tick: |b, j, old| {
-                    let Some(i) = old.source else { return };
-                    let v = b.actors()[i].s.atk * old.ticker.as_ref().unwrap().data;
-                    let mut buff = timed(&old.key, f64::INFINITY, Some(i), json!({"hpRegen": v}));
-                    buff.seq = old.seq;
-                    buff.ticker = old.ticker;
-                    b.actor_mut(j).put(buff);
-                },
-            });
+            buff.ticker = Some(Cadence::delayed(1.).ticker(k.heal_ratio, |b, j, old| {
+                let Some(i) = old.source else { return };
+                let v = b.actors()[i].s.atk * old.ticker.as_ref().unwrap().data;
+                let mut buff = timed(&old.key, f64::INFINITY, Some(i), json!({"hpRegen": v}));
+                buff.seq = old.seq;
+                buff.ticker = old.ticker;
+                b.actor_mut(j).put(buff);
+            }));
             buff
         },
     );

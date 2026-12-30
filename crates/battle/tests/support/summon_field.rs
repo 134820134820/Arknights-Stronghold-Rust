@@ -37,7 +37,7 @@ pub(crate) fn watch(b: &mut Battle) {
         if d.tags.contains(&"mote") {
             h.mote += 1;
         }
-        if d.is_attack {
+        if d.is_attack() {
             h.body += 1;
         }
     });

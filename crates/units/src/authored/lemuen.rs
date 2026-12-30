@@ -1,3 +1,4 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_model::math::hypot;
@@ -17,8 +18,6 @@ struct Lemuen {
     wanted_scale: f64,
     // Module X talent change: the extra damage scale on her own hits.
     wanted_self_add: f64,
-    // Module X trait: minimum distance, maximum distance, damage scale.
-    distance: Option<(f64, f64, f64)>,
     extradition_delay: f64,
     extradition_atk: f64,
     ammo: usize,
@@ -50,6 +49,7 @@ struct Cast {
     aim: Option<(usize, f64)>,
     aim_ready_at: f64,
     locks: Vec<Lock>,
+    taken: Vec<usize>,
     progress: f64,
 }
 
@@ -98,24 +98,11 @@ pub(super) fn configure(
             k.ally_targets = Some(true);
         }
     }
-    let tb = &d["traitBb"];
-    let distance = match (tb.get("min_dist"), tb.get("max_dist"), tb.get("damage_scale")) {
-        (None, None, None) => None,
-        (Some(_), Some(_), Some(_)) => {
-            let (min, max) = (n(tb, "min_dist", 0.), n(tb, "max_dist", 0.));
-            if !(max > min) {
-                return Err(format!("{}: the module's max_dist must exceed min_dist", u.id));
-            }
-            Some((min, max, n(tb, "damage_scale", 0.)))
-        }
-        _ => return Err(format!("{}: the module's distance trait is incomplete", u.id)),
-    };
     u.install_owned_hooks = Some(install_lemuen);
     u.kit_config = Some(std::sync::Arc::new(Lemuen {
         wanted_interval: n(t0, "interval", 8.),
         wanted_scale: n(t0, "damage_scale", 1.),
         wanted_self_add: n(t0, "damage_scale_add", 0.),
-        distance,
         extradition_delay: n(t1, "interval", 20.),
         extradition_atk: n(t1, "atk", 0.),
         ammo: n(t1, "add_count", 0.).max(0.) as usize,
@@ -162,7 +149,7 @@ fn reconcile(b: &mut Battle) {
         .filter_map(|a| a.content.get::<Wanted>())
         .flat_map(|w| w.marks.iter().copied())
         .collect();
-    for j in b.operator_count()..b.actors().len() {
+    for j in b.spawned_indices() {
         let a = b.actor_mut(j);
         if !a.is_enemy() {
             continue;
@@ -314,8 +301,11 @@ fn aim_tick(b: &mut Battle, i: usize, k: &SkillContent, c: Lemuen) {
     recovery.flags = json!({"disarm":true});
     b.actor_mut(i).put(recovery);
     b.spend_skill_ammo(i, 1, Some(k));
-    let mut d = DamageEvent::new(Some(i), DamageType::Phys, amount);
-    d.can_dodge = false;
+    let mut d = DamageEvent::classified(
+        Some(i), DamageType::Phys, amount,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
+    );
     d.is_skill = true;
     d.tags = vec!["skill", "snipe"];
     b.deal_damage(j, d);
@@ -341,10 +331,12 @@ fn lock_tick(b: &mut Battle, i: usize, k: &SkillContent, c: Lemuen) {
                 targets = b.ally_targets_in_keys(i, a.range_keys());
                 b.sort_enemy_targets(i, &mut targets, Some(TargetPriority::LowDef));
             }
-            if let Some(j) = targets
-                .into_iter()
-                .min_by_key(|&j| state.locks.iter().filter(|l| l.enemy == j).count())
-            {
+            // With nobody left to take, a new round starts from the selector's own order.
+            if !targets.iter().any(|j| !state.taken.contains(j)) {
+                state.taken.clear();
+            }
+            if let Some(j) = targets.into_iter().find(|j| !state.taken.contains(j)) {
+                state.taken.push(j);
                 state.progress -= c.lock_interval;
                 state.locks.push(Lock {
                     enemy: j,
@@ -367,7 +359,7 @@ fn blast(b: &mut Battle, i: usize, c: Lemuen, atk: f64, x: f64, y: f64) {
     let mut targets: Vec<_> = b
         .foes_in_collider_radius((x, y), c.radius[1])
         .into_iter()
-        .map(|j| (j, b.actors()[j].body_distance(x, y)))
+        .map(|j| (j, hypot(b.actors()[j].x - x, b.actors()[j].y - y)))
         .collect();
     targets.extend(
         b.ally_targets_in_radius(i, (x, y), c.radius[1])
@@ -375,13 +367,14 @@ fn blast(b: &mut Battle, i: usize, c: Lemuen, atk: f64, x: f64, y: f64) {
             .map(|j| (j, f64::INFINITY)),
     ); // uses the outer scale
     for (j, dist) in targets {
-        let mut d = DamageEvent::new(
+        let mut d = DamageEvent::classified(
             Some(i),
             DamageType::Phys,
             atk * c.shell_scale[usize::from(dist > c.radius[0] + 1e-9)],
+            DamagePath::NotApplicable,
+            AttackType::Splash,
         );
         d.is_skill = true;
-        d.attack_type = AttackType::Splash;
         d.off_target = true;
         d.tags = vec!["skill", "bombard"];
         b.deal_damage(j, d);
@@ -423,26 +416,17 @@ fn install_lemuen(b: &mut Battle, i: usize) {
     if b.content().get::<WantedInstalled>().is_none() {
         b.content_mut().insert(WantedInstalled);
         install_wanted(b.hooks_mut());
-        b.every_effect(0.25, false, |b| {
+        b.schedule_periodic(Cadence::delayed(0.25), None, |b| {
             wanted_pulse(b);
             true
         });
     }
-    let distance = b.actors()[i].unit_config::<Lemuen>().unwrap().distance;
     let h = b.hooks_mut();
-    // Every hit she deals, of any damage type, gains damage_scale x the share of the distance
-    // between min_dist and max_dist (centre to centre), after defence.
-    if let Some((min, max, scale)) = distance {
-        h.on_damage_hit.on_owned(i, 0, false, move |b, j, d| {
-            let i = b.hook_owner().unwrap();
-            if d.source != Some(i) || d.kind == DamageType::Heal {
-                return;
-            }
-            let ((x0, y0), (x1, y1)) = (b.actors()[i].position(), b.actors()[j].position());
-            let dist = hypot(x1 - x0, y1 - y0);
-            d.multiplier *= 1. + scale * (dist.min(max) - min).max(0.) / (max - min);
-        });
-    }
+    h.on_skill_ammo_cost.on_owned(i, 0, false, |b, i, cost| {
+        if b.hook_owner() == Some(i) && b.actors()[i].skill_definition().is_some_and(|k| k.id == SKILLS[1]) {
+            *cost = 0;
+        }
+    });
     h.on_tick.watch(i, Watch::ANYONE, |b, _| {
         let i = b.hook_owner().unwrap();
         let targets = wanted_targets(b);
@@ -472,7 +456,7 @@ fn install_lemuen(b: &mut Battle, i: usize) {
         });
     });
     h.on_skill_start.on_owned(i, 0, false, |b, i, k| {
-        if k.kind != SkillKind::Ammo || k.no_events {
+        if k.kind != SkillKind::Ammo || k.cast_event_only {
             return;
         }
         let owner = b.hook_owner().unwrap();
@@ -524,10 +508,7 @@ fn install_lemuen(b: &mut Battle, i: usize) {
             }
         }
     });
-    h.on_skill_tick.on_owned(i, 0, false, |b, i, k| {
-        if b.hook_owner() != Some(i) {
-            return;
-        }
+    h.on_skill_tick.for_unit(i, |b, i, k| {
         let Some(c) = b.actors()[i].unit_config::<Lemuen>().copied() else {
             return;
         };

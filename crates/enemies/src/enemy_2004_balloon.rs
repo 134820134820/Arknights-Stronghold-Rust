@@ -1,9 +1,37 @@
 use super::*;
 
 const TAKEOFF: &str = "ab:takeoff";
+const TRIGGER: &str = "ab:takeoffTrigger";
+const TRIGGER_INTERVAL: f64 = 0.33;
 
 pub(super) fn read(input: AbilityInput<'_>) -> family::EnemySkill {
     input.enemy_skill("TakeOff")
+}
+
+/// Blocked as the trigger looks, the balloon goes up and the trigger is spent.
+fn take_off(battle: &mut Battle, source: usize, _: &Buff) {
+    let actor = &battle.actors()[source];
+    let Some(picked) = actor.enemy_ability().and_then(|a| a.config::<family::EnemySkill>()) else {
+        return;
+    };
+    if actor.blocker().is_none() {
+        return;
+    }
+    let bb = &picked.record["bb"];
+    let mut flight = Buff::new(
+        TAKEOFF,
+        json!({"movePct": num(bb, "balloon_s[fly].move_speed", 0.)}),
+    );
+    flight.left = num(bb, "duration", 0.);
+    flight.flags = json!({"unblockable": true, "float": true, "noDisplace": true});
+    let actor = battle.actor_mut(source);
+    actor.remove(TRIGGER);
+    actor.put(flight);
+    actor.switch_enemy_mode(1); // aloft, without an attack
+    let mut brake = Buff::new("ab:takeoffBrake", json!({"moveMul": 0.1}));
+    brake.left = 1.5;
+    actor.put(brake);
+    battle.release(source);
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -27,18 +55,12 @@ pub(super) const HOOKS: Hooks = Hooks {
         let actor = battle.actor_mut(source);
         // TakeOff is treated as an instant cast.
         begin_skill(actor, "TakeOff", num(skill, "cooldown", 0.), 0.);
-        let bb = &skill["bb"];
-        let mut flight = Buff::new(
-            TAKEOFF,
-            json!({"movePct": num(bb, "balloon_s[fly].move_speed", 0.)}), // MULTIPLIER
-        );
-        flight.left = num(bb, "duration", 0.);
-        flight.flags = json!({"unblockable": true, "float": true, "noDisplace": true});
-        actor.put(flight);
-        actor.switch_enemy_mode(1); // aloft, without an attack
-        let mut brake = Buff::new("ab:takeoffBrake", json!({"moveMul": 0.1})); // moves at 10% speed while rising
-        brake.left = 1.5;
-        actor.put(brake);
+        if !actor.buffs().iter().any(|buff| buff.key == TRIGGER) {
+            let mut trigger = Buff::new(TRIGGER, Value::Null);
+            trigger.persist = true;
+            trigger.ticker = Some(Cadence::delayed(TRIGGER_INTERVAL).ticker(0., take_off));
+            actor.put(trigger);
+        }
         Some(0.)
     }),
     // When the flight ends, it lands slowly and stays unblockable until it is down.

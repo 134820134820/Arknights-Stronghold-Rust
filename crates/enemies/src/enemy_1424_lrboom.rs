@@ -16,7 +16,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         battle.after_effect(1., false, move |battle| {
             let targets: Vec<_> = area_allies(battle, source, x, y, 1.3).collect();
             for i in targets {
-                hurt(battle, None, i, amount, DamageType::Phys);
+                hurt(battle, None, i, amount, DamageType::Phys, DamagePath::NotApplicable, AttackType::Splash);
             }
         });
     }),

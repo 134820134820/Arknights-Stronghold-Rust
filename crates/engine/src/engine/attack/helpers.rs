@@ -18,18 +18,21 @@ pub const DAMAGE_WITHOUT_MODIFY: &str = "damageWithoutModify";
 pub const CANCELLED: &str = "cancelled";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Calculation {
-    Base,
-    Precomputed,
-    Resolved,
-}
-
-/// Reasons a hit can be cancelled. A hit may list some of them as ignored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DamageCancellation {
     Dodge,
     Block,
     Miss,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CastPart {
+    Strike,
+    Effect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModifierKey {
+    ChristineFeast,
 }
 
 /// The mutable damage instance is shared by hit and calculation handlers. The
@@ -47,14 +50,13 @@ pub struct DamageEvent {
     pub multiplier: f64,
     pub cancel: bool,
     pub missed: bool,
-    pub path: Option<AttackPath>,
+    pub path: DamagePath,
     pub attack_type: AttackType,
     /// A hit on a target other than the main target of the attack or area it belongs to.
     /// Independent of attack_type: most such hits are still Normal.
     pub off_target: bool,
-    pub is_attack: bool,
-    /// Volley number within this source, retained through projectile flight.
-    pub source_attack: Option<u32>,
+    cast: Option<(AttackCast, CastPart)>,
+    pub modifier_key: Option<ModifierKey>,
     pub ignore_sleep: bool,
     pub ignore_select: bool,
     pub element: Option<&'static str>,
@@ -62,14 +64,14 @@ pub struct DamageEvent {
     pub no_sp: bool,
     /// Cannot kill: HP is floored after the energy shield has been spent.
     pub nonlethal: bool,
+    /// Run dodge checks on the target. With `ignore_dodge`, roll for dodge and keep the hit.
     pub can_dodge: bool,
     pub ignored_cancellations: &'static [DamageCancellation],
-    pub calculation: Calculation,
+    fixed_power: bool,
     /// Runs after successful HP settlement, including any death and skill triggers.
     pub(super) on_applied: Option<DamageApplied>,
     pub tags: Vec<&'static str>,
-    /// The hit that explicitly triggered this one.
-    pub parent: Option<Box<DamageEvent>>,
+    pub parent_attack: Option<bool>,
     marked_by: Vec<(std::any::TypeId, usize)>,
     pub def_ignore_flat: f64,
     pub def_ignore_pct: f64,
@@ -87,7 +89,63 @@ impl std::fmt::Debug for DamageApplied {
     }
 }
 
+impl AttackCast {
+    pub fn damage(self, kind: DamageType, amount: f64, path: DamagePath, category: AttackType) -> DamageEvent {
+        self.bind(DamageEvent::classified(Some(self.source), kind, amount, path, category))
+    }
+
+    pub fn effect_damage(self, kind: DamageType, amount: f64, path: DamagePath, category: AttackType) -> DamageEvent {
+        self.bind_effect(DamageEvent::classified(Some(self.source), kind, amount, path, category))
+    }
+
+    fn bind_effect(self, mut hit: DamageEvent) -> DamageEvent {
+        hit.cast = Some((self, CastPart::Effect));
+        hit.is_skill = true;
+        hit
+    }
+
+    pub fn bind(self, mut hit: DamageEvent) -> DamageEvent {
+        assert!(hit.source.is_none() || hit.source == Some(self.source));
+        hit.cast = Some((self, CastPart::Strike));
+        hit
+    }
+}
+
+impl Payload {
+    pub fn cached_hit(self, b: &Battle, kind: DamageType, scale: f64, path: DamagePath, ty: AttackType) -> DamageEvent {
+        self.value_hit(b, kind, self.atk * scale, path, ty)
+    }
+
+    pub fn value_hit(self, b: &Battle, kind: DamageType, amount: f64, path: DamagePath, ty: AttackType) -> DamageEvent {
+        DamageEvent { fixed_power: true, ..self.hit(b, kind, amount, path, ty) }
+    }
+}
+
+impl Landing {
+    pub fn area_effect(self, b: &Battle, kind: DamageType, path: DamagePath, ty: AttackType) -> DamageEvent {
+        self.impact.attack().bind_effect(self.damage(b, kind, self.attack_scale(), path, ty))
+    }
+}
+
 impl DamageEvent {
+    pub fn is_attack(&self) -> bool {
+        self.attack().is_some()
+    }
+
+    pub fn attack(&self) -> Option<AttackCast> {
+        let (cast, part) = self.cast?;
+        (part == CastPart::Strike).then_some(cast)
+    }
+
+    pub fn source_attack(&self) -> Option<u32> {
+        self.cast?.0.number
+    }
+
+    pub(super) fn attack_missed(&self) -> bool {
+        self.cast.is_some_and(|(cast, _)| cast.missed)
+            && matches!(self.kind, DamageType::Phys | DamageType::Arts)
+    }
+
     pub fn on_applied(&mut self, callback: impl Fn(&mut Battle, usize, &DamageEvent) + 'static) {
         self.on_applied = Some(DamageApplied(Rc::new(callback)));
     }
@@ -96,8 +154,24 @@ impl DamageEvent {
         self.ignored_cancellations.contains(&reason)
     }
 
-    /// A miss is recorded even when this hit ignores misses and is not cancelled.
+    /// Protect against a dodge without losing any other cancellation protections.
+    pub fn ignore_dodge(&mut self) {
+        use DamageCancellation::{Block, Dodge, Miss};
+        self.ignored_cancellations = match (
+            self.ignores_cancellation(Block),
+            self.ignores_cancellation(Miss),
+        ) {
+            (false, false) => &[Dodge],
+            (true, false) => &[Block, Dodge],
+            (false, true) => &[Miss, Dodge],
+            (true, true) => &[Block, Miss, Dodge],
+        };
+    }
+
     pub fn cancel_for(&mut self, reason: DamageCancellation) -> bool {
+        if self.cancel {
+            return false;
+        }
         self.missed |= reason == DamageCancellation::Miss;
         if self.ignores_cancellation(reason)
             || (reason == DamageCancellation::Dodge && !self.can_dodge)
@@ -108,7 +182,13 @@ impl DamageEvent {
         true
     }
 
-    pub fn new(source: Option<usize>, kind: DamageType, amount: f64) -> Self {
+    pub fn classified(
+        source: Option<usize>,
+        kind: DamageType,
+        amount: f64,
+        path: DamagePath,
+        attack_type: AttackType,
+    ) -> Self {
         Self {
             source,
             credit: source,
@@ -118,11 +198,11 @@ impl DamageEvent {
             multiplier: 1.,
             cancel: false,
             missed: false,
-            path: None,
-            attack_type: AttackType::Normal,
+            path,
+            attack_type,
             off_target: false,
-            is_attack: false,
-            source_attack: None,
+            cast: None,
+            modifier_key: None,
             ignore_sleep: false,
             ignore_select: false,
             element: None,
@@ -131,10 +211,10 @@ impl DamageEvent {
             nonlethal: false,
             can_dodge: true,
             ignored_cancellations: &[],
-            calculation: Calculation::Base,
+            fixed_power: false,
             on_applied: None,
             tags: Vec::new(),
-            parent: None,
+            parent_attack: None,
             marked_by: Vec::new(),
             def_ignore_flat: 0.,
             def_ignore_pct: 0.,
@@ -142,33 +222,25 @@ impl DamageEvent {
             res_ignore_pct: 0.,
         }
     }
-    /// Infer the attack type from the tags. `new` keeps Normal whatever the tags are.
-    pub fn from_tags(
-        source: Option<usize>,
-        kind: DamageType,
-        amount: f64,
-        tags: Vec<&'static str>,
+    pub fn from_value(
+        owner: usize, kind: DamageType, amount: f64, path: DamagePath, attack_type: AttackType,
     ) -> Self {
-        let mut event = Self::new(source, kind, amount);
-        if tags
-            .iter()
-            .any(|tag| matches!(*tag, "dot" | "necrosis" | "apoptosis"))
-        {
-            event.attack_type = AttackType::Buff;
-        }
-        event.tags = tags;
-        event
+        Self { fixed_power: true, ..Self::classified(Some(owner), kind, amount, path, attack_type) }
     }
 
-    /// Damage without a source: nobody's damage bonuses, lifesteal or hit effects see it. `original` is its
-    /// original source, `killer` the source of the buff that deals it.
-    pub fn sourceless(
+    pub(super) fn calculation_source(&self) -> Option<usize> {
+        self.source.filter(|_| !self.fixed_power)
+    }
+
+    pub fn classified_sourceless(
         kind: DamageType,
         amount: f64,
         original: Option<usize>,
         killer: Option<usize>,
+        path: DamagePath,
+        attack_type: AttackType,
     ) -> Self {
-        let mut event = Self::new(None, kind, amount);
+        let mut event = Self::classified(None, kind, amount, path, attack_type);
         event.credit = original;
         event.killer = killer;
         event
@@ -180,11 +252,14 @@ impl DamageEvent {
         self.killer = unit;
     }
 
-    /// One tick of damage over time: no source, so nothing reacts to an attacker, but `credit` gets the
-    /// damage.
-    pub fn periodic(amount: f64, credit: Option<usize>) -> Self {
-        let mut event = Self::sourceless(DamageType::True, amount, credit, credit);
-        event.attack_type = AttackType::Buff;
+    pub fn periodic(
+        amount: f64,
+        credit: Option<usize>,
+        path: DamagePath,
+        attack_type: AttackType,
+    ) -> Self {
+        let mut event = Self::classified(None, DamageType::True, amount, path, attack_type);
+        event.attribute_to(credit);
         event.tags = vec!["dot", "periodic"];
         event.can_dodge = false;
         event
@@ -217,9 +292,8 @@ pub struct StatusEvent {
     pub rank: Option<f64>,
     /// The buff of a valued status that is not the catalogue's own one: only its sources take turns on a unit.
     pub group: Option<&'static str>,
+    pub own: bool,
     pub cancel: bool,
-    /// Report `entered` even when the status is already held.
-    pub reenter: bool,
 }
 
 impl StatusEvent {
@@ -241,12 +315,22 @@ impl StatusEvent {
             value: None,
             rank: None,
             group: None,
+            own: matches!(status, Status::Fear | Status::Attract),
             cancel: false,
-            reenter: false,
         }
     }
 
-    /// A valued status given by the unit's own buff `group`, which only scales a final value (Slow, DefDown).
+    /// The status `source` ends itself.
+    pub fn own(status: Status, duration: f64) -> Self {
+        Self { own: true, ..Self::new(status, duration) }
+    }
+
+    /// The key of `source`'s own buff of `status`.
+    pub(in crate::engine) fn own_key(status: Status, source: Option<usize>) -> String {
+        format!("{}:{}", status.key(), source.map_or(0, |i| i + 1))
+    }
+
+    /// A valued status given by the unit's own buff `group` of nothing but a final scaler (Slow, DefDown).
     pub fn scaler(status: Status, group: &'static str, duration: f64, value: f64) -> Self {
         let mut event = Self::new(status, duration);
         event.value = Some(value);
@@ -266,7 +350,7 @@ impl StatusEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::engine) enum DamageOrigin {
-    Direct(usize, AttackPath),
+    Direct(usize, DamagePath),
     Skill(usize),
     Additional(usize),
     Thorn(usize),
@@ -330,15 +414,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_and_from_tags_classify_tags_differently() {
-        for tag in ["dot", "necrosis", "apoptosis"] {
-            let mut request = DamageEvent::new(None, DamageType::Arts, 1.);
-            request.tags.push(tag);
-            assert_eq!(request.attack_type, AttackType::Normal);
-            let legacy = DamageEvent::from_tags(None, DamageType::Arts, 1., vec![tag]);
-            assert_eq!(legacy.attack_type, AttackType::Buff);
-        }
-        let legacy = DamageEvent::from_tags(None, DamageType::Arts, 1., vec!["periodic"]);
-        assert_eq!(legacy.attack_type, AttackType::Normal);
+    fn transfers_extend_tags_and_marks_in_order() {
+        let mut hit = DamageEvent::classified(None, DamageType::True, 1., DamagePath::NotApplicable, AttackType::Normal);
+        hit.tags = vec!["skill", "addition", "chain"];
+        hit.tags.extend(["chain", "share"]);
+        assert_eq!(hit.tags, ["skill", "addition", "chain", "chain", "share"]);
+        hit.mark::<u8>(1);
+        hit.mark::<u8>(1);
+        hit.mark::<u8>(2);
+        hit.mark::<u16>(1);
+        assert_eq!(hit.marked_by.len(), 3);
+        assert!(hit.marked_by::<u8>(2) && hit.marked_by::<u16>(1));
+        assert!(!hit.marked_by::<u16>(2));
+    }
+
+    #[test]
+    fn damage_tags_do_not_decide_normal_or_splash_effects() {
+        let mut hit = DamageEvent::classified(None, DamageType::Arts, 1., DamagePath::NotApplicable, AttackType::Normal);
+        hit.tags = vec!["dot", "necrosis", "apoptosis"];
+        hit.attack_type = AttackType::Normal;
+        assert!(hit.normal_or_splash());
+        hit.attack_type = AttackType::Buff;
+        assert!(!hit.normal_or_splash());
     }
 }

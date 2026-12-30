@@ -25,7 +25,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     hit_out: Some(|battle, _, target, ability, event| {
         // Before mitigation, scale the attack by the absolute value
         // of the target's block count times scale_ratio plus add_on.
-        if event.is_attack {
+        if event.is_attack() {
             let p = ability.config::<Params>().unwrap();
             let blocked = battle.actors()[target].blocked_count() as f64;
             event.amount *= (blocked * p.block_scale + p.add_on).abs();

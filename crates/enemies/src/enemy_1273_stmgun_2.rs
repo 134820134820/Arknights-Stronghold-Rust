@@ -10,15 +10,23 @@ const CLIP: f64 = 10.;
 /// The Cannon cast (its serial) that the immunity lasts for, while it runs.
 #[derive(Debug, Clone, Copy)]
 struct Cannon(Option<u64>);
+/// The projectile can hit ten times in six seconds. Each hit deals Arts damage after 0.2 s.
 const SHOTS: u32 = 10;
+const SEARCHES: u32 = 11;
 const EVERY: f64 = 0.5;
 const DAMAGE_DELAY: f64 = 0.2;
+
+fn by_hatred(a: &Actor, b: &Actor) -> std::cmp::Ordering {
+    let ((taunt, order), (other_taunt, other_order)) = (a.enemy_target_priority(), b.enemy_target_priority());
+    taunt.total_cmp(&other_taunt).then(order.cmp(&other_order))
+}
 
 pub(super) const HOOKS: Hooks = Hooks {
     // While casting Cannon, a 10 s animation, it is immune to stun, silence, levitation, freeze, pushes and pulls.
     spawn: Some(|battle, enemy, _| {
         install_status_rejection(battle, enemy, 100, |actor, status| {
-            matches!(status, Status::Stun | Status::Freeze | Status::Levitate | Status::Silence)
+            use Status::{Freeze, Levitate, Silence, Sleep, Stun};
+            matches!(status, Stun | Freeze | Levitate | Silence | Sleep)
                 && actor.buffs().iter().any(|buff| buff.key == "ab:cannon")
         });
     }),
@@ -50,7 +58,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             .filter(|(j, actor)| {
                 battle.enemy_can_target(i, *j, true) && actor.overlaps_circle(x, y, radius)
             })
-            .max_by(|(j, a), (k, b)| a.max_hp().total_cmp(&b.max_hp()).then_with(|| k.cmp(j)))?;
+            .max_by(|(_, a), (_, b)| a.max_hp().total_cmp(&b.max_hp()).then_with(|| by_hatred(a, b)))?;
         let (r, c) = target.1.tile();
         let scale = num(&skill["bb"], "atk_scale", 0.);
         let actor = battle.actor_mut(i);
@@ -65,29 +73,35 @@ pub(super) const HOOKS: Hooks = Hooks {
         // fired, it
         // remains even if the cast ends early.
         on_skill_event(battle, i, "Cannon", Cast::Clip(CLIP).at(&battle.actors()[i], 121. / 30.), move |battle| {
-        for step in 1..=SHOTS {
+        let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+        for step in 1..=SEARCHES {
+            let hits = hits.clone();
             battle.after_effect(f64::from(step) * EVERY, false, move |battle| {
-                if !battle.actors()[i].is_alive() {
+                if hits.get() == SHOTS || !battle.actors()[i].is_alive() {
                     return;
                 }
-                let mut best = None;
-                let mut ratio = f64::NEG_INFINITY;
+                let mut best: Option<(usize, f64)> = None;
                 for j in 0..battle.actors().len() {
                     let (y, x) = battle.actors()[j].tile();
                     if (y - r).abs().max((x - c).abs()) <= 1 && battle.enemy_area_selectable(i, j) {
                         let hp = battle.actor_mut(j).effective_hp_ratio();
-                        if hp > ratio {
-                            best = Some(j);
-                            ratio = hp;
+                        if best.is_none_or(|(k, ratio)| {
+                            hp.total_cmp(&ratio).then_with(|| by_hatred(&battle.actors()[j], &battle.actors()[k])).is_gt()
+                        }) {
+                            best = Some((j, hp));
                         }
                     }
                 }
-                // A shell deals its magic damage 0.2 s after it hits, at the gunner's attack of that moment.
-                if let Some(j) = best {
+                if let Some((j, _)) = best {
+                    hits.set(hits.get() + 1);
                     battle.after_effect(DAMAGE_DELAY, false, move |battle| {
                         if battle.actors()[i].is_alive() && battle.actors()[j].is_alive() {
                             let amount = battle.actors()[i].attack() * scale;
-                            hurt(battle, Some(i), j, amount, DamageType::Arts);
+                            hurt(
+                                battle, Some(i), j, amount, DamageType::Arts,
+                                DamagePath::NotApplicable,
+                                AttackType::Normal,
+                            );
                         }
                     });
                 }

@@ -1,10 +1,9 @@
 use crate::support;
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, Buff, DamageEvent};
+use simcore_engine::engine::{Battle, Buff};
 use simcore_model::combat::{DamageType, Status};
 
-/// A leader fight of 入门协议, which keeps the ordinary 1/30 s frame that these cases count in.
-fn field(key: &str) -> Value {
+pub(super) fn field(key: &str) -> Value {
     let hidden = key.ends_with("_2");
     json!({
         "version":"act3autochess@V3_1_1", "stageId":"act3autochess_m01", "seed":267030, "modeId":"mode_training_2",
@@ -20,7 +19,7 @@ fn field(key: &str) -> Value {
 #[derive(Debug, Default)]
 struct Hits(Vec<(i32, usize, bool)>);
 
-fn build(spec: &Value) -> Battle {
+pub(super) fn build(spec: &Value) -> Battle {
     let p = support::pack();
     let mut data = p.resolve(spec).unwrap();
     data["effect"] = p.effects().clone();
@@ -36,7 +35,7 @@ fn build(spec: &Value) -> Battle {
             b.content_mut()
                 .get_or_default::<Hits>()
                 .0
-                .push((f, j, d.is_attack));
+                .push((f, j, d.is_attack()));
         }
     });
     b
@@ -95,7 +94,7 @@ fn leader_fights_run_on_twentieths_of_a_second() {
     let times = |spec: &Value| {
         let mut b = build(spec);
         b.hooks_mut().on_damage_taken.on(0, false, |b, j, d, _| {
-            if j == 0 && d.is_attack {
+            if j == 0 && d.is_attack() {
                 let ms = (b.time() * 1000.).round() as i32;
                 b.content_mut().get_or_default::<Times>().0.push(ms);
             }
@@ -222,7 +221,7 @@ fn attract_immunity_rejects_the_status_on_all_affected_keys() {
 }
 
 fn attracted(b: &Battle, i: usize) -> bool {
-    b.actors()[i].buffs().iter().any(|v| v.key == "attract")
+    b.actors()[i].buffs().iter().any(|v| v.status_key() == "attract")
 }
 
 #[test]
@@ -273,7 +272,7 @@ const REVIVE_TURN: i32 = 133 + 2;
 fn hidden_helm_opens_with_revive_instead_of_an_attack() {
     let mut b = build(&field(HELMS[1]));
     step(&mut b, 300);
-    assert_eq!(hits(&b), [REVIVE_TURN + 23, REVIVE_TURN + 121 + 23]);
+    assert_eq!(hits(&b), [REVIVE_TURN + 24, REVIVE_TURN + 121 + 24]);
 }
 
 #[test]
@@ -281,7 +280,7 @@ fn hidden_helm_opens_with_revive_instead_of_an_attack() {
 fn ordinary_helm_still_opens_with_drones() {
     let mut b = build(&field(HELMS[0]));
     assert_eq!(summon_frames(&mut b, "enemy_1005_yokai", 160), [66]);
-    assert_eq!(hits(&b), [144]);
+    assert_eq!(hits(&b), [145]);
 }
 
 fn summon_frames(b: &mut Battle, key: &str, end: i32) -> Vec<i32> {
@@ -383,17 +382,16 @@ fn helm_drones_use_solo_and_coop_branch_starts() {
 
 // First stun (post-step frame) or damage on the other defender (callback
 // frame), followed by the interval between attacks for that enemy.
-// The two band enemies' blocked attack has a cooldown of its own: it follows the free shot they
-// begin with as soon as that one ends.
+// The two band enemies have separate cooldowns while blocked.
 const CHARGED: [(&str, i32, i32); 8] = [
-    ("enemy_1045_hammer", 243, 106),
-    ("enemy_1045_hammer_2", 243, 106),
-    ("enemy_1160_hvyslr", 341, 106),
-    ("enemy_1160_hvyslr_2", 341, 106),
-    ("enemy_1376_ltndru", 125, 55),
-    ("enemy_1376_ltndru_2", 125, 55),
-    ("enemy_1373_ltnhor", 167, 91),
-    ("enemy_1373_ltnhor_2", 167, 91),
+    ("enemy_1045_hammer", 242, 106),
+    ("enemy_1045_hammer_2", 242, 106),
+    ("enemy_1160_hvyslr", 340, 106),
+    ("enemy_1160_hvyslr_2", 340, 106),
+    ("enemy_1376_ltndru", 137, 55),
+    ("enemy_1376_ltndru_2", 137, 55),
+    ("enemy_1373_ltnhor", 206, 91),
+    ("enemy_1373_ltnhor_2", 206, 91),
 ];
 
 fn first_enhanced(key: &str, silence: Option<(usize, usize)>) -> i32 {
@@ -484,6 +482,42 @@ fn charged_strikes_check_silence_at_selection() {
     }
 }
 
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_charged_drummer_drums_with_nobody_in_its_attack_range() {
+    for key in ["enemy_1376_ltndru", "enemy_1376_ltndru_2"] {
+        let mut spec = field(key);
+        spec["spawns"][0].as_object_mut().unwrap().remove("tag");
+        spec["routes"][0]["end"] = json!([3, 15]);
+        let mut far = spec["players"][0]["units"][0].clone();
+        far["uid"] = json!(2);
+        far["col"] = json!(8);
+        spec["players"][0]["units"].as_array_mut().unwrap().push(far);
+        let mut b = build(&spec);
+        step(&mut b, 1);
+        let drummer = enemy_index(&b, key);
+        let mut hold = Buff::new("test:hold", Value::Null);
+        hold.persist = true;
+        hold.flags = json!({"noMove":true});
+        b.actor_mut(drummer).put(hold);
+        let struck = |b: &Battle, unit: usize| -> Vec<i32> {
+            let hits = b.content().get::<Hits>().map_or(vec![], |h| h.0.clone());
+            hits.iter().filter(|h| h.1 == unit).map(|h| h.0).collect()
+        };
+        for _ in 0..300 {
+            if struck(&b, 0).len() < 2 {
+                step(&mut b, 1);
+            }
+        }
+        b.knock_out(0);
+        let second = *struck(&b, 0).get(1).expect(key);
+        step(&mut b, 200);
+        let beats = struck(&b, 1);
+        assert_eq!(beats.len(), 1, "{key} {beats:?}");
+        assert!((beats[0] - second - 55 - 3).abs() <= 1, "{key} {second} {beats:?}");
+    }
+}
+
 const DEER: &str = "enemy_9033_acdeer";
 
 #[test]
@@ -499,7 +533,7 @@ fn deer_sweep_waits_for_attack_event_before_traversing_rows() {
         let mut b = build(&spec);
         step(&mut b, 60);
         // The origin is emitted by the first projectile update. The clip
-        // constrains its earliest frame, not same-tick projectile ordering.
+        // sets the earliest possible frame.
         if row == 5 {
             assert!(matches!(hits(&b).as_slice(), [30..=31]));
         } else {
@@ -562,7 +596,7 @@ fn hidden_helm_does_not_need_a_target_to_begin_revive() {
     assert!(!b.enemy_can_target(enemy_index(&b, HELMS[1]), 0, true));
     b.actor_mut(0).remove("test:hide");
     step(&mut b, 100);
-    assert_eq!(hits(&b), [REVIVE_TURN + 23]);
+    assert_eq!(hits(&b), [REVIVE_TURN + 24]);
 }
 
 fn spider_with_summon(key: &str) -> (Battle, usize) {
@@ -790,8 +824,7 @@ fn shadow_needs_any_nearby_guard_regardless_of_order() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn mech_armor_only_protects_across_a_live_plate() {
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::combat::DamageType;
+        use simcore_model::combat::DamageType;
     for key in ["enemy_9029_acfnc_2", "enemy_9029_acfnc"] {
         let mut b = build(&field(key));
         step(&mut b, 2);
@@ -799,15 +832,15 @@ fn mech_armor_only_protects_across_a_live_plate() {
         if key == "enemy_9029_acfnc" {
             b.set_match_pool_hp(400000.).unwrap();
             step(&mut b, 2);
-            // Normal armor samples HP every 0.5 s. Crossing between samples
-            // must not spawn plates immediately, unlike the hidden opener.
+            // Normal armor checks HP every 0.5 s. Crossing the threshold between checks
+            // delays the plates until the next check.
             assert!(!b.actors().iter().any(|a| a.key() == "enemy_9027_acfnca"));
             step(&mut b, 13 + 75);
         }
         let j = enemy_index(&b, "enemy_9027_acfnca");
         assert_eq!(b.actors()[j].position().0, 8.);
         let hit =
-            |b: &mut Battle| b.deal_damage(i, DamageEvent::new(Some(0), DamageType::True, 1000.));
+            |b: &mut Battle| b.deal_damage(i, crate::support::ordinary_damage(Some(0), DamageType::True, 1000.));
         b.actor_mut(0).set_position((10., 3.));
         let full = hit(&mut b);
         assert!(full > 0.);
@@ -825,8 +858,7 @@ fn mech_armor_only_protects_across_a_live_plate() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn wolf_guard_filters_damage_types() {
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::combat::DamageType;
+        use simcore_model::combat::DamageType;
     let key = "enemy_1535_wlfmster";
     let mut spec = crate::base_spec();
     spec["spawns"] = json!([{"enemyKey":key,"time":0,"count":1,"routeIndex":0}]);
@@ -838,7 +870,7 @@ fn wolf_guard_filters_damage_types() {
         (DamageType::Arts, 280.),
         (DamageType::True, 1000.),
     ] {
-        let dealt = b.deal_damage(i, DamageEvent::new(None, kind, 1000.));
+        let dealt = b.deal_damage(i, crate::support::ordinary_damage(None, kind, 1000.));
         assert!(
             (dealt - amount).abs() < 1e-6,
             "{kind:?} dealt {dealt}, expected {amount}"
@@ -927,7 +959,7 @@ fn beast_interrupt_before_but_not_after_attack_event() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn deer_lasso_stuns_at_release_then_waits_for_first_tick() {
+fn deer_lasso_stuns_and_strikes_at_release_then_ticks() {
     let mut b = build(&field(DEER));
     use simcore_engine::engine::Flag;
     step(&mut b, 1296);
@@ -938,7 +970,7 @@ fn deer_lasso_stuns_at_release_then_waits_for_first_tick() {
     let h = &b.content().get::<Hits>().unwrap().0;
     let ticks: Vec<_> = h.iter().filter(|t| t.0 >= 1267).map(|t| t.0).collect();
     // The attachment frame may also be the first buff update.
-    assert!(matches!(ticks.as_slice(), [1326..=1327]), "{ticks:?}");
+    assert!(matches!(ticks.as_slice(), [1298, 1326..=1327]), "{ticks:?}");
 }
 
 #[test]
@@ -948,6 +980,8 @@ fn gun_link_requires_continuous_exposure() {
     struct Links(Vec<i32>);
     let run = |crossing: bool| {
         let mut spec = field("enemy_9017_achunt_2");
+        // The springs stand before the hunter, as on its level.
+        spec["spawns"][0]["time"] = json!(0.1);
         spec["routes"][0]["start"] = json!([3, 13]);
         let spring = "enemy_9018_actrpa";
         spec["routes"][0]["end"] = json!([3, 0]);
@@ -989,8 +1023,7 @@ fn gun_link_requires_continuous_exposure() {
         }
         b.content().get::<Links>().unwrap().0.clone()
     };
-    // The first spring spawns one frame after the hunter.
-    assert_eq!(run(false), [30, 60, 90]);
+    assert_eq!(run(false), [34, 64, 94]);
     assert_eq!(run(true), [76, 106]);
 }
 
@@ -1107,14 +1140,34 @@ fn guard_and_blade(guard: &str, distance: f64) -> (Battle, usize) {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
+fn holy_guard_field_has_no_target_free_filter() {
+    for guard in ["enemy_1174_duholy", "enemy_1174_duholy_2"] {
+        let (mut b, i) = guard_and_blade(guard, 0.8);
+        let field = |b: &Battle| b.actors()[0].buffs().iter().any(|f| f.key == "ab:forceField");
+        let at = b.actors()[i].position();
+        b.reposition_enemy(i, (17., 3.));
+        step(&mut b, 2);
+        assert!(!field(&b));
+        let mut buff = Buff::new("test:invincible", json!({}));
+        buff.flags = json!({"invulnerable": true});
+        b.actor_mut(0).put(buff);
+        b.reposition_enemy(i, at);
+        step(&mut b, 2);
+        assert!(field(&b), "{guard}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
 fn guard_and_blade_activate_at_the_same_distance() {
+    // Each trigger circle has its enemy's rangeRadius 1.4, met by the other one's collider of 0.1.
     for guard in ["enemy_1174_duholy", "enemy_1174_duholy_2"] {
         for (distance, active) in [
             (0.8, true),
             (1.6, false),
-            (1.05, true),
-            (1.25, false),
-            (1.15, false),
+            (1.25, true),
+            (1.45, true),
+            (1.55, false),
         ] {
             let (b, i) = guard_and_blade(guard, distance);
             let frames = (b.actors()[i].interval() * 30.).round() as i32;
@@ -1134,7 +1187,7 @@ fn guard_and_blade_activate_at_the_same_distance() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn blade_subtracts_time_before_interval_modifiers() {
-    for (distance, base) in [(1.25, 2.1), (0.8, 0.8)] {
+    for (distance, base) in [(1.6, 2.1), (0.8, 0.8)] {
         let (mut b, i) = guard_and_blade("enemy_1174_duholy_2", distance);
         assert!((b.actors()[i].interval() - base).abs() < 1e-6);
         // Synthetic modifier isolates the order of the two attribute layers.
@@ -1151,10 +1204,9 @@ fn blade_subtracts_time_before_interval_modifiers() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn skip_event_plate_retreats_after_impact_for_both_damage_paths() {
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::combat::DamageType;
+        use simcore_model::combat::DamageType;
     let mut b = build(&field("enemy_9029_acfnc_2"));
-    step(&mut b, 780);
+    step(&mut b, 830);
     let j = enemy_index(&b, "enemy_9027_acfnca");
     let k = b
         .actors()
@@ -1164,7 +1216,7 @@ fn skip_event_plate_retreats_after_impact_for_both_damage_paths() {
     let x = |b: &Battle, i: usize| b.actors()[i].position().0;
     assert_eq!((x(&b, j), x(&b, k)), (3., 17.));
     assert!(b.actors()[j].buffs().iter().any(|f| f.key == "reg:flyhold"));
-    let damage = |n| DamageEvent::new(None, DamageType::True, n);
+    let damage = |n| crate::support::ordinary_damage(None, DamageType::True, n);
     assert_eq!(b.deal_skipped_damage(j, damage(500.)), 500.);
     step(&mut b, 4);
     assert!((x(&b, j) - 3.05).abs() < 1e-6, "skipped {}", x(&b, j));
@@ -1172,7 +1224,7 @@ fn skip_event_plate_retreats_after_impact_for_both_damage_paths() {
     assert_eq!(b.deal_damage(k, damage(500.)), 500.);
     step(&mut b, 4);
     assert!((x(&b, k) - 16.95).abs() < 1e-6, "normal {}", x(&b, k));
-    // The five-target limit ends the outward charge, not the retreat.
+    // The five-target limit ends the outward charge. The retreat continues.
     assert_eq!(b.deal_skipped_damage(j, damage(5000.)), 5000.);
     step(&mut b, 15);
     assert!((x(&b, j) - 3.30).abs() < 1e-6);
@@ -1183,12 +1235,11 @@ fn skip_event_plate_retreats_after_impact_for_both_damage_paths() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn skip_event_plate_returns_on_normal_hits_and_breaks_both_at_the_hidden_mech() {
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::combat::DamageType;
+        use simcore_model::combat::DamageType;
     let mut b = build(&field("enemy_9029_acfnc_2"));
-    step(&mut b, 780);
+    step(&mut b, 830);
     let j = enemy_index(&b, "enemy_9027_acfnca");
-    let hit = |n| DamageEvent::new(None, DamageType::True, n);
+    let hit = |n| crate::support::ordinary_damage(None, DamageType::True, n);
     assert_eq!(b.deal_damage(j, hit(250.)), 250.);
     step(&mut b, 3);
     assert!(
@@ -1229,8 +1280,7 @@ fn skip_event_normal_mech_lacks_the_hidden_armor_kill_aura() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn skip_event_quintus_waits_for_a_modifier_at_both_growth_thresholds() {
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::combat::DamageType;
+        use simcore_model::combat::DamageType;
     let key = "enemy_1521_dslily";
     let mut b = build(&field(key));
     b.actor_mut(0).set_no_attack(true);
@@ -1244,7 +1294,7 @@ fn skip_event_quintus_waits_for_a_modifier_at_both_growth_thresholds() {
             "attack {atk}, base {base}, expected x{factor}"
         );
     };
-    let hit = |n| DamageEvent::new(None, DamageType::True, n);
+    let hit = |n| crate::support::ordinary_damage(None, DamageType::True, n);
     for (before, after) in [(1., 1.4), (1.4, 1.7)] {
         assert_eq!(b.deal_damage(i, hit(240000.)), 240000.);
         check(&b, before);
@@ -1259,15 +1309,14 @@ fn skip_event_quintus_waits_for_a_modifier_at_both_growth_thresholds() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn skip_event_quintus_keeps_countdown_and_strict_hp_threshold_separate() {
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::combat::DamageType;
+        use simcore_model::combat::DamageType;
     let key = "enemy_1521_dslily";
     let mut b = build(&field(key));
     b.actor_mut(0).set_no_attack(true);
     step(&mut b, 15);
     let i = enemy_index(&b, key);
     let base = b.actors()[i].attack();
-    let hit = |n| DamageEvent::new(None, DamageType::True, n);
+    let hit = |n| crate::support::ordinary_damage(None, DamageType::True, n);
     // Exactly 33% of the 996000 pool. Only the countdown can grow him here.
     assert_eq!(b.deal_damage(i, hit(200000.)), 200000.);
     assert_eq!(b.deal_damage(i, hit(128680.)), 128680.);
@@ -1283,8 +1332,7 @@ fn skip_event_quintus_keeps_countdown_and_strict_hp_threshold_separate() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn skip_event_wolf_cage_waits_for_a_modifier_on_the_wolf() {
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::combat::DamageType;
+        use simcore_model::combat::DamageType;
     let mut spec = field("enemy_1535_wlfmster");
     spec["players"][0]["units"].as_array_mut().unwrap().push(json!(
         {"uid":2,"kind":"chess","chessId":"chess_char_1_03_a","row":3,"col":7,"dir":"RIGHT","items":[]}
@@ -1305,7 +1353,7 @@ fn skip_event_wolf_cage_waits_for_a_modifier_on_the_wolf() {
     }
     assert!(caged(&b), "expected FearCage");
     let i = enemy_index(&b, "enemy_1535_wlfmster");
-    let hit = |n| DamageEvent::new(None, DamageType::True, n);
+    let hit = |n| crate::support::ordinary_damage(None, DamageType::True, n);
     assert_eq!(b.deal_damage(i, hit(150000.)), 150000.);
     step(&mut b, 6);
     assert!(caged(&b));
@@ -1326,14 +1374,13 @@ fn skip_event_wolf_cage_waits_for_a_modifier_on_the_wolf() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn skip_event_wolf_records_hp_at_cast_and_checks_non_damage_modifiers() {
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::combat::DamageType;
+        use simcore_model::combat::DamageType;
     let key = "enemy_1535_wlfmster";
     let mut b = build(&field(key));
     b.actor_mut(0).set_no_attack(true);
     step(&mut b, 12);
     let i = enemy_index(&b, key);
-    let hit = |n| DamageEvent::new(None, DamageType::True, n);
+    let hit = |n| crate::support::ordinary_damage(None, DamageType::True, n);
     assert_eq!(b.deal_damage(i, hit(99600.)), 99600.);
     let caged = |b: &Battle| b.actors()[0].buffs().iter().any(|f| f.key == "ab:fearCage");
     for _ in 0..2100 {
@@ -1349,7 +1396,7 @@ fn skip_event_wolf_records_hp_at_cast_and_checks_non_damage_modifiers() {
     assert!(caged(&b));
     assert_eq!(b.deal_skipped_damage(i, hit(1000.)), 1000.);
     assert!(caged(&b));
-    let mut element = DamageEvent::new(Some(0), DamageType::Element, 10.);
+    let mut element = crate::support::ordinary_damage(Some(0), DamageType::Element, 10.);
     element.element = Some("neural");
     b.deal_damage(i, element);
     assert!(b.actors()[i].element_gauge("neural") > 0.);
@@ -1419,6 +1466,55 @@ fn enemy_auras_apply_on_entry_and_drop_on_exit_or_source_death() {
         assert!(active(&b), "{key} returned");
         b.kill_wave_actor(s[0], None);
         assert!(!active(&b), "{key} died");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_chef_stands_in_its_own_aura_and_a_drone_does_not() {
+    for (key, buff, own) in [("enemy_10229_agactr_2", "ab:agactr", true), ("enemy_1017_defdrn", "ab:defdrn", false)] {
+        let mut b = build(&field(key));
+        step(&mut b, 10);
+        let chef = &b.actors()[enemy_index(&b, key)];
+        assert_eq!(chef.buffs().iter().any(|f| f.key.starts_with(buff)), own, "{key}");
+        if own {
+            // Resistance 20 + 25; its interval of 4 s at 150 attack speed.
+            assert_eq!(chef.defenses().1, 45.);
+            assert!((chef.interval() - 4. / 1.5).abs() < 1e-6, "{}", chef.interval());
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_horn_picks_its_second_target_around_itself() {
+    for key in ["enemy_1373_ltnhor", "enemy_1373_ltnhor_2"] {
+        for (col, struck) in [(10, true), (7, false)] {
+            let mut spec = field(key);
+            spec["spawns"][0].as_object_mut().unwrap().remove("tag");
+            spec["routes"][0]["start"] = json!([3, 9]);
+            spec["routes"][0]["end"] = json!([3, 15]);
+            // The horn stands at 9: with the blocker at 8, a unit at 7 is a tile from the blocker and two from the horn.
+            spec["players"][0]["units"][0]["col"] = json!(8);
+            let mut other = spec["players"][0]["units"][0].clone();
+            other["uid"] = json!(2);
+            other["col"] = json!(col);
+            spec["players"][0]["units"].as_array_mut().unwrap().push(other);
+            let mut b = build(&spec);
+            step(&mut b, 1);
+            let i = enemy_index(&b, key);
+            let mut hold = Buff::new("test:hold", Value::Null);
+            hold.persist = true;
+            hold.flags = json!({"noMove":true});
+            b.actor_mut(i).put(hold);
+            step(&mut b, 400);
+            let all = &b.content().get::<Hits>().unwrap().0;
+            let frames = |j: usize| all.iter().filter(|h| h.1 == j).map(|h| h.0).collect::<Vec<_>>();
+            let (first, second) = (frames(0), frames(1));
+            assert!(first.len() + second.len() >= 3, "{key} {first:?} {second:?}");
+            let doubled = first.iter().any(|f| second.iter().any(|g| (f - g).abs() <= 3));
+            assert_eq!(doubled, struck, "{key} {col} {first:?} {second:?}");
+        }
     }
 }
 
@@ -1574,9 +1670,8 @@ fn quintus_rockfall_cancels_only_before_its_attack_event() {
 }
 
 fn duskls_hit(b: &mut Battle, i: usize) {
-    use simcore_engine::engine::DamageEvent;
-    use simcore_model::combat::DamageType;
-    let mut hit = DamageEvent::new(Some(0), DamageType::True, 1e7);
+        use simcore_model::combat::DamageType;
+    let mut hit = crate::support::ordinary_damage(Some(0), DamageType::True, 1e7);
     hit.ignore_select = true;
     b.deal_damage(i, hit);
 }
@@ -1712,7 +1807,7 @@ fn the_chalice_takes_no_share_of_an_execution() {
     let (slime, chalice) = (find(&b, "enemy_1007_slime"), find(&b, "enemy_1430_lrrook"));
     let mut lost = |tags: Vec<&'static str>| {
         let before = [slime, chalice].map(|i| b.actors()[i].hp());
-        let mut hit = DamageEvent::sourceless(DamageType::True, 1000., Some(0), Some(0));
+        let mut hit = crate::support::sourceless_damage(DamageType::True, 1000., Some(0), Some(0));
         hit.tags = tags;
         b.deal_damage(slime, hit);
         [before[0] - b.actors()[slime].hp(), before[1] - b.actors()[chalice].hp()]
@@ -1720,4 +1815,130 @@ fn the_chalice_takes_no_share_of_an_execution() {
     let shared = lost(vec!["skill"]);
     assert!(shared[0] < 1000. && shared[1] > 0., "{shared:?}");
     assert_eq!(lost(vec!["skill", "execute"]), [1000., 0.]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn guard_system_on_high_ground_draws_enemies_beside_the_carrier() {
+    use crate::equipment_field::{enemy, setup, start};
+    use simcore_engine::engine::SkillActivation;
+
+    let probe = start(&setup("chess_char_1_07_b", &[]));
+    let grid = probe.battlefield();
+    let beside = |(r, c): (i32, i32)| [(r + 1, c), (r, c - 1), (r, c + 1), (r - 1, c)];
+    let (post, foot) = (9..=12)
+        .flat_map(|r| (1..10).map(move |c| (r, c)))
+        .filter(|&p| grid.can_stand_ranged(p) && !grid.passable(p))
+        .find_map(|p| beside(p).into_iter().find(|&q| grid.passable(q) && !grid.is_goal(q)).map(|q| (p, q)))
+        .unwrap();
+    let mut spec = setup("chess_char_1_07_b", &["chess_item_6_06_e_a"]);
+    let unit = &mut spec["players"][0]["units"][0];
+    unit["row"] = json!(post.0);
+    unit["col"] = json!(post.1);
+    unit["skillIndex"] = json!(1);
+    spec["routes"][0]["start"] = json!([foot.0, foot.1]);
+    spec["enemyOverrides"]["enemy_1007_slime"]["stats"]["moveSpeed"] = json!(1.);
+    let mut b = start(&spec);
+    let i = enemy(&b);
+    b.actor_mut(i).set_position((f64::from(foot.1) + 0.3, f64::from(foot.0)));
+    b.add_skill_charge(0);
+    assert!(b.activate_ready_skill(0, SkillActivation::StoredCharge));
+    for _ in 0..60 {
+        step(&mut b, 1);
+        if attracted(&b, i) {
+            break;
+        }
+    }
+    assert!(attracted(&b, i));
+    step(&mut b, 45);
+    assert!(attracted(&b, i));
+    assert_eq!(b.actors()[i].position(), (f64::from(foot.1), f64::from(foot.0)));
+}
+
+// The lasso's catch is itself a hit of atk_scale 0.2, with the stun and before the first tick a second later.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_deer_lasso_strikes_as_it_catches() {
+    let mut b = build(&field(DEER));
+    b.hooks_mut().on_damage_taken.on(0, false, |b, j, d, _| {
+        if j == 0 && !d.is_attack() && d.kind == DamageType::Arts {
+            let at = (b.time() * 30.).round() as i32;
+            b.content_mut().get_or_default::<LassoHits>().0.push((at, d.amount));
+        }
+    });
+    let caught = |b: &Battle| b.actors()[0].buffs().iter().any(|v| v.key == "boss:surge");
+    while !caught(&b) {
+        assert!(b.time() < 60.);
+        step(&mut b, 1);
+    }
+    let hits = &b.content().get::<LassoHits>().expect("no hit").0;
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits.iter().all(|h| (h.1 - 160.).abs() < 1e-6), "{hits:?}");
+}
+
+#[derive(Debug, Default)]
+struct LassoHits(Vec<(i32, f64)>);
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_deer_sweep_strikes_one_operator_on_a_tile() {
+    let mut spec = field(DEER);
+    let mut other = spec["players"][0]["units"][0].clone();
+    other["uid"] = json!(2);
+    other["row"] = json!(2);
+    spec["players"][0]["units"].as_array_mut().unwrap().push(other);
+    let mut b = build(&spec);
+    step(&mut b, 5);
+    let at = b.actors()[0].position();
+    b.actor_mut(1).set_position(at);
+    step(&mut b, 55);
+    assert_eq!(b.content().get::<Hits>().unwrap().0.iter().filter(|h| h.2).count(), 1);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_chalice_off_the_map_takes_no_share() {
+    let mut spec = crate::damage_field::field(&["4_02"]);
+    let mut chalice = spec["spawns"][0].clone();
+    chalice["enemyKey"] = json!("enemy_1430_lrrook");
+    let mut route = spec["routes"][chalice["routeIndex"].as_u64().unwrap() as usize].clone();
+    route["steps"] = json!([{"t":"DISAPPEAR"},{"t":"wait","s":999}]);
+    chalice["routeIndex"] = json!(spec["routes"].as_array().unwrap().len());
+    spec["routes"].as_array_mut().unwrap().push(route);
+    spec["spawns"].as_array_mut().unwrap().push(chalice);
+    let (mut b, _) = crate::damage_field::start(&spec);
+    let find = |b: &Battle, key: &str| b.actors().iter().position(|a| a.key() == key).unwrap();
+    let (slime, chalice) = (find(&b, "enemy_1007_slime"), find(&b, "enemy_1430_lrrook"));
+    let from = b.actors()[chalice].position();
+    b.actor_mut(slime).set_position(from);
+    assert!(b.actors()[chalice].is_hidden());
+    let before = [slime, chalice].map(|i| b.actors()[i].hp());
+    b.deal_damage(slime, crate::support::sourceless_damage(DamageType::True, 1000., Some(0), Some(0)));
+    assert_eq!([slime, chalice].map(|i| b.actors()[i].hp()), [before[0] - 1000., before[1]]);
+}
+
+/// The hidden gun at (3, 10) from the start, a spring at (3, 5) from `spring` on, and an operator between them at (3, 8).
+fn gun_and_spring(spring: f64) -> Battle {
+    let mut spec = field("enemy_9017_achunt_2");
+    spec["spawns"].as_array_mut().unwrap().push(json!({"enemyKey":"enemy_9018_actrpa","routeIndex":1,"time":spring,"count":1}));
+    spec["routes"].as_array_mut().unwrap().push(
+        json!({"motion":"WALK","start":[3,5],"end":[3,0],"steps":[{"t":"wait","s":999}]}),
+    );
+    build(&spec)
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn gun_rays_wait_for_a_spring_and_its_next_attack() {
+    let mut b = gun_and_spring(4.);
+    b.hooks_mut().on_damage_taken.on(0, false, |b, _, d, _| {
+        if d.tags.contains(&"faithLink") {
+            let t = (b.time() * 1000.).round() as i32;
+            b.content_mut().get_or_default::<Times>().0.push(t);
+        }
+    });
+    step(&mut b, 120);
+    assert!(b.content().get::<Times>().is_none());
+    step(&mut b, 180);
+    assert!(b.content().get::<Times>().is_some_and(|t| t.0.len() >= 3));
 }

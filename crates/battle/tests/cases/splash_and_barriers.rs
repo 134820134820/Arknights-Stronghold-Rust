@@ -22,12 +22,12 @@ fn wisdels_main_target_bonus_skips_her_splash() {
     let e = pin(&mut b, SLIME, (9., 9.));
     let lost = |b: &mut Battle, off_target: bool| {
         let before = b.actors()[e].hp();
-        let mut hit = simcore_engine::engine::DamageEvent::new(
+        let mut hit = crate::support::ordinary_damage(
             Some(0),
             simcore_model::combat::DamageType::True,
             1000.,
         );
-        hit.is_attack = true;
+        hit = b.unit_attack(0).bind(hit);
         hit.off_target = off_target;
         hit.ignore_select = true;
         b.deal_damage(e, hit);
@@ -67,7 +67,7 @@ fn papyrus_s1_barrier_keeps_the_skill_scale_after_the_shot_flies() {
     let mut seen = Vec::new();
     while b.time() < 20. && seen.len() < 4 {
         if b.tick.is_multiple_of(15) {
-            let mut hit = simcore_engine::engine::DamageEvent::new(
+            let mut hit = crate::support::ordinary_damage(
                 None,
                 simcore_model::combat::DamageType::True,
                 1e7,

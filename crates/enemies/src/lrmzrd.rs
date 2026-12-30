@@ -104,9 +104,12 @@ fn tick(battle: &mut Battle, actor: usize, ability: &EnemyAbility) {
         let hit = helpers::area_allies(battle, actor, position.0, position.1, COLLISION).next();
         if let Some(target) = hit {
             let amount = battle.actors()[actor].attack() * params.scale;
-            let mut damage = DamageEvent::new(Some(actor), DamageType::Arts, amount);
+            let mut damage = DamageEvent::classified(
+                Some(actor), DamageType::Arts, amount,
+                DamagePath::Ranged,
+                AttackType::Normal,
+            );
             damage.is_skill = true;
-            damage.can_dodge = false;
             damage.tags.push("enemyAbility");
             battle.deal_damage(target, damage);
         }

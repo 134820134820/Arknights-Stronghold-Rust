@@ -1,5 +1,6 @@
+use simcore_engine::engine::Cadence;
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, Buff, Calculation, DamageEvent};
+use simcore_engine::engine::{DamagePath, AttackType, Battle, Buff, DamageEvent};
 use simcore_model::combat::{DamageType, DeathReason, Status};
 
 const BOND: &str = "kazimierzShip";
@@ -127,8 +128,11 @@ fn add_damage(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64) {
     }
     let scale = scale.value(layers(effects));
     if scale > 0. {
-        let mut rider = DamageEvent::new(Some(source), DamageType::True, scale * carrier.attack());
-        rider.attack_type = AttackType::Addition;
+        let mut rider = DamageEvent::classified(
+            Some(source), DamageType::True, scale * carrier.attack(),
+            DamagePath::NotApplicable,
+            AttackType::Addition,
+        );
         rider.tags = vec!["addition", TAG];
         b.deal_damage(target, rider);
     }
@@ -162,11 +166,11 @@ fn legacy_pulse(b: &mut Battle, seat: usize) -> bool {
         // The Kazimierz pulse also hits sleeping, stealthed
         // and otherwise untargetable enemies within its radius.
         let targets: Vec<_> = (0..b.actors().len())
-            .filter(|&j| crate::located_enemy(&b.actors()[j]) && b.actors()[j].body_near(x, y, radius))
+            .filter(|&j| crate::located_enemy(&b.actors()[j]) && b.actors()[j].centre_in_circle(x, y, radius))
             .collect();
         for target in targets {
             if b.actors()[target].alive {
-                let mut hit = DamageEvent::new(Some(source), DamageType::True, amount);
+                let mut hit = cavalry_pulse(source, amount);
                 hit.can_dodge = false;
                 hit.tags.push(TAG);
                 b.deal_damage(target, hit);
@@ -179,7 +183,7 @@ fn legacy_pulse(b: &mut Battle, seat: usize) -> bool {
     true
 }
 
-fn legacy_rider(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64) {
+fn legacy_rider(b: &mut Battle, target: usize, hit: &mut DamageEvent, _: &mut f64) {
     let Some(source) = hit.source else { return };
     let Some((effects, local)) = b.owner_effects(source) else {
         return;
@@ -203,9 +207,11 @@ fn legacy_rider(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64) {
     else {
         return;
     };
-    let mut rider = DamageEvent::sourceless(DamageType::True, scale * b.actors()[source].attack(), Some(source), Some(source));
-    rider.attack_type = AttackType::Addition;
-    rider.calculation = Calculation::Precomputed;
+    let mut rider = DamageEvent::classified_sourceless(
+        DamageType::True, scale * b.actors()[source].attack(), Some(source), Some(source),
+        DamagePath::NotApplicable,
+        AttackType::Addition,
+    );
     rider.can_dodge = false;
     rider.tags.push(TAG);
     b.deal_damage(target, rider);
@@ -216,7 +222,7 @@ pub(super) fn install_timer(b: &mut Battle, seat: usize) {
         && cfg.interval > 0.
         && cfg.pulse > 0.
     {
-        b.every_effect(cfg.interval, false, move |b| legacy_pulse(b, seat));
+        b.schedule_periodic(Cadence::delayed(cfg.interval), None, move |b| legacy_pulse(b, seat));
     }
 }
 
@@ -268,7 +274,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
         // so an immediately damaging skill
         // benefits from its own activation.
         b.hooks_mut().on_skill_open.on(1000, false, |b, unit, skill| {
-            if !crate::cast_succeeds(skill) {
+            if skill.kind == simcore_model::unit_content::SkillKind::Passive {
                 return;
             }
             let now = b.time();
@@ -280,8 +286,12 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                 k.cast_at.insert(local, now);
             }
         });
-        b.hooks_mut().on_damage_taken.on(0, false, legacy_rider);
-        b.hooks_mut().on_damage_taken.on(0, false, add_damage);
+        b.hooks_mut().on_damage_output.from_actor(|b, i| b.owner_effects(i).is_some_and(|(effects, local)| {
+            effects.seat_state.get::<Kazimierz>().is_some_and(|cfg| cfg.members.contains(&local))
+        }), 0, false, legacy_rider);
+        b.hooks_mut().on_damage_taken.from_actor(|b, i| b.owner_effects(i).is_some_and(|(effects, local)| {
+            effects.seat_state.get::<Kazimierz>().is_some_and(|cfg| cfg.members.contains(&local))
+        }), 0, false, add_damage);
 
     });
     h.on_bond_layer_gain
@@ -301,4 +311,23 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                 });
             }
         });
+}
+
+fn cavalry_pulse(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::True,
+        amount,
+        DamagePath::Melee,
+        AttackType::Normal,
+    )
+}
+
+#[test]
+fn cavalry_pulse_classification() {
+    let hit = cavalry_pulse(1, 10.);
+    assert_eq!(
+        (hit.path, hit.attack_type),
+        (DamagePath::Melee, AttackType::Normal),
+    );
 }

@@ -1,9 +1,5 @@
-// The C4 skill: the bomb is created 0.6 s into a 4.8 s cast, sticks to its target and goes off 3.2 s later,
-// hitting only the bombed unit.
-// At half HP or less the enemy changes mode. That mode's C4 takes up to three targets and starts ready; the
-// default mode's takes one target and starts on initCooldown. Each mode's C4 has its own timer, which stands
-// still while the enemy is in the other mode.
-use super::helpers::hurt;
+// C4 attaches at 0.6 s and hits its target 3.2 s later. At half HP or less the three-target version runs on its own cooldown.
+use super::helpers::projectile_hit;
 use super::*;
 
 /// Seconds from the start of the cast to the bomb's creation.
@@ -78,7 +74,6 @@ pub(super) const HOOKS: Hooks = Hooks {
         let e = b.actor_mut(i);
         begin_skill(e, "C4", num(s, "cooldown", 0.), Cast::Clip(CAST).seconds(e));
         on_skill_event(b, i, "C4", BOMB_CREATED, move |b| {
-            let amount = b.actors()[i].attack() * scale;
             for (target, deployment) in targets.iter().copied() {
                 let t = &b.actors()[target];
                 if !t.is_alive() || t.deployment() != deployment {
@@ -88,7 +83,8 @@ pub(super) const HOOKS: Hooks = Hooks {
                 on_skill_event(b, i, "C4", BOMB_FUSE, move |b| {
                     let t = &b.actors()[target];
                     if t.is_alive() && t.deployment() == deployment {
-                        hurt(b, Some(i), target, amount, DamageType::Phys);
+                        let amount = b.actors()[i].attack() * scale;
+                        projectile_hit(b, i, target, amount, DamageType::Phys);
                     }
                 });
             }

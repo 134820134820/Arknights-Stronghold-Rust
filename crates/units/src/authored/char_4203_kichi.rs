@@ -7,8 +7,6 @@ pub(super) const SKILLS: &[&str] = &["skchr_kichi_1", "skchr_kichi_2"];
 
 #[derive(Debug)]
 struct Kichi {
-    front: Range,
-    front_scale: f64,
     luck_scale: f64,
     luck_cap: usize,
     skill: Skill,
@@ -58,9 +56,11 @@ pub(super) fn configure(
         ),
     );
     unit.install_owned_hooks = Some(install_luck);
+    unit.profile.front_scale = Some((
+        grid(&d["traitRange"]).ok_or("Kichi trait range missing")?,
+        n(&d["traitBb"], "atk_scale", 1.5),
+    ));
     unit.kit_config = Some(std::sync::Arc::new(Kichi {
-        front: grid(&d["traitRange"]).ok_or("Kichi trait range missing")?,
-        front_scale: n(&d["traitBb"], "atk_scale", 1.5),
         luck_scale: n(t, "damage_scale", 0.),
         luck_cap: n(t, "max_stack_cnt", 0.).max(0.) as usize,
         skill: chosen,
@@ -78,6 +78,7 @@ fn apply_luck(actor: &mut Actor, scale: f64, count: usize) {
 }
 
 fn install_luck(b: &mut Battle, i: usize) {
+    hold_front(b, i, |e| !e.is_target_free());
     let c = b.actors()[i].unit_config::<Kichi>().unwrap();
     if c.luck_cap == 0 || c.luck_scale <= 0. {
         return;
@@ -116,16 +117,6 @@ fn install_luck(b: &mut Battle, i: usize) {
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_damage_hit.on(0, false, |battle, target, hit| {
-        let Some(i) = hit.source.filter(|_| hit.is_attack) else {
-            return;
-        };
-        if let Some(cfg) = battle.actors()[i].unit_config::<Kichi>() {
-            if battle.inside_range(i, target, &cfg.front) {
-                hit.amount *= cfg.front_scale;
-            }
-        }
-    });
     hooks.on_skill_open.on(0, false, |battle, i, _| {
         if battle.actors()[i].unit_config::<Kichi>().is_some() {
             let actor = battle.actor_mut(i);

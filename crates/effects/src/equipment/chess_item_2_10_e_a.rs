@@ -1,3 +1,4 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use simcore_engine::engine::{Battle, Buff};
 
@@ -65,9 +66,11 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         b.hooks_mut()
-            .on_damage_taken
-            .on(0, false, |b, unit, damage, amount| {
-                if amount > 0. && !damage.tags.contains(&"hpLoss") {
+            .on_damage_applied
+            .to_actor(|b, i| b.owner_effects(i).is_some_and(|(effects, local)| {
+            effects.seat_hooks::<Glove>().iter().any(|item| item.unit == local)
+        }), 0, false, |b, unit, _, _, hp_removed| {
+                if hp_removed > 0. {
                     reset(b, unit, Glove::hurt);
                 }
             });
@@ -122,7 +125,7 @@ fn start_timer(b: &mut Battle, seat: usize, index: usize) {
     // Keep the timer's original slot when a grant expires and the same item is lent again.
     let (effects, roster) = b.player_effect_roster(seat);
     let unit = roster.start + effects.seat_hooks::<Glove>()[index].unit;
-    b.every_owned_effect(unit, 1., false, move |b| {
+    b.schedule_periodic(Cadence::delayed(1.), Some(unit), move |b| {
         let g = &b.field_effects(seat).seat_hooks::<Glove>()[index];
         if g.disposed {
             return false;

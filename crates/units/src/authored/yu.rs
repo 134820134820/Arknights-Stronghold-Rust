@@ -1,11 +1,14 @@
+use simcore_engine::engine::{Cadence, First};
 use super::*;
+use serde_json::json;
 use simcore_engine::engine::{
-    AttackPath, AttackType, Battle, Buff, Calculation, DamageEvent, EnemyRelocation, HealOptions,
+    AttackType, Battle, Buff, DamageEvent, EnemyRelocation,
 };
 use std::collections::HashSet;
 const S1: &str = "skchr_yu_1";
 const S2: &str = "skchr_yu_2";
 const S3: &str = "skchr_yu_3";
+const SHELTER: &str = "talent:yu:shelter";
 const AROUND8: [[i32; 2]; 8] = [
     [1, -1],
     [1, 0],
@@ -27,7 +30,6 @@ struct Yu {
     count: usize,
     heal: f64,
     ep_heal: f64,
-    heal_interval: f64,
     wall_burn: f64,
     wall_prob: f64,
     burst: f64,
@@ -72,6 +74,7 @@ pub(super) fn configure(
         k.trigger_allies = false;
         k.ally_targets = Some(false);
         if k.id == S2 {
+            k.gains_at_start = true;
             k.attack.damage = Some(DamageType::Arts);
             // The burst covers the skill's own range.
             k.trigger_range = grid(&d["skill"]["rangeGrid"]);
@@ -88,7 +91,6 @@ pub(super) fn configure(
         count: n(t1, "cnt", 4.) as usize,
         heal: n(t1, "hp_recovery_per_sec_by_max_hp_ratio", 0.),
         ep_heal: n(t1, "ep_heal_ratio", 0.),
-        heal_interval: n(t1, "interval", 1.).max(0.1),
         wall_burn: if s3 { n(bb, "ep_damage_ratio", 0.) } else { 0. },
         wall_prob: if s3 { n(bb, "prob", 0.) } else { 0. },
         burst: n(bb, "atk_scale", 1.),
@@ -100,8 +102,7 @@ pub(super) fn configure(
     Ok(())
 }
 fn burn(b: &mut Battle, i: usize, j: usize, scale: f64, tags: Vec<&'static str>) {
-    let mut d = DamageEvent::new(Some(i), DamageType::Element, b.actors()[i].attack() * scale);
-    d.element = Some("burn");
+    let mut d = DamageEvent::buildup(i, "burn", b.actors()[i].attack() * scale);
     d.ignore_select = tags.contains(&"counter");
     d.tags = tags;
     b.deal_damage(j, d);
@@ -124,6 +125,60 @@ fn observe_host(b: &mut Battle, i: usize, _: &Buff, hit: &DamageEvent, _: f64, _
     }
 }
 
+fn sear(b: &mut Battle, i: usize, now: f64) -> f64 {
+    let a = &b.actors()[i];
+    let c = *a.unit_config::<Yu>().unwrap();
+    let inside: Option<Vec<usize>> =
+        (a.alive && !a.hidden).then(|| a.blocked_enemies().to_vec());
+    let due = b.pulse_targets(i, "yu:sear", now, inside.as_deref().unwrap_or_default(), Cadence::new(c.interval, First::After(0.5)));
+    for j in due {
+        if !b.actors()[j].alive {
+            continue;
+        }
+        if c.burn > 0. {
+            burn(b, i, j, c.burn, vec!["talent"]);
+        }
+        if c.damage > 0. && b.actors()[j].alive {
+            let mut d = DamageEvent::from_value(
+                i, DamageType::Arts, b.actors()[i].attack() * c.damage,
+                DamagePath::Melee,
+                AttackType::Buff,
+            );
+            d.tags = vec!["talent", "dot"];
+            b.deal_damage(j, d);
+        }
+    }
+    b.next_pulse(i, "yu:sear")
+}
+
+fn sheltered(b: &Battle, i: usize) -> Vec<usize> {
+    let a = &b.actors()[i];
+    let c = a.unit_config::<Yu>().unwrap();
+    if !a.alive || a.hidden {
+        return vec![];
+    }
+    let seat = a.field_seat();
+    let ops = b.actors().iter().enumerate().filter(|(_, a)| a.is_operator() && a.alive);
+    if ops.clone().filter(|(_, a)| a.field_seat() == seat).count() < c.count {
+        vec![]
+    } else if c.s3 && a.active && !a.spell_pending() {
+        ops.map(|(j, _)| j).collect()
+    } else {
+        vec![i]
+    }
+}
+
+fn shelter(b: &mut Battle, i: usize) {
+    let regen = b.actors()[i].unit_config::<Yu>().unwrap().heal;
+    let held = sheltered(b, i);
+    let all: Vec<_> = b.ally_indices().collect();
+    b.lease_aura(all, SHELTER, None, Some(i), |_, j| regen > 0. && held.contains(&j), || {
+        let mut buff = Buff::new(SHELTER, json!({"hpRegenRatio": regen}));
+        buff.source = Some(i);
+        buff
+    });
+}
+
 fn install_yu(b: &mut Battle, i: usize) {
     let c = *b.actors()[i].unit_config::<Yu>().unwrap();
     b.hold_block_aura_on(i, Watch::ANYONE, move |b| {
@@ -131,101 +186,28 @@ fn install_yu(b: &mut Battle, i: usize) {
         let on = a.alive && !a.hidden && a.is_blocking() && c.protect > 0.;
         b.lease_protect([i], i, |_, _| on.then_some(c.protect));
     });
-    b.every_owned_effect(i, c.interval, false, move |b| {
-        let a = &b.actors()[i];
-        if a.alive && !a.hidden {
-            for j in a.blocked_enemies().to_vec() {
-                if !b.actors()[j].alive {
-                    continue;
-                }
-                if c.burn > 0. {
-                    burn(b, i, j, c.burn, vec!["talent"]);
-                }
-                if c.damage > 0. && b.actors()[j].alive {
-                    let mut d = DamageEvent::new(
-                        Some(i),
-                        DamageType::Arts,
-                        b.actors()[i].attack() * c.damage,
-                    );
-                    d.path = Some(AttackPath::Melee);
-                    d.attack_type = AttackType::Buff;
-                    d.calculation = Calculation::Precomputed;
-                    d.tags = vec!["talent", "dot"];
-                    b.deal_damage(j, d);
-                }
+    b.hold_timed_aura(i, Watch::ANYONE, move |b, now| sear(b, i, now));
+    b.hold_aura_on(i, Watch::ANYONE, move |b| shelter(b, i));
+    if c.ep_heal > 0. {
+        b.schedule_periodic(Cadence::delayed(0.1), Some(i), move |b| {
+            for j in sheltered(b, i) {
+                let amount = b.actors()[j].max_hp() * c.ep_heal * 0.1;
+                b.heal_element(j, amount, None);
             }
-        }
-        true
-    });
-    b.every_owned_effect(i, c.heal_interval, false, move |b| {
-        if b.actors()[i].alive && !b.actors()[i].hidden {
-            let seat = b.actors()[i].field_seat();
-            let mut ops: Vec<_> = b
-                .actors()
-                .iter()
-                .enumerate()
-                .filter_map(|(j, a)| {
-                    (a.is_operator() && a.alive && a.field_seat() == seat).then_some(j)
-                })
-                .collect();
-            if ops.len() >= c.count {
-                // S3's ally aura runs from the spell on.
-                if !c.s3 || !b.actors()[i].active || b.actors()[i].spell_pending() {
-                    ops = vec![i];
-                }
-                for j in ops {
-                    if c.heal > 0. {
-                        b.heal_with_options(
-                            i,
-                            j,
-                            b.actors()[j].max_hp() * c.heal * c.heal_interval,
-                            HealOptions::SELF,
-                        );
-                    }
-                    if c.ep_heal > 0. {
-                        b.heal_element(
-                            j,
-                            b.actors()[j].max_hp() * c.ep_heal * c.heal_interval,
-                            None,
-                        );
-                    }
-                }
-            }
-        }
-        true
-    });
-    b.hooks_mut()
-        .on_damage_applied
-        .on_owned(i, 0, false, |b, j, d, amount, _| {
-            let Some(source) = d.source else {
-                return;
-            };
-            if d.kind != DamageType::Arts
-                || amount <= 0.
-                || b.actors()[source].is_enemy()
-                || !b.actors()[j].is_enemy()
-                || !b.actors()[j].alive
-            {
-                return;
-            }
-            let i = b.hook_owner().unwrap();
-            let a = &b.actors()[i];
-            let Some(c) = a.unit_config::<Yu>().copied() else {
-                return;
-            };
-            if !a.active || a.spell_pending() || !a.alive || a.hidden || source == i || c.wall_burn <= 0. {
-                return;
-            }
-            let Some(w) = a.content.get::<Wall>() else {
-                return;
-            };
-            let s = &b.actors()[source];
-            let t = &b.actors()[j];
-            let (from, to) = if w.vertical { (s.x, t.x) } else { (s.y, t.y) };
-            if (from - w.line) * (to - w.line) < 0. {
-                burn(b, i, j, c.wall_burn, vec!["skill", "firewall"]);
-            }
+            true
         });
+    }
+    if c.wall_burn > 0. {
+        b.hooks_mut().on_damage_landing.ally_element(
+            i, DamageType::Arts, "burn", c.wall_burn, "firewall", move |b, source, j, _| {
+                let Some(w) = b.actors()[i].content.get::<Wall>() else { return false };
+                let s = &b.actors()[source];
+                let t = &b.actors()[j];
+                let (from, to) = if w.vertical { (s.x, t.x) } else { (s.y, t.y) };
+                (from - w.line) * (to - w.line) < 0.
+            },
+        );
+    }
     b.hooks_mut()
         .on_projectile_step
         .on_owned(i, 0, false, |b, p, cancel| {
@@ -304,7 +286,7 @@ fn install_yu(b: &mut Battle, i: usize) {
                     && d.kind == DamageType::Arts
                     && b.actors()[target].is_enemy()
                     && b.actors()[target].in_burn_burst()
-                    && b.deployment_members(false)
+                    && b.active_pieces()
                         .filter(|(_, a)| a.field_seat() == seat)
                         .count()
                         >= c.arts_count
@@ -330,7 +312,11 @@ fn install_yu(b: &mut Battle, i: usize) {
         let destination = b.actors()[i].tile();
         for &target in &targets {
             let mut hit =
-                DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack() * c.burst);
+                DamageEvent::classified(
+                    Some(i), DamageType::Arts, b.actors()[i].attack() * c.burst,
+                    DamagePath::Melee,
+                    AttackType::Normal,
+                );
             hit.is_skill = true;
             hit.tags.push("skill");
             b.deal_damage(target, hit);
@@ -376,6 +362,7 @@ fn install_yu(b: &mut Battle, i: usize) {
             line,
             touching: HashSet::new(),
         });
+        shelter(b, i);
     });
     h.on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {
         if b.hook_owner() == Some(i)

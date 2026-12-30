@@ -2,7 +2,7 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore_engine::engine::{
-    Battle, Buff, DamageEvent, Frame, SkillActivation, SpGainOptions, SpSource,
+    Battle, Buff, Frame, SkillActivation, SpGainOptions, SpSource,
 };
 use simcore_model::combat::DamageType;
 
@@ -70,7 +70,7 @@ fn caledo_s2_prefers_blocked_enemies_and_limits_target_count_to_block() {
 }
 
 fn element_hit(b: &mut Battle, target: usize, element: &'static str, amount: f64) {
-    let mut hit = DamageEvent::new(Some(0), DamageType::Element, amount);
+    let mut hit = crate::support::ordinary_damage(Some(0), DamageType::Element, amount);
     hit.element = Some(element);
     b.deal_damage(target, hit);
 }
@@ -414,6 +414,7 @@ fn regulation_walking_summons_count_for_leaks() {
     assert_eq!(row["total"], 1);
     for leak in &leaks {
         assert_eq!(leak["counted"], true, "{leak}");
+        assert_eq!(leak["isToken"], true, "{leak}");
     }
 
     // The split copy leaks with its parent: two counted leaks against one scheduled enemy.
@@ -424,12 +425,13 @@ fn regulation_walking_summons_count_for_leaks() {
         |b| {
             let i = index_of(b, "enemy_1436_dsdivi");
             let hp = b.actors()[i].hp();
-            b.deal_damage(i, DamageEvent::new(None, DamageType::True, hp * 0.6));
+            b.deal_damage(i, crate::support::ordinary_damage(None, DamageType::True, hp * 0.6));
         },
     );
     assert_eq!(leaks.len(), 2, "{row}");
     assert_eq!(row["total"], 1);
     assert!(leaks.iter().all(|leak| leak["counted"] == true), "{row}");
+    assert_eq!(leaks.iter().filter(|leak| leak["isToken"] == true).count(), 1, "{row}");
 
     let (row, leaks) = walking_child_leaks(
         pack,

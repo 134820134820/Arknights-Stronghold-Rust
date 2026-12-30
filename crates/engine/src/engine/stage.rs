@@ -5,9 +5,6 @@ pub const COLS: i32 = targeting::COLS;
 
 pub trait StageRules {
     fn enabled(&self) -> bool;
-    fn terrain_at(&self, _x: f64, _y: f64) -> Option<&'static str> {
-        None
-    }
     fn reset(&self, actor: &mut Actor);
     /// Returns when it has to run again if nobody moves and no buff changes.
     fn refresh(&self, actor: &mut Actor, now: f64) -> f64;

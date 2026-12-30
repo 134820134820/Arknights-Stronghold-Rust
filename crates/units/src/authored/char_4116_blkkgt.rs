@@ -1,6 +1,7 @@
+use simcore_engine::engine::{Beat, Cadence};
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, hooks::Hooks};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Pull, hooks::Hooks};
 use std::collections::HashSet;
 
 const S1: &str = "skchr_blkkgt_1";
@@ -16,7 +17,6 @@ struct Legend {
     tremble: f64,
     penetration: f64,
     entry_tremble: f64,
-    skill_mul: f64,
     cuts: Cuts,
 }
 
@@ -47,8 +47,9 @@ struct Memory {
     // The entry talent observes an enemy only once across all deployments.
     seen: HashSet<usize>,
     slashes: usize,
-    slash_elapsed: f64,
-    pull_elapsed: f64,
+    slash_elapsed: Beat,
+    pulls: usize,
+    pull_elapsed: Beat,
     finale: bool,
 }
 
@@ -125,37 +126,35 @@ pub(super) fn configure(
         tremble: n(talent, "not_combat", 0.0),
         penetration: n(legend, "def_penetrate", 0.0),
         entry_tremble: n(legend, "not_combat", 0.0),
-        skill_mul: n(module, "damage_scale", 1.0),
         cuts,
     }));
     unit.install_owned_hooks = Some(install_legend);
     Ok(())
 }
 
-fn hit(b: &mut Battle, i: usize, enemy: usize, scale: f64) {
-    let mut event = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack() * scale);
+fn hit(b: &mut Battle, i: usize, enemy: usize, scale: f64, path: DamagePath) {
+    let mut event = DamageEvent::classified(
+        Some(i), DamageType::Phys, b.actors()[i].attack() * scale,
+        path,
+        AttackType::Normal,
+    );
     event.is_skill = true;
     event.tags = vec!["skill", "slash"];
     b.deal_damage(enemy, event);
 }
 
-fn slash(b: &mut Battle, i: usize, limit: usize, scale: f64) {
-    for enemy in b.current_range_targets(i, true, false, None, limit) {
-        hit(b, i, enemy, scale);
+fn slash(b: &mut Battle, i: usize, limit: usize, scale: f64, path: DamagePath) -> Vec<usize> {
+    let targets = b.current_range_targets(i, true, false, None, limit);
+    for &enemy in &targets {
+        hit(b, i, enemy, scale, path);
     }
+    targets
 }
 
-fn pull(b: &mut Battle, i: usize, force: f64, finale: bool) {
-    let center = b.actors()[i].position();
-    for enemy in b.current_range_targets(i, true, false, None, 0) {
-        if finale {
-            if b.actors()[enemy].blocker != Some(i) {
-                b.pull_enemy(enemy, force, center, center, 0.6708);
-            }
-        } else {
-            b.pull_to_front(i, enemy, force);
-        }
-        b.release_hook(i, enemy);
+fn pull(b: &mut Battle, i: usize, force: f64, targets: Vec<usize>, finale: bool) {
+    let to = if finale { b.actors()[i].position() } else { b.front(i) };
+    for enemy in targets.into_iter().filter(|&j| b.actors()[j].alive).collect::<Vec<_>>() {
+        b.pull_enemy(i, enemy, Pull { silenceable: finale, ..Pull::hook(force, to) });
     }
 }
 
@@ -187,7 +186,7 @@ pub(super) fn install(h: &mut Hooks) {
                 if !b.actors()[enemy].alive {
                     break;
                 }
-                hit(b, i, enemy, scale);
+                hit(b, i, enemy, scale, DamagePath::Melee);
             }
         }
     });
@@ -202,20 +201,25 @@ pub(super) fn install(h: &mut Hooks) {
                 count,
                 interval,
                 scale,
+                pull: force,
                 ..
             } => {
                 let (limit, scale, duration) = (*limit, *scale, *count as f64 * interval + 1.0);
+                let force = *force;
                 let a = b.actor_mut(i);
                 let state = a.content_mut().get_or_default::<Memory>();
                 state.slashes = 1;
-                state.slash_elapsed = 0.0;
-                state.pull_elapsed = 0.0;
+                state.slash_elapsed.reset();
+                state.pulls = 1;
+                state.pull_elapsed.reset();
                 let mut buff = Buff::new("blkkgt:slashes", Value::Null);
                 buff.flags = json!({"invulnerable": true});
                 buff.left = duration;
                 buff.source = Some(i);
                 a.put(buff);
-                slash(b, i, limit, scale);
+                slash(b, i, limit, scale, DamagePath::Melee);
+                let targets = b.current_range_targets(i, true, false, None, limit);
+                pull(b, i, force, targets, false);
             }
         }
     });
@@ -240,23 +244,18 @@ pub(super) fn install(h: &mut Hooks) {
         let (limit, count, interval, scale, pull_interval, force) =
             (*limit, *count, *interval, *scale, *pull_interval, *force);
         let state = b.actor_mut(i).content_mut().get_or_default::<Memory>();
-        state.slash_elapsed += dt;
-        state.pull_elapsed += dt;
-        let before = state.slashes;
-        while state.slash_elapsed + 1e-9 >= interval && state.slashes < count {
-            state.slash_elapsed -= interval;
-            state.slashes += 1;
-        }
-        let gained = state.slashes - before;
-        let pulling = state.pull_elapsed + 1e-9 >= pull_interval;
+        let gained = state.slash_elapsed.advance_many(dt, Cadence::delayed(interval), count.saturating_sub(state.slashes));
+        state.slashes += gained;
+        let pulling = state.pulls < 3 && state.pull_elapsed.advance(dt, Cadence::delayed(pull_interval));
         if pulling {
-            state.pull_elapsed -= pull_interval;
+            state.pulls += 1;
         }
         for _ in 0..gained {
-            slash(b, i, limit, scale);
+            slash(b, i, limit, scale, DamagePath::Melee);
         }
         if pulling {
-            pull(b, i, force, false);
+            let targets = b.current_range_targets(i, true, false, None, limit);
+            pull(b, i, force, targets, false);
         }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {
@@ -278,12 +277,12 @@ pub(super) fn install(h: &mut Hooks) {
         a.remove("blkkgt:slashes");
         if a.alive {
             a.content_mut().get_or_default::<Memory>().finale = true;
-            slash(b, i, limit, scale);
+            let targets = slash(b, i, limit, scale, DamagePath::Ranged);
             b.actor_mut(i)
                 .content_mut()
                 .get_or_default::<Memory>()
                 .finale = false;
-            pull(b, i, force, true);
+            pull(b, i, force, targets, true);
         }
     });
 }
@@ -296,9 +295,8 @@ fn install_legend(b: &mut Battle, owner: usize) {
         > 0.;
     let h = b.hooks_mut();
     h.on_damage_hit
-        .on_owned(owner, 0, false, |b, enemy, event| {
-            let i = b.hook_owner().unwrap();
-            if event.source != Some(i) || !b.actors()[enemy].is_enemy() {
+        .from_unit(owner, 0, false, |b, i, enemy, event| {
+            if !b.actors()[enemy].is_enemy() {
                 return;
             }
             let a = &b.actors()[i];
@@ -313,13 +311,10 @@ fn install_legend(b: &mut Battle, owner: usize) {
             } else {
                 c.probability
             };
-            let (critical, tremble, skill_mul) = (c.critical, c.tremble, c.skill_mul);
+            let (critical, tremble) = (c.critical, c.tremble);
             if probability > 0.0 && (probability >= 1.0 || b.rng_draw() < probability) {
                 event.amount *= critical;
                 b.status(i, enemy, Status::Tremble, tremble);
-            }
-            if skill_mul > 1.0 && event.is_skill {
-                event.multiplier *= skill_mul;
             }
         });
     h.on_before_status

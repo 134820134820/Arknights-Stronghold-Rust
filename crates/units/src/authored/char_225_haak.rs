@@ -1,4 +1,4 @@
-// 阿.
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, HealOptions};
@@ -155,16 +155,32 @@ struct Volley {
 // apart. Aak's own buff follows once the attack is over; a stun or either's death ends the attack with neither
 // the shots still to come nor the buff.
 fn stimulant(b: &mut Battle, i: usize) {
-    let Some(target) = b.spell_targets(i).first().copied().filter(|&t| b.actors()[t].is_alive()) else {
+    let Some(target) = b
+        .spell_targets(i)
+        .first()
+        .copied()
+        .filter(|&t| b.actors()[t].is_alive())
+    else {
         return;
     };
-    let Some(stim) = b.actors()[i].unit_config::<Haak>().and_then(|c| c.stimulant.as_ref()) else {
+    let Some(stim) = b.actors()[i]
+        .unit_config::<Haak>()
+        .and_then(|c| c.stimulant.as_ref())
+    else {
         return;
     };
-    let mut volley = Volley { target, shots: stim.shots, damage: stim.damage };
+    let mut volley = Volley {
+        target,
+        shots: stim.shots,
+        damage: stim.damage,
+    };
+    let owner = b.actors()[i].deployment();
+    let ally = b.actors()[target].deployment();
     shot(b, i, &mut volley);
-    b.every_owned_effect(i, SHOT_DELTA, false, move |b| {
+    b.schedule_periodic(Cadence::delayed(SHOT_DELTA.max(b.dt())), Some(i), move |b| {
         if !b.actors()[i].is_alive()
+            || b.actors()[i].deployment() != owner
+            || b.actors()[volley.target].deployment() != ally
             || b.actors()[i].cannot_use_abilities()
             || !b.actors()[volley.target].is_alive()
         {
@@ -177,40 +193,68 @@ fn stimulant(b: &mut Battle, i: usize) {
         if b.actors()[i].in_skill_state() {
             return true;
         }
-        inject(b, i, volley.target);
+        inject(b, i, i);
         false
     });
 }
 
 fn shot(b: &mut Battle, i: usize, volley: &mut Volley) {
-    let mut hit = DamageEvent::new(Some(i), DamageType::Phys, volley.damage);
-    hit.is_skill = true;
-    hit.tags = vec!["skill", "haak:stim"];
+    let needle = b.payload(i);
+    let damage = volley.damage;
     volley.shots -= 1;
-    b.deal_damage(volley.target, hit);
+    let last = volley.shots == 0;
+    let from = b.actors()[i].position();
+    let speed = simcore_model::projectile_flight::flight("projectile_haak_s_fake").speed;
+    b.projectile_from(
+        i,
+        from,
+        volley.target,
+        speed,
+        false,
+        move |b, target, _, _| {
+            let Some(j) = target else { return };
+            let mut hit = needle.hit(
+                b, DamageType::Phys, damage,
+                DamagePath::NotApplicable,
+                AttackType::Normal,
+            );
+            hit.is_skill = true;
+            hit.tags = vec!["skill", "haak:stim"];
+            b.deal_damage(j, hit);
+            if last && b.actors()[j].is_alive() && let Some(i) = needle.source(b) {
+                inject(b, i, j);
+            }
+        },
+    );
 }
 
 fn inject(b: &mut Battle, i: usize, target: usize) {
     let duration = b.actors()[i]
         .skill_definition()
         .map_or(0., |skill| skill.duration);
-    let Some(stim) = b.actors()[i].unit_config::<Haak>().and_then(|c| c.stimulant.as_ref()) else {
+    let Some(stim) = b.actors()[i]
+        .unit_config::<Haak>()
+        .and_then(|c| c.stimulant.as_ref())
+    else {
         return;
     };
     let (key, mods) = (stim.key, stim.mods.clone());
     if duration > 0. {
-        for (j, suffix) in [(i, "self".into()), (target, (i + 1).to_string())] {
-            let mut buff = Buff::new(&format!("{key}:{suffix}"), mods.clone());
-            buff.source = Some(i);
-            buff.left = duration;
-            b.actor_mut(j).put(buff);
-        }
+        let suffix = if target == i {
+            "self".into()
+        } else {
+            (i + 1).to_string()
+        };
+        let mut buff = Buff::new(&format!("{key}:{suffix}"), mods);
+        buff.source = Some(i);
+        buff.left = duration;
+        b.actor_mut(target).put(buff);
     }
 }
 
 fn dice_hit(b: &mut Battle, j: usize, hit: &mut DamageEvent) {
     let Some(i) = hit.source.filter(|_| {
-        hit.is_attack
+        hit.is_attack()
             && hit.kind != DamageType::Element
             && !hit.off_target
             && b.actors()[j].is_enemy()
@@ -226,7 +270,7 @@ fn dice_hit(b: &mut Battle, j: usize, hit: &mut DamageEvent) {
     let prior = b.actors()[i]
         .content()
         .get::<Roll>()
-        .filter(|roll| hit.source_attack.is_some() && roll.attack == hit.source_attack);
+        .filter(|roll| hit.source_attack().is_some() && roll.attack == hit.source_attack());
     let raises = if let Some(prior) = prior {
         prior.raises_damage
     } else {
@@ -245,7 +289,7 @@ fn dice_hit(b: &mut Battle, j: usize, hit: &mut DamageEvent) {
         }
         let raises_damage = all || choice == 0;
         b.actor_mut(i).content_mut().insert(Roll {
-            attack: hit.source_attack,
+            attack: hit.source_attack(),
             raises_damage,
         });
         raises_damage
@@ -275,7 +319,7 @@ fn recovery(b: &mut Battle, i: usize) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_damage_hit.on(0, false, dice_hit);
+    h.on_damage_hit.from_kit::<Haak>(0, false, dice_hit);
     h.on_skill_open.on(0, false, |b, i, k| {
         if matches!(k.id.as_str(), S2 | S3) && b.actors()[i].unit_config::<Haak>().is_some() {
             let target = front_ally(b, i, false);
@@ -302,7 +346,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_deploy.on(0, false, |b, i, _| recovery(b, i));
     h.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             recovery(b, i);
         }
     });

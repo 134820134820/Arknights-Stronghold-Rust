@@ -31,25 +31,22 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         None
     }),
-    after_attack: Some(after_strike),
+    hit_out: Some(|battle, i, target, ability, event| {
+        if let Some(&ability) = ability.config::<StrikeStun>() {
+            put(battle, i, target, ability, event);
+        }
+    }),
+    after_attack: Some(|battle, i, ability, targets, _| {
+        if let Some(ability) = ability.config::<StrikeStun>() {
+            ChargedStrike::strike(battle.actor_mut(i), ability.cost, targets);
+        }
+    }),
     ..Hooks::EMPTY
 };
 
-fn after_strike(battle: &mut Battle, i: usize, ability: &EnemyAbility, target: &[(usize, u32)]) {
-    let Some(&ability) = ability.config::<StrikeStun>() else {
-        return;
-    };
-    apply(battle, i, ability, target);
-}
-pub(super) fn apply(battle: &mut Battle, i: usize, ability: StrikeStun, target: &[(usize, u32)]) {
-    if ChargedStrike::strike(battle.actor_mut(i), ability.cost, target)
-        && ability.duration > 0.
-        && let Some((j, deployment)) = target.first().copied()
-    {
-        // A target redeployed by the hit itself is a new deployment and is spared.
-        let caught = &battle.actors()[j];
-        if caught.is_alive() && caught.deployment() == deployment {
-            battle.status(i, j, simcore_model::combat::Status::Stun, ability.duration);
-        }
+/// The stun is an active buff of the attack: it is on the target before the damage.
+pub(super) fn put(battle: &mut Battle, i: usize, target: usize, ability: StrikeStun, event: &DamageEvent) {
+    if event.is_attack() && ability.duration > 0. && ChargedStrike::selected(&battle.actors()[i]) {
+        battle.status(i, target, simcore_model::combat::Status::Stun, ability.duration);
     }
 }

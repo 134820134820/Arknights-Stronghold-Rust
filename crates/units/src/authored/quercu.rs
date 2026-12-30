@@ -7,6 +7,7 @@ pub(super) fn configure(
     d: &Value,
     skill: &mut SkillContent,
 ) -> Result<(), String> {
+    unit.mode_auras = &["talent:protect"];
     // The season's selected skill, trait and potential-adjusted talent
     // blackboards are already resolved in the unit definition.
     let bb = &d["skill"]["bb"];

@@ -46,18 +46,13 @@ pub(super) const HOOKS: Hooks = Hooks {
         let dir = (f64::from(dx), f64::from(dy));
         let p = &s["bb"];
         let scale = num(p, "atk_scale", 0.5);
-        // Each shell flies along the aimed line (speed 5,
-        // lifetime 10 s, 0.3 hit radius) and explodes on the
-        // first ally it meets (blast radius 1, atk_scale x
-        // ATK physical). ATK is sampled at shot time.
+        let radius = num(p, "projectile_range", 1.);
+        // The first ally within 0.3 tiles sets the center of the blast.
         let shot = move |b: &mut Battle| {
-            let amount = b.actors()[i].attack() * scale;
+            let shell = b.payload(i);
             b.enemy_line_projectile(i, dir, 5., 10., 0.3, move |b, _, x, y| {
-                // The shell stops on the first non-decoy
-                // within 0.3 tiles. Its blast hits all
-                // eligible allies within one tile of impact.
-                for j in super::helpers::projectile_blast(b, x, y, 1.) {
-                    super::helpers::projectile_hit(b, i, j, amount, DamageType::Phys);
+                for j in super::helpers::projectile_blast(b, x, y, radius) {
+                    super::helpers::missile(b, shell, j, scale, DamageType::Phys);
                 }
                 true
             });

@@ -55,9 +55,6 @@ pub(super) fn configure(
     }
     unit.stats.respawn_time =
         (unit.stats.respawn_time + n(&talents[1]["bb"], "respawn_time", 0.0)).max(0.0);
-    if let Some(scale) = num(&tb["atk_scale"]).filter(|&scale| scale > 0.0) {
-        unit.profile.blocked_scale = scale;
-    }
     let tide = if !tb["value"].is_null() || !tb["hp_ratio"].is_null() {
         if n(tb, "hp_ratio", 1.0) != 1.0 {
             return Err("skadi tide module requires full-HP revival".into());
@@ -70,8 +67,10 @@ pub(super) fn configure(
     unit.talents.push(Talent::RosterPermanent {
         key: "talent:skadi_predator".into(),
         mods: vec![("atkPct".into(), n(&talents[0]["bb"], "atk", 0.0))],
-        covers: |id, _| ABYSSAL.contains(&id),
+        covers: |id, _, _| ABYSSAL.contains(&id),
         sourced: true,
+        at_least: 0,
+        adds: false,
     });
     if tide.is_some() {
         unit.install_owned_hooks = Some(install_tide);
@@ -84,8 +83,8 @@ fn install_tide(battle: &mut Battle, unit: usize) {
     battle
         .hooks_mut()
         .on_fatal
-        .on_owned(unit, -50, false, |battle, unit, _, _, prevented| {
-            if battle.hook_owner() != Some(unit) || *prevented {
+        .on_owned(unit, fatal_order::LOWEST, false, |battle, unit, _, _, outcome| {
+            if battle.hook_owner() != Some(unit) || !outcome.is_lethal() {
                 return;
             }
             let actor = battle.actor_mut(unit);
@@ -107,6 +106,6 @@ fn install_tide(battle: &mut Battle, unit: usize) {
                 json!({"hpMul": hp, "aspd": aspd}),
             ));
             actor.set_full();
-            *prevented = true;
+            outcome.hold();
         });
 }

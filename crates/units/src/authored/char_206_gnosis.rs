@@ -1,6 +1,7 @@
 use super::*;
+use simcore_engine::engine::DamageEvent;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Flag, StatusEvent};
+use simcore_engine::engine::{Actor, Battle, Flag, StatusEvent};
 
 pub(super) const SKILLS: &[&str] = &["skchr_gnosis_1", "skchr_gnosis_2", "skchr_gnosis_3"];
 
@@ -22,6 +23,7 @@ struct Gnosis {
 #[derive(Debug, Default)]
 struct Deployment {
     at: f64,
+    /// Whom S3 keeps frozen.
     frozen: Vec<usize>,
 }
 
@@ -123,12 +125,9 @@ fn setup(battle: &mut Battle, unit: usize, config: Gnosis) {
                 && battle.time() - actor.content.get::<Deployment>().map_or(0.0, |d| d.at)
                     >= config.resist_delay - 1e-9
             {
-                let seat = actor.field_seat();
                 allies = battle
-                    .deployment_members(false)
-                    .filter(|(_, a)| {
-                        a.field_seat() == seat && super::group_tag::has_group_tag(a, "kjerag")
-                    })
+                    .active_pieces()
+                    .filter(|(_, a)| super::group_tag::has_group_tag(a, "kjerag"))
                     .map(|(i, _)| i)
                     .collect();
             }
@@ -137,11 +136,33 @@ fn setup(battle: &mut Battle, unit: usize, config: Gnosis) {
     }
 }
 
+fn paired_freeze(e: &Actor) -> bool {
+    e.buff("freeze").is_some()
+}
+
 fn freeze_left(battle: &Battle, target: usize) -> bool {
-    battle.actors()[target]
-        .buffs
-        .iter()
-        .any(|buff| buff.key == "freeze")
+    battle.actors()[target].flag(Flag::Freeze)
+}
+
+/// Keep frozen enemies frozen until they leave range, the skill ends or the caster leaves.
+fn keep_frozen(battle: &mut Battle, unit: usize, on: bool) {
+    let inside = if on { visible_enemies(battle, unit) } else { Vec::new() };
+    let held = &mut battle.actor_mut(unit).content_mut().get_or_default::<Deployment>().frozen;
+    let mut frozen = std::mem::take(held);
+    frozen.retain(|&target| {
+        let stays = inside.contains(&target);
+        if !stays {
+            battle.end_status(target, Status::Freeze, unit);
+        }
+        stays
+    });
+    for target in inside {
+        if !frozen.contains(&target) && freeze_left(battle, target) {
+            battle.apply_status(Some(unit), target, StatusEvent::own(Status::Freeze, f64::INFINITY));
+            frozen.push(target);
+        }
+    }
+    battle.actor_mut(unit).content_mut().get_or_default::<Deployment>().frozen = frozen;
 }
 
 fn install_gnosis(battle: &mut Battle, owner: usize) {
@@ -163,15 +184,11 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
         });
     hooks
         .on_damage_hit
-        .on_owned(owner, 20, false, |battle, target, damage| {
-            let unit = battle.hook_owner().unwrap();
-            if damage.source != Some(unit) {
-                return;
-            }
+        .from_unit(owner, 20, false, |battle, unit, target, damage| {
             let Some(config) = battle.actors()[unit].unit_config::<Gnosis>() else {
                 return;
             };
-            if damage.is_attack
+            if damage.is_attack()
                 && !damage.off_target
                 && battle.actors()[target].is_enemy()
             {
@@ -204,7 +221,15 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
                     let (priority, max_targets) = super::strike_targeting(battle, unit);
                     let mut candidates = battle.attack_candidates(unit, priority);
                     if candidates.len() > 1 {
-                        candidates.sort_by_key(|&target| freeze_left(battle, target));
+                        candidates.sort_by_key(|&target| {
+                            if freeze_left(battle, target) {
+                                2
+                            } else if battle.actors()[target].flag(Flag::Cold) {
+                                0
+                            } else {
+                                1
+                            }
+                        });
                         candidates.truncate(max_targets.max(1));
                         *targets = candidates;
                     }
@@ -212,11 +237,8 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
             });
     }
     hooks
-        .on_attack_hit
-        .on_owned(owner, 0, false, |battle, unit, target, _| {
-            if battle.hook_owner() != Some(unit) {
-                return;
-            }
+        .on_damage_output
+        .from_unit(owner, 0, false, |battle, unit, target, _, _| {
             if let Some(config) = battle.actors()[unit].unit_config::<Gnosis>() {
                 if config.weaken > 0.0 && config.weaken_duration > 0.0 {
                     let mut event = StatusEvent::new(Status::Weaken, config.weaken_duration);
@@ -228,23 +250,9 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
     hooks
         .on_skill_open
         .on_owned(owner, 0, false, |battle, unit, skill| {
-            if battle.hook_owner() != Some(unit) {
-                return;
-            }
-            let Some(config) = battle.actors()[unit].unit_config::<Gnosis>().copied() else {
-                return;
-            };
-            // S2 takes its targets at the cast's start
-            if skill.id == SKILLS[1] {
+            if battle.hook_owner() == Some(unit) && skill.id == SKILLS[1] {
                 let targets = battle.current_range_targets(unit, true, false, None, 0);
                 battle.set_spell_targets(unit, targets);
-            } else if config.hypothermia {
-                battle
-                    .actor_mut(unit)
-                    .content_mut()
-                    .get_or_default::<Deployment>()
-                    .frozen
-                    .clear();
             }
         });
     // The hit comes on the spell, to the targets still alive.
@@ -262,44 +270,24 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
                 if !battle.actors()[target].alive {
                     continue;
                 }
-                let amount = battle.actors()[unit].s.atk * config.cast_scale;
-                battle.damage_non_attack(unit, target, DamageType::Arts, amount);
-                battle.status(unit, target, Status::Cold, config.cast_cold);
-                if charged {
-                    battle.status(unit, target, Status::Cold, config.cast_cold);
+                let e = &battle.actors()[target];
+                let mut chill = StatusEvent::new(Status::Cold, config.cast_cold);
+                if charged && !e.flag(Flag::Cold) && !paired_freeze(e) && !e.enemy_immune(StatusImmunity::Freeze) {
+                    chill = StatusEvent::own(Status::Freeze, config.cast_cold);
                 }
+                battle.apply_status(Some(unit), target, chill);
+                let amount = battle.actors()[unit].s.atk * config.cast_scale;
+                battle.deal_damage(target, shatter(unit, amount));
             }
         });
     hooks
         .on_skill_tick
-        .on_owned(owner, 0, false, |battle, unit, _| {
-            if battle.hook_owner() != Some(unit) {
-                return;
-            }
+        .for_unit(owner, |battle, unit, _| {
             if battle.actors()[unit]
                 .unit_config::<Gnosis>()
                 .is_some_and(|c| c.hypothermia)
             {
-                let time_left = battle.actors()[unit].time_left;
-                for target in visible_enemies(battle, unit) {
-                    if let Some(mut buff) = battle.actors()[target]
-                        .buffs()
-                        .iter()
-                        .find(|b| b.key == "freeze")
-                        .cloned()
-                    {
-                        buff.left = buff.left.max(time_left);
-                        battle.actor_mut(target).put(buff);
-                        let frozen = &mut battle
-                            .actor_mut(unit)
-                            .content_mut()
-                            .get_or_default::<Deployment>()
-                            .frozen;
-                        if !frozen.contains(&target) {
-                            frozen.push(target);
-                        }
-                    }
-                }
+                keep_frozen(battle, unit, true);
             }
         });
     hooks
@@ -311,33 +299,34 @@ fn install_gnosis(battle: &mut Battle, owner: usize) {
             let Some(config) = battle.actors()[unit].unit_config::<Gnosis>().copied() else {
                 return;
             };
-            if !config.hypothermia || !battle.actors()[unit].alive {
+            if !config.hypothermia {
                 return;
             }
-            let mut targets = visible_enemies(battle, unit);
-            targets.retain(|&i| freeze_left(battle, i));
-            let frozen = std::mem::take(
-                &mut battle
-                    .actor_mut(unit)
-                    .content_mut()
-                    .get_or_default::<Deployment>()
-                    .frozen,
-            );
-            for target in frozen {
-                if battle.actors()[target].alive
-                    && freeze_left(battle, target)
-                    && !targets.contains(&target)
-                {
-                    targets.push(target);
-                }
+            let mut targets = Vec::new();
+            if battle.actors()[unit].alive {
+                targets = visible_enemies(battle, unit);
+                targets.retain(|&i| battle.actors()[i].is_selectable_foe() && freeze_left(battle, i));
             }
             for target in targets {
                 let amount = battle.actors()[unit].s.atk * config.cast_scale;
-                battle.damage_non_attack(unit, target, DamageType::Arts, amount);
+                battle.deal_damage(target, shatter(unit, amount));
                 if battle.actors()[target].alive {
                     battle.actor_mut(target).remove("freeze");
                 }
             }
+            keep_frozen(battle, unit, false);
         });
     setup(battle, owner, config);
+}
+
+fn shatter(source: usize, amount: f64) -> DamageEvent {
+    let mut hit = DamageEvent::classified(
+        Some(source),
+        DamageType::Arts,
+        amount,
+        DamagePath::Melee,
+        AttackType::Normal,
+    );
+    hit.is_skill = true;
+    hit
 }

@@ -1,3 +1,5 @@
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -33,7 +35,7 @@ struct RedPine {
 struct Flame {
     riposte: bool,
     riposte_now: bool,
-    elapsed: f64,
+    elapsed: Beat,
     given: usize,
 }
 
@@ -114,7 +116,11 @@ fn red_pine_hit(b: &mut Battle, i: usize, c: &RedPine) {
         if !b.actors()[j].is_alive() {
             continue;
         }
-        let mut d = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack() * c.scale);
+        let mut d = DamageEvent::classified(
+            Some(i), DamageType::Phys, b.actors()[i].attack() * c.scale,
+            DamagePath::Melee,
+            AttackType::Normal,
+        );
         d.is_skill = true;
         d.tags = vec!["skill", "redPine"];
         b.deal_damage(j, d);
@@ -124,17 +130,33 @@ fn red_pine_hit(b: &mut Battle, i: usize, c: &RedPine) {
     }
 }
 
-// S2's dodge for allies in the area. Both the cost (SkillStart::Dp) and the dodge come at the cast's start.
-fn red_pine_dodge(b: &mut Battle, i: usize, c: &RedPine) {
+fn red_pine_key(i: usize) -> String {
+    format!("flamtl:redPine:{}", i + 1)
+}
+
+fn red_pine_dodge(b: &mut Battle, i: usize, aura: &Buff) {
+    let Some(c) = b.actors()[i].unit_config::<Flametail>().and_then(|c| c.red_pine.clone()) else {
+        return;
+    };
+    let key = red_pine_key(i);
     for j in b.side_units_in_grid(i, Some(&c.area), Some(false), 0, false) {
         let a = &b.actors()[j];
-        if a.is_device() || (i != j && a.flag(Flag::Isolated)) {
+        if a.is_device() || (i != j && a.flag(Flag::Isolated)) || a.buffs().iter().any(|f| f.key == key) {
             continue;
         }
-        let mut buff = Buff::new("flamtl:redPine", json!({"dodgePhys": c.dodge}));
-        buff.left = c.duration;
+        let mut buff = Buff::new(&key, json!({"dodgePhys": c.dodge}));
+        buff.left = aura.left;
         buff.source = Some(i);
         b.actor_mut(j).put(buff);
+    }
+}
+
+fn clear_red_pine(b: &mut Battle, i: usize) {
+    let key = red_pine_key(i);
+    for j in 0..b.actors().len() {
+        if b.actors()[j].buffs().iter().any(|f| f.key == key) {
+            b.actor_mut(j).remove(&key);
+        }
     }
 }
 
@@ -142,13 +164,10 @@ fn install_flametail(b: &mut Battle, i: usize) {
     let c = b.actors()[i].unit_config::<Flametail>().unwrap();
     let (atk, def, aura) = (c.module_atk, c.module_def, c.aura);
     if atk != 0. || def != 0. {
-        b.hold_block_aura_on(i, Watch::ANYONE, move |b| {
-            let on = b.actors()[i].is_alive() && b.actors()[i].is_blocking();
-            b.hold_stats(i, "flamtl:module", on.then(|| [(Attr::AtkPct, atk), (Attr::DefPct, def)]));
-        });
+        b.block_stats(i, "flamtl:module", move |holding| holding.then_some([(Attr::AtkPct, atk), (Attr::DefPct, def)]));
     }
     b.hold_aura_on(i, Watch::ANYONE, move |b| {
-        let (on, seat) = (b.actors()[i].is_alive(), b.actors()[i].field_seat());
+        let on = b.actors()[i].is_alive();
         let all = 0..b.actors().len();
         b.lease_strongest(
             all,
@@ -157,8 +176,7 @@ fn install_flametail(b: &mut Battle, i: usize) {
             aura,
             |b, j| {
                 let a = &b.actors()[j];
-                on && a.field_seat() == seat
-                    && a.is_alive()
+                on && a.is_alive()
                     && !a.is_enemy()
                     && !a.is_device()
                     && super::group_tag::has_group_tag(a, "kazimierz")
@@ -168,7 +186,7 @@ fn install_flametail(b: &mut Battle, i: usize) {
     });
 
     let h = b.hooks_mut();
-    h.on_dodge.on_owned(i, 0, false, |b, i, _, _| {
+    h.on_dodge.on_owned(i, 0, false, |b, i, _| {
         if b.hook_owner() == Some(i) {
             b.actor_mut(i)
                 .content_mut()
@@ -184,6 +202,7 @@ fn install_flametail(b: &mut Battle, i: usize) {
             f.riposte = false;
             f.riposte_now = false;
         }
+        clear_red_pine(b, i);
     });
     h.on_before_attack
         .on_owned(i, 0, false, |b, i, targets, _, _| {
@@ -198,16 +217,12 @@ fn install_flametail(b: &mut Battle, i: usize) {
             }
             f.riposte = false;
             f.riposte_now = true;
-            for &j in b.actors()[i].blocked_enemies() {
-                let e = &b.actors()[j];
-                if e.is_alive()
-                    && !e.is_hidden()
-                    && !e.stealthed()
-                    && !e.is_flying()
-                    && !e.flag(Flag::Untargetable)
-                    && !e.flag(Flag::Sleep)
-                    && !targets.contains(&j)
-                {
+            let limit = b.actors()[i].block_capacity().max(1.) as usize;
+            for j in b.attack_candidates(i, None) {
+                if targets.len() >= limit {
+                    break;
+                }
+                if !targets.contains(&j) {
                     targets.push(j);
                 }
             }
@@ -225,12 +240,12 @@ fn install_flametail(b: &mut Battle, i: usize) {
         for &j in targets {
             if b.actors()[j].is_alive() {
                 let a = &b.actors()[i];
-                let mut d = DamageEvent::new(
-                    Some(i),
+                let mut d = b.unit_attack(i).damage(
                     DamageType::Phys,
                     a.attack() * a.mul(Attr::AtkScaleMul),
+                    DamagePath::Melee,
+                    AttackType::Normal,
                 );
-                d.is_attack = true;
                 d.tags = vec!["riposte"];
                 b.deal_damage(j, d);
             }
@@ -245,20 +260,21 @@ fn install_flametail(b: &mut Battle, i: usize) {
             // S1: dodges one physical attack from an enemy, without a roll.
             let mut buff = Buff::new("flamtl:evade", Value::Null);
             buff.injury.dodge = Some(InjuryDodge {
-                matches: |b, _, hit| {
-                    hit.kind == DamageType::Phys
-                        && hit.is_attack
-                        && hit.source.is_some_and(|i| b.actors()[i].is_enemy())
-                },
+                matches: |_, _, hit| hit.kind == DamageType::Phys,
                 probability: None,
                 consume_on_success: true,
             });
             b.actor_mut(i).put(buff);
         } else if let Some(red) = c.red_pine.clone() {
-            red_pine_dodge(b, i, &red);
+            clear_red_pine(b, i);
+            let mut aura = Buff::new("flamtl:redPineAura", Value::Null);
+            aura.left = red.duration;
+            aura.source = Some(i);
+            aura.ticker = Some(Cadence::delayed(0.2).ticker(0., red_pine_dodge));
+            b.actor_mut(i).put(aura);
         } else {
             let f = b.actor_mut(i).content_mut().get_or_default::<Flame>();
-            f.elapsed = 0.;
+            f.elapsed.reset();
             f.given = 0;
         }
     });
@@ -270,27 +286,18 @@ fn install_flametail(b: &mut Battle, i: usize) {
             red_pine_strike(b, i, &red);
         }
     });
-    h.on_skill_tick.on_owned(i, 0, false, |b, i, s| {
+    h.on_skill_tick.for_unit(i, |b, i, s| {
         let dt = b.dt();
-        if b.hook_owner() != Some(i) {
-            return;
-        }
         let c = b.actors()[i].unit_config::<Flametail>().unwrap();
         if s.id != S3 {
             return;
         }
         let (total, dp) = (c.total, c.dp);
         let step = s.duration / total.max(1) as f64;
-        let expiring = b.actors()[i].time_left - dt <= 1e-9;
+        let expiring = b.actors()[i].time_left() - dt <= 1e-9;
         let f = b.actor_mut(i).content_mut().get_or_default::<Flame>();
-        f.elapsed += dt;
-        let mut grants = 0;
-        // At most 8 grants per tick. The interval is one second.
-        while f.elapsed + 1e-9 >= step && f.given < total && grants < 8 {
-            f.elapsed -= step;
-            f.given += 1;
-            grants += 1;
-        }
+        let grants = f.elapsed.advance_many(dt, Cadence::delayed(step), total.saturating_sub(f.given).min(8));
+        f.given += grants;
         let remainder = if expiring { total - f.given } else { 0 };
         for _ in 0..grants {
             b.add_dp(i, dp);

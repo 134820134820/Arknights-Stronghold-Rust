@@ -1,5 +1,6 @@
+use simcore_engine::engine::Cadence;
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, Flag, StatusEvent};
+use simcore_engine::engine::{DamagePath, AttackType, Battle, Buff, DamageEvent, Flag, StatusEvent};
 use simcore_model::combat::{DamageType, Status};
 use std::cell::Cell;
 
@@ -77,7 +78,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
     let six = meets_count(ctx.bond, ctx.def, n(&bb["power_bond_char_cnt"]));
     let regulation = ctx.effect_id == "bondeffect_siracusa_2";
     let assassin = (six && !regulation).then(|| Assassin {
-        chance: prd_constant(n(&bb["prob"])),
+        chance: simcore_model::combat::prd_constant(n(&bb["prob"])),
         misses: Cell::new(0),
         grace: n(&bb["end_duration"]),
         damage: n(&bb["base_damage"]),
@@ -105,33 +106,6 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
     Ok(())
 }
 
-// The pseudo-random distribution constant whose average rate is `probability`, found by 50 bisection steps.
-fn prd_constant(probability: f64) -> f64 {
-    if !(0. < probability && probability < 1.) {
-        return if probability >= 1. { 1. } else { 0. };
-    }
-    let mut lo = 0.;
-    let mut hi = probability;
-    for _ in 0..50 {
-        let mid = (lo + hi) / 2.;
-        let (mut expected, mut not_yet) = (0., 1.);
-        for roll in 1..=((1_f64 / mid).ceil() as u64).saturating_add(1) {
-            if not_yet <= 0. {
-                break;
-            }
-            let chance = (roll as f64 * mid).min(1.);
-            expected += roll as f64 * not_yet * chance;
-            not_yet *= 1. - chance;
-        }
-        if expected.recip() < probability {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    (lo + hi) / 2.
-}
-
 fn end_stealth(battle: &mut Battle, unit: usize) {
     let now = battle.time();
     battle
@@ -148,10 +122,12 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
         b.hooks_mut()
             .on_deploy
             .on(0, false, |b, unit, _| deploy(b, unit));
-        let listeners = &mut b.hooks_mut().on_damage_taken;
-        listeners.on(0, false, roll_regulation_status);
-        listeners.on(0, false, damaged);
-
+        b.hooks_mut().on_damage_taken.from_actor(|b, i| b.owner_effects(i).is_some_and(|(effects, local)| {
+            effects.seat_state.get::<Siracusa>().is_some_and(|cfg| cfg.members.contains(&local))
+        }), 0, false, roll_regulation_status);
+        b.hooks_mut().on_damage_output.from_actor(|b, i| b.owner_effects(i).is_some_and(|(effects, local)| {
+            effects.seat_state.get::<Siracusa>().is_some_and(|cfg| cfg.members.contains(&local))
+        }), 0, false, assassinate);
     });
     hooks
         .on_death_context
@@ -166,13 +142,13 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
         });
 }
 
-pub(super) fn install_timer(b: &mut Battle, seat: usize) {
-    let (effects, roster) = b.player_effect_roster(seat);
-    if let Some(cfg) = effects.seat_state.get::<Siracusa>()
-        && let (Some(power), Some(first)) = (cfg.six, cfg.members.first())
-    {
-        let credit = roster.start + first;
-        b.every_effect(1., false, move |b| {
+pub(super) fn install_timer(b: &mut Battle) {
+    let source = b.player_effect_rosters().find_map(|(effects, roster)| {
+        let cfg = effects.seat_state.get::<Siracusa>()?;
+        Some((cfg.six?, roster.start + cfg.members.first()?))
+    });
+    if let Some((power, credit)) = source {
+        b.schedule_periodic(Cadence::delayed(1.), None, move |b| {
             pulse(b, power, credit);
             true
         });
@@ -247,10 +223,7 @@ fn status_roll_ready(now: f64, next: f64) -> bool {
 
 // One pulse for each qualified enemy, in encounter order.
 fn pulse(b: &mut Battle, p: Power, credit: usize) {
-    let Some((effects, _)) = b.owner_effects(credit) else {
-        return;
-    };
-    let amount = p.damage + p.damage_per_layer * effects.layers.live(BOND);
+    let amount = p.damage + p.damage_per_layer * area_layers(b, BOND);
     if amount <= 0. {
         return;
     }
@@ -262,16 +235,16 @@ fn pulse(b: &mut Battle, p: Power, credit: usize) {
             continue;
         }
         let count = [
-            Flag::Stun,
-            Flag::Cold,
-            Flag::Fear,
-            Flag::Attract,
-            Flag::Groundbind,
+            enemy.has_catalogue_status(Status::Stun.key()),
+            enemy.flag(Flag::Cold) || enemy.flag(Flag::Freeze),
+            enemy.flag(Flag::Fear),
+            enemy.flag(Flag::Attract),
+            enemy.flag(Flag::Groundbind),
+            enemy.has_catalogue_status(Status::Palsy.key()),
         ]
         .into_iter()
-        .filter(|&flag| enemy.flag(flag))
-        .count()
-            + usize::from(enemy.has_catalogue_status(Status::Palsy.key()));
+        .filter(|&on| on)
+        .count();
         if (count as f64) < p.count {
             continue;
         }
@@ -283,8 +256,10 @@ fn pulse(b: &mut Battle, p: Power, credit: usize) {
             let (dx, dy) = (candidate.x - x, candidate.y - y);
             // The splash compares map positions, without body radii.
             if crate::located_enemy(candidate) && dx * dx + dy * dy <= 1.1 * 1.1 + 1e-9 {
-                let mut hit = DamageEvent::periodic(amount, Some(credit));
-                hit.attack_type = AttackType::Splash;
+                let mut hit = power_pulse(amount);
+                hit.attribute_to(Some(credit));
+                hit.tags = vec!["dot", "periodic"];
+                hit.can_dodge = false;
                 hit.off_target = true;
                 hit.tags.push("bond:siracusa");
                 b.deal_damage(k, hit);
@@ -326,7 +301,7 @@ fn deploy(battle: &mut Battle, unit: usize) {
     }
 }
 
-fn damaged(battle: &mut Battle, target: usize, event: &DamageEvent, _: f64) {
+fn assassinate(battle: &mut Battle, target: usize, event: &mut DamageEvent, _: &mut f64) {
     let Some(unit) = event.source else { return };
     let target_actor = &battle.actors()[target];
     if !target_actor.is_enemy()
@@ -376,8 +351,11 @@ fn damaged(battle: &mut Battle, target: usize, event: &DamageEvent, _: f64) {
     }
     if success {
         if amount > 0. {
-            let mut damage = DamageEvent::new(Some(unit), DamageType::True, amount);
-            damage.attack_type = AttackType::Addition;
+            let mut damage = DamageEvent::classified(
+                Some(unit), DamageType::True, amount,
+                DamagePath::NotApplicable,
+                AttackType::Addition,
+            );
             damage.can_dodge = false;
             damage.tags.push(SPEED);
             battle.deal_damage(target, damage);
@@ -416,4 +394,23 @@ mod tests {
         // A miss does not start the window.
         assert_eq!(rolls(&[(1.0, false), (1.0, false), (1.0, true), (1.0, true)]), 3);
     }
+}
+
+fn power_pulse(amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        None,
+        DamageType::True,
+        amount,
+        DamagePath::Melee,
+        AttackType::Splash,
+    )
+}
+
+#[test]
+fn power_pulse_classification() {
+    let hit = power_pulse(10.);
+    assert_eq!(
+        (hit.path, hit.attack_type),
+        (DamagePath::Melee, AttackType::Splash),
+    );
 }

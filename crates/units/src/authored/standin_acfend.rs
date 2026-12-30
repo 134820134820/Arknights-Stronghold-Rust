@@ -1,3 +1,4 @@
+use simcore_engine::engine::{Beat, Cadence};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Attr, Battle, DamageEvent, Flag};
@@ -5,7 +6,6 @@ use simcore_engine::engine::{Attr, Battle, DamageEvent, Flag};
 pub(super) const SKILLS: &[&str] = &["skchr_acfend_3"];
 
 const STRESS_INTERVAL: f64 = 1.; // Seconds between the skill's pulses.
-
 
 #[derive(Clone, Copy, Debug)]
 struct Mechanist {
@@ -17,7 +17,7 @@ struct Mechanist {
 }
 
 #[derive(Default, Debug)]
-struct StressTime(f64);
+struct StressTime(Beat);
 
 pub(super) fn configure(
     u: &mut UnitContent,
@@ -78,11 +78,9 @@ fn stress_tick(b: &mut Battle, i: usize, _: &SkillContent) {
         .content_mut()
         .get_or_default::<StressTime>()
         .0;
-    *timer += dt;
-    if *timer + 1e-6 < STRESS_INTERVAL {
+    if !timer.at_frame_start(dt, Cadence::immediate(STRESS_INTERVAL)){
         return;
     }
-    *timer -= STRESS_INTERVAL;
     let blocked: Vec<_> = b.actors()[i]
         .blocked_enemies()
         .iter()
@@ -98,10 +96,12 @@ fn stress_tick(b: &mut Battle, i: usize, _: &SkillContent) {
         })
         .collect();
     for j in blocked {
-        let mut hit = DamageEvent::new(
+        let mut hit = DamageEvent::classified(
             Some(i),
             DamageType::Arts,
             b.actors()[i].s.atk * c.stress_scale,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
         );
         hit.is_skill = true;
         hit.tags = vec!["skill", "stress"];
@@ -121,9 +121,5 @@ fn install_mechanist(b: &mut Battle, i: usize) {
             b.actor_mut(i).content_mut().insert(StressTime::default());
         }
     });
-    h.on_skill_tick.on_owned(i, 0, false, |b, i, skill| {
-        if b.hook_owner() == Some(i) {
-            stress_tick(b, i, skill);
-        }
-    });
+    h.on_skill_tick.for_unit(i, stress_tick);
 }

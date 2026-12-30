@@ -1,8 +1,10 @@
 // Operator and summon skill implementation for char_4152_morphs.
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackPath, AttackType, Buff, BuffTicker, DamageEvent, DeathReason, Flag, InjuryReaction,
+    AttackType, Buff, DamageEvent, DeathReason, Deployment, Flag, InjuryReaction,
     InjurySettled,
 };
 use std::collections::{BTreeMap, VecDeque};
@@ -14,22 +16,6 @@ const COMBO: &str = "morphs:combo";
 const NIGHTMARE: &str = "nightmare";
 const HAZARD: &str = "morphs:hazard";
 const OVERLAP: &str = "morphs:overlap";
-/// The 13 tiles within Manhattan distance 2 of the Carlton's own tile.
-const X1: &[[i32; 2]] = &[
-    [2, 0],
-    [1, -1],
-    [1, 0],
-    [1, 1],
-    [0, -2],
-    [0, -1],
-    [0, 0],
-    [0, 1],
-    [0, 2],
-    [-1, -1],
-    [-1, 0],
-    [-1, 1],
-    [-2, 0],
-];
 
 #[derive(Clone, Copy, Debug)]
 struct Morphs {
@@ -45,7 +31,6 @@ struct Morphs {
     backlash_interval: f64,
     pen: f64,
     pen_cap: usize,
-    module_attack: f64,
     spawn: usize,
     targets: usize,
     scale: f64,
@@ -67,7 +52,7 @@ struct Host {
     next_spawn: f64,
     stacks: usize,
     strike_scale: f64,
-    next_check: f64,
+    next_check: Beat,
 }
 
 #[derive(Debug, Default)]
@@ -135,7 +120,6 @@ pub(super) fn configure(
         backlash_interval: n(second, "interval", 0.1),
         pen: n(second, "pen_per_stack", 0.),
         pen_cap: n(second, "morphs_t_2[penetrate].max_stack_cnt", 0.) as usize,
-        module_attack: n(&d["traitBb"], "atk_scale", 1.),
         spawn: n(bb, "spawn_cnt_start", 0.) as usize,
         targets: n(bb, "attack@max_target", 1.) as usize,
         scale: n(
@@ -344,26 +328,21 @@ fn spawn_request(b: &mut Battle, i: usize, trigger: Option<Tile>, ignore_range: 
     }
 }
 
-fn ring(b: &Battle, at: (f64, f64), radius: f64) -> Vec<usize> {
-    let mut foes = b.foes_in_collider_radius(at, radius);
-    foes.retain(|&j| b.actors()[j].body_near(at.0, at.1, radius));
-    foes
-}
-
 fn arts(
     b: &mut Battle,
     source: usize,
     target: usize,
     amount: f64,
     (kind, off_target): (AttackType, bool),
-    path: Option<AttackPath>,
+    path: DamagePath,
     skill: bool,
 ) {
-    let mut hit = DamageEvent::new(Some(source), DamageType::Arts, amount);
-    hit.attack_type = kind;
+    let mut hit = if path == DamagePath::NotApplicable {
+        DamageEvent::classified(Some(source), DamageType::Arts, amount, path, kind)
+    } else {
+        b.unit_attack(source).damage(DamageType::Arts, amount, path, kind)
+    };
     hit.off_target = off_target;
-    hit.path = path;
-    hit.is_attack = path.is_some();
     hit.is_skill = skill;
     hit.ignore_sleep = true;
     b.deal_damage(target, hit);
@@ -380,7 +359,7 @@ fn strike(b: &mut Battle, i: usize, targets: &[usize], skill: bool) {
                 j,
                 b.actors()[i].attack() * strength,
                 (AttackType::Normal, false),
-                Some(AttackPath::Melee),
+                DamagePath::Melee,
                 true,
             );
         }
@@ -388,50 +367,32 @@ fn strike(b: &mut Battle, i: usize, targets: &[usize], skill: bool) {
     }
     let s3 = skill && c.skill == 2;
     let at = b.actors()[i].position();
+    let shot = b.payload(i);
+    let attack = b.unit_attack(i);
     for &j in targets {
-        b.projectile_from(i, at, j, 12., s3, move |b, target, x, y| {
-            let atk = b.actors()[i].attack();
-            if let Some(target) = target {
-                if skill || !b.actors()[target].flag(Flag::Sleep) {
-                    arts(
-                        b,
-                        i,
-                        target,
-                        atk * if s3 { c.scale } else { 1. },
-                        (AttackType::Normal, false),
-                        Some(AttackPath::Ranged),
-                        skill,
-                    );
-                }
+        shot.fly_from(b, at, j, 12., s3, move |b, target, x, y| {
+            let strike = |b: &mut Battle, j: usize, scale, off_target| {
+                let hit = shot.hit(b, DamageType::Arts, shot.attack(b) * scale, DamagePath::Ranged, AttackType::Normal);
+                let mut hit = attack.bind(hit);
+                hit.is_skill = skill;
+                hit.off_target = off_target;
+                hit.ignore_sleep = true;
+                b.deal_damage(j, hit);
+            };
+            if let Some(j) = target.filter(|&j| skill || !b.actors()[j].flag(Flag::Sleep)) {
+                strike(b, j, if s3 { c.scale } else { 1. }, false);
             }
             if s3 {
-                for j in b.foes_in_collider_radius((x, y), 1.5)
-                    .into_iter()
-                    .filter(|&j| Some(j) != target)
-                {
-                    arts(
-                        b,
-                        i,
-                        j,
-                        atk * c.splash,
-                        (AttackType::Normal, true),
-                        Some(AttackPath::Ranged),
-                        true,
-                    );
+                for j in b.foes_in_collider_radius((x, y), 1.5) {
+                    if Some(j) != target { strike(b, j, c.splash, true); }
                 }
-                let nearby: Vec<_> = tokens(b, i)
-                    .filter(|&j| b.actors()[j].overlaps_circle(x, y, 1.5))
-                    .collect();
-                for j in nearby {
-                    arts(
-                        b,
-                        i,
-                        j,
-                        atk * c.splash,
-                        (AttackType::Normal, true),
-                        Some(AttackPath::Ranged),
-                        true,
-                    );
+                if let Some(i) = shot.source(b) {
+                    let nearby: Vec<_> = tokens(b, i)
+                        .filter(|&j| b.actors()[j].overlaps_circle(x, y, 1.5))
+                        .collect();
+                    for j in nearby {
+                        strike(b, j, c.splash, true);
+                    }
                 }
             }
         });
@@ -469,36 +430,34 @@ fn loss(b: &mut Battle, i: usize, token: usize, count: usize, killer: Option<usi
         let enemies = crash_targets(b, token, at);
         if !enemies.is_empty() {
             let target = enemies[(b.rng_draw() * enemies.len() as f64) as usize];
-            b.projectile_from(token, at, target, 3., false, move |b, target, _, _| {
-                if let Some(j) = target.filter(|_| b.actors()[i].alive) {
-                    let mut buff = Buff::new(HAZARD, Value::Null);
-                    buff.source = Some(i);
-                    buff.left = c.backlash_duration;
-                    buff.ticker = Some(BuffTicker {
-                        interval: c.backlash_interval,
-                        acc: 0.,
-                        data: 0.,
-                        tick: backlash,
-                    });
-                    b.actor_mut(j).put(buff);
-                }
+            b.linked_projectile_from(i, at, target, 3., move |b, i, j, _| {
+                let caster = b.deployed_ref(i);
+                let mut buff = Buff::new(HAZARD, Value::Null);
+                buff.source = Some(i);
+                buff.left = c.backlash_duration;
+                buff.ticker = Some(Cadence::delayed(c.backlash_interval).ticker(0., backlash));
+                b.actor_mut(j).content_mut().insert(Backlash(caster));
+                b.actor_mut(j).put(buff);
             });
         }
     }
 }
 
-fn backlash(b: &mut Battle, j: usize, buff: &Buff) {
-    let i = buff.source.unwrap();
-    if !b.actors()[i].alive {
+#[derive(Debug)]
+struct Backlash(Deployment);
+
+fn backlash(b: &mut Battle, j: usize, _: &Buff) {
+    let Some(i) = b.actors()[j].content().get::<Backlash>().and_then(|v| v.0.live(b)) else {
         return;
-    }
+    };
     let c = config(b, i);
-    let mut hit = DamageEvent::new(
+    let mut hit = DamageEvent::classified(
         Some(i),
         DamageType::Arts,
         b.actors()[i].attack() * c.backlash,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
     );
-    hit.attack_type = AttackType::Buff;
     hit.ignore_sleep = true;
     hit.tags.push(HAZARD);
     b.deal_damage(j, hit);
@@ -515,7 +474,7 @@ fn mark_pen(b: &mut Battle, i: usize, j: usize, cap: usize) {
     *mark = (*mark + 1).min(cap);
 }
 
-fn transfer(b: &mut Battle, i: usize, _: &DamageEvent, damage: &mut f64) -> Option<InjurySettled> {
+fn transfer(b: &mut Battle, i: usize, _: Option<usize>, _: &DamageEvent, damage: &mut f64) -> Option<InjurySettled> {
     let chosen = tokens(b, i).min_by(|&a, &b2| {
         b.actors()[a]
             .current_hp()
@@ -523,8 +482,8 @@ fn transfer(b: &mut Battle, i: usize, _: &DamageEvent, damage: &mut f64) -> Opti
     });
     if let Some(j) = chosen {
         let c = config(b, i);
-        // Transferred damage has no source: a Carlton it fells was not felled by 莫菲丝, so it rolls
-        // spawn_prob, not spawn_prob_morphs.
+        // A Carlton killed by transferred damage uses the ordinary revival chance because
+        // the transfer has no source.
         b.lose_hp_credited(j, *damage * c.transfer, DamageType::True, None, None, &[]);
         *damage *= c.retain;
     }
@@ -535,7 +494,7 @@ fn tick(b: &mut Battle, i: usize, now: f64) {
     if !b.actors()[i].alive {
         return;
     }
-    b.set_extra_range(i, b.owned_summon_blocked_tiles(i));
+    b.set_reached_targets(i, b.owned_summon_blocked(i));
     let h = host(b, i);
     if now + 1e-9 >= h.next_spawn {
         if let Some((tile, ignore_range)) = h.queue.pop_front() {
@@ -544,7 +503,7 @@ fn tick(b: &mut Battle, i: usize, now: f64) {
         }
     }
     if config(b, i).skill == 1 {
-        nightmares(b, i, now);
+        nightmares(b, i);
     }
 }
 
@@ -564,12 +523,15 @@ fn nightmare_wakes(b: &mut Battle, now: f64) {
             }
             let (source, amount) = (state.source, state.attack * state.wake);
             *nightmare_mut(b, j) = None;
+            if !b.actors()[source].alive {
+                continue;
+            }
             let point = b.actors()[j].position();
-            for target in ring(b, point, 1.) {
+            for target in b.centre_foes_in_radius(point, 1.) {
                 if b.actors()[target].flag(Flag::Sleep) {
                     continue;
                 }
-                arts(b, source, target, amount, (AttackType::Buff, false), None, true);
+                arts(b, source, target, amount, (AttackType::Normal, false), DamagePath::NotApplicable, true);
             }
         } else if !b.actors()[j].alive || !b.actors()[j].buffs().iter().any(|buff| buff.key == NIGHTMARE) {
             *nightmare_mut(b, j) = None;
@@ -614,15 +576,13 @@ fn install_nightmare_listeners(b: &mut Battle) {
     });
 }
 
-fn nightmares(b: &mut Battle, i: usize, now: f64) {
+fn nightmares(b: &mut Battle, i: usize) {
     let active = mode(b, i) == Some(1);
     let c = config(b, i);
     let attack = b.actors()[i].attack();
+    let dt = b.dt();
     let h = host(b, i);
-    let check = now + 1e-9 >= h.next_check;
-    if check {
-        h.next_check = now + 0.1;
-    }
+    let check = h.next_check.at_frame_start(dt, Cadence::immediate(0.1));
     if active && check {
         for j in 0..b.actors().len() {
             if let Some(state) = b
@@ -658,7 +618,7 @@ fn nightmares(b: &mut Battle, i: usize, now: f64) {
             let mut buff = Buff::new(NIGHTMARE, Value::Null);
             buff.flags = json!({"stun":true,"sleepImmune":true});
             buff.left = 6.;
-            b.actor_mut(j).remove("sleep");
+            b.actor_mut(j).clear_status(Status::Sleep);
             b.actor_mut(j).put(buff);
             let threshold = 0.4 * b.actors()[j].max_hp();
             *nightmare_mut(b, j) = Some(Nightmare {
@@ -745,12 +705,12 @@ fn install(b: &mut Battle, owner: usize) {
         }
     });
     h.on_fatal
-        .on_owned(owner, 0, false, |b, token, hit, _, prevented| {
+        .on_owned(owner, fatal_order::DAMAGE, false, |b, token, hit, _, outcome| {
             let owner = b.hook_owner().unwrap();
-            if !*prevented && owns(b, owner, token) {
+            if *outcome != Fatal::Averted && owns(b, owner, token) {
                 let count = layers(b, token);
                 if count > 0 {
-                    *prevented = true;
+                    *outcome = Fatal::Averted;
                     set_layers(b, token, count - 1, config(b, owner).block);
                     loss(b, owner, token, 1, hit.source, false);
                 }
@@ -775,21 +735,17 @@ fn install(b: &mut Battle, owner: usize) {
             }
         });
     h.on_damage_calculate
-        .on_owned(owner, 0, false, |b, j, hit| {
-            let owner = b.hook_owner().unwrap();
-            if hit.source == Some(owner) && hit.kind == DamageType::Arts {
+        .from_unit(owner, 0, false, |b, owner, j, hit| {
+            if hit.kind == DamageType::Arts {
                 let c = config(b, owner);
                 if let Some(marks) = b.actors()[j].content().get::<Marks>() {
                     hit.res_ignore_flat +=
                         marks.penetration.get(&owner).copied().unwrap_or(0) as f64 * c.pen;
                 }
-                if hit.is_attack && blocked_by_token(b, owner, j) {
-                    hit.amount *= c.module_attack;
-                }
             }
         });
     h.on_damage_landing
-        .on_owned(owner, 0, false, |b, j, hit, amount| {
+        .from_owned_sources(owner, |b, owner, i| i == owner || b.actors()[i].summon_owner() == Some(owner), 0, false, |b, j, hit, amount| {
             let owner = b.hook_owner().unwrap();
             if !b.actors()[owner].alive || !b.actors()[j].is_enemy() || amount <= 0. {
                 return;

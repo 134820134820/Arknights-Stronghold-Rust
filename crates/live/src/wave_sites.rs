@@ -25,7 +25,7 @@ pub fn table(season: &Season, mode: &str) -> Result<Value, String> {
             field.flights(&build_normal_wave(&gd, &mut Rng::new(0), &picks, round), &mut flights)?;
         }
         for leader in leaders {
-            // Two co-op seats share a field; the odd one out has it to itself and brings bounties to the left half only.
+            // Pair two seats on one field and leave the third on its own.
             let seats: &[_] = if gd.mode()["type"] == "MULTI" { &[Some(true), Some(false)] } else { &[None] };
             for &paired in seats {
                 let field = Field { season, gd: &gd, round, leader: Some(leader), paired };
@@ -78,15 +78,8 @@ impl Field<'_> {
             array_mut(&mut row["groups"]).push(group);
         }
         let bounty = [json!({"card": {"enemyKey": flying_picks(self.gd)?["picks"][0]["key"], "count": 1}})];
-        let sides: &[_] = match (self.leader, self.paired) {
-            (None, _) => &[None],
-            (_, Some(true)) => &[Some("L"), Some("R")],
-            _ => &[Some("L")],
-        };
-        for &side in sides {
-            for spawn in bounty_spawns(self.gd, self.round, wave, &bounty, "", side) {
-                self.route(wave, &wave.routes[index(&spawn)?], "wave", first, rows)?["bounty"] = json!(true);
-            }
+        for spawn in bounty_spawns(self.gd, self.round, wave, &bounty, "") {
+            self.route(wave, &wave.routes[index(&spawn)?], "wave", first, rows)?["bounty"] = json!(true);
         }
         Ok(())
     }

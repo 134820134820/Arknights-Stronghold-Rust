@@ -35,7 +35,7 @@ fn shared(b: &mut Battle, enemies: &[usize], target: usize, hit: DamageEvent) ->
 }
 
 fn arts() -> DamageEvent {
-    DamageEvent::new(Some(0), DamageType::Arts, 1000.)
+    crate::support::ordinary_damage(Some(0), DamageType::Arts, 1000.)
 }
 
 fn links(b: &mut Battle, enemies: &[usize]) -> Vec<usize> {
@@ -78,8 +78,8 @@ fn only_arts_damage_with_a_source_is_shared() {
     let first = links(&mut b, &es);
     let mut from = |hit| shared(&mut b, &es, first[0], hit);
     assert_eq!(from(arts()), [first[1]]);
-    assert!(from(DamageEvent::sourceless(DamageType::Arts, 1000., None, Some(0))).is_empty());
-    assert!(from(DamageEvent::new(Some(0), DamageType::Phys, 1000.)).is_empty());
+    assert!(from(crate::support::sourceless_damage(DamageType::Arts, 1000., None, Some(0))).is_empty());
+    assert!(from(crate::support::ordinary_damage(Some(0), DamageType::Phys, 1000.)).is_empty());
 }
 
 #[test]

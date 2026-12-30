@@ -1,7 +1,8 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, AttackType, Attr, Battle, Buff, BuffTicker, Calculation, DamageEvent, Flag,
+    Actor, AttackType, Attr, Battle, Buff, DamageEvent, Flag,
 };
 
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", "skchr_thorns_2", "skchr_thorns_3"];
@@ -146,14 +147,20 @@ fn poison_tick(b: &mut Battle, j: usize, buff: &Buff) {
     }
     let burst = c.break_scale > 0. && target.buffs().iter().any(|buff| buff.key == "neuralBurst");
     let mut hit = if burst {
-        let mut hit = DamageEvent::new(Some(i), DamageType::Elemental, ticker.data * c.break_scale);
+        let mut hit = DamageEvent::from_value(
+            i, DamageType::Elemental, ticker.data * c.break_scale,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
+        );
         hit.element = Some("neural");
         hit
     } else {
-        DamageEvent::new(Some(i), DamageType::Arts, ticker.data)
+        DamageEvent::from_value(
+            i, DamageType::Arts, ticker.data,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
+        )
     };
-    hit.attack_type = AttackType::Buff;
-    hit.calculation = Calculation::Precomputed;
     hit.tags = vec!["talent", "dot", "thorns:poison"];
     b.deal_damage(j, hit);
 }
@@ -182,19 +189,17 @@ fn poison(b: &mut Battle, i: usize, j: usize, c: &Thorns) {
         let mut buff = Buff::new(&key, Value::Null);
         buff.source = Some(i);
         buff.left = c.poison_duration;
-        // A refresh keeps each poison instance's first damage value and its one-second rhythm.
-        buff.ticker = Some(BuffTicker {
-            interval: 1.,
-            acc: 0.,
-            data: base,
-            tick: poison_tick,
-        });
+        buff.ticker = Some(Cadence::delayed(1.).ticker(base, poison_tick));
         buff
     };
     b.actor_mut(j).put(buff);
 }
 
 fn tide(b: &mut Battle, i: usize) {
+    let now = b.time();
+    if b.actors()[i].in_attack_state(now) {
+        b.actor_mut(i).content_mut().get_or_default::<State>().attack_at = now;
+    }
     let a = &b.actors()[i];
     let Some(c) = a.unit_config::<Thorns>() else {
         return;
@@ -263,7 +268,11 @@ fn emit_spikes(b: &mut Battle, i: usize, deployment: u32, cast: u32) {
         if !b.actors()[j].alive {
             continue;
         }
-        let mut hit = DamageEvent::new(Some(i), DamageType::Phys, amount);
+        let mut hit = DamageEvent::classified(
+            Some(i), DamageType::Phys, amount,
+            DamagePath::Melee,
+            AttackType::Normal,
+        );
         hit.is_skill = true;
         hit.tags = vec!["skill", "thorns:spike"];
         b.deal_damage(j, hit);
@@ -280,12 +289,6 @@ fn install_tide(b: &mut Battle, unit: usize) {
     });
     h.on_battle_start.on_owned(unit, 0, false, |b| tide(b, b.hook_owner().unwrap()));
     h.on_tick.on_owned(unit, 0, false, |b, _| tide(b, b.hook_owner().unwrap()));
-    h.on_attack.on_owned(unit, 0, false, |b, i, _, _, _| {
-        if b.hook_owner() == Some(i) {
-            let time = b.time();
-            b.actor_mut(i).content_mut().get_or_default::<State>().attack_at = time;
-        }
-    });
 }
 
 pub(super) fn install(h: &mut Hooks) {
@@ -321,13 +324,12 @@ pub(super) fn install(h: &mut Hooks) {
             a.remove(SPIKES);
         }
     });
-    // Runs before the bond listeners.
-    h.on_damage_taken.on(1, false, |b, j, d, _| {
+    h.on_damage_taken.from_kit::<Thorns>(1, false, |b, j, d, _| {
         if let Some(i) = d.source
             && let Some(c) = b.actors()[i].unit_config::<Thorns>()
             && d.kind != DamageType::Element
             && !d.tags.contains(&"hpLoss")
-            && (d.is_attack || (c.break_scale <= 0. && d.tags.contains(&"thorns:spike")))
+            && (d.is_attack() || (c.break_scale <= 0. && d.tags.contains(&"thorns:spike")))
         {
             // Retain the configuration during nested damage dispatch.
             if let Some(config) = b.actors()[i]
@@ -339,7 +341,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_damage_calculate.on(0, false, |b, j, d| {
+    h.on_damage_calculate.from_kit::<Thorns>(0, false, |b, j, d| {
         let Some(i) = d.source else { return };
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Thorns>() else {
@@ -350,14 +352,16 @@ pub(super) fn install(h: &mut Hooks) {
             && b.actors()[j].hp() > 0.
             && !d.tags.contains(&"lord:rider")
         {
-            let mut hit = DamageEvent::new(Some(i), DamageType::Arts, a.attack() * c.arts_addition);
-            hit.attack_type = AttackType::Addition;
-            hit.calculation = Calculation::Precomputed;
+            let mut hit = DamageEvent::from_value(
+                i, DamageType::Arts, a.attack() * c.arts_addition,
+                DamagePath::NotApplicable,
+                AttackType::Addition,
+            );
             hit.tags = vec!["module", "addition", "thorns:lorx", "lord:rider"];
             b.deal_damage(j, hit);
         }
     });
-    h.on_damage_output.on(0, false, |b, j, d, amount| {
+    h.on_damage_output.from_kit::<Thorns>(0, false, |b, j, d, amount| {
         let Some(i) = d.source else { return };
         let Some(c) = b.actors()[i].unit_config::<Thorns>() else {
             return;
@@ -368,7 +372,11 @@ pub(super) fn install(h: &mut Hooks) {
             && *amount > 0.
             && d.kind != DamageType::Element
         {
-            let mut hit = DamageEvent::new(Some(i), DamageType::Element, *amount * c.neural_ratio);
+            let mut hit = DamageEvent::classified(
+                Some(i), DamageType::Element, *amount * c.neural_ratio,
+                DamagePath::NotApplicable,
+                AttackType::None,
+            );
             hit.element = Some("neural");
             hit.tags = vec!["module", "thorns:lord"];
             b.deal_damage(j, hit);

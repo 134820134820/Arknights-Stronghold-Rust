@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackPath, AttackType, Battle, Buff, ConditionalShield, DamageEvent};
+use simcore_engine::engine::{AttackType, Battle, Buff, ConditionalShield, DamageEvent};
 use std::collections::BTreeMap;
 
 const S1: &str = "skchr_vvana_1";
@@ -60,6 +60,7 @@ pub(super) fn configure(
     data: &Value,
     skill: &mut SkillContent,
 ) -> Result<(), String> {
+    u.mode_auras = &["candle"];
     let first = &data["namedTalents"][0]["bb"];
     let second = &data["namedTalents"][1]["bb"];
     let trait_bb = &data["traitBb"];
@@ -111,19 +112,16 @@ pub(super) fn configure(
 // Talent 1 is refreshed before either side of a hit reads the buff.
 fn candle(battle: &mut Battle, unit: usize) {
     let actor = &battle.actors()[unit];
-    let Some(kit) = actor
-        .unit_config::<Viviana>()
-        .copied()
-        .filter(|_| actor.alive && !actor.hidden)
-    else {
+    let Some(kit) = actor.unit_config::<Viviana>().copied() else {
         return;
     };
-    let elite = actor
-        .blocked_enemies()
-        .iter()
-        .copied()
-        .chain(battle.current_range_targets(unit, true, false, None, 0))
-        .any(|target| battle.actors()[target].elite_or_boss());
+    let up = actor.alive && !actor.hidden;
+    let marked = battle.aura_foes(unit, "candle", up, |e| !e.is_target_free());
+    if !up {
+        return;
+    }
+    let elite = marked.into_iter().any(|target| battle.actors()[target].elite_or_boss());
+    let actor = &battle.actors()[unit];
     let factor = if elite { kit.elite_factor } else { 1. };
     if actor
         .content()
@@ -148,7 +146,7 @@ fn candle(battle: &mut Battle, unit: usize) {
 
 // An enemy's hit that is not ranged can spend one shield layer.
 fn melee_from_enemy(battle: &Battle, _: usize, hit: &DamageEvent) -> bool {
-    hit.path != Some(AttackPath::Ranged)
+    hit.path == DamagePath::Melee
         && hit
             .source
             .is_some_and(|source| battle.actors()[source].is_enemy())
@@ -368,8 +366,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             let _ = has_cast;
         }
     });
-    hooks.on_damage_hit.on(100, false, |battle, target, hit| {
-        // Runs first, so that the talent buff is current for both attacker and target.
+    hooks.on_damage_hit.either_kit::<Viviana>(100, false, |battle, target, hit| {
         if let Some(source) = hit.source {
             candle(battle, source);
         }
@@ -377,8 +374,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             candle(battle, target);
         }
     });
-    hooks.on_damage_hit.on(50, false, |battle, target, hit| {
-        // Effects of her own hits, after the candle refresh above.
+    hooks.on_damage_hit.from_kit::<Viviana>(50, false, |battle, target, hit| {
         let Some(source) = hit.source else { return };
         let a = &battle.actors()[source];
         let Some(kit) = a.unit_config::<Viviana>().copied() else {
@@ -396,12 +392,13 @@ pub(super) fn install(hooks: &mut Hooks) {
             // burst, add elemental damage. A hit from this bonus cannot
             // trigger itself. Arcane, Kazimierz, Iberia and Yan effects
             // that exclude additional damage also ignore the bonus.
-            let mut rider = DamageEvent::new(
+            let mut rider = DamageEvent::classified(
                 Some(source),
                 DamageType::Elemental,
                 battle.actors()[source].attack() * kit.module_element,
+                DamagePath::NotApplicable,
+                AttackType::Addition,
             );
-            rider.attack_type = AttackType::Addition;
             rider.tags = vec!["vvanaAftD", "addition"];
             rider.element = Some("burn");
             rider.can_dodge = false;
@@ -411,7 +408,7 @@ pub(super) fn install(hooks: &mut Hooks) {
     // AFT-D: her arts damage also builds up burn, except periodic damage.
     hooks
         .on_damage_taken
-        .on(0, false, |battle, target, hit, amount| {
+        .from_kit::<Viviana>(0, false, |battle, target, hit, amount| {
             let Some(source) = hit.source else { return };
             let actor = &battle.actors()[source];
             let Some(kit) = actor
@@ -432,11 +429,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                     .get::<CandleState>()
                     .and_then(|state| state.factor)
                     .unwrap_or(1.);
-                let mut rider = DamageEvent::new(
-                    Some(source),
-                    DamageType::Element,
-                    amount * kit.burn_ratio * factor,
-                );
+                let mut rider = burn_buildup(source, amount * kit.burn_ratio * factor);
                 rider.element = Some("burn");
                 rider.tags.push("talent");
                 battle.deal_damage(target, rider);
@@ -498,11 +491,11 @@ pub(super) fn install(hooks: &mut Hooks) {
                 let Some(unit) = battle.hook_owner() else {
                     return;
                 };
+                candle(battle, unit);
                 let actor = &battle.actors()[unit];
                 if !actor.alive || actor.hidden {
                     return;
                 }
-                candle(battle, unit);
                 let actor = &battle.actors()[unit];
                 let Some(skill) = actor
                     .unit_content()
@@ -529,4 +522,23 @@ pub(super) fn install(hooks: &mut Hooks) {
             battle.hold_blockee_status(unit, Status::ArtsFragile, kit.fragile);
         }
     });
+}
+
+fn burn_buildup(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::Element,
+        amount,
+        DamagePath::NotApplicable,
+        AttackType::None,
+    )
+}
+
+#[test]
+fn burn_buildup_classification() {
+    let hit = burn_buildup(1, 10.);
+    assert_eq!(
+        (hit.kind, hit.path, hit.attack_type),
+        (DamageType::Element, DamagePath::NotApplicable, AttackType::None),
+    );
 }

@@ -3,9 +3,12 @@ use super::*;
 use simcore_model::combat::DeathReason;
 
 const OVERLOAD_HP: f64 = 0.5; // HP ratio that triggers the overload.
-// Only the matching tail enemy qualifies for this kill effect.
-const TAIL: &str = "enemy_2123_dyjsww";
-/// How often the damage to allies and to enemies is dealt.
+/// The tail (后兽) survives the departure strike.
+fn kill_enemy(key: &str) -> bool {
+    key != "enemy_2123_dyjsww"
+}
+
+/// Delay before the departure effects strike.
 const OUT_AFTER: f64 = 0.75;
 
 #[derive(Clone, Debug)]
@@ -33,9 +36,9 @@ struct Shockwave {
 #[derive(Debug, Default)]
 struct State {
     overloaded: bool,
-    resistance_timer: f64,
+    resistance_timer: Beat,
     damage_cut: f64,
-    elapsed: f64,
+    elapsed: Beat,
 }
 
 pub(super) fn read(input: AbilityInput<'_>) -> Beast {
@@ -95,6 +98,8 @@ fn shockwave(b: &mut Battle, i: usize, radius: f64, scale: f64) {
             target,
             b.actors()[i].attack() * scale,
             DamageType::Phys,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
         );
     }
 }
@@ -115,22 +120,29 @@ fn departure(b: &mut Battle, i: usize, _: DeathReason, _: Option<usize>, _: bool
         .actors()
         .iter()
         .enumerate()
-        .filter(|&(j, a)| j != i && a.is_alive() && a.key() != TAIL && (a.is_enemy() || !a.is_device() && !a.is_hidden()))
-        .map(|(j, _)| j)
+        .filter(|&(j, a)| {
+            j != i && a.is_alive() && if a.is_enemy() {
+                kill_enemy(a.key())
+            } else {
+                !a.is_device() && !a.is_hidden()
+            }
+        })
+        .map(|(j, _)| b.deployed_ref(j))
         .collect();
     b.after_effect(OUT_AFTER, false, move |b| {
-        for j in marked {
+        for owner in marked {
+            let Some(j) = owner.live(b) else { continue };
             let a = b.actor_mut(j);
-            if !a.is_alive() {
-                continue;
-            }
             if a.is_enemy() {
                 a.exclude_from_wave_counts();
                 b.kill_wave_actor(j, None);
                 continue;
             }
-            let mut hit = DamageEvent::new(Some(i), DamageType::Phys, amount);
-            hit.can_dodge = false;
+            let mut hit = DamageEvent::classified(
+                None, DamageType::Phys, amount,
+                DamagePath::NotApplicable,
+                AttackType::Normal,
+            );
             hit.ignore_select = true;
             hit.is_skill = true;
             hit.tags.push("enemyAbility");
@@ -156,7 +168,6 @@ pub(super) const HOOKS: Hooks = Hooks {
         b.hooks_mut()
             .on_death_context
             .on_owned(i, 50, false, departure);
-        b.schedule_boss_mirror(i, "boss_battle_multi_player");
     }),
     tick_hidden: true,
     tick: Some(|b, i, ability| {
@@ -172,11 +183,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let below_half = actor.effective_hp_ratio() <= OVERLOAD_HP + 1e-9;
         let still = stationary(actor, actor.palsying_until() > now);
         let state = actor.content_mut().get_or_default::<State>();
-        // The beast waits for its first 0.1 s check and swaps the
-        // two lasting damage reductions only on later checks.
-        state.resistance_timer += dt;
-        if state.resistance_timer + 1e-9 >= 0.1 {
-            state.resistance_timer = 0.;
+        if state.resistance_timer.advance(dt, Cadence::delayed(0.1)) {
             state.damage_cut = if still {
                 p.stationary_cut
             } else {
@@ -185,11 +192,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         let overload = below_half && !state.overloaded;
         state.overloaded |= overload;
-        state.elapsed += dt;
-        let trample = state.elapsed + 1e-9 >= p.trample_interval;
-        if trample {
-            state.elapsed = 0.;
-        }
+        let trample = state.elapsed.advance(dt, Cadence::delayed(p.trample_interval));
         if overload {
             let mut buff = Buff::new(
                 "reg:overload",
@@ -197,9 +200,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             );
             buff.persist = true;
             actor.put(buff);
-            // The overload adds to the block weight the enemy already has.
-            if let Some(def) = actor.enemy_definition() {
-                actor.set_enemy_block_weight(def.block_cnt + p.overload_weight);
+            if let Some(volume) = actor.enemy_definition().map(|def| def.block_cnt) {
+                b.set_enemy_block_weight(i, volume + p.overload_weight);
             }
         }
         if trample {
@@ -256,8 +258,9 @@ mod tests {
     }
 
     #[test]
-    fn beast_death_spares_the_tail() {
-        // The tail is 后兽.
-        assert_eq!(super::TAIL, "enemy_2123_dyjsww");
+    fn beast_death_spares_the_tail_and_kills_other_enemies() {
+        assert!(!super::kill_enemy("enemy_2123_dyjsww"));
+        assert!(super::kill_enemy("enemy_1422_lrsldr"));
+        assert!(super::kill_enemy("enemy_2125_dylnpp"));
     }
 }

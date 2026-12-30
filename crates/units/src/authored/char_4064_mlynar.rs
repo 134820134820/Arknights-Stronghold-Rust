@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, Calculation, DamageEvent, Flag};
+use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent};
 
 use crate::professions::{librator_charge, set_librator_charge};
 
@@ -8,8 +8,7 @@ const S1: &str = "skchr_mlynar_1";
 const S2: &str = "skchr_mlynar_2";
 const S3: &str = "skchr_mlynar_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
-// Radius of "周围" in tiles, then the refresh interval and buff lifetime of the 游侠 bonus.
-const AROUND_RADIUS: f64 = 1.5;
+const AROUND: &[[i32; 2]] = &[[1, -1], [1, 0], [1, 1], [0, -1], [0, 0], [0, 1], [-1, -1], [-1, 0], [-1, 1]];
 const CHARACTER: &str = "char_4064_mlynar";
 
 #[derive(Debug)]
@@ -99,20 +98,10 @@ fn ranger(battle: &mut Battle, unit: usize) {
         battle.hold_own(unit, "mlynar:ranger", None);
         return;
     }
-    let (x, y) = actor.position();
-    let nearby = battle
-        .actors()
-        .iter()
-        .filter(|e| {
-            e.is_enemy()
-                && on_field(e)
-                && !e.flag(Flag::Untargetable)
-                && !e.stealthed()
-                && e.body_near(x, y, AROUND_RADIUS)
-        })
-        .count();
-    let on = nearby >= c.nearby_threshold && c.resistance > 0.;
-    let mods = on.then(|| json!({"dmgTakenMul": 1. - c.resistance}));
+    let (threshold, resistance) = (c.nearby_threshold, c.resistance);
+    let nearby = battle.side_units_in_grid(unit, Some(AROUND), Some(true), 0, false).len();
+    let on = nearby >= threshold && resistance > 0.;
+    let mods = on.then(|| json!({"dmgTakenMul": 1. - resistance}));
     battle.actor_mut(unit).content_mut().get_or_default::<Nearby>().0 = nearby;
     battle.hold_own(unit, "mlynar:ranger", mods);
 }
@@ -143,10 +132,13 @@ fn reflect(battle: &mut Battle, _: usize, buff: &Buff, damage: &DamageEvent, _: 
     let Some(c) = actor.unit_config::<Mlynar>() else {
         return;
     };
-    let mut hit = DamageEvent::new(Some(unit), DamageType::True, actor.attack() * c.reflect);
+    let mut hit = DamageEvent::from_value(
+        unit, DamageType::True, actor.attack() * c.reflect,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
+    );
     hit.ignore_select = true;
     hit.can_dodge = false;
-    hit.calculation = Calculation::Precomputed;
     hit.tags = vec!["talent", "reflect"];
     battle.deal_damage(enemy, hit);
 }
@@ -190,12 +182,9 @@ fn track_own_damage(b: &mut Battle, unit: usize, target: usize, hit: &DamageEven
         return;
     }
     let own = !hit.tags.contains(&"hpLoss")
-        && (hit.source == Some(unit) && (hit.is_attack || hit.tags.contains(&"mlynarOwn"))
+        && (hit.source == Some(unit) && (hit.is_attack() || hit.tags.contains(&"mlynarOwn"))
             || !hit.tags.contains(&"mlynarMark")
-                && hit
-                    .parent
-                    .as_ref()
-                    .is_some_and(|parent| parent.is_attack || parent.tags.contains(&"mlynarOwn")));
+                && hit.parent_attack == Some(true));
     let tracks = &mut b
         .actor_mut(unit)
         .content_mut()
@@ -205,7 +194,7 @@ fn track_own_damage(b: &mut Battle, unit: usize, target: usize, hit: &DamageEven
         if !tracks.contains(&target) {
             tracks.push(target);
         }
-    } else if hit.parent.is_some()
+    } else if hit.parent_attack.is_some()
         || (hit.source == Some(unit)
             && (hit.tags.contains(&"reflect") || hit.tags.contains(&"mlynarMark")))
     {
@@ -253,13 +242,15 @@ fn mark_hit(b: &mut Battle, target: usize, buff: &Buff, hit: &DamageEvent, _: f6
     let Some(c) = actor.unit_config::<Mlynar>() else {
         return;
     };
-    let mut extra = DamageEvent::new(Some(unit), DamageType::True, actor.attack() * c.mark);
-    extra.attack_type = simcore_engine::engine::AttackType::Addition;
-    extra.calculation = Calculation::Precomputed;
+    let mut extra = DamageEvent::from_value(
+        unit, DamageType::True, actor.attack() * c.mark,
+        DamagePath::NotApplicable,
+        AttackType::Addition,
+    );
     extra.is_skill = true;
-    extra.parent = Some(Box::new(hit.clone()));
+    extra.parent_attack = Some(hit.is_attack());
     extra.tags = vec!["skill", "mlynarMark"];
-    if unit == source && hit.is_attack {
+    if unit == source && hit.is_attack() {
         extra.tags.push("mlynarOwn");
     }
     b.deal_damage(target, extra);
@@ -270,24 +261,17 @@ fn first_mark(b: &Battle, target: usize) -> Option<usize> {
     b.actors()[target].buffs().iter().find(|f| f.key.starts_with(MARK)).and_then(|f| f.source)
 }
 
-fn sync_marks(b: &mut Battle, unit: usize, target: Option<usize>) {
+fn sync_marks(b: &mut Battle, unit: usize) {
     let actor = &b.actors()[unit];
     let active = on_field(actor) && actor.active;
     let key = format!("{MARK}{}", unit + 1);
-    for target in target.map_or(b.operator_count()..b.actors().len(), |i| i..i + 1) {
-        let actor = &b.actors()[target];
-        let want =
-            active && actor.is_enemy() && on_field(actor) && b.body_in_current_range(unit, target);
-        let held = actor.buffs().iter().any(|f| f.key == key);
-        if want && !held {
-            let mut buff = Buff::new(&key, Value::Null);
-            buff.source = Some(unit);
-            buff.injury.observe = Some(mark_hit);
-            b.actor_mut(target).put(buff);
-        } else if !want && held {
-            b.actor_mut(target).remove(&key);
-        }
-    }
+    let foes = b.aura_foes(unit, "mlynar:mark", active, |e| !e.is_target_free());
+    b.lease_aura(b.spawned_indices(), &key, None, Some(unit), |_, j| foes.contains(&j), || {
+        let mut buff = Buff::new(&key, Value::Null);
+        buff.source = Some(unit);
+        buff.injury.observe = Some(mark_hit);
+        buff
+    });
 }
 
 fn taunt(b: &mut Battle, unit: usize) {
@@ -315,10 +299,7 @@ fn install_owned(b: &mut Battle, unit: usize) {
     let hooks = b.hooks_mut();
     hooks
         .on_attack_scale
-        .on_owned(unit, 0, false, |b, actor, amount| {
-            if b.hook_owner() != Some(actor) {
-                return;
-            }
+        .from_unit(unit, 0, false, |b, actor, amount| {
             let actor = &b.actors()[actor];
             let c = actor.unit_config::<Mlynar>().unwrap();
             let near = actor.content().get::<Nearby>().map_or(0, |count| count.0);
@@ -442,38 +423,26 @@ fn install_owned(b: &mut Battle, unit: usize) {
     }
     if marking {
         hooks.on_deploy.on_owned(unit, 0, false, |b, _, _| {
-            sync_marks(b, b.hook_owner().unwrap(), None);
+            sync_marks(b, b.hook_owner().unwrap());
         });
         hooks.on_death.on_owned(unit, 0, false, |b, _| {
-            sync_marks(b, b.hook_owner().unwrap(), None);
+            sync_marks(b, b.hook_owner().unwrap());
         });
         hooks.on_tick.watch(unit, Watch::ANYONE, |b, _| {
-            sync_marks(b, b.hook_owner().unwrap(), None);
+            sync_marks(b, b.hook_owner().unwrap());
         });
         hooks.on_skill_start.on_owned(unit, 0, false, |b, i, _| {
             if b.hook_owner() == Some(i) {
-                sync_marks(b, i, None);
+                sync_marks(b, i);
             }
         });
         hooks
             .on_before_skill_cleanup
             .on_owned(unit, 0, false, |b, i| {
                 if b.hook_owner() == Some(i) {
-                    sync_marks(b, i, None);
+                    sync_marks(b, i);
                 }
             });
-        hooks
-            .on_damage_hit
-            .on_owned(unit, 0, false, |b, target, _| {
-                if b.actors()[target].is_enemy() {
-                    sync_marks(b, b.hook_owner().unwrap(), Some(target));
-                }
-            });
-        hooks
-            .on_enemy_spawn
-            .on_owned(unit, 101, false, |b, enemy, _| {
-                sync_marks(b, b.hook_owner().unwrap(), Some(enemy));
-            });
-        sync_marks(b, unit, None);
+        sync_marks(b, unit);
     }
 }

@@ -1,5 +1,8 @@
 use super::*;
 
+#[derive(Debug, Default)]
+struct ReviveMisses(u32);
+
 enum OperatorExit {
     Killed,
     CarriedDown,
@@ -55,6 +58,21 @@ impl Battle {
         m: Value,
         source: Option<usize>,
     ) {
+        self.apply_strongest_ticking(j, key, duration, grant, m, source, None);
+    }
+
+    /// Only the strongest effect pulses. All durations continue to run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_strongest_ticking(
+        &mut self,
+        j: usize,
+        key: &str,
+        duration: f64,
+        grant: impl Into<Grant>,
+        m: Value,
+        source: Option<usize>,
+        ticker: Option<BuffTicker>,
+    ) {
         let grant = grant.into();
         let value = grant.value;
         if !self.actors[j].alive || !(duration > 0.) || !value.is_finite() {
@@ -68,6 +86,7 @@ impl Battle {
             b.value = Some(value);
             b.priority = grant.priority;
             b.order = order;
+            b.ticker = ticker;
             b.tail = tail;
             b
         };
@@ -92,6 +111,7 @@ impl Battle {
                 until: old_end,
                 mods: old.mods().clone(),
                 source: old.source,
+                ticker: old.ticker,
                 tail: None,
             });
             let tail = if old.source.is_some() && old.source == source {
@@ -108,6 +128,7 @@ impl Battle {
                 until: new_end,
                 mods: m,
                 source,
+                ticker,
                 tail: None,
             });
             old.tail = held_push(old.tail.take(), incoming, now);
@@ -145,16 +166,10 @@ impl Battle {
     /// recomputed after each stack, so it follows the current resistance. `data` is the running period (0:
     /// no timer), `acc` the time since it started.
     pub(in crate::engine) fn palsy_ticker() -> BuffTicker {
-        BuffTicker {
-            interval: 0.,
-            acc: 0.,
-            data: 0.,
-            tick: Self::decay_resisted_palsy,
-        }
+        Cadence::each_frame().ticker(0., Self::decay_resisted_palsy)
     }
 
     fn decay_resisted_palsy(&mut self, j: usize, _: &Buff) {
-        let dt = self.dt();
         let resistance = self.resistance(j);
         let target = &mut self.actors[j];
         let Some(palsy) = target.fields.buffs.iter_mut().find(|b| b.key == "palsy") else {
@@ -164,27 +179,21 @@ impl Battle {
             return;
         };
         let period = |resistance: f64| (10. * (1. - resistance).max(0.001)).clamp(0.03, 10.);
-        if timer.data <= 0. {
+        if timer.is_each_frame() {
             if resistance > 0. {
-                timer.data = period(resistance);
-                timer.acc = 0.;
+                timer.restart(Cadence::delayed(period(resistance)));
             }
             return;
         }
-        timer.acc += dt;
-        if timer.acc < timer.data - 1e-9 {
-            return;
-        }
-        timer.acc -= timer.data;
         if resistance <= 0. {
-            timer.data = 0.;
+            timer.restart(Cadence::each_frame());
             return;
         }
         if palsy.stacks <= 1 {
             target.remove("palsy");
         } else {
             palsy.stacks -= 1;
-            timer.data = period(resistance);
+            timer.set_period(period(resistance));
             target.recalc();
         }
     }
@@ -235,6 +244,10 @@ impl Battle {
     pub fn status(&mut self, source: usize, j: usize, status: Status, span: f64) -> bool {
         self.apply_status(Some(source), j, StatusEvent::new(status, span))
     }
+    /// `source` ends the status it gave with `StatusEvent::own`; those of others stay.
+    pub fn end_status(&mut self, j: usize, status: Status, source: usize) {
+        self.actors[j].remove(&StatusEvent::own_key(status, Some(source)));
+    }
     pub fn apply_status(&mut self, source: Option<usize>, j: usize, event: StatusEvent) -> bool {
         self.status_inner(source, j, event)
     }
@@ -260,12 +273,7 @@ impl Battle {
         }
         let target = &self.actors[j];
         if status == Status::Levitate
-            && (target.flag(Flag::Levitate)
-                || ((target
-                    .enemy
-                    .as_ref()
-                    .map_or(target.flying_ally, |e| e.flying))
-                    && !target.flag(Flag::Groundbind)))
+            && (target.flag(Flag::Levitate) || (target.is_flying() && !target.flag(Flag::Groundbind)))
         {
             return false;
         }
@@ -290,7 +298,7 @@ impl Battle {
             return false;
         }
         let enemy = self.actors[j].enemy.is_some();
-        let entered = event.reenter || !self.actors[j].buffs.iter().any(|b| b.status_key() == key);
+        let entered = !self.actors[j].buffs.iter().any(|b| b.status_key() == key);
         let (m, f) = match status {
             Status::Fragile
             | Status::ElementalFragile
@@ -390,18 +398,22 @@ impl Battle {
         }
         // Different ground bind templates share a flag but have independent clocks.
         let creator_bind = status == Status::Groundbind && event.resistible;
+        let own_key;
         let buff_key = if creator_bind {
             "groundbind:resistible"
+        } else if event.own {
+            own_key = StatusEvent::own_key(status, source);
+            &own_key
         } else {
             key
         };
         let (mut buff, existing) = match self.actors[j].buffs.iter().find(|b| b.key == buff_key) {
             Some(b) => (b.clone(), true),
-            None if creator_bind => (Buff::new_status_as(buff_key, key, Value::Null), false),
+            None if buff_key != key => (Buff::new_status_as(buff_key, key, Value::Null), false),
             None => (Buff::new(key, Value::Null), false),
         };
-        // Both applications stay, each on its own clock and shortened by 抵抗 or not on its own. The one that
-        // ends last carries the status.
+        buff.abnormal = Status::abnormal_buff_key(key);
+        // Each application has its own resistance and timer. The status lasts until the last one expires.
         if !existing
             || duration * self.status_time_scale(j, resistible)
                 > buff.left * self.status_time_scale(j, buff.resistible)
@@ -422,11 +434,22 @@ impl Battle {
                 hit,
                 source: source.map_or(hit, |i| self.actors[i].position()),
             });
-            self.actors[j].fear_move = None;
+        }
+        if status == Status::Attract {
+            buff.lure = event.point.or_else(|| source.map(|i| self.actors[i].tile()));
+        }
+        if matches!(status, Status::Fear | Status::Attract) {
+            // the last one put on leads the unit
+            buff.seq = 0;
         }
         self.actors[j].put(buff);
-        if status == Status::Attract {
-            self.set_attract_point(j, event.point, source);
+        if status == Status::Tremble && enemy {
+            let a = &mut self.actors[j];
+            if a.blocker.is_some()
+                && (!a.swing_free || a.enemy.as_ref().is_some_and(|d| !d.own_combat_cooldown(a.enemy_mode)))
+            {
+                a.interrupt_swing();
+            }
         }
         if matches!(
             status,
@@ -441,7 +464,6 @@ impl Battle {
         self.on_status_applied(source, j, &event, entered);
         true
     }
-    /// A unit knocked out inside a holder's current attack range grants that holder skill points.
     pub(super) fn death_in_range(&mut self, j: usize) {
         let victim = &self.actors[j];
         // Command replacements share the exit hook but do not count as knock-outs.
@@ -456,23 +478,12 @@ impl Battle {
         {
             return;
         }
-        let drums: Vec<_> = self
-            .player_effect_rosters()
-            .flat_map(|(effects, roster)| {
-                effects
-                    .seat_hooks::<DeathInRangeSp>()
-                    .iter()
-                    .map(move |&DeathInRangeSp(i, sp)| (roster.start + i, sp))
-            })
-            .collect();
-        // The drum ignores summons of the trap, item or obstacle categories: their fall grants nothing.
-        if victim.trap_or_item {
-            return;
-        }
-        for (i, sp) in drums {
-            if i != j && self.actors[i].alive && self.body_in_keys(j, &self.actors[i].range_keys) {
-                self.gain_skill_points(i, sp, SpSource::Talent, SpGainOptions::default());
-            }
+        // Only living carriers can answer a fall, even within the same frame.
+        let drum = victim.buffs.iter()
+            .filter(|b| b.override_group == Some(DEATH_IN_RANGE) && b.source.is_some_and(|i| self.actors[i].alive))
+            .min_by_key(|b| b.seq);
+        if let Some((holder, sp)) = drum.and_then(|b| b.source.zip(b.value)) {
+            self.gain_skill_points(holder, sp, SpSource::Talent, SpGainOptions::default());
         }
     }
     /// Shop tier, inherited by summons that have an owner.
@@ -576,7 +587,7 @@ impl Battle {
         actor.fields.presence.set_alive(false);
         actor.stand = f64::NEG_INFINITY;
         actor.swinging = false;
-        actor.swing.clear();
+        actor.swing = SwingTargets::default();
         actor.attack_state_until = f64::NEG_INFINITY;
         self.set_windup(unit, None);
         self.end_departing_skill(unit);
@@ -598,16 +609,6 @@ impl Battle {
             self.settle_operator_exit(unit, OperatorExit::Retreat { permanent, reason });
         }
         self.dispatch_death(unit, reason, None, dying);
-    }
-
-    pub fn deploy_command_reserve(&mut self, replaced: usize, reserve: usize) {
-        self.retreat(replaced, DeathReason::Retreat, true, false);
-        self.actors[replaced].removed = true;
-        self.actors[replaced].respawn = f64::INFINITY;
-        self.actors[reserve].defer_deploy = false;
-        if !self.actors[reserve].alive && self.deploy(reserve, false) {
-            self.add_board_piece(reserve);
-        }
     }
 
     // Removal ends the active skill before releasing blockers or clearing buffs.
@@ -753,37 +754,54 @@ impl Battle {
         }
         self.dispatch_death(j, DeathReason::Killed, killer, false);
     }
-    pub(super) fn revive_after_death(&mut self, j: usize, reason: DeathReason, early: bool) {
-        if reason != DeathReason::Killed || !self.actors[j].is_operator() {
+    /// The bond triggers when the deployment ends or the operator changes form. Exclude the departing operator.
+    pub(crate) fn grant_exit_sp(&mut self, j: usize) {
+        if !self.actors[j].is_operator() {
             return;
         }
         let slot = self.field_slot(j);
         let local = j - self.field.players[slot].roster_start;
         for h in 0..self.field_effects(slot).hooks::<ReviveOnExit>().len() {
-            let hook = &self.field_effects(slot).hooks::<ReviveOnExit>()[h];
-            if (hook.priority() > 11) != early {
+            let sp = self.field_effects(slot).hooks::<ReviveOnExit>()[h].exit_sp(local);
+            if sp <= 0. {
                 continue;
             }
-            let sp = hook.sp_on_exit(local, reason);
-            if sp > 0. {
-                // The bond remembers the operators present when it was installed. The fallen one gets nothing,
-                // even when an earlier revive has already stood it up again.
-                let (_, roster) = self.player_effect_roster(slot);
-                for i in roster {
-                    let actor = &self.actors[i];
-                    if i != j && actor.is_operator() && actor.alive {
-                        self.gain_skill_points(i, sp, SpSource::Bond, SpGainOptions::default());
-                    }
+            // The bond remembers the operators present when it was installed.
+            let (_, roster) = self.player_effect_roster(slot);
+            for i in roster {
+                let actor = &self.actors[i];
+                if i != j && actor.is_operator() && actor.alive {
+                    self.gain_skill_points(i, sp, SpSource::Bond, SpGainOptions::default());
                 }
             }
-            // An earlier revive already answered this knock-out when the operator stands again or holds a card.
+        }
+    }
+
+    pub(super) fn revive_after_death(&mut self, j: usize, reason: DeathReason, early: bool) {
+        if !self.actors[j].is_operator() {
+            return;
+        }
+        if !early && reason != DeathReason::ForcedExit {
+            self.grant_exit_sp(j);
+        }
+        let slot = self.field_slot(j);
+        let local = j - self.field.players[slot].roster_start;
+        for h in 0..self.field_effects(slot).hooks::<ReviveOnExit>().len() {
+            let hook = &self.field_effects(slot).hooks::<ReviveOnExit>()[h];
+            if (hook.priority() > 11) != early || hook.is_counted() && self.reborn_barred(j) {
+                continue;
+            }
+            // An earlier revive already answered this exit when the operator stands again or holds a card.
             let actor = &self.actors[j];
             let (answered, removed) = (actor.alive || actor.has_reborn_card(), actor.removed);
             let mut rng = self.rng;
+            let mut misses = self.content.get::<ReviveMisses>().map_or(0, |m| m.0);
             let effects = self.field_effects_mut(slot);
             let hook = &mut effects.state.get_or_default::<Vec<ReviveOnExit>>()[h];
-            let revived = hook.on_exit(local, reason, answered, removed, &effects.layers, &mut rng);
+            let revived =
+                hook.on_exit(local, reason, answered, removed, &effects.layers, &mut misses, &mut rng);
             self.rng = rng;
+            self.content.get_or_default::<ReviveMisses>().0 = misses;
             if revived {
                 self.grant_reborn_card(j);
             }

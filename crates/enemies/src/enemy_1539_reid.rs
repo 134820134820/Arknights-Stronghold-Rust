@@ -3,7 +3,6 @@ use super::*;
 
 /// Base radius of Rush's target search. It is multiplied by `range_radius` 1.5, giving 3 tiles.
 const RUSH_SELECTOR: f64 = 2.;
-const REBORN: &str = "ab:reborn";
 
 #[derive(Clone, Debug)]
 pub(super) struct Params {
@@ -64,7 +63,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         install_status_rejection(battle, enemy, 100, |actor, status| status == Status::Stun && stun_immune_cast(actor));
     }),
-    // The first knock-out triggers the rebirth instead.
+    // The first knock-out triggers rebirth.
     prevent_death: Some(|battle, source, ability| {
         let Some(p) = ability.config::<Params>() else {
             return false;
@@ -117,13 +116,11 @@ pub(super) const HOOKS: Hooks = Hooks {
             return None;
         }
         let ahead = actor.route_tiles_ahead();
-        if !battle
+        let on_route = battle
             .enemy_skill_targets(source, skill_select_radius(&p.rush, actor, RUSH_SELECTOR, true))
             .into_iter()
-            .any(|i| battle.low_ground(i) && ahead.contains(&battle.actors()[i].tile()))
-        {
-            return None;
-        }
+            .filter(|&i| battle.low_ground(i) && ahead.contains(&battle.actors()[i].tile()));
+        let target = helpers::nearest(battle, source, on_route)?;
         let actor = battle.actor_mut(source);
         // Rush has a 0.566667 s wind-up that attack speed can shorten but never lengthen; the rush starts when
         // it ends.
@@ -134,7 +131,11 @@ pub(super) const HOOKS: Hooks = Hooks {
         let bb = &p.rush["bb"];
         let (speed, duration) = (num(bb, "move_speed", 0.), num(bb, "duration", 0.));
         on_skill_event(battle, source, "Rush", cast, move |battle| {
-            let mut buff = Buff::new("ab:rush", json!({"movePct": speed})); // a multiplier
+            if battle.actors()[target].is_alive() {
+                let tile = battle.actors()[target].tile();
+                battle.actor_mut(source).insert_checkpoint(tile);
+            }
+            let mut buff = Buff::new("ab:rush", json!({"movePct": speed}));
             buff.left = duration;
             let actor = battle.actor_mut(source);
             actor.put(buff);

@@ -2,7 +2,7 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore_engine::engine::{
-    Battle, DamageEvent, Frame, SkillActivation, SpGainOptions, SpSource,
+    Battle, Frame, SkillActivation, SpGainOptions, SpSource,
 };
 use simcore_model::combat::DamageType;
 
@@ -98,7 +98,7 @@ fn enemy_apoptosis_starts_one_tick_after_burst_then_pulses_fifteen_times() {
     let hp = b.actors()[j].hp();
     // Trigger before the buff pass, so even an early burst must wait for the next frame.
     b.after_effect(0., false, move |b| {
-        let mut d = DamageEvent::new(Some(0), DamageType::Element, 2000.);
+        let mut d = crate::support::ordinary_damage(Some(0), DamageType::Element, 2000.);
         d.element = Some("apoptosis");
         b.deal_damage(j, d);
     });
@@ -138,7 +138,7 @@ fn operator_apoptosis_starts_one_tick_after_burst_then_pulses_fifteen_times() {
         }
     });
     b.after_effect(0., false, move |b| {
-        let mut d = DamageEvent::new(Some(j), DamageType::Element, 2000.);
+        let mut d = crate::support::ordinary_damage(Some(j), DamageType::Element, 2000.);
         d.element = Some("apoptosis");
         b.deal_damage(0, d);
     });
@@ -170,6 +170,7 @@ fn timed_skill_recovers_naturally_only_after_expiry_frame() {
     cast(&mut b);
     let duration = (b.actors()[0].skill_definition().unwrap().duration / DT).round() as usize;
     assert_eq!(duration, 600);
+    crate::spell_field::probe_sp_unlock(&mut b);
     step(&mut b, duration - 1);
     assert!(b.actors()[0].active);
     let start = b.actors()[0].skill_points();
@@ -182,20 +183,21 @@ fn timed_skill_recovers_naturally_only_after_expiry_frame() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn reaper_two_targets_heal_three_frames_apart() {
+fn reaper_heals_keep_the_first_ticks_remainder() {
     let pack = support::pack();
     let mut b = field(
         pack,
         Some(("chess_char_3_04_a", 0)),
-        &["enemy_1007_slime"; 2],
+        &["enemy_1007_slime"; 5],
         |_| {},
     );
-    let targets = spawned(&mut b, 2);
+    let targets = spawned(&mut b, 5);
+    b.actor_mut(0).put(simcore_engine::engine::Buff::new("test:block", json!({"blockCnt": 4})));
     b.actor_mut(0).set_current_hp(500.);
     assert!(b.force_attack(0, Some(&targets), true));
     let mut hp = 500.;
     let mut heals = vec![];
-    for frame in 1..=6 {
+    for frame in 1..=16 {
         step(&mut b, 1);
         let now = b.actors()[0].hp();
         if now > hp {
@@ -203,7 +205,7 @@ fn reaper_two_targets_heal_three_frames_apart() {
         }
         hp = now;
     }
-    assert_eq!(heals, [1, 4]);
+    assert_eq!(heals, [1, 4, 8, 11, 15]);
 }
 
 #[test]
@@ -403,7 +405,7 @@ fn reed_fireballs_spawn_on_six_explode_on_seven_and_repeat_after_47_ticks() {
     );
     let j = spawned(&mut b, 1)[0];
     // At the carrier center all three stay in contact for the full test.
-    // A target one tile away instead moves in and out of each ball's path.
+    // A target one tile away moves in and out of each ball's path.
     let center = b.actors()[0].position();
     b.actor_mut(j).set_position(center);
     // Held on the very centre it stays there; a step off it, it would be pushed out to half a tile.
@@ -504,7 +506,7 @@ fn clemnt_salvo_waits_a_full_period_before_each_impact() {
     step(&mut b, 10);
     assert!(b.actors()[0].active);
     let hits = track_hits(&mut b, "clemnt:bomb");
-    let mut hit = DamageEvent::new(Some(0), DamageType::Element, 2000.);
+    let mut hit = crate::support::ordinary_damage(Some(0), DamageType::Element, 2000.);
     hit.element = Some("erosion");
     b.deal_damage(j, hit);
     // Launch at tick 0. The first impact is on tick 31.
@@ -634,7 +636,7 @@ fn ulpia_anchor_hits_and_moves_only_on_arrival() {
         assert!(
             !b.actors()[0].active,
             "distance {distance}, left {}",
-            b.actors()[0].time_left
+            b.actors()[0].time_left()
         );
         // Standing down after S3 is a separate action.
         let marker = b
@@ -656,6 +658,36 @@ fn ulpia_anchor_hits_and_moves_only_on_arrival() {
         assert!(b.actors()[0].is_entering());
         assert!(!b.actors()[0].flag(simcore_engine::engine::Flag::NoBlock));
         assert!(!b.actors()[marker].alive);
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_move_leaves_the_infection_and_the_statuses_behind() {
+    let pack = support::pack();
+    for infected in [vec![(9, 3)], vec![(9, 3), (9, 5)]] {
+        let mut spec = crate::base_spec();
+        spec["players"][0]["units"] = json!([{
+            "uid": 1, "kind": "chess", "chessId": "chess_char_5_10_a", "row": 9, "col": 3, "dir": "RIGHT",
+            "items": [], "skillIndex": 2, "potential": 6
+        }]);
+        spec["spawns"] = json!([{"time": 0, "enemyKey": "enemy_1007_slime", "count": 1, "interval": 1, "routeIndex": 0}]);
+        let mut data = pack.resolve(&spec).unwrap();
+        data["effect"] = pack.effects().clone();
+        let width = data["tileTerrain"].as_array().unwrap().len() / 19;
+        for &(row, col) in &infected {
+            data["tileTerrain"][row * width + col] = json!("infection");
+        }
+        let mut b = support::build(&spec, &data).unwrap();
+        step(&mut b, 3);
+        let has = |b: &Battle, key: &str| b.actors()[0].buffs().iter().any(|x| x.key == key);
+        assert!(has(&b, "terrain:infection"));
+        assert!(b.status(1, 0, simcore_model::combat::Status::Stun, 9.));
+        assert!(b.move_redeploy(0, (9, 5), false));
+        assert!(!has(&b, "stun"));
+        assert_eq!(has(&b, "terrain:infection"), infected.len() == 2);
+        step(&mut b, 30);
+        assert_eq!(has(&b, "terrain:infection"), infected.len() == 2);
     }
 }
 
@@ -756,6 +788,7 @@ fn kaltsit_s2_uses_the_skill_clip_and_finishes_the_last_attack_cycle() {
                 .map(|n| 22 + windup + n * period)
                 .collect::<Vec<_>>()
         );
+        crate::spell_field::probe_sp_unlock(&mut b);
         assert_eq!(b.actors()[0].skill_points(), 0.);
         step(&mut b, 1);
         assert!(b.actors()[0].skill_points() > 0.);
@@ -778,6 +811,7 @@ fn kaltsit_s2_last_shot_holds_sp_until_the_tail_ends() {
     step(&mut b, 21);
     assert_eq!(b.actors()[0].skill_rounds(), 10);
     b.spend_skill_ammo(0, 9, None);
+    crate::spell_field::probe_sp_unlock(&mut b);
     assert!(b.force_attack(0, Some(&[j]), false));
     assert_eq!(b.actors()[0].skill_rounds(), 0);
     step(&mut b, 70);
@@ -805,11 +839,11 @@ fn kaltsit_replenishment_cancels_tail_and_forced_shots_do_not_restart_it() {
     b.spend_skill_ammo(0, 9, None);
     assert!(b.force_attack(0, Some(&[j]), false));
     step(&mut b, 20);
-    let left = b.actors()[0].time_left;
+    let left = b.actors()[0].time_left();
     assert!(b.force_attack(0, Some(&[j]), true));
-    assert_eq!(b.actors()[0].time_left, left);
+    assert_eq!(b.actors()[0].time_left(), left);
     b.actor_mut(0).add_ammo(1);
-    assert!(b.actors()[0].time_left.is_infinite());
+    assert!(b.actors()[0].time_left().is_infinite());
     assert_eq!(b.actors()[0].skill_rounds(), 1);
 }
 
@@ -993,7 +1027,7 @@ fn three_arrivals(wave: &str, round: i32, spawns: Value) -> Vec<u32> {
         .modes
         .get("mode_single_20")
         .unwrap()
-        .fight_flags(round);
+        .fight_flags(round, simcore_engine::engine::Frame::FIELD);
     spec["players"][0]["units"] = json!([{
         "uid":1, "kind":"chess", "chessId":"chess_char_1_01_a", "row":9, "col":3,
         "dir":"RIGHT", "items":[], "skillIndex":1, "potential":1
@@ -1020,6 +1054,16 @@ fn three_arrivals(wave: &str, round: i32, spawns: Value) -> Vec<u32> {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
+fn spawn_predelays_add_one_float_interval_per_enemy() {
+    let arrivals = three_arrivals("act3autochess_h01", 8, json!([{
+        "time":4, "count":3, "interval":0.05, "enemyKey":"enemy_1116_liprr",
+        "routeIndex":0, "actionIndex":0
+    }]));
+    assert_eq!(arrivals, [221, 224, 227]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
 fn early_route_preview_delays_the_whole_spawn_queue() {
     for (wave, round, route) in [
         ("act3autochess_07", 7, 5),
@@ -1028,7 +1072,7 @@ fn early_route_preview_delays_the_whole_spawn_queue() {
         ("act3autochess_06", 6, 6),
         ("act3autochess_h02", 9, 0),
     ] {
-        let first = 166 + round as u32 * 3;
+        let first = 167 + round as u32 * 3;
         assert_eq!(
             opening_arrivals(
                 wave,
@@ -1049,7 +1093,7 @@ fn two_second_spawn_without_a_route_preview_keeps_its_time() {
     let row = json!({"time":2,"enemyKey":"enemy_1116_liprr","routeIndex":0,"actionIndex":0});
     assert_eq!(
         opening_arrivals("act3autochess_h01", 8, row),
-        [160, 251, 402]
+        [161, 252, 403]
     );
 }
 
@@ -1057,12 +1101,12 @@ fn two_second_spawn_without_a_route_preview_keeps_its_time() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn birth_delay_advances_the_preview_and_shifts_other_actions() {
     for (wave, round, action, time, other) in [
-        ("act3autochess_04", 4, 3, 3, 268),
-        ("act3autochess_06", 6, 4, 2, 304),
+        ("act3autochess_04", 4, 3, 3, 269),
+        ("act3autochess_06", 6, 4, 2, 305),
     ] {
         let row = json!({"time":time,"enemyKey":"enemy_10043_sailor",
             "routeIndex":action,"actionIndex":action});
-        let first = 166 + round as u32 * 3;
+        let first = 167 + round as u32 * 3;
         assert_eq!(
             opening_arrivals(wave, round, row),
             [first + 2, other + 3, first + 244],
@@ -1077,7 +1121,7 @@ fn birth_starts_early_even_without_a_route_preview() {
     let row = json!({"time":2,"enemyKey":"enemy_10043_sailor","routeIndex":0,"actionIndex":0});
     assert_eq!(
         opening_arrivals("act3autochess_h01", 8, row),
-        [130, 251, 372]
+        [131, 252, 373]
     );
 }
 
@@ -1094,22 +1138,22 @@ fn bounty_alone_in_an_invalid_slot_inherits_its_preview() {
         // Three pairs of previews precede the bounty. The two flyers share an offset.
         assert_eq!(
             three_arrivals("act3autochess_h02", 9, rows),
-            [199, 230, 231]
+            [200, 231, 232]
         );
     }
 }
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn split_action_previews_only_its_first_nominal_enemy() {
-    // The later run starts its entrance first, but the appended bounty owns
-    // the only preview pair at 0 and 0.3.
+fn an_action_previews_its_first_own_enemy_and_its_first_bounty() {
+    // The own enemy walks in at 2.5 s, one second of entrance before its time: its previews are due at -0.5 and
+    // -0.2. The bounty's follow at 0 and 0.3.
     let rows = json!([
         {"time":3.5,"enemyKey":"enemy_10043_sailor","routeIndex":3,"actionIndex":3},
         {"time":5,"enemyKey":"enemy_1116_liprr","routeIndex":2,"actionIndex":2},
         {"time":3,"enemyKey":"enemy_1007_slime","tag":"bounty","routeIndex":3,"actionIndex":3}
     ]);
-    assert_eq!(three_arrivals("act3autochess_04", 4, rows), [165, 181, 242]);
+    assert_eq!(three_arrivals("act3autochess_04", 4, rows), [183, 199, 260]);
 }
 
 /// Waits given in seconds, and one given in frames, on the 0.05 s frame of a leader battle.
@@ -1141,7 +1185,7 @@ fn projectile_waits_follow_the_leader_battle_clock() {
     open(&mut b);
     step(&mut b, 10);
     let hits = track_hits(&mut b, "clemnt:bomb");
-    let mut hit = DamageEvent::new(Some(0), DamageType::Element, 2000.);
+    let mut hit = crate::support::ordinary_damage(Some(0), DamageType::Element, 2000.);
     hit.element = Some("erosion");
     b.deal_damage(j, hit);
     step(&mut b, 70);
@@ -1193,4 +1237,39 @@ fn projectile_waits_follow_the_leader_battle_clock() {
         b.actors()[j].tile() == (3, 8)
     });
     assert_eq!(teleported.unwrap() - damage.unwrap(), 3);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn kaltsit_followup_reads_attack_at_impact() {
+    let pack = support::pack();
+    let measure = |gain: f64| {
+        let mut b = field(
+            pack,
+            Some(("char_1052_kalts2", 1)),
+            &["enemy_1007_slime"],
+            |_| {},
+        );
+        let j = spawned(&mut b, 1)[0];
+        cast(&mut b);
+        step(&mut b, 21);
+        b.actor_mut(j).set_position((3.2, 9.));
+        b.actor_mut(0).set_current_hp(500.);
+        let hp = b.actors()[j].hp();
+        b.after_effect(0., false, move |b| {
+            assert!(b.force_attack(0, Some(&[0]), false));
+        });
+        let primary = (0..30).any(|_| {
+            step(&mut b, 1);
+            b.actors()[0].hp() > 500.
+        });
+        assert!(primary);
+        b.actor_mut(0).put(simcore_engine::engine::Buff::new("test:gain", serde_json::json!({"atkPct":gain})));
+        step(&mut b, 14);
+        hp - b.actors()[j].hp()
+    };
+    let base = measure(0.);
+    assert!(base > 0.);
+    let boosted = measure(0.5);
+    assert!(boosted > base * 1.1, "{boosted} vs {base}");
 }

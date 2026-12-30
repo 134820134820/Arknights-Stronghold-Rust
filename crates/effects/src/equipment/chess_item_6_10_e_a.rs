@@ -5,7 +5,7 @@ use simcore_engine::engine::Buff;
 #[derive(Debug, Clone, Copy)]
 struct Scythe(usize);
 
-const HEAL_FREE: &str = "item:scythe:heal_free";
+pub(super) const HEAL_FREE: &str = "item:scythe:heal_free";
 
 pub(super) fn apply(unit: usize, _: &str, _: &str, _: &Value, effects: &mut PlayerEffects) {
     effects.add_seat_hook(Scythe(unit));
@@ -15,7 +15,7 @@ pub(super) fn install(hooks: &mut Hooks) {
     // The ban starts with the skill's cast. A replacement skill can spend SP and announce its use
     // without ever casting.
     hooks.on_skill_open.on(0, false, |b, unit, skill| {
-        if !crate::cast_succeeds(skill) {
+        if !crate::starts_skill(skill) {
             return;
         }
         let Some((effects, local)) = b.owner_effects(unit) else {

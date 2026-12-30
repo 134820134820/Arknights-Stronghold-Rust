@@ -14,6 +14,8 @@ pub struct Flight {
     pub stay: f64,
     /// Seconds it exists at most.
     pub life: f64,
+    /// Seconds from the launch to the hit of one that does not travel.
+    pub wait: f64,
 }
 
 /// When the aftershocks of an attack land after its main hit.
@@ -27,11 +29,17 @@ pub enum AftershockTiming {
 
 /// The flight of projectile `key`. The keys are written in the kits, so an unknown one is a mistake there.
 pub fn flight(key: &str) -> Flight {
+    find(key).unwrap_or_else(|| panic!("no flight for projectile {key}"))
+}
+
+/// Flight parameters by projectile ID.
+pub fn find(key: &str) -> Option<Flight> {
     let row = table::FLIGHTS
         .binary_search_by(|row| row.0.cmp(key))
-        .unwrap_or_else(|_| panic!("no flight for projectile {key}"));
-    let (_, speed, rebound, stay, life) = table::FLIGHTS[row];
-    Flight { speed, rebound, stay, life }
+        .ok()
+        .or_else(|| table::FLIGHTS.iter().position(|row| row.0.eq_ignore_ascii_case(key)))?;
+    let (_, speed, rebound, stay, life, wait) = table::FLIGHTS[row];
+    Some(Flight { speed, rebound, stay, life, wait })
 }
 
 /// The aftershocks of `char_id`'s default attack.
@@ -56,6 +64,7 @@ mod tests {
     fn rosmontis_fires_her_aftershocks_and_greyy_leaves_them_in_the_bolt() {
         assert_eq!(aftershocks("char_391_rosmon"), Some(AftershockTiming::Apart(0.15)));
         assert_eq!(aftershocks("char_1027_greyy2"), Some(AftershockTiming::AtStop(0.15)));
+        assert_eq!(flight("projectile_enemy_dthrow").stay, 4.);
         assert_eq!(aftershocks("char_219_meteo"), None);
     }
 }

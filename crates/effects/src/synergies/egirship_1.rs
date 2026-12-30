@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, Buff, Calculation, DamageEvent};
+use simcore_engine::engine::{DamagePath, AttackType, Battle, Buff, DamageEvent};
 use simcore_model::combat::{DamageType, DeathReason};
 use std::collections::BTreeSet;
 
@@ -21,7 +21,6 @@ struct Egir {
 #[derive(Debug)]
 struct Revives {
     remaining: usize,
-    seen: BTreeSet<usize>,
     opening: Option<Vec<usize>>,
 }
 
@@ -82,7 +81,6 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
     } else {
         effects.seat_state.insert(Revives {
             remaining: n(&p["max_free_respawn_cnt"]).max(0.).floor() as usize,
-            seen: BTreeSet::new(),
             opening: None,
         });
     }
@@ -156,6 +154,7 @@ fn devour(b: &mut Battle, egir: &Egir, first: usize) {
             b.actor_mut(marker).put(buff);
         }
     }
+    marks.sort_by_key(|&(_, _, deployment)| deployment);
     let mut layered = BTreeSet::new();
     for (marker, target, deployment) in marks {
         let actor = &b.actors()[target];
@@ -163,19 +162,20 @@ fn devour(b: &mut Battle, egir: &Egir, first: usize) {
             continue;
         }
         let tier = actor.unit_content().map_or(1, |u| u.tier.max(1));
+        if layered.insert(target) {
+            b.gain_layers(BOND, f64::from(tier), true, Some(target), "bond", None);
+        }
+        let actor = &b.actors()[target];
         if egir.damage > 0. && !actor.has_carried_health() {
-            // The mark's damage has the victim itself as its source: DEF applies,
-            // but no source calculation or modifier events.
-            let mut hit = DamageEvent::new(Some(target), DamageType::Phys, egir.damage);
+            let mut hit = DamageEvent::from_value(
+                target, DamageType::Phys, egir.damage,
+                DamagePath::NotApplicable,
+                AttackType::Buff,
+            );
             hit.attribute_to(Some(marker));
-            hit.attack_type = AttackType::Buff;
-            hit.calculation = Calculation::Precomputed;
             hit.no_sp = true;
             hit.tags.extend(["hpLoss", MARK]);
             b.deal_skipped_damage(target, hit);
-        }
-        if layered.insert(target) {
-            b.gain_layers(BOND, f64::from(tier), true, Some(marker), "bond", None);
         }
     }
 }
@@ -276,7 +276,6 @@ fn start(b: &mut Battle) {
         let Some(egir) = b.field_effects(seat).seat_state.get::<Egir>() else {
             continue;
         };
-        let mirrored = egir.mirrored;
         let down = egir
             .members
             .iter()
@@ -290,20 +289,16 @@ fn start(b: &mut Battle) {
             continue;
         };
         let mut batch = revives.opening.take().unwrap_or_default();
-        batch.extend(down.into_iter().filter(|i| revives.seen.insert(*i)));
-        batch.sort_by_key(|&i| {
-            let (r, c) = b.actors()[i].tile();
-            (if mirrored { -c } else { c }, r, i)
-        });
+        batch.extend(down);
+        batch.sort_by_key(|&i| b.actors()[i].deployment());
         for i in batch {
             revive(b, i);
         }
     }
 }
 
-// Earlier revive listeners have already put the unit back on the field or handed it a revive card.
 fn knock_out(b: &mut Battle, i: usize, reason: DeathReason) {
-    if reason != DeathReason::Killed
+    if matches!(reason, DeathReason::Raid | DeathReason::ForcedExit)
         || !b.actors()[i].is_waiting_operator()
         || b.actors()[i].has_reborn_card()
         || !b.owner_effects(i).is_some_and(|(effects, local)| {
@@ -319,9 +314,6 @@ fn knock_out(b: &mut Battle, i: usize, reason: DeathReason) {
     let Some(revives) = b.field_effects_mut(seat).seat_state.get_mut::<Revives>() else {
         return;
     };
-    if !revives.seen.insert(i) {
-        return;
-    }
     if let Some(batch) = &mut revives.opening {
         batch.push(i);
     } else {
@@ -332,7 +324,7 @@ fn knock_out(b: &mut Battle, i: usize, reason: DeathReason) {
 // A member that 不屈 already revived through its card is skipped and keeps the seat's free revives.
 fn revive(b: &mut Battle, i: usize) {
     let seat = b.field_slot(i);
-    if b.actors()[i].has_reborn_card() {
+    if b.actors()[i].has_reborn_card() || b.reborn_barred(i) {
         return;
     }
     // The revive is a free card with no redeploy time, which the seat's deployment poll brings back.

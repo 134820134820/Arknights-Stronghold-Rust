@@ -1,3 +1,4 @@
+use simcore_engine::engine::{Beat, Cadence, First};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -61,7 +62,7 @@ struct Cabin {
     /// Every enemy this cabin has hit; a cabin hits each enemy only once.
     hit: Vec<usize>,
     stopped: bool,
-    pulse: f64,
+    pulse: Beat,
 }
 
 impl Cabin {
@@ -161,10 +162,12 @@ fn rider(b: &mut Battle, i: usize, j: usize, impact: UnitImpact) {
     };
     let target = &b.actors()[j];
     if impact.main_damage_dealt > 0. && target.alive && target.hp() > 0. {
-        let mut d = DamageEvent::new(
+        let mut d = DamageEvent::classified(
             Some(i),
             DamageType::Element,
             impact.main_damage_dealt * c.rider,
+            DamagePath::NotApplicable,
+            AttackType::None,
         );
         d.element = Some("erosion");
         d.is_skill = true;
@@ -223,22 +226,18 @@ fn storm_splash(b: &mut Battle, i: usize, j: usize, impact: UnitImpact) {
         return;
     }
     let (x, y) = b.actors()[j].position();
-    let mut targets =
-        b.ordered_overlapping_foes((x, y), SPLASH_RADIUS, &[j], RadiusOrder::Body);
-    targets.retain(|&target| {
-        let actor = &b.actors()[target];
-        !actor.is_flying()
-    });
-    targets.sort_unstable();
+    // Reserve a slot for the struck enemy. Choose the remaining ground targets by hatred.
+    let mut targets = b.ordered_overlapping_foes((x, y), SPLASH_RADIUS, &[j], RadiusOrder::Nearest);
+    targets.retain(|&target| !b.actors()[target].is_flying());
+    targets.sort_by(|&p, &q| b.enemy_hatred(q).total_cmp(&b.enemy_hatred(p)).then(p.cmp(&q)));
     for target in targets.into_iter().take(storm.splash_limit) {
         let actor = &b.actors()[i];
-        let mut hit = DamageEvent::new(
-            Some(i),
+        let mut hit = b.unit_attack(i).damage(
             DamageType::Phys,
             actor.attack() * actor.mul(Attr::AtkScaleMul) * storm.splash_scale,
+            DamagePath::Melee,
+            AttackType::Splash,
         );
-        hit.is_attack = true;
-        hit.attack_type = AttackType::Splash;
         hit.off_target = true;
         hit.is_skill = true;
         hit.tags = vec!["skill", "clemnt:splash"];
@@ -258,8 +257,7 @@ fn free_passengers(b: &mut Battle, i: usize, cabin: &mut Cabin) {
 // The next tick starts the vortex's pulse clock.
 fn finish_cabin(b: &mut Battle, i: usize, cabin: &mut Cabin) {
     cabin.stopped = true;
-    // It looks for enemies every ten frames, then hurts them every second.
-    cabin.pulse = -10. * b.dt();
+    cabin.pulse.reset();
     free_passengers(b, i, cabin);
 }
 
@@ -286,7 +284,7 @@ fn start_cabin(b: &mut Battle, i: usize, storm: Storm) {
         passengers: Vec::new(),
         hit: Vec::new(),
         stopped: false,
-        pulse: 0.,
+        pulse: Beat::default(),
     };
     let mut buff = Buff::new(CAST, Value::Null);
     buff.left = 10.;
@@ -404,31 +402,29 @@ fn tick_cabin(b: &mut Battle, i: usize, skill: &SkillContent) {
         }
     } else {
         let mut foes =
-            b.ordered_overlapping_foes(cabin.position(), VORTEX_RADIUS, &[], RadiusOrder::Body);
+            b.ordered_overlapping_foes(cabin.position(), VORTEX_RADIUS, &[], RadiusOrder::Nearest);
         foes.sort_unstable();
-        cabin.pulse += dt;
-        if cabin.pulse >= 1. - 1e-9 {
-            cabin.pulse -= 1.;
+        if cabin.pulse.advance(dt, Cadence::new(1., First::After(1. + 10. * dt))) {
             for enemy in foes {
-                let mut hit = DamageEvent::from_tags(
-                    Some(i),
-                    DamageType::Element,
-                    storm.erosion,
-                    vec!["skill", "dot", "clemnt:vortex:erosion"],
+                let mut hit = DamageEvent::classified(
+                    Some(i), DamageType::Element, storm.erosion,
+                    DamagePath::NotApplicable,
+                    AttackType::None,
                 );
+                hit.tags = vec!["skill", "dot", "clemnt:vortex:erosion"];
                 hit.element = Some("erosion");
                 hit.is_skill = true;
                 hit.can_dodge = false;
                 b.deal_damage(enemy, hit);
                 if b.actors()[enemy].alive && b.actors()[enemy].hp() > 0. {
-                    let mut hit = DamageEvent::from_tags(
-                        Some(i),
-                        DamageType::Phys,
-                        b.actors()[i].attack() * storm.vortex_damage,
-                        vec!["skill", "dot", "clemnt:vortex"],
+                    let amount = b.actors()[i].attack() * storm.vortex_damage;
+                    let mut hit = DamageEvent::classified(
+                        Some(i), DamageType::Phys, amount,
+                        DamagePath::NotApplicable,
+                        AttackType::Normal,
                     );
+                    hit.tags = vec!["skill", "dot", "clemnt:vortex"];
                     hit.is_skill = true;
-                    hit.can_dodge = false;
                     b.deal_damage(enemy, hit);
                 }
             }
@@ -449,7 +445,7 @@ fn hold_vortex(b: &mut Battle, i: usize, scale: f64) {
         .filter(|cabin| a.alive && a.active && cabin.stopped)
         .map(|cabin| cabin.position());
     let foes = at.map_or_else(Vec::new, |at| {
-        b.ordered_overlapping_foes(at, VORTEX_RADIUS, &[], RadiusOrder::Body)
+        b.ordered_overlapping_foes(at, VORTEX_RADIUS, &[], RadiusOrder::Nearest)
     });
     let key = format!("clemnt:vortex:{}", i + 1);
     b.lease_on(&foes, &key, i, scale, || json!({"moveMul":scale}));
@@ -459,11 +455,10 @@ fn bombard(b: &mut Battle, i: usize, (r, c): (i32, i32), cfg: Bomb) {
     // The tiles and ATK are fixed at launch. The battle cannot end before all three shots have landed.
     let keys =
         [(r, c), (r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1)].map(|(r, c)| (r * 21 + c) as u16);
-    let atk = b.actors()[i].attack();
-    // Every shot, the first included, waits a full period: one frame more than a second.
     let period = 1. + b.dt();
     for shot in 1..=3 {
-        b.after_projectile("projectile_chr_clemnt_s3", i, f64::from(shot) * period, true, move |b| {
+        b.after_bound_projectile("projectile_chr_clemnt_s3", i, f64::from(shot) * period, true, move |b| {
+            let atk = b.actors()[i].attack();
             for j in 0.. {
                 if j >= b.actors().len() {
                     break;
@@ -471,15 +466,18 @@ fn bombard(b: &mut Battle, i: usize, (r, c): (i32, i32), cfg: Bomb) {
                 if !ground_target(b, i, j) || !b.body_in_keys(j, &keys) {
                     continue;
                 }
-                for (kind, amount) in [
-                    (DamageType::Phys, atk * cfg.physical),
-                    (DamageType::Elemental, atk * cfg.elemental),
+                for (kind, amount, path) in [
+                    (DamageType::Phys, atk * cfg.physical, DamagePath::Melee),
+                    (DamageType::Elemental, atk * cfg.elemental, DamagePath::NotApplicable),
                 ] {
                     if !b.actors()[j].alive || b.actors()[j].hp() <= 0. {
                         break;
                     }
-                    let mut event = DamageEvent::new(Some(i), kind, amount);
-                    event.can_dodge = false;
+                    let mut event = DamageEvent::classified(
+                        Some(i), kind, amount,
+                        path,
+                        AttackType::Normal,
+                    );
                     event.is_skill = true;
                     event.element = (kind == DamageType::Elemental).then_some("erosion");
                     event.tags = vec!["skill", "clemnt:bomb"];
@@ -545,7 +543,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.hold_aura(i, move |b| hold_vortex(b, i, storm.move_scale));
         }
     });
-    h.on_damage_hit.on(0, false, damage_talents);
+    h.on_damage_hit.either_kit::<Clemnt>(0, false, damage_talents);
     h.on_main_attack_hit.on(0, false, rider);
     h.on_main_attack_hit.on(0, false, storm_splash);
     h.on_skill_open.on(0, false, |b, i, skill| {

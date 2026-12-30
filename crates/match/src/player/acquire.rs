@@ -4,14 +4,16 @@ use super::{
     pieces::{Area, Stow, grant_tokens_for},
 };
 use crate::{
+    array,
     board::parse_key,
-    int, map_piece,
+    int,
     match_state::Match,
     player_state::{Piece, PieceKind},
     pool::{Entry, RollOptions},
     truthy,
 };
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 impl crate::player_state::PlayerState {
     pub fn count_copies(&self, gd: &crate::gamedata::GameData, base: &str) -> usize {
@@ -62,11 +64,7 @@ impl Match {
         let mut p = self.state.new_piece(PieceKind::Chess, id);
         let ps = &mut self.players[player];
         if from_pool {
-            p.pool_copies = ps.pool_of(&mut self.pool, &base).take(
-                &base,
-                if golden { gd.golden_copies() } else { 1 },
-                true,
-            );
+            p.pool_copies = ps.pool_of(&mut self.pool, &base).take(&base, gd.copies_in(id), true);
         }
         bump(&mut ps.round, "gainedChess", 1.);
         let uid = if !golden && ps.completes_chess_merge(gd, id) {
@@ -265,23 +263,6 @@ impl Match {
         gained
     }
 
-    pub fn upgrade_item(&mut self, player: usize, uid: u64) -> bool {
-        let ps = &self.players[player];
-        let Some(loc) = ps.find(uid) else {
-            return false;
-        };
-        let piece = ps.piece_at(loc).unwrap();
-        if self.item_left(&piece.id).is_some_and(|n| n < 1) {
-            return false;
-        }
-        let Some(golden) = self.item_upgrade(&piece.id).map(str::to_owned) else {
-            return false;
-        };
-        self.players[player].piece_at_mut(loc).unwrap().id = golden;
-        self.recompute_player(player);
-        true
-    }
-
     pub fn push_reward_offer(
         &mut self,
         player: usize,
@@ -405,7 +386,7 @@ impl Match {
         self.players[player].offers.push(offer);
     }
 
-    fn item_upgrade(&self, id: &str) -> Option<&str> {
+    pub(super) fn item_upgrade(&self, id: &str) -> Option<&str> {
         let rec = self.gd.item(id)?;
         if truthy(&rec["isGolden"]) {
             return None;
@@ -427,6 +408,27 @@ impl Match {
         .then_some(n as usize)
     }
 
+    /// Expand an item into its unmerged components.
+    pub fn item_parts(&self, id: &str) -> BTreeMap<String, usize> {
+        let recipe = if let Some(pair) = self.gd.fused_from(id) {
+            pair.iter().map(|from| (from, 1)).collect()
+        } else {
+            let mut sources = self.gd.items().filter(|(from, _)| self.item_upgrade(from) == Some(id));
+            let merged = sources.find_map(|(from, _)| Some(vec![(from, self.item_merge_need(from)?)]));
+            let Some(merged) = merged else {
+                return [(id.to_owned(), 1)].into();
+            };
+            merged
+        };
+        let mut parts = BTreeMap::new();
+        for (from, copies) in recipe {
+            for (part, n) in self.item_parts(from) {
+                *parts.entry(part).or_default() += n * copies;
+            }
+        }
+        parts
+    }
+
     pub(crate) fn item_locations(&self, player: usize, id: &str) -> Vec<u64> {
         let ps = &self.players[player];
         ps.temp
@@ -439,7 +441,7 @@ impl Match {
                     .into_iter()
                     .flat_map(|p| p.items.iter().flatten()),
             )
-            .filter(|p| p.id == id)
+            .filter(|p| p.id == id && !p.merge_deferred())
             .map(|p| p.uid)
             .collect()
     }
@@ -447,6 +449,62 @@ impl Match {
     pub fn completes_item_merge(&self, player: usize, id: &str) -> bool {
         self.item_merge_need(id)
             .is_some_and(|n| self.item_locations(player, id).len() + 1 >= n)
+    }
+
+    /// Work out the pools anew from the operators that the seats hold and the copies that each took.
+    pub fn recount_pools(&mut self) {
+        self.pool.refill();
+        for ps in &mut self.players {
+            ps.diy_stock.refill();
+            let held = |p: &&Piece| (self.gd.base_id_of(&p.id).into_owned(), p.pool_copies);
+            for (base, copies) in ps.all_chess().iter().map(held).collect::<Vec<_>>() {
+                ps.pool_of(&mut self.pool, &base).take(&base, copies, true);
+            }
+        }
+    }
+
+    pub fn eventful_draws(&self, player: usize, operators: usize) -> BTreeSet<String> {
+        let (ps, gd) = (&self.players[player], &self.gd);
+        let chess = ps.all_chess().into_iter().filter(|p| !gd.is_golden(&p.id));
+        let mut ids: BTreeSet<String> = chess
+            .map(|p| gd.base_id_of(&p.id).into_owned())
+            .filter(|id| {
+                let need = gd.merge_count(id);
+                need > 1 && gd.golden_id_of(id).is_some() && ps.count_copies(gd, id) + operators >= need as usize
+            })
+            .collect();
+        if operators > 0 {
+            let acts = |rec: &Value| {
+                let mut garrisons = array(&rec["garrisonIds"]).iter().filter_map(|id| gd.garrison(id.as_str()?));
+                garrisons.any(|g| g["eventType"] == "SERVER_GAIN")
+            };
+            let stock = self.pool.entries().map(|(id, _)| id.clone());
+            let stock = stock.chain(diy_entries(ps, false).into_iter().map(|(id, _)| id));
+            ids.extend(stock.filter(|id| ps.chess(gd, id).is_some_and(acts)));
+        }
+        let worn = ps.all_chess().into_iter().flat_map(|p| p.items.iter().flatten());
+        for item in ps.item_cards().chain(worn) {
+            if self.completes_item_merge(player, &item.id) {
+                ids.insert(item.id.clone());
+            }
+            if let Some(with) = gd.item(&item.id).and_then(|rec| rec["fuseWith"].as_str())
+                && self.item_fusion_partner(player, with, None).is_some()
+            {
+                ids.insert(with.into());
+            }
+        }
+        ids
+    }
+
+    pub fn new_parts(&self, player: usize, base: &Match) -> BTreeSet<String> {
+        let ps = &self.players[player];
+        let old = &base.players[player];
+        let chess = ps.all_chess();
+        let worn = chess.iter().flat_map(|p| p.items.iter().flatten());
+        let items = ps.item_cards().chain(worn).filter(|p| old.find(p.uid).is_none());
+        let items = items.flat_map(|p| self.item_parts(&p.id).into_keys());
+        let operators = chess.iter().filter(|p| old.find(p.uid).is_none());
+        operators.map(|p| self.gd.base_id_of(&p.id).into_owned()).chain(items).collect()
     }
 
     pub(crate) fn owned_stock(&self) -> Vec<Value> {
@@ -479,9 +537,7 @@ impl Match {
         let rec = self.gd.item(id)?;
         let deferred = opts.defer_merge || self.effect_dispatch.prep_end.contains(&player);
         let unlimited = !opts.require_pool && self.gd.is_unlimited_gift_item(id);
-        let left = self.item_left(id);
-        let need = self.item_pool.need(id);
-        if !unlimited && !opts.displayed && left.is_some_and(|n| n < need) {
+        if !unlimited && !opts.displayed && !self.can_gain_item(id) {
             return None;
         }
         let mut piece = self.state.new_piece(PieceKind::Item, id);
@@ -531,11 +587,7 @@ impl Match {
         let uid = self
             .item_locations(player, rec["fuseWith"].as_str()?)
             .into_iter()
-            .find(|&uid| {
-                Some(uid) != exclude
-                    && map_piece(&self.players[player], uid)
-                        .is_some_and(|p| !p.extra.get("deferMerge").is_some_and(truthy))
-            })?;
+            .find(|&uid| Some(uid) != exclude)?;
         Some((uid, result.into()))
     }
 
@@ -632,8 +684,7 @@ impl Match {
                     .flat_map(|p| p.items.iter().flatten()),
             )
             .filter(|p| {
-                p.extra.get("pendingFusion").is_some_and(truthy)
-                    && !p.extra.get("deferMerge").is_some_and(truthy)
+                p.extra.get("pendingFusion").is_some_and(truthy) && !p.merge_deferred()
             })
             .cloned()
             .collect();
@@ -685,7 +736,7 @@ impl Match {
                     .into_iter()
                     .flat_map(|p| p.items.iter().flatten()),
             ) {
-                if self.item_merge_need(&p.id).is_some() {
+                if !p.merge_deferred() && self.item_merge_need(&p.id).is_some() {
                     bump(&mut counts, &p.id, 1.);
                 }
             }

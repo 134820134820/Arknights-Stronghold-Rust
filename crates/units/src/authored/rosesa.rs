@@ -1,5 +1,8 @@
+use simcore_engine::engine::Cadence;
 use super::*;
-use simcore_engine::engine::{Buff, BuffTicker, hooks::Hooks};
+use simcore_engine::engine::{
+    Battle, Buff, DamageEvent, InjuryReaction, InjurySettled, hooks::Hooks,
+};
 pub(super) const SKILLS: &[&str] = &["skchr_rosesa_1", "skchr_rosesa_2"];
 #[derive(Debug, Copy, Clone)]
 struct Salt {
@@ -55,21 +58,16 @@ pub(super) fn install(h: &mut Hooks) {
         b.hooks_mut().on_tick.watch(i, Watch::ALLIES, move |b, _| {
             let on = b.actors()[i].is_alive() && !b.actors()[i].is_hidden();
             let key = format!("rosesa:heal:{}", i + 1);
+            let covered = b.aura_allies(i, "rosesa:heal", on, |b, j| {
+                b.actors()[j].is_operator() && b.in_current_range(i, j)
+            });
             let allies: Vec<usize> = b.ally_indices().collect();
             b.lease_aura(
                 allies,
                 &key,
                 None,
                 Some(i),
-                |b, j| {
-                    let a = &b.actors()[j];
-                    on && a.is_alive()
-                        && !a.is_hidden()
-                        && !a.is_device()
-                        && b.in_current_range(i, j)
-                        && (i == j || !a.is_isolated())
-                        && a.is_operator()
-                },
+                |_, j| covered.contains(&j),
                 || {
                     let mut v = Buff::new(&key, serde_json::json!({"healingTakenMul":c.heal}));
                     v.source = Some(i);
@@ -80,65 +78,80 @@ pub(super) fn install(h: &mut Hooks) {
         if !c.delay {
             return;
         }
-        // hit records the converted instance before damaged converts its settled amount.
-        b.hooks_mut()
-            .on_damage_hit
-            .on_owned(i, -5, false, |b, j, d| {
-                let i = b.hook_owner().unwrap();
-                let a = &b.actors()[i];
-                if b.actors()[j].is_operator()
-                    && matches!(d.kind, DamageType::Phys | DamageType::Arts)
-                    && a.active
-                    && a.alive
-                    && b.in_current_range(i, j)
-                {
-                    d.multiplier *= a.unit_config::<Salt>().unwrap().scale;
-                    d.mark::<Salt>(i);
-                }
+        b.hooks_mut().on_tick.watch(i, Watch::ALLIES, move |b, _| {
+            let key = format!("rosesa:delay:{}", i + 1);
+            let on = b.actors()[i].is_alive() && b.actors()[i].active;
+            let covered = b.aura_allies(i, "rosesa:delay", on, |b, j| {
+                b.actors()[j].is_operator() && b.in_current_range(i, j)
             });
-        b.hooks_mut()
-            .on_damage_taken
-            .on_owned(i, 0, false, |b, j, d, amount| {
-                let i = b.hook_owner().unwrap();
-                if !b.actors()[j].alive || amount <= 0. || !d.marked_by::<Salt>(i) {
-                    return;
-                }
-                let c = *b.actors()[i].unit_config::<Salt>().unwrap();
-                let per = amount * (1. - c.scale)
-                / c.scale.max(1e-6)
-                / (c.duration / c.interval).round().max(1.);
-                let mut v = Buff::new("rosesa:dot", Value::Null);
-                v.left = c.duration + 1e-6;
-                // The damage-over-time buff itself has no source; the enemy that dealt the original hit is
-                // kept separately.
-                let seq = b.actors()[j].assign_buff_seq(&mut v);
-                let src = d.source.filter(|&src| b.actors()[src].is_enemy());
-                {
-                    let a = b.actor_mut(j);
-                    let (live, content) = a.buffs_and_content_mut();
-                    let sources = &mut content.get_or_default::<DotSources>().0;
-                    sources.retain(|(id, _)| live.iter().any(|v| v.seq == *id));
-                    sources.push((seq, src));
-                }
-                v.ticker = Some(BuffTicker {
-                    interval: c.interval,
-                    acc: 0.,
-                    data: per,
-                    tick: |b, j, v| {
-                        let source = b.actors()[j]
-                            .content
-                            .get::<DotSources>()
-                            .and_then(|s| s.0.iter().find(|(id, _)| *id == v.seq))
-                            .and_then(|(_, s)| *s);
-                        if let Some(ticker) = v.ticker {
-                            b.apply_skipped_loss(j, ticker.data, source, &[]);
-                        }
-                    },
-                });
-                v.independent_limit = Some(1000);
-                b.actor_mut(j).put(v);
-            });
+            let allies: Vec<usize> = b.ally_indices().collect();
+            b.lease_aura(
+                allies,
+                &key,
+                None,
+                Some(i),
+                |_, j| covered.contains(&j),
+                || {
+                    let mut v = Buff::new(&key, Value::Null);
+                    v.source = Some(i);
+                    v.injury.priority = -1000;
+                    v.injury.reaction = Some(InjuryReaction {
+                        ready: |_, _, hit| matches!(hit.kind, DamageType::Phys | DamageType::Arts),
+                        apply: delay_damage,
+                    });
+                    v
+                },
+            );
+        });
     });
 }
+
+fn delays(b: &Battle, i: usize, j: usize) -> bool {
+    let a = &b.actors()[i];
+    a.is_alive()
+        && a.active
+        && b.actors()[j].is_operator()
+        && b.actors()[j].is_alive()
+        && b.in_current_range(i, j)
+}
+
+/// Return the amount prevented at this step, independent of later changes to the hit.
+fn delay_damage(
+    b: &mut Battle,
+    j: usize,
+    rosesa: Option<usize>,
+    hit: &DamageEvent,
+    damage: &mut f64,
+) -> Option<InjurySettled> {
+    let i = rosesa.filter(|&i| *damage > 0. && delays(b, i, j))?;
+    let c = *b.actors()[i].unit_config::<Salt>()?;
+    let before = *damage;
+    *damage *= c.scale;
+    let mut v = Buff::new("rosesa:dot", Value::Null);
+    v.left = c.duration + 1e-6;
+    let seq = b.actors()[j].assign_buff_seq(&mut v);
+    let src = hit.source.filter(|&src| b.actors()[src].is_enemy());
+    {
+        let a = b.actor_mut(j);
+        let (live, content) = a.buffs_and_content_mut();
+        let sources = &mut content.get_or_default::<DotSources>().0;
+        sources.retain(|(id, _)| live.iter().any(|v| v.seq == *id));
+        sources.push((seq, src));
+    }
+    v.ticker = Some(Cadence::delayed(c.interval).ticker((before - *damage) / (c.duration / c.interval).round().max(1.), |b, j, v| {
+        let source = b.actors()[j]
+            .content
+            .get::<DotSources>()
+            .and_then(|s| s.0.iter().find(|(id, _)| *id == v.seq))
+            .and_then(|(_, s)| *s);
+        if let Some(ticker) = v.ticker {
+            b.apply_skipped_loss(j, ticker.data, source, &[]);
+        }
+    }));
+    v.independent_limit = Some(1000);
+    b.actor_mut(j).put(v);
+    None
+}
+
 #[derive(Debug, Default)]
 struct DotSources(Vec<(u64, Option<usize>)>);

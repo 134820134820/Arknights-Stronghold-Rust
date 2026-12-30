@@ -165,7 +165,11 @@ fn burst_mark(b: &mut Battle, i: usize, paper: Paper, departing: bool) {
         return;
     }
     for enemy in b.foes_overlapping_circle(b.actors()[mark.target].position(), MARK_RADIUS) {
-        let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
+        let mut hit = DamageEvent::classified(
+            Some(i), DamageType::Arts, amount,
+            DamagePath::Ranged,
+            AttackType::Normal,
+        );
         hit.is_skill = true;
         hit.tags = vec!["skill", BURST_TAG];
         b.deal_damage(enemy, hit);
@@ -173,11 +177,16 @@ fn burst_mark(b: &mut Battle, i: usize, paper: Paper, departing: bool) {
 }
 
 fn start_mark(b: &mut Battle, i: usize, paper: Paper) {
-    let Some(target) = b
+    let own = b
         .targets_filtered(i, false, false, false)
         .into_iter()
-        .find(|&j| b.actors()[j].is_enemy() && b.actors()[j].alive)
-    else {
+        .find(|&j| b.actors()[j].alive && b.actors()[j].blocker() == Some(i));
+    let Some(target) = own.or_else(|| {
+        let mut foes = b.range_targets_in_index_order(i, true);
+        b.sort_enemy_targets(i, &mut foes, None);
+        foes.sort_by_key(|&j| b.actors()[j].blocker().is_none());
+        foes.first().copied()
+    }) else {
         return;
     };
     burst_mark(b, i, paper, false);
@@ -311,9 +320,8 @@ pub(super) fn install(h: &mut Hooks) {
             b.actor_mut(i).remove(OUTSIDE_DODGE);
         }
     });
-    // One roll per skill hit decides whether all the other enemies are pushed.
-    h.on_attack_hit.on(0, false, |b, i, target, impact| {
-        if !impact.is_skill() {
+    h.on_attack.on(0, false, |b, i, targets, is_skill, _| {
+        if !is_skill {
             return;
         }
         let Some(guests) = b.actors()[i].unit_config::<Lee>().and_then(|c| c.guests) else {
@@ -323,8 +331,8 @@ pub(super) fn install(h: &mut Hooks) {
         if chance <= 0. || (chance < 1. && b.rng_draw() >= chance) {
             return;
         }
-        for enemy in b.range_targets_in_index_order(i, false) {
-            if enemy != target {
+        for enemy in b.range_targets_in_index_order(i, true) {
+            if !targets.contains(&enemy) {
                 b.push_enemy(i, enemy, guests.force, PushDirection::Away, false);
             }
         }
@@ -363,7 +371,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         if !*cancel
             && c.pay > 0.
-            && b.available_dp(i) + 1e-9 >= c.pay
+            && b.can_afford(i, c.pay, 1e-9)
             && !a.buffs.iter().any(|f| f.key == GUARD)
         {
             *cost = c.pay;
@@ -396,7 +404,7 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = a.unit_config::<Lee>().copied() else {
             return;
         };
-        if *cancel || c.module_atk <= 0. || b.available_dp(i) < cost.max(0.) {
+        if *cancel || c.module_atk <= 0. || !b.can_afford(i, cost.max(0.), 0.) {
             return;
         }
         let key = "trait:lmlee:merY";

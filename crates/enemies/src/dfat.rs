@@ -16,7 +16,7 @@ pub(super) fn read(a: AbilityInput<'_>) -> SpSkill {
 
 pub(super) const HOOKS: Hooks = Hooks {
     requires_child: true,
-    after_attack: Some(|b, i, _, targets| skill_sp::on_attack(b, i, targets)),
+    after_attack: Some(|b, i, _, targets, _| skill_sp::on_attack(b, i, targets)),
     tick_hidden: true,
     tick: Some(|b, i, a| a.config::<SpSkill>().unwrap().tick(b.actor_mut(i))),
     // StunAttack picks its own targets: the blocker and every ground ally within RADIUS, so the enemy also stops
@@ -45,7 +45,11 @@ pub(super) const HOOKS: Hooks = Hooks {
                 if !b.actors()[j].is_alive() {
                     continue;
                 }
-                hurt(b, Some(i), j, b.actors()[i].attack(), DamageType::Phys);
+                hurt(
+                    b, Some(i), j, b.actors()[i].attack(), DamageType::Phys,
+                    DamagePath::Melee,
+                    AttackType::Normal,
+                );
                 if b.actors()[j].is_alive() {
                     b.status(i, j, Status::Stun, stun);
                 }
@@ -54,8 +58,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         Some(seconds)
     }),
     death: Some(|b, i, _, _| {
-        let (x, y) = b.actors()[i].position();
-        b.spawn_deathrattle_child_at(i, x, y);
+        b.replace_on_tile(i, 0., 1, 0.1, false);
     }),
     ..Hooks::EMPTY
 };

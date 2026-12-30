@@ -65,8 +65,10 @@ const LIFBOS: &str = "enemy_1121_lifbos";
 fn a_palsied_prisoner_attack_does_not_count_toward_liberty() {
     let pack = support::pack();
     let mut b = field(pack, &[(OP, 9, 9)], LIFBOS, 1, true);
+    b.hooks_mut().on_enemy_spawn.on(0, false, |b, e, _| {
+        if b.actors()[e].key() == LIFBOS { b.apply_palsy(Some(0), e, 3); }
+    });
     let e = pin(&mut b, LIFBOS, (9., 9.));
-    b.apply_palsy(Some(0), e, 3);
     let free = |b: &Battle| {
         b.actors()[e]
             .buffs()
@@ -80,27 +82,29 @@ fn a_palsied_prisoner_attack_does_not_count_toward_liberty() {
         support::step(&mut b).unwrap();
     }
     assert!(b.actors()[e].buffs().iter().all(|buff| buff.key != "palsy"));
-    assert_eq!(made(&b), 4);
+    assert_eq!(made(&b), 3);
 }
 
 // Closure's 迟钝 and Sargon's tile slow are the same effect: both slow the enemy's skill clips by their
 // strength, and only the strongest applies at a time.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn closures_slow_down_slows_enemy_clips_like_any_other() {
+fn slow_down_slows_clips_and_adds_to_the_other_percentages() {
     let pack = support::pack();
     let mut b = field(pack, &[(OP, 9, 6)], SLIME, 1, true);
     let e = pin(&mut b, SLIME, (9., 8.));
     assert_eq!(b.actors()[e].slow_down(), 1.);
-    let v: f64 = 0.4;
+    let speed = b.actors()[e].movement_speed();
+    b.actor_mut(e).put(Buff::new("hastened", json!({"movePct": 0.2})));
     b.apply_strongest(
         e,
         "slowdown",
         5.,
-        v,
-        json!({"moveMul": 1. - v, "batPct": v / (1. - v)}),
+        0.4,
+        json!({"movePct": -0.4, "aspdPct": -0.4}),
         Some(0),
     );
+    assert!((b.actors()[e].movement_speed() - speed * 0.8).abs() < 1e-9);
     assert!(
         (b.actors()[e].slow_down() - 0.6).abs() < 1e-9,
         "slow down {}",
@@ -247,7 +251,7 @@ fn reid_rush(pack: &Pack, reborn: bool, stun_at: Option<f64>) -> Option<f64> {
     }
     let e = e.unwrap();
     if reborn {
-        let mut hit = simcore_engine::engine::DamageEvent::new(
+        let mut hit = crate::support::ordinary_damage(
             None,
             simcore_model::combat::DamageType::True,
             1e8,
@@ -418,7 +422,7 @@ fn a_stun_does_not_stop_the_armor_launch_timer() {
     let free = plates_launch(pack, None);
     let stunned = plates_launch(pack, Some((6., 3.)));
     assert!(
-        (free - 10. - 2. * 25. / 30.).abs() < 0.2,
+        (free - 10. - 2.5 - 25. / 30.).abs() < 0.2,
         "launched {free} s after the armor came"
     );
     assert!(

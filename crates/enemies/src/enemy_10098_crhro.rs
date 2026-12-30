@@ -38,7 +38,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             elem(battle, source, target, amount, "neural");
         }
     }),
-    // The first knock-out triggers the rebirth instead.
+    // The first knock-out triggers rebirth.
     prevent_death: Some(|battle, source, ability| {
         let Some(p) = ability.config::<Params>() else {
             return false;

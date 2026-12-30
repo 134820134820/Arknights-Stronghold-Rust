@@ -1,12 +1,14 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, UnitImpact, Attr, Battle, Buff, DamageEvent, EnemyShotTarget, Flag, hooks::Hooks,
+    Actor, UnitImpact, Attr, Battle, Buff, DamageEvent, Flag, hooks::Hooks,
 };
 const S1: &str = "skchr_cqbw_1";
 const S2: &str = "skchr_cqbw_2";
 const S3: &str = "skchr_cqbw_3";
+const BOMB_FUSE: f64 = 3.;
 const MINE: &str = "token_10008_cqbw_box";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 #[derive(Clone, Debug)]
@@ -99,44 +101,26 @@ fn random<T: Copy>(b: &mut Battle, a: &[T]) -> Option<T> {
     }
     Some(a[(b.rng_draw() * a.len() as f64) as usize])
 }
+/// Prefer a free tile occupied by the highest-priority enemy, then the nearest free tile to it.
 fn tile(b: &mut Battle, i: usize) -> Option<(i32, i32)> {
     let tiles = b.free_summon_tiles(i).collect::<Vec<_>>();
     if tiles.is_empty() {
         return None;
     }
-    let foes = b.ordered_ground_foes(i);
-    if foes.is_empty() {
-        return random(b, &tiles);
-    }
+    let mut foes = b.range_targets_in_index_order(i, true);
+    b.sort_enemy_targets(i, &mut foes, None);
     for &j in &foes {
         let p = b.actors()[j].tile();
         if tiles.contains(&p) {
             return Some(p);
         }
     }
-    let mut best = f64::INFINITY;
-    let mut tied = vec![];
-    for p in tiles {
-        let d = foes
-            .iter()
-            .map(|&j| {
-                let a = &b.actors()[j];
-                simcore_engine::math::hypot(a.x - f64::from(p.1), a.y - f64::from(p.0))
-            })
-            .fold(f64::INFINITY, f64::min);
-        if d < best - 1e-9 {
-            best = d;
-            tied.clear();
-            tied.push(p)
-        } else if (d - best).abs() <= 1e-9 {
-            tied.push(p)
-        }
-    }
-    if tied.len() == 1 {
-        Some(tied[0])
-    } else {
-        random(b, &tied)
-    }
+    let Some(&first) = foes.first() else {
+        return random(b, &tiles);
+    };
+    let a = &b.actors()[first];
+    let away = |p: (i32, i32)| (a.x - f64::from(p.1)).powi(2) + (a.y - f64::from(p.0)).powi(2);
+    tiles.into_iter().min_by(|&p, &q| away(p).total_cmp(&away(q)))
 }
 fn victims(b: &Battle, position: (f64, f64), radius: f64) -> Vec<usize> {
     b.foes_overlapping_circle(position, radius)
@@ -203,7 +187,11 @@ fn arm(b: &mut Battle, i: usize, m: Mine) {
             } else {
                 1.
             };
-            let mut e = DamageEvent::new(Some(i), DamageType::Phys, atk * m.scale * mult);
+            let mut e = DamageEvent::classified(
+                Some(i), DamageType::Phys, atk * m.scale * mult,
+                DamagePath::Melee,
+                AttackType::Normal,
+            );
             e.is_skill = true;
             e.tags = vec!["summon", "cqbw:mine"];
             b.deal_damage(j, e);
@@ -229,7 +217,11 @@ fn burst(b: &mut Battle, d: D12) {
         } else {
             1.
         };
-        let mut e = DamageEvent::sourceless(DamageType::Phys, d.amount * m, Some(d.source), Some(d.source));
+        let mut e = DamageEvent::classified_sourceless(
+            DamageType::Phys, d.amount * m, Some(d.source), Some(d.source),
+            DamagePath::Ranged,
+            AttackType::Normal,
+        );
         e.is_skill = true;
         e.tags = vec!["skill", "cqbw:d12"];
         b.deal_damage(j, e);
@@ -251,41 +243,19 @@ fn bombs(b: &mut Battle, i: usize, c: &W) {
     let amount = b.actors()[i].s.atk * b.actors()[i].mul(Attr::AtkScaleMul) * c.force;
     let (stun, blocked) = (c.stun, c.blocked);
     for target in targets {
-        b.enemy_projectile(
-            i,
-            EnemyShotTarget::Homing(target),
-            8.,
-            true,
-            move |b, _, x, y| {
-                let d = D12 {
-                    target,
-                    source: i,
-                    point: (x, y),
-                    amount,
-                    stun,
-                    blocked,
-                };
-                if gone(&b.actors()[target]) {
-                    burst(b, d);
-                    return;
-                }
-                let point = b.actors()[target].position();
-                let list = &mut b.content_mut().get_or_default::<Bombs>().0;
-                let idx = list.len();
-                list.push(Some(D12 { point, ..d }));
-                b.after_effect(3., false, move |b| {
-                    let Some(mut d) =
-                        b.content_mut().get_or_default::<Bombs>().0[idx].take()
-                    else {
-                        return;
-                    };
-                    if !gone(&b.actors()[target]) {
-                        d.point = b.actors()[target].position();
-                    }
-                    burst(b, d);
-                });
-            },
-        );
+        let point = b.actors()[target].position();
+        let list = &mut b.content_mut().get_or_default::<Bombs>().0;
+        let idx = list.len();
+        list.push(Some(D12 { target, source: i, point, amount, stun, blocked }));
+        b.after_effect(BOMB_FUSE, false, move |b| {
+            let Some(mut d) = b.content_mut().get_or_default::<Bombs>().0[idx].take() else {
+                return;
+            };
+            if !gone(&b.actors()[target]) {
+                d.point = b.actors()[target].position();
+            }
+            burst(b, d);
+        });
     }
 }
 fn grenade(b: &mut Battle, i: usize, j: usize, impact: UnitImpact) {
@@ -320,7 +290,7 @@ pub(super) fn install(h: &mut Hooks) {
             })
         }
         if c.ramp > 0. && c.max > 0 {
-            b.every_owned_effect(i, 1., false, move |b| {
+            b.schedule_periodic(Cadence::delayed(1.), Some(i), move |b| {
                 if !b.actors()[i].alive || b.actors()[i].deployment() != seq {
                     return false;
                 }
@@ -375,11 +345,6 @@ pub(super) fn install(h: &mut Hooks) {
         if !b.actors()[j].is_enemy() {
             return;
         }
-        if let Some(c) = e.source.and_then(|i| b.actors()[i].unit_config::<W>()) {
-            if b.actors()[j].blocker.is_some() && e.kind != DamageType::Element {
-                e.amount *= c.blocked;
-            }
-        }
         if e.kind == DamageType::Phys && b.actors()[j].buffs.iter().any(|x| x.key == "stun") {
             let scale = b.ally_indices()
                 .filter(|&i| b.actors()[i].alive && !b.actors()[i].hidden && b.body_in_current_range(i, j))
@@ -411,7 +376,7 @@ pub(super) fn install(h: &mut Hooks) {
             let mine = e.source.is_some_and(|s| {
                 b.actors()[s].key() == MINE && b.actors()[s].summon_owner() == Some(i)
             });
-            let shot = (e.source == Some(i) && e.is_attack
+            let shot = (e.source == Some(i) && e.is_attack()
                 || e.credit == Some(i) && e.tags.contains(&"cqbw:d12"))
                 && b.body_in_current_range(i, j);
             if mine || shot {

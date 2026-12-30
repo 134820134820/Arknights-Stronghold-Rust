@@ -2,7 +2,7 @@
 //! `libsimcore_ffi.so` or `libsimcore_ffi.dylib`.
 //!
 //! Create a handle per followed match with [simcore_create], send each JSON request with [simcore_request] and
-//! release every reply with [simcore_free]. [simcore_request_view] lends the reply instead. Use a handle from one
+//! release every reply with [simcore_free]. [simcore_request_view] lends the reply. Use a handle from one
 //! thread at a time. Every reply is `{"ok":true,"data":…}` or `{"ok":false,"error":…}`.
 use serde_json::{Value, json};
 use simcore_live::Port;
@@ -28,7 +28,7 @@ pub struct Handle {
 /// The version of these functions and of the JSON requests behind them.
 #[unsafe(no_mangle)]
 pub extern "C" fn simcore_abi_version() -> u32 {
-    5
+    6
 }
 
 #[unsafe(no_mangle)]

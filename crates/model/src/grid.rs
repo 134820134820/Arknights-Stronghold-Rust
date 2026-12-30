@@ -323,9 +323,6 @@ impl Grid {
     fn walk(&self, p: Tile, ignore: bool) -> bool {
         self.inside(p) && self.cells[key(p)] & 1 != 0 && (ignore || self.obstacle[key(p)] & 1 == 0)
     }
-    fn penalty(&self, k: usize) -> i32 {
-        i32::from(self.cells[k] & 4 == 0)
-    }
     fn traversable(&self, p: Tile, passage: Passage) -> bool {
         match passage {
             Passage::Ground => self.walkable(p),
@@ -333,10 +330,9 @@ impl Grid {
             Passage::Flight => self.fly_passable(p),
         }
     }
-    fn parents(&self, dest: usize, pref: bool, passage: Passage) -> ([i32; N], [Option<usize>; N]) {
+    fn parents(&self, dest: usize, passage: Passage) -> ([i32; N], [Option<usize>; N]) {
         let mut distances = [-1; N];
         let mut parent = [None; N];
-        let mut penalties = [0; N];
         let mut queued = [false; N];
         distances[dest] = 0;
         let mut q = VecDeque::from([dest]);
@@ -354,14 +350,8 @@ impl Grid {
                     } else {
                         1
                     };
-                let v = if pref {
-                    penalties[i] + self.penalty(to)
-                } else {
-                    0
-                };
-                if distances[to] < 0 || (d, v) < (distances[to], penalties[to]) {
+                if distances[to] < 0 || d < distances[to] {
                     distances[to] = d;
-                    penalties[to] = v;
                     parent[to] = Some(i);
                     if !queued[to] {
                         q.push_back(to);
@@ -374,29 +364,16 @@ impl Grid {
     }
     fn smooth(
         &self,
-        d: &[i32; N],
         parent: [Option<usize>; N],
-        pref: bool,
         passage: Passage,
     ) -> [Option<usize>; N] {
         let mut next = parent;
-        let mut chain = [N; N];
         for a in 0..N {
             let Some(mut b) = next[a] else { continue };
-            if pref {
-                let mut cur = Some(a);
-                while let Some(k) = cur {
-                    chain[k] = a;
-                    cur = parent[k];
-                }
-            }
             while let Some(to) = next[b] {
                 if !ray(pos(a), pos(to), |p| {
                     self.traversable(p, passage)
                         && (passage != Passage::Ground || self.obstacle[key(p)] != 2)
-                        && (!pref
-                            || self.penalty(key(p)) == 0
-                            || (chain[key(p)] == a && d[key(p)] >= d[to]))
                 }) {
                     break;
                 }
@@ -414,7 +391,7 @@ impl Grid {
     pub fn ground_reachable(&self, start: Tile, end: Tile) -> bool {
         self.inside(start)
             && self.inside(end)
-            && (start == end || self.parents(key(end), false, Passage::Ground).0[key(start)] >= 0)
+            && (start == end || self.parents(key(end), Passage::Ground).0[key(start)] >= 0)
     }
 
     pub fn field_path(&self, start: Tile, end: Tile) -> Vec<Tile> {
@@ -434,7 +411,7 @@ impl Grid {
     pub fn ground_goal_field(&self, end: Tile) -> impl Fn(Tile) -> bool + '_ {
         let dist = self
             .inside(end)
-            .then(|| self.parents(key(end), false, Passage::Terrain).0);
+            .then(|| self.parents(key(end), Passage::Terrain).0);
         move |p| self.inside(p) && dist.as_ref().is_some_and(|d| d[key(p)] >= 0)
     }
 
@@ -502,42 +479,8 @@ impl Grid {
     }
 
     fn compute_field(&self, end: Tile, passage: Passage) -> FlowField {
-        let (d, raw) = self.parents(key(end), false, passage);
-        let o = self.smooth(&d, raw, false, passage);
-        // Flight costs one per cardinal step, independent of terrain and destructible crates.
-        if passage == Passage::Flight {
-            return FlowField {
-                next: o,
-                distance: d,
-            };
-        }
-        let p = self.smooth(&d, self.parents(key(end), true, passage).1, true, passage);
-        let mut next = [None; N];
-        let mut cost = [(0, 0); N];
-        let mut order: Vec<_> = (0..N).filter(|&k| o[k].is_some()).collect();
-        order.sort_by_key(|&k| (d[k], k));
-        for k in order {
-            let a = o[k].unwrap();
-            let b = p[k].unwrap();
-            let path_cost = |to| {
-                let (mut dry, mut wet) = cost[to];
-                cross(pos(k), pos(to), |t| {
-                    dry += self.penalty(key(t));
-                    wet += i32::from(self.cells[key(t)] & 8 != 0);
-                });
-                (dry, wet)
-            };
-            let ca = path_cost(a);
-            let cb = path_cost(b);
-            let choose = b != a
-                && cb.1 <= ca.1
-                && (cb.0 < ca.0
-                    || (cb.0 == ca.0 && next[a] == Some(b) && collinear(pos(k), pos(a), pos(b))));
-            let (target, c) = if choose { (b, cb) } else { (a, ca) };
-            next[k] = Some(target);
-            cost[k] = c;
-        }
-        FlowField { next, distance: d }
+        let (distance, raw) = self.parents(key(end), passage);
+        FlowField { next: self.smooth(raw, passage), distance }
     }
 
     /// Obstacle tiles include solid obstacles and destructible crates.
@@ -585,15 +528,6 @@ impl Grid {
         true
     }
 }
-fn collinear(a: Tile, b: Tile, c: Tile) -> bool {
-    (b.0 - a.0) * (c.1 - a.1) == (b.1 - a.1) * (c.0 - a.0)
-        && (b.0 - a.0) * (c.0 - b.0) + (b.1 - a.1) * (c.1 - b.1) > 0
-}
-/// Line test for smoothing routes that allow diagonal moves. The line is walked along its longer axis,
-/// always from the lower coordinate to the higher; every cell on it must be clear and, where it steps
-/// sideways, both cells at that corner too. When the line moves at most one cell sideways, every cell of
-/// the rectangle spanned by its ends must be clear first, so a knight's move past a blocked corner is not
-/// a shortcut.
 fn ray(a: Tile, b: Tile, clear: impl Fn(Tile) -> bool) -> bool {
     let steep = (b.1 - a.1).abs() < (b.0 - a.0).abs();
     let (mut x0, mut y0, mut x1, mut y1) = if steep {
@@ -633,32 +567,6 @@ fn ray(a: Tile, b: Tile, clear: impl Fn(Tile) -> bool) -> bool {
         }
     }
     true
-}
-fn cross((mut r, mut c): Tile, (er, ec): Tile, mut visit: impl FnMut(Tile)) {
-    let (dy, dx) = ((er - r).abs(), (ec - c).abs());
-    let (sr, sc) = ((er - r).signum(), (ec - c).signum());
-    let (mut kx, mut ky) = (1, 1);
-    while (r, c) != (er, ec) {
-        let tx = if kx <= dx {
-            (2 * kx - 1) * dy
-        } else {
-            i32::MAX
-        };
-        let ty = if ky <= dy {
-            (2 * ky - 1) * dx
-        } else {
-            i32::MAX
-        };
-        if tx <= ty {
-            c += sc;
-            kx += 1;
-        }
-        if ty <= tx {
-            r += sr;
-            ky += 1;
-        }
-        visit((r, c));
-    }
 }
 
 #[cfg(test)]
@@ -706,6 +614,20 @@ mod ray_tests {
             Some((3, Some((0, 3))))
         );
         assert_eq!(grid.flow_node((0, 0), (0, 3), false).unwrap().0, 5);
+    }
+
+    #[test]
+    fn equal_ground_paths_ignore_deployment_permission() {
+        let route = |deploy: i32| {
+            let mut cells = vec![1; N];
+            for c in 0..=4 {
+                cells[key((deploy, c))] |= 4;
+            }
+            let mut grid = Grid::new(&json!({"r0":0,"r1":2,"c0":0,"c1":4}), &json!(cells)).unwrap();
+            grid.set_platform((1, 2));
+            grid.ground_flow_path((1, 0), (1, 4))
+        };
+        assert_eq!(route(0), route(2));
     }
 
     #[test]

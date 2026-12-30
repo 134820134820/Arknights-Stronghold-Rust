@@ -1,4 +1,4 @@
-use super::helpers::{area_allies, hurt};
+use super::helpers::{area_allies, by_hatred, projectile_hit};
 use super::*;
 use simcore_engine::engine::StatusEvent;
 use simcore_model::math::{hypot, powi};
@@ -24,32 +24,35 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
-// ChainBuff goes to the nearest enemy not yet visited; ties go to the one spawned first.
-fn nearest_enemy(
-    battle: &Battle,
+fn others<'a>(
+    battle: &'a Battle,
     source: usize,
     (x, y): (f64, f64),
     range: f64,
-    seen: &[usize],
-) -> Option<usize> {
-    battle
-        .actors()
-        .iter()
-        .enumerate()
-        .filter(|&(i, actor)| {
-            i != source
-                && actor.is_enemy()
-                && actor.is_alive()
-                && !actor.is_hidden()
-                && !seen.contains(&i)
-                && actor.overlaps_circle(x, y, range)
-        })
-        .min_by(|(_, a), (_, b)| {
-            hypot(a.x - x, a.y - y)
-                .total_cmp(&hypot(b.x - x, b.y - y))
-                .then_with(|| a.deployment().cmp(&b.deployment()))
-        })
-        .map(|(i, _)| i)
+    seen: &'a [usize],
+) -> impl Iterator<Item = usize> + 'a {
+    (0..battle.actors().len()).filter(move |i| {
+        let actor = &battle.actors()[*i];
+        *i != source
+            && actor.is_enemy()
+            && actor.is_alive()
+            && !actor.is_hidden()
+            && !seen.contains(i)
+            && actor.overlaps_circle(x, y, range)
+    })
+}
+
+/// A chain projectile goes on to the nearest candidate, measured from its last target.
+fn nearest(battle: &Battle, (x, y): (f64, f64), candidates: impl Iterator<Item = usize>) -> Option<usize> {
+    let distance = |i: usize| {
+        let (tx, ty) = battle.actors()[i].position();
+        hypot(tx - x, ty - y)
+    };
+    candidates.min_by(|&p, &q| {
+        distance(p)
+            .total_cmp(&distance(q))
+            .then_with(|| battle.actors()[p].deployment().cmp(&battle.actors()[q].deployment()))
+    })
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -59,25 +62,30 @@ pub(super) const HOOKS: Hooks = Hooks {
             tick_skill(battle.actor_mut(source), "ChainBuff", num(&p.skill, "initCooldown", 0.));
         }
     }),
-    // The main hit applies cold. The attack then jumps between allies, never hitting the same one twice.
+    hit_out: Some(|battle, source, target, ability, hit| {
+        let Some(p) = ability.config::<Params>() else {
+            return;
+        };
+        if hit.is_attack() && hit.path != DamagePath::NotApplicable && p.cold > 0. {
+            battle.apply_status(Some(source), target, StatusEvent::new(Status::Cold, p.cold));
+        }
+    }),
     dealt: Some(|battle, source, target, ability, _, _| {
         let Some(p) = ability.config::<Params>() else {
             return;
         };
-        if p.cold > 0. {
-            battle.apply_status(Some(source), target, StatusEvent::new(Status::Cold, p.cold));
-        }
         let mut seen = vec![target];
         let mut prev = target;
         for jump in 1..p.count {
             let (x, y) = battle.actors()[prev].position();
-            let next = area_allies(battle, source, x, y, p.range).find(|i| !seen.contains(i));
+            let left = area_allies(battle, source, x, y, p.range).filter(|i| !seen.contains(i));
+            let next = nearest(battle, (x, y), left);
             let Some(next) = next else { break };
             let amount = battle.actors()[source].attack() * powi(p.scale, jump);
-            hurt(battle, Some(source), next, amount, DamageType::Arts);
-            if p.cold > 0. && battle.actors()[next].is_alive() {
+            if p.cold > 0. {
                 battle.apply_status(Some(source), next, StatusEvent::new(Status::Cold, p.cold));
             }
+            projectile_hit(battle, source, next, amount, DamageType::Arts);
             seen.push(next);
             prev = next;
         }
@@ -91,12 +99,12 @@ pub(super) const HOOKS: Hooks = Hooks {
             return None;
         }
         let start = actor.enemy_definition()?.range_radius;
-        let start = if start > 0. { start } else { 3.5 }; // default range for the first target
-        nearest_enemy(battle, source, actor.position(), start, &[])?;
+        let start = if start > 0. { start } else { 3.5 };
+        others(battle, source, actor.position(), start, &[]).next()?;
         let bb = p.skill["bb"].clone();
         let range = num(&bb, "projectile_range", p.range);
+        let (scale, fade) = (num(&bb, "atk_scale", 0.), num(&bb, "chain.atk_scale", 1.));
         let max = num(&bb, "chain.max_target", 3.).ceil() as usize;
-        // Attack speed can shorten the 1.667 s cast but never lengthen it; the chain leaves 0.467 s in.
         let cast = Cast::AttackSpeed { clip: CLIP, max_scale: Some(1.) };
         let e = battle.actor_mut(source);
         let seconds = cast.seconds(e);
@@ -104,7 +112,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let at = cast.at(e, 14. / 30.);
         on_skill_event(battle, source, "ChainBuff", at, move |battle| {
             let position = battle.actors()[source].position();
-            let mut target = nearest_enemy(battle, source, position, start, &[]);
+            let mut target = others(battle, source, position, start, &[]).min_by(|&p, &q| by_hatred(battle, p, q));
             let mut seen = Vec::new();
             while let Some(i) = target.filter(|_| seen.len() < max) {
                 seen.push(i);
@@ -115,7 +123,11 @@ pub(super) const HOOKS: Hooks = Hooks {
                 let mut buff = Buff::new("ab:chainBuff", mods);
                 buff.left = num(&bb, "duration", 0.);
                 battle.actor_mut(i).put(buff);
-                target = nearest_enemy(battle, source, battle.actors()[i].position(), range, &seen);
+                let jump = seen.len() as i32 - 1;
+                let amount = battle.actors()[source].attack() * scale * powi(fade, jump);
+                projectile_hit(battle, source, i, amount, DamageType::Arts);
+                let from = battle.actors()[i].position();
+                target = nearest(battle, from, others(battle, source, from, range, &seen));
             }
         });
         Some(seconds)

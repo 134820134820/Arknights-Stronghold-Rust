@@ -1,7 +1,7 @@
 //! Regulation strategy runes are scoped to the participating owner's field roster.
 use serde_json::{Value, json};
 use simcore::{pack::Pack, spec_check};
-use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent};
+use simcore_engine::engine::{Actor, Battle, Buff};
 use simcore_model::combat::DamageType;
 
 use crate::support::{self, registry};
@@ -67,6 +67,34 @@ fn field(pack: &Pack, band: &str, owner: usize) -> Battle {
     battle
 }
 
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn shared_bounty_follows_the_killing_piece_or_the_enemy_tile() {
+    for (killer, payee) in [(None, "right"), (Some(0), "left")] {
+        let mut b = crate::operator_field::scenario("chess_char_1_10_a", 0, 1, None, 30, |spec| {
+            spec["kind"] = json!("unite");
+            spec["fieldId"] = json!("u");
+            spec["rect"]["c1"] = json!(20);
+            spec["flags"]["layerGainsEnabled"] = json!(false);
+            spec["players"][0]["playerId"] = json!("left");
+            let mut right = spec["players"][0].clone();
+            right["playerId"] = json!("right");
+            right["seat"] = json!(1);
+            right["colOffset"] = json!(8);
+            right["units"] = json!([]);
+            spec["players"].as_array_mut().unwrap().push(right);
+            spec["spawns"][0]["ownerPlayerId"] = json!("left");
+            spec["spawns"][0]["bounty"] = json!({"coins": 3, "ownerPlayerId": "left"});
+        });
+        let e = crate::operator_field::enemy(&b);
+        b.reposition_enemy(e, (12., 9.));
+        b.lose_hp(e, 1e7, killer, &[]);
+        b.force_end("end");
+        let result = b.result.as_ref().unwrap();
+        assert_eq!(result["perPlayer"][payee]["coins"], 3., "{result}");
+    }
+}
+
 fn strategy<'a>(actor: &'a Actor, band: &str) -> Option<&'a Buff> {
     let key = if band == "band_weakness" {
         "band:band_weakness:attributes".to_owned()
@@ -98,7 +126,7 @@ fn regulation_strategy_runes_stay_with_their_seat_on_a_shared_field() {
             assert!(battle.actors()[other].is_alive(), "{band}");
             if band == "band_weakness" {
                 for i in own.iter().copied().chain([other]) {
-                    assert_eq!(battle.unit_hit_modifiers(i).weak_enemy_hit, i != other);
+                    assert_eq!(battle.unit_hit_modifiers(i).weak_damage, i != other);
                 }
             }
             let layers_before =
@@ -107,7 +135,7 @@ fn regulation_strategy_runes_stay_with_their_seat_on_a_shared_field() {
                 let hp = battle.actors()[own[0]].hp();
                 battle.deal_damage(
                     own[0],
-                    DamageEvent::new(Some(other), DamageType::True, hp + 1.),
+                    crate::support::ordinary_damage(Some(other), DamageType::True, hp + 1.),
                 );
                 assert!(!battle.actors()[own[0]].is_alive(), "{band}");
             }
@@ -196,7 +224,7 @@ fn weakness_gear_and_a_bench_arrival_work_from_either_seat() {
             let before = battle.actors()[enemy].hp();
             battle.deal_damage(
                 enemy,
-                DamageEvent::new(Some(source), DamageType::Phys, 1000.),
+                crate::support::ordinary_damage(Some(source), DamageType::Phys, 1000.),
             );
             before - battle.actors()[enemy].hp()
         };
@@ -205,7 +233,7 @@ fn weakness_gear_and_a_bench_arrival_work_from_either_seat() {
         assert!(strike(&mut battle, other) < 1000., "seat {owner}");
         battle.deal_damage(
             carrier,
-            DamageEvent::new(Some(enemy), DamageType::True, 1e8),
+            crate::support::ordinary_damage(Some(enemy), DamageType::True, 1e8),
         );
         let jackie = battle
             .actors()

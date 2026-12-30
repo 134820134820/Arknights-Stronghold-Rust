@@ -10,7 +10,10 @@ pub(super) struct Params {
     cold: f64,
 }
 #[derive(Debug, Default)]
-struct Elapsed(f64);
+struct Bleed {
+    poll: Beat,
+    blood: Option<Beat>,
+}
 pub(super) fn read(a: AbilityInput<'_>) -> Params {
     // Both forms share the retained timer and the death blast.
     let ice = matches!(a.key, "enemy_1191_krgrg" | "enemy_1191_krgrg_2");
@@ -33,29 +36,26 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(p) = a.config::<Params>() else {
             return;
         };
-        let now = b.time();
-        if !b.actors()[i].displacement_active(now) || p.damage <= 0. || p.period <= 0. {
-            if !p.ice {
-                b.actor_mut(i).content_mut().get_or_default::<Elapsed>().0 = 0.;
-            }
+        if p.damage <= 0. || p.period <= 0. {
             return;
         }
-        b.actor_mut(i).content_mut().get_or_default::<Elapsed>().0 += dt;
-        for _ in 0..if p.ice { 4 } else { 8 } {
-            if !b.actors()[i].is_alive() {
-                break;
-            }
-            let elapsed = &mut b.actor_mut(i).content_mut().get_or_default::<Elapsed>().0;
-            if *elapsed < p.period - 1e-9 {
-                break;
-            }
-            *elapsed -= p.period;
-            let mut d = DamageEvent::new(None, DamageType::True, p.damage);
+        let unbalanced = b.actors()[i].is_unbalanced();
+        let state = b.actor_mut(i).content_mut().get_or_default::<Bleed>();
+        let clock = Cadence::delayed(p.period);
+        if state.poll.advance(dt, clock) && unbalanced != state.blood.is_some() {
+            state.blood = unbalanced.then(Beat::default);
+            return;
+        }
+        if state.blood.as_mut().is_some_and(|blood| blood.advance(dt, clock)) {
+            let mut d = DamageEvent::classified(
+                None, DamageType::True, p.damage,
+                DamagePath::NotApplicable,
+                AttackType::Buff,
+            );
             d.tags = vec!["dot", "periodic"];
             if !p.ice {
                 d.tags.push("unbalanced");
             }
-            d.attack_type = AttackType::Buff;
             // Bleeding applies periodic damage to the bearer.
             d.tags.push(simcore_engine::engine::DAMAGE_WITHOUT_MODIFY);
             d.no_sp = true;

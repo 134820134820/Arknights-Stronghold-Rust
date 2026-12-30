@@ -1,3 +1,5 @@
+use simcore_engine::engine::Schedule;
+use simcore_engine::engine::Cadence;
 use super::char_4072_ironmn::{device_aura, token_value};
 use super::*;
 use serde_json::json;
@@ -30,7 +32,7 @@ struct Nasti {
 struct Workshop {
     first: bool,
     ranged: bool,
-    sp_due: BTreeMap<usize, f64>,
+    sp_due: BTreeMap<usize, Schedule>,
     platform: Option<usize>,
     shield_ticks: usize,
     cast: u32,
@@ -72,7 +74,7 @@ enum DeviceKind {
 #[derive(Debug, Default)]
 struct DeviceState {
     active: bool,
-    next_loss: f64,
+    next_loss: Option<Schedule>,
     level: usize,
 }
 
@@ -307,11 +309,13 @@ fn safety(b: &mut Battle, o: usize, c: Nasti) {
         i != o
             && up(b, i)
             && a.is_operator()
+            // Include any operator deployable on ranged tiles, including pushers and hookmasters.
             && a.unit_content().is_some_and(|u| {
-                matches!(
-                    u.deployment_position,
-                    Some(DeploymentPosition::Ranged | DeploymentPosition::Either)
-                )
+                u.place_on_ranged
+                    || matches!(
+                        u.deployment_position,
+                        Some(DeploymentPosition::Ranged | DeploymentPosition::Either)
+                    )
             })
     }));
     workshop(b, o).sp_due.retain(|i, _| who.contains(i));
@@ -319,9 +323,8 @@ fn safety(b: &mut Battle, o: usize, c: Nasti) {
     hold_protect(b, o, &who, c.ranged_protect);
     for i in who {
         if c.sp_period > 0. {
-            let next = workshop(b, o).sp_due.entry(i).or_insert(now + c.sp_period);
-            if now + 1e-9 >= *next {
-                *next += c.sp_period;
+            let next = workshop(b, o).sp_due.entry(i).or_insert_with(|| Cadence::delayed(c.sp_period).starting(now));
+        if next.due(now) {
                 if sp_below_cost(b, i) {
                     b.gain_skill_points(i, 1., SpSource::Talent, SpGainOptions::default());
                 }
@@ -408,7 +411,7 @@ fn start_inspectors(b: &mut Battle, o: usize, c: Nasti) {
     w.cast += 1;
     let cast = w.cast;
     let still_on = move |b: &mut Battle| b.actors()[o].active && workshop(b, o).cast == cast;
-    b.every_owned_effect(o, c.shield_period, false, move |b| {
+    b.schedule_periodic(Cadence::delayed(c.shield_period), Some(o), move |b| {
         if !still_on(b) {
             return false;
         }
@@ -425,7 +428,7 @@ fn start_inspectors(b: &mut Battle, o: usize, c: Nasti) {
         for &i in &list {
             inspector_pulse(b, i, o, c);
         }
-        b.every_owned_effect(o, period, false, move |b| {
+        b.schedule_periodic(Cadence::delayed(period), Some(o), move |b| {
             if !still_on(b) {
                 return false;
             }
@@ -548,7 +551,7 @@ pub(super) fn install(h: &mut Hooks) {
         }) = b.actors()[i].unit_config::<Device>().copied()
             && let Some((o, &c)) = summon_owner_config::<Nasti>(b, i)
         {
-            b.every_owned_effect(i, 1., false, move |b| {
+            b.schedule_periodic(Cadence::delayed(1.), Some(i), move |b| {
                 if up(b, i) {
                     build_tick(b, i, o, c, sp, heal, loss);
                 }
@@ -625,18 +628,15 @@ pub(super) fn install(h: &mut Hooks) {
         }
         let list: Vec<_> = devices(b, o).collect();
         for i in list {
-            b.withdraw_token(i);
+            if device_state(b, i).level < 3 {
+                b.withdraw_token(i);
+            }
         }
         let key = format!("nasti:shield:{}", o + 1);
         for i in allies(b) {
             b.actor_mut(i).remove(&key);
         }
         b.actor_mut(o).remove(SELF_SHIELD);
-        if let Some(p) = workshop(b, o).platform
-            && device_state(b, p).level < 3
-        {
-            b.knock_out(p);
-        }
     });
     h.on_skill_open.on(0, false, |b, i, _| {
         if let Some(&c) = b.actors()[i].unit_config::<Nasti>() {
@@ -755,10 +755,9 @@ pub(super) fn install(h: &mut Hooks) {
             }
             if !d.active {
                 d.active = true;
-                d.next_loss = now + 1.;
+                d.next_loss = Some(Cadence::delayed(1.).starting(now));
             }
-            if now + 1e-9 >= d.next_loss {
-                d.next_loss += 1.;
+            if d.next_loss.as_mut().is_some_and(|s| s.due(now)) {
                 if loss > 0. {
                     b.lose_hp(i, b.actors()[i].max_hp() * loss, Some(i), &["device"]);
                 }

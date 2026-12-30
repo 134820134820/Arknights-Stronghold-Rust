@@ -1,3 +1,5 @@
+use simcore_engine::engine::Cadence;
+use simcore_engine::engine::Beat;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, TileCoverage};
@@ -55,10 +57,7 @@ struct Path {
 }
 
 #[derive(Debug)]
-struct Beam {
-    time: f64,
-    next: f64,
-}
+struct Beam(Option<Beat>);
 
 pub(super) fn configure(
     u: &mut UnitContent,
@@ -168,7 +167,7 @@ fn path(b: &Battle, unit: usize, beam: bool, reach: usize) -> Path {
         path.tiles.push(pos);
         if let Some(j) = b.ally_occupying_tile(pos) {
             let a = &b.actors()[j];
-            if a.key() == RELAY && a.summon_owner() == Some(unit) {
+            if a.key() == RELAY {
                 reach = reach.saturating_add(RELAY_REACH);
                 path.relays.push(path.tiles.len() - 1);
             } else if !beam || !a.is_operator() {
@@ -285,8 +284,12 @@ fn sample(b: &mut Battle, unit: usize, v: f64) {
     b.lease_on(&targets, SAMPLING, unit, v, || json!({"resIgnoreFlat":v}));
 }
 
-fn skill_damage(b: &mut Battle, unit: usize, enemy: usize, scale: f64, tag: &'static str) {
-    let mut hit = DamageEvent::new(Some(unit), DamageType::Arts, b.actors()[unit].s.atk * scale);
+fn skill_damage(b: &mut Battle, unit: usize, enemy: usize, scale: f64, tag: &'static str, path: DamagePath) {
+    let mut hit = DamageEvent::classified(
+        Some(unit), DamageType::Arts, b.actors()[unit].s.atk * scale,
+        path,
+        AttackType::Normal,
+    );
     hit.is_skill = true;
     hit.tags = vec!["skill", tag];
     b.deal_damage(enemy, hit);
@@ -300,12 +303,8 @@ fn pulse_beam(b: &mut Battle, unit: usize, scale: f64, interval: f64) {
     let Some(beam) = b.actor_mut(unit).content_mut().get_mut::<Beam>() else {
         return;
     };
-    beam.time += dt;
-    let mut pulses = 0;
-    while beam.time >= beam.next - 1e-6 && pulses < STEP_BUDGET {
-        beam.next += interval;
-        pulses += 1;
-    }
+    let Some(clock) = &mut beam.0 else { return };
+    let pulses = clock.advance_many(dt, Cadence::delayed(interval), STEP_BUDGET);
     for _ in 0..pulses {
         if !b.actors()[unit].alive || !b.actors()[unit].active {
             break;
@@ -317,7 +316,7 @@ fn pulse_beam(b: &mut Battle, unit: usize, scale: f64, interval: f64) {
 fn beam_hit(b: &mut Battle, unit: usize, scale: f64) {
     let tiles: Vec<_> = b.range_tiles_of(unit).collect();
     for enemy in b.enemies_on_tiles(&tiles, TileCoverage::Occupied, true) {
-        skill_damage(b, unit, enemy, scale, "aphris:beam");
+        skill_damage(b, unit, enemy, scale, "aphris:beam", DamagePath::Melee);
     }
 }
 
@@ -411,10 +410,7 @@ pub(super) fn install(h: &mut Hooks) {
                 }
             }
             // the beam waits for its spell
-            Mode::Beam { .. } => b.actor_mut(unit).content_mut().insert(Beam {
-                time: 0.,
-                next: f64::INFINITY,
-            }),
+            Mode::Beam { .. } => b.actor_mut(unit).content_mut().insert(Beam(None)),
             Mode::Chaos { charge, .. } => {
                 if charge > 0. {
                     let mut buff = Buff::new(CHARGE, Value::Null);
@@ -435,12 +431,12 @@ pub(super) fn install(h: &mut Hooks) {
     // S2 hits when the cast fires and every interval after.
     h.on_skill_spell.on(0, false, |b, unit, _| {
         if let Some(Kit {
-            mode: Mode::Beam { scale, interval },
+            mode: Mode::Beam { scale, .. },
             ..
         }) = cfg(b, unit)
         {
             beam_hit(b, unit, scale);
-            b.actor_mut(unit).content_mut().insert(Beam { time: 0., next: interval });
+            b.actor_mut(unit).content_mut().insert(Beam(Some(Beat::default())));
         }
     });
     h.on_skill_tick.on_kit::<Kit>(|b, unit, _| {
@@ -457,7 +453,7 @@ pub(super) fn install(h: &mut Hooks) {
             targets.clear();
         }
     });
-    h.on_main_attack_hit.on(0, false, |b, unit, enemy, hit| {
+    h.on_attack_buffs.on(0, false, |b, unit, enemy, hit| {
         let Some(Kit {
             mode:
                 Mode::Chaos {
@@ -496,7 +492,7 @@ pub(super) fn install(h: &mut Hooks) {
             if !b.actors()[enemy].alive || extra_scale <= 0. {
                 break;
             }
-            skill_damage(b, unit, enemy, extra_scale, "aphris:relay");
+            skill_damage(b, unit, enemy, extra_scale, "aphris:relay", DamagePath::NotApplicable);
         }
     });
     // S3's ending effect runs before the skill's modifiers are removed.

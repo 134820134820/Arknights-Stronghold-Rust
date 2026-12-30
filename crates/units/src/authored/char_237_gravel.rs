@@ -1,6 +1,7 @@
+use simcore_engine::engine::{BuffTicker, Cadence};
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, BuffTicker};
+use simcore_engine::engine::{Actor, Battle, Buff};
 
 pub(super) const SKILLS: &[&str] = &["skchr_gravel_1", "skchr_gravel_2"];
 const SHADOW: &str = "gravel:shadow";
@@ -87,9 +88,8 @@ fn install_gravel(b: &mut Battle, i: usize) {
             b.actor_mut(i).content_mut().get_or_default::<SecondHit>().0 = false;
         }
     });
-    h.on_damage_hit.on_owned(i, 0, false, |b, _, hit| {
-        let i = b.hook_owner().unwrap();
-        if hit.is_attack && hit.source == Some(i) {
+    h.on_damage_hit.from_unit(i, 0, false, |b, i, _, hit| {
+        if hit.is_attack() {
             let a = b.actor_mut(i);
             hit.multiplier *= 0.5;
             let second = &mut a.content_mut().get_or_default::<SecondHit>().0;
@@ -106,24 +106,19 @@ fn install_gravel(b: &mut Battle, i: usize) {
     };
     b.hold_aura_on(i, Watch::ANYONE, move |b| {
         let on = b.actors()[i].alive && !b.actors()[i].hidden;
+        let allies = b.aura_allies(i, AURA, on, |b, j| {
+            let a = &b.actors()[j];
+            a.unit_content().is_some_and(|d| {
+                a.unit_config::<Gravel>().map_or(d.stats.cost, |g| g.original_cost) <= limit
+            })
+        });
         let all = 0..b.actors().len();
         b.lease_strongest(
             all,
             AURA,
             i,
             aid,
-            |b, j| {
-                let a = &b.actors()[j];
-                on && a.alive
-                    && !a.is_enemy()
-                    && !a.is_device()
-                    && (j == i || !a.is_isolated())
-                    && a.unit_content().is_some_and(|d| {
-                        a.unit_config::<Gravel>()
-                            .map_or(d.stats.cost, |g| g.original_cost)
-                            <= limit
-                    })
-            },
+            |_, j| allies.contains(&j),
             |_, _| json!({"defPct":aid}),
         );
     });
@@ -144,12 +139,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         if skill.duration > 0. {
             buff.left = skill.duration;
-            buff.ticker = Some(BuffTicker {
-                interval: 1.,
-                acc: 0.,
-                data: 0.,
-                tick: decay,
-            });
+            buff.ticker = Some(Cadence::delayed(1.).ticker(0., decay));
             a.put(buff);
         }
     });

@@ -1,8 +1,8 @@
 // The pipe and string leaders and their gold and dark echoes.
 use super::echo::{self, Form};
-use super::helpers::{area_allies, aspd_floor, elem, hurt, most_hated};
+use super::helpers::{area_allies, aspd_floor, elem, missile, most_hated};
 use super::*;
-use simcore_engine::engine::EnemyShotTarget;
+use simcore_engine::engine::{EnemyShotTarget, Payload};
 use simcore_model::{clip::playback_scale, projectile_flight::flight};
 
 // Both of the pipe's attacks fire three shots 0.25 s apart, counted from the first attack event of the
@@ -16,13 +16,16 @@ fn shoot(
     i: usize,
     target: usize,
     form: Form,
-    on_hit: impl Fn(&mut Battle, Option<usize>, f64, f64) + 'static,
+    on_hit: impl Fn(&mut Battle, Payload, Option<usize>, f64, f64) + 'static,
 ) {
     let projectile = match form {
         Form::Gold => "projectile_enemy_acdumm",
         Form::Dark => "projectile_enemy_acduml",
     };
-    b.enemy_projectile(i, EnemyShotTarget::Homing(target), flight(projectile).speed, true, on_hit);
+    let bolt = b.payload(i);
+    b.enemy_projectile(i, EnemyShotTarget::Homing(target), flight(projectile).speed, true, move |b, hit, x, y| {
+        on_hit(b, bolt, hit, x, y);
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -70,10 +73,12 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 
 #[derive(Debug)]
 struct Pipe {
-    acc: f64,
+    acc: Beat,
     attack: f64,
     held_until: f64,
-    low: bool,
+    poll: Beat,
+    low: Option<bool>,
+    evading: bool,
     sp: f64,
     left: f64,
 }
@@ -132,7 +137,7 @@ fn normal_attack(b: &mut Battle, i: usize, target: usize, form: Form, echo_targe
         Form::Dark => 3,
     };
     let now = b.time();
-    b.actor_mut(i).record_attack(now);
+    let attack = b.begin_enemy_attack(i, DamageType::Arts);
     let (clip, event) = attack_clip(form);
     // Of the four attacks only the string's at an operator is not stretched by a slowdown.
     let a = &b.actors()[i];
@@ -147,20 +152,16 @@ fn normal_attack(b: &mut Battle, i: usize, target: usize, form: Form, echo_targe
             if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), now) {
                 return;
             }
-            shoot(b, i, target, form, move |b, reached, x, y| {
-                let area: Vec<_> = area_allies(b, i, x, y, shot_radius(form)).collect();
+            shoot(b, i, target, form, move |b, bolt, reached, x, y| {
+                let area: Vec<_> = area_allies(b, bolt.source(b), x, y, shot_radius(form)).collect();
                 let primary = reached.filter(|&j| !echo_target && !b.actors()[j].is_hidden());
                 let targets = primary
                     .into_iter()
-                    .chain(area.into_iter().filter(|&j| Some(j) != primary));
+                    .chain(area.into_iter().filter(|&j| Some(j) != primary))
+                    .chain(reached.filter(|_| echo_target));
                 for j in targets {
-                    let mut event =
-                        DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack());
-                    event.is_attack = true;
+                    let event = attack.bind(bolt.hit(b, DamageType::Arts, bolt.attack(b), DamagePath::Ranged, AttackType::Normal));
                     b.deal_damage(j, event);
-                }
-                if echo_target && let Some(echo) = reached {
-                    echo::echo_hit(b, echo);
                 }
             });
         });
@@ -193,30 +194,32 @@ fn pipe_skill(b: &mut Battle, i: usize, echo: usize, splash: f64, ratio: f64) {
             if !b.actors()[echo].is_alive() {
                 return;
             }
-            shoot(b, i, echo, Form::Dark, move |b, reached, x, y| {
-                pipe_burst(b, i, (x, y), splash, ratio);
-                if let Some(echo) = reached {
-                    echo::echo_hit(b, echo);
-                }
-            });
+            shoot(b, i, echo, Form::Dark, move |b, bolt, reached, x, y| pipe_burst(b, bolt, reached, (x, y), splash, ratio));
         });
     }
 }
 
-fn pipe_burst(b: &mut Battle, i: usize, (x, y): (f64, f64), splash: f64, ratio: f64) {
-    let targets: Vec<_> = area_allies(b, i, x, y, shot_radius(Form::Dark)).collect();
-    for &target in &targets {
-        hurt(b, Some(i), target, b.actors()[i].attack(), DamageType::Arts);
+fn note(b: &mut Battle, bolt: Payload, target: usize, ratio: f64) {
+    missile(b, bolt, target, 1., DamageType::Arts);
+    if let Some(i) = bolt.source(b) {
         elem(b, i, target, b.actors()[i].attack() * ratio, "apoptosis");
     }
-    for target in targets {
+}
+
+fn pipe_burst(b: &mut Battle, bolt: Payload, echo: Option<usize>, (x, y): (f64, f64), splash: f64, ratio: f64) {
+    let targets: Vec<_> = area_allies(b, bolt.source(b), x, y, shot_radius(Form::Dark)).collect();
+    for &target in &targets {
+        note(b, bolt, target, ratio);
+    }
+    for target in targets.into_iter().chain(echo) {
+        let Some(i) = bolt.source(b) else { break };
         let (x, y) = b.actors()[target].position();
         for j in 0..b.actors().len() {
             let a = &b.actors()[j];
             if a.is_default_ally()
                 && a.is_alive()
                 && !a.is_hidden()
-                // The circle tests each enemy's centre, unlike the projectile that picked the primary targets.
+                // The circle checks each enemy's centre.
                 && a.centre_in_circle(x, y, splash)
             {
                 super::helpers::elem_ignoring_select(
@@ -229,6 +232,9 @@ fn pipe_burst(b: &mut Battle, i: usize, (x, y): (f64, f64), splash: f64, ratio: 
             }
         }
     }
+    if let Some(echo) = echo {
+        missile(b, bolt, echo, 1., DamageType::Arts);
+    }
 }
 
 // One area strike around the echo, which then turns dark.
@@ -239,14 +245,14 @@ fn string_skill(b: &mut Battle, i: usize, echo: usize, ratio: f64) {
         if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), started) || !b.actors()[echo].is_alive() {
             return;
         }
-        shoot(b, i, echo, Form::Gold, move |b, reached, x, y| {
-            let targets: Vec<_> = area_allies(b, i, x, y, shot_radius(Form::Gold)).collect();
+        shoot(b, i, echo, Form::Gold, move |b, bolt, reached, x, y| {
+            let targets: Vec<_> = area_allies(b, bolt.source(b), x, y, shot_radius(Form::Gold)).collect();
             for target in targets {
-                hurt(b, Some(i), target, b.actors()[i].attack(), DamageType::Arts);
-                elem(b, i, target, b.actors()[i].attack() * ratio, "apoptosis");
+                note(b, bolt, target, ratio);
             }
             if let Some(echo) = reached {
                 echo::set_echo_form(b.actor_mut(echo), Form::Dark);
+                missile(b, bolt, echo, 1., DamageType::Arts);
             }
         });
     });
@@ -263,18 +269,18 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
         return;
     };
     state.sp = p.max_sp.min(state.sp + dt * p.increment);
-    let changed = state.low != low;
+    let changed = state.poll.advance(dt, Cadence::delayed(0.5)) && state.low != Some(low);
     if changed {
-        state.low = low;
-        state.acc = 0.;
+        state.low = Some(low);
+        state.acc.reset();
     }
-    state.acc += dt;
-    let summon_ready = state.acc >= if low { p.low } else { p.high };
-    if summon_ready {
-        state.acc = 0.;
-    }
-    if changed {
-        if low && p.dodge > 0. {
+    let summon_ready = !changed && state.low.is_some_and(|band| {
+        state.acc.advance(dt, Cadence::delayed(if band { p.low } else { p.high }))
+    });
+    let evade = low && p.dodge > 0.;
+    if state.evading != evade {
+        state.evading = evade;
+        if evade {
             let mut buff = Buff::new(
                 "boss:pipeEvade",
                 json!({"dodgePhys":p.dodge,"dodgeArts":p.dodge}),
@@ -303,8 +309,7 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
         let target = if echoes.is_empty() {
             most_hated(b, i).first().copied()
         } else {
-            // The most hated echo: the taunts are equal, so the latest one.
-            echoes.iter().copied().max_by_key(|&j| b.actors()[j].aggro_order())
+            echoes.iter().copied().reduce(|best, j| if b.enemy_hatred(j) > b.enemy_hatred(best) + 0.1 { j } else { best })
         };
         if let Some(target) = target {
             let Some(state) = b.actor_mut(i).content_mut().get_mut::<Pipe>() else {
@@ -342,10 +347,12 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         aspd_floor(a, p.raw_zero_aspd, 0.);
         a.content_mut().insert(Pipe {
-            acc: 0.,
+            acc: Beat::default(),
             attack: f64::INFINITY,
             held_until: 0.,
-            low: false,
+            poll: Beat::default(),
+            low: None,
+            evading: false,
             sp: p.initial_sp,
             left: p.initial,
         });

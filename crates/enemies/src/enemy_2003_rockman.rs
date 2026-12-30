@@ -30,36 +30,23 @@ pub(super) const HOOKS: Hooks = Hooks {
         if skill.is_null() || left > 1e-9 || !can_cast_skill(e, b.time(), "StunAttack") {
             return None;
         }
-        let target = b
-            .enemy_skill_targets(i, p.radius)
-            .into_iter()
-            .find(|&j| !b.actors()[j].flag(Flag::Stun))?;
+        let awake = b.enemy_skill_targets(i, p.radius).into_iter().filter(|&j| !b.actors()[j].flag(Flag::Stun));
+        let target = helpers::nearest(b, i, awake)?;
         let scale = num(&skill["bb"], "atk_scale", 1.);
         let stun = num(&skill["bb"], "stun", 0.);
         let e = b.actor_mut(i);
         begin_skill(e, "StunAttack", num(skill, "cooldown", 0.), Cast::Clip(CLIP).seconds(e));
         // The stone leaves 1.067 s into the cast and flies at speed 10.
         on_skill_event(b, i, "StunAttack", Cast::Clip(CLIP).at(&b.actors()[i], 32. / 30.), move |b| {
-        b.enemy_projectile(
-            i,
-            EnemyShotTarget::Homing(target),
-            10.,
-            false,
-            move |b, target, _, _| {
-                if let Some(j) = target.filter(|&j| b.actors()[j].is_alive()) {
-                    helpers::hurt(
-                        b,
-                        Some(i),
-                        j,
-                        b.actors()[i].attack() * scale,
-                        DamageType::Phys,
-                    );
+            let shot = b.payload(i);
+            b.enemy_projectile(i, EnemyShotTarget::Homing(target), 10., false, move |b, target, _, _| {
+                if let Some(j) = target {
+                    helpers::missile(b, shot, j, scale, DamageType::Phys);
                     if b.actors()[j].is_alive() {
-                        b.status(i, j, Status::Stun, stun);
+                        shot.status(b, j, Status::Stun, stun);
                     }
                 }
-            },
-        );
+            });
         });
         Some(CLIP)
     }),

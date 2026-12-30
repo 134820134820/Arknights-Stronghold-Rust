@@ -28,7 +28,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     spawn: Some(|battle, i, ability| {
         let &Params { def, res, interval, layers } = ability.config().unwrap();
         let mut held = 0.;
-        battle.every_owned_effect(i, interval, false, move |battle| {
+        battle.schedule_periodic(Cadence::delayed(interval), Some(i), move |battle| {
             held += 1.;
             let mut shield = Buff::new("ab:coldShield", json!({"defPct": def * held, "resFlat": res * held}));
             shield.persist = true;

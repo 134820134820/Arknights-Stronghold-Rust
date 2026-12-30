@@ -63,7 +63,7 @@ fn finish(actor: &mut Actor, p: &Params) {
     state.form2 = true;
     state.cross_left = num(&p.skills[CROSS], "initCooldown", 0.);
     set_skill_timer(actor, SHIELD, num(&p.skills[1], "initCooldown", 0.));
-    let mut buff = Buff::new("ab:xiReborn", json!({"atkPct": p.attack}));
+    let mut buff = Buff::new("ab:xiReborn", json!({"atkPct": p.attack, "maxTargets": 1}));
     buff.persist = true;
     actor.put(buff);
     actor.finish_enemy_rebirth(1.);
@@ -122,15 +122,11 @@ fn shield_burst(battle: &mut Battle, i: usize, skill: &Value) -> f64 {
         let (x, y) = battle.actors()[i].position();
         let targets: Vec<_> = area_allies(battle, i, x, y, radius).collect();
         for j in targets {
-            hit(battle, i, j, scale);
+            let amount = battle.actors()[i].attack() * scale;
+            hurt(battle, Some(i), j, amount, DamageType::Arts, DamagePath::Melee, AttackType::Splash);
         }
     });
     cast
-}
-
-fn hit(battle: &mut Battle, i: usize, j: usize, scale: f64) {
-    let amount = battle.actors()[i].attack() * scale;
-    hurt(battle, Some(i), j, amount, DamageType::Arts);
 }
 
 fn cross(battle: &mut Battle, i: usize, center: usize, scale: f64) {
@@ -144,7 +140,8 @@ fn cross(battle: &mut Battle, i: usize, center: usize, scale: f64) {
         })
         .collect();
     for j in targets {
-        hit(battle, i, j, scale);
+        let amount = battle.actors()[i].attack() * scale;
+        hurt(battle, Some(i), j, amount, DamageType::Arts, DamagePath::Ranged, AttackType::Splash);
     }
 }
 
@@ -272,10 +269,10 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         Some(clip)
     }),
-    dealt: Some(|battle, i, j, _, event, _| {
-        let actor = &battle.actors()[i];
-        if actor.content().get::<Xi>().is_some_and(|x| x.form2) {
-            helpers::double_hit(battle, i, j, event.kind, 0.);
+    // A lone target takes both shots.
+    prepare_strike: Some(|battle, i, _, targets, profile| {
+        if targets.len() == 1 && battle.actors()[i].content().get::<Xi>().is_some_and(|x| x.form2) {
+            profile.hits = 2;
         }
     }),
     ..Hooks::EMPTY

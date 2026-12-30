@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Battle, Flag, HealOptions, StatusEvent};
+use simcore_engine::engine::{Battle, HealOptions, StatusEvent};
 #[derive(Debug)]
 struct Quake(Vec<[i32; 2]>, f64);
 #[derive(Debug)]
@@ -50,21 +50,16 @@ pub(super) fn configure(
     Ok(())
 }
 
-fn quake(b: &mut Battle, i: usize) -> bool {
+fn quake(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
-    if !a.active || !a.content.get::<Pending>().is_some_and(|p| p.0) {
-        return false;
-    }
     let Some(Quake(grid, seconds)) = a.unit_config::<Branch>().and_then(|c| c.quake.as_ref())
     else {
-        return false;
+        return;
     };
     let (targets, duration) = (b.grid_targets(i, grid, true), *seconds);
-    b.actor_mut(i).content_mut().get_or_default::<Pending>().0 = false;
     for j in targets {
         b.status(i, j, Status::Tremble, duration);
     }
-    true
 }
 pub(super) fn install(h: &mut Hooks) {
     h.on_skill_open.on(0, false, |b, i, k| {
@@ -73,22 +68,9 @@ pub(super) fn install(h: &mut Hooks) {
         } else if let Some(c) = b.actors()[i].unit_config::<Branch>()
             && c.resistance > 0.
         {
-            let mut event = StatusEvent::new(Status::Resist, b.actors()[i].time_left);
+            let mut event = StatusEvent::new(Status::Resist, b.actors()[i].time_left());
             event.value = Some(c.resistance);
             b.apply_status(Some(i), i, event);
-        }
-    });
-    h.on_skill_tick.on_kit::<Branch>(|b, i, k| {
-        let a = &b.actors()[i];
-        if k.id == SKILLS[1]
-            && a.attack_cooldown() <= 0.
-            && a.alive
-            && !a.hidden
-            && !a.flag(Flag::Stun)
-            && !a.flag(Flag::Disarm)
-            && quake(b, i)
-        {
-            b.actor_mut(i).start_attack_interval();
         }
     });
 }
@@ -100,16 +82,21 @@ fn install_branch(b: &mut Battle, i: usize) {
         c.heal_ratio > 0.,
         c.blocked_scale.is_some(),
     );
-    let h = b.hooks_mut();
     if quake_enabled {
-        h.on_before_attack_launch
-            .on_owned(i, 0, false, |b, i, targets, _| {
-                if b.hook_owner() == Some(i) && quake(b, i) {
-                    targets.clear();
-                    b.actor_mut(i).start_attack_interval();
-                }
-            });
+        // FirstAttack is an owner action even with an empty attack grid.
+        b.set_attack_action(i, |b, i| {
+            let a = &b.actors()[i];
+            if !a.active || !a.content.get::<Pending>().is_some_and(|p| p.0) {
+                return true;
+            }
+            b.begin_owner_action(i, quake);
+            if b.actors()[i].in_attack_state(b.time()) {
+                b.actor_mut(i).content_mut().get_or_default::<Pending>().0 = false;
+            }
+            false
+        });
     }
+    let h = b.hooks_mut();
     if heal {
         h.on_skill_end.on_owned(i, 0, false, |b, i, emits| {
             if emits && b.hook_owner() == Some(i) && b.actors()[i].alive {
@@ -125,7 +112,7 @@ fn install_branch(b: &mut Battle, i: usize) {
         });
     }
     if blocked {
-        h.on_damage_hit.on_owned(i, 0, false, |b, i, hit| {
+        h.on_damage_hit.to_unit(i, 0, false, |b, i, hit| {
             if b.hook_owner() == Some(i)
                 && hit.source.is_some_and(|j| b.actors()[j].blocker == Some(i))
             {

@@ -20,7 +20,6 @@ pub(super) const SKILLS: &[&str] = &["skchr_siege2_1", "skchr_siege2_2", "skchr_
 #[derive(Clone, Debug)]
 struct Siege {
     mode: u8,
-    default: bool,
     area: Range,
     hit_area: Range,
     scale: f64,
@@ -63,7 +62,6 @@ pub(super) fn configure(
     let normal = n(t1, "not_combat_normal", n(t1, "not_combat", 0.));
     u.kit_config = Some(std::sync::Arc::new(Siege {
         mode,
-        default: d["loadout"]["skillIsDefault"] != false,
         area,
         hit_area: sk_grid.clone().unwrap_or_else(|| CROSS.to_vec()),
         scale: n(bb, "atk_scale", 0.),
@@ -110,17 +108,16 @@ pub(super) fn configure(
 }
 fn hold(b: &mut Battle, i: usize, c: &Siege) {
     let alive = b.actors()[i].alive;
-    let mut allies = Vec::new();
-    if alive {
-        allies = b.side_units_in_grid(i, Some(&c.area), Some(false), 0, false);
-        allies.retain(|&j| !b.actors()[j].device && (j == i || !b.actors()[j].flag(Flag::Isolated)));
-        if !allies.contains(&i) {
-            allies.push(i);
-        }
+    let area = if alive { b.side_units_in_grid(i, Some(&c.area), Some(false), 0, false) } else { Vec::new() };
+    let mut allies = b.aura_allies(i, "siege2:sigh", alive, |_, j| area.contains(&j));
+    if alive && !allies.contains(&i) {
+        allies.push(i);
     }
     let n = allies.len().saturating_sub(1);
     if c.dr > 0. {
-        b.lease_on(&allies, "siege2:sigh", i, c.dr, || json!({"physTakenMul":1.-c.dr}));
+        b.hold_stats(i, "siege2:self", alive.then_some([(Attr::PhysTakenMul, 1. - c.dr)]));
+        allies.retain(|&j| j != i);
+        b.lease_on(&allies, "siege2:sigh", i, simcore_engine::engine::Grant::unranked(c.dr), || json!({"physTakenMul":1.-c.dr}));
     }
     let kings = n > 0 && c.atk != 0.;
     b.hold_stats(i, "siege2:kings", kings.then(|| [(Attr::AtkPct, c.atk*n as f64)]));
@@ -142,7 +139,7 @@ fn hold(b: &mut Battle, i: usize, c: &Siege) {
 }
 fn install_owned(b: &mut Battle, i: usize) {
     let c = b.actors()[i].unit_config::<Siege>().unwrap().clone();
-    if c.default {
+    if c.mode == 3 {
         b.hooks_mut().on_tick.watch(i, Watch::ANYONE, |b, _| {
             let i = b.hook_owner().unwrap();
             let a = &b.actors()[i];
@@ -150,23 +147,19 @@ fn install_owned(b: &mut Battle, i: usize) {
                 return;
             }
             let c = a.unit_config::<Siege>().unwrap();
-            let mut keys = Vec::new();
-            for j in b.side_units_in_grid(i, Some(&c.area), Some(false), 0, false) {
-                for &k in b.actors()[j].blocked_enemies() {
-                    if b.actors()[k].alive {
-                        let (r, c) = b.actors()[k].tile();
-                        keys.push((r, c));
-                    }
-                }
-            }
-            b.set_extra_range(i, keys);
+            let blocked = b
+                .side_units_in_grid(i, Some(&c.area), Some(false), 0, false)
+                .into_iter()
+                .flat_map(|j| b.actors()[j].blocked_enemies().iter().copied())
+                .filter(|&k| b.actors()[k].alive)
+                .collect();
+            b.set_reached_targets(i, blocked);
         });
     }
     b.hooks_mut()
         .on_damage_taken
-        .on_owned(i, 0, false, |b, j, e, _| {
-            let i = b.hook_owner().unwrap();
-            if e.source != Some(i) || !b.actors()[j].is_field_enemy() {
+        .from_unit(i, 0, false, |b, i, j, _, _| {
+            if !b.actors()[j].is_field_enemy() {
                 return;
             }
             let Some(c) = b.actors()[i].unit_config::<Siege>() else {
@@ -217,7 +210,7 @@ fn install_owned(b: &mut Battle, i: usize) {
                 let Some(c) = b.actors()[i].unit_config::<Siege>().filter(|c| c.mode == 3) else {
                     return;
                 };
-                let life = b.actors()[i].time_left;
+                let life = b.actors()[i].time_left();
                 for p in b.free_ground_tiles_in_grid(i, &c.area, false) {
                     if let Some(j) = b.spawn_kit_token(i, LION, p, lion) {
                         if life > 0. && life.is_finite() {
@@ -239,7 +232,7 @@ fn install_owned(b: &mut Battle, i: usize) {
                     for j in b.bound_skill_tokens(i) {
                         b.withdraw_token(j);
                     }
-                    b.set_extra_range(i, vec![]);
+                    b.set_reached_targets(i, vec![]);
                 }
             });
     }
@@ -256,9 +249,13 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let scale = c.scale;
         for j in b.side_units_in_grid(i, Some(&c.hit_area), Some(true), 0, false) {
-            if b.actors()[j].alive && !b.actors()[j].is_flying() {
+            if b.actors()[j].is_selectable_foe() && !b.actors()[j].is_flying() {
                 let mut e =
-                    DamageEvent::new(Some(i), DamageType::True, b.actors()[i].s.atk * scale);
+                    DamageEvent::classified(
+                        Some(i), DamageType::True, b.actors()[i].s.atk * scale,
+                        DamagePath::Melee,
+                        AttackType::Normal,
+                    );
                 e.is_skill = true;
                 e.tags = vec!["skill"];
                 b.deal_damage(j, e);

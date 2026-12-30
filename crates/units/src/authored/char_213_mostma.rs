@@ -1,12 +1,11 @@
+use simcore_engine::engine::{Beat, Cadence};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, DamageEvent, PushDirection, Grant};
-use std::collections::HashSet;
 
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", "skchr_mostma_2", "skchr_mostma_3"];
 
 // Seconds between aura refreshes, and the lifetime of each refreshed buff.
-
 
 const SP_AURA: &str = "aura:spRecovery";
 
@@ -23,10 +22,8 @@ struct Mostima {
 
 #[derive(Debug, Default)]
 struct TimeLock {
-    /// Seconds to the next damage, from the spell on.
-    wait: f64,
+    wait: Beat,
     done: bool,
-    locked: HashSet<usize>,
 }
 
 pub(super) fn configure(
@@ -34,6 +31,7 @@ pub(super) fn configure(
     d: &Value,
     s: &mut SkillContent,
 ) -> Result<(), String> {
+    u.mode_auras = &[SP_AURA];
     let bb = &d["skill"]["bb"];
     if let Some(g) = grid(&d["moduleRange"]) {
         u.range = g;
@@ -80,22 +78,17 @@ fn sp_aura(b: &mut Battle, i: usize, c: Mostima) {
     let source = &b.actors()[i];
     let on = source.is_alive() && !source.is_hidden();
     let owner = source.field_seat();
+    let casters = b.aura_allies(i, SP_AURA, on, |b, j| {
+        let a = &b.actors()[j];
+        a.field_seat() == owner && a.profession() == Some("CASTER")
+    });
     let all = 0..b.actors().len();
     b.lease_strongest_by(
         all,
         SP_AURA,
         i,
-        |b, j| {
-            let a = &b.actors()[j];
-            // Reading an ally as a target reads its stats first.
-            let casts = on
-                && a.is_alive()
-                && !a.is_enemy()
-                && !a.device
-                && a.field_seat() == owner
-                && (j == i || !a.is_isolated())
-                && a.profession() == Some("CASTER");
-            casts.then(|| if j == i { c.personal_sp.max(c.sp_recovery) } else { c.sp_recovery })
+        |_, j| {
+            casters.contains(&j).then(|| if j == i { c.personal_sp.max(c.sp_recovery) } else { c.sp_recovery })
         },
         |_, _, value| json!({"spRecoveryFlat": value}),
     );
@@ -136,26 +129,19 @@ fn time_lock_tick(b: &mut Battle, i: usize, scale: f64) {
     if b.actors()[i].spell_pending() {
         return;
     }
-    let left = b.actors()[i].time_left;
-    for j in enemies_on_range(b, i) {
-        if b.actor_mut(i)
-            .content_mut()
-            .get_or_default::<TimeLock>()
-            .locked
-            .insert(j)
-        {
-            b.status(i, j, Status::Stun, left.max(0.01));
-        }
-    }
+    let left = b.actors()[i].time_left();
     let clock = b.actor_mut(i).content_mut().get_or_default::<TimeLock>();
-    clock.wait -= dt;
-    if clock.done || clock.wait > 1e-9 {
+    if clock.done || !clock.wait.at_frame_start(dt, Cadence::immediate(1.)) {
         return;
     }
-    clock.wait = 1.;
     clock.done = left <= 1.;
     for j in enemies_on_range(b, i) {
-        let mut hit = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].s.atk * scale);
+        b.status(i, j, Status::Stun, 1.);
+        let mut hit = DamageEvent::classified(
+            Some(i), DamageType::Arts, b.actors()[i].s.atk * scale,
+            DamagePath::Melee,
+            AttackType::Normal,
+        );
         hit.is_skill = true;
         hit.tags = vec!["skill", "timeLock"];
         b.deal_damage(j, hit);
@@ -178,8 +164,8 @@ fn install_mostima(b: &mut Battle, i: usize) {
                 *b.actor_mut(i).content_mut().get_or_default::<TimeLock>() = TimeLock::default();
             }
         });
-        h.on_skill_tick.on_owned(i, 0, false, |b, i, s| {
-            if b.hook_owner() == Some(i) && s.id == "skchr_mostma_2" {
+        h.on_skill_tick.for_unit(i, |b, i, s| {
+            if s.id == "skchr_mostma_2" {
                 let scale = b.actors()[i]
                     .unit_config::<Mostima>()
                     .unwrap()
@@ -189,7 +175,7 @@ fn install_mostima(b: &mut Battle, i: usize) {
         });
     }
     if third {
-        h.on_main_attack_hit
+        h.on_attack_buffs
             .on_owned(i, 0, false, |b, i, j, impact| {
                 if b.hook_owner() == Some(i) && impact.is_skill() {
                     let force = b.actors()[i].unit_config::<Mostima>().unwrap().push_force;

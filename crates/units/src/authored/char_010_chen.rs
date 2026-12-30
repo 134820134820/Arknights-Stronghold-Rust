@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, SpGainOptions, SpSource};
 
 const S1: &str = "skchr_chen_1";
 const S2: &str = "skchr_chen_2";
@@ -43,7 +43,6 @@ struct Chen {
     scale: f64,
     max_targets: usize,
     stun: f64,
-    skill_mul: f64,
     sp_interval: f64,
     sp: f64,
     self_sp: f64,
@@ -66,6 +65,7 @@ pub(super) fn configure(
     let t1 = &d["namedTalents"][1]["bb"];
     let tb = &d["traitBb"];
     let interval = n(t0, "interval", 0.);
+    unit.install_owned_hooks = Some(install_talent);
     let sp = n(t0, "sp", 0.);
     // At this module stage the module's own SP gain merges into 呵斥, with the same interval and SP.
     let extra_sp = d["loadout"]["moduleId"] == "uniequip_002_chen" && d["tier"] == 6;
@@ -111,7 +111,6 @@ pub(super) fn configure(
         scale,
         max_targets: n(bb, "max_target", 1.).floor().max(1.) as usize,
         stun: n(bb, "stun", 0.),
-        skill_mul: n(tb, "damage_scale", 1.),
         sp_interval: interval,
         sp,
         self_sp: if extra_sp { sp } else { 0. },
@@ -160,7 +159,11 @@ fn skill_tick(b: &mut Battle, i: usize) {
     let (scale, stun, count) = (c.scale, c.stun, c.slashes);
     slashes.count += 1;
     b.actor_mut(i).content_mut().insert(Some(slashes));
-    let mut dmg = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack() * scale);
+    let mut dmg = DamageEvent::classified(
+        Some(i), DamageType::Phys, b.actors()[i].attack() * scale,
+        DamagePath::Melee,
+        AttackType::Normal,
+    );
     dmg.is_skill = true;
     dmg.tags = vec!["skill", "slash"];
     b.deal_damage(j, dmg);
@@ -179,7 +182,14 @@ fn aim_sword(b: &mut Battle, unit: usize) {
         return;
     };
     let mut targets = b.grid_targets_unsorted(unit, &c.grid, false);
+    for &j in b.actors()[unit].blocked_enemies() {
+        let e = &b.actors()[j];
+        if e.alive && !e.hidden && !e.flag(Flag::Untargetable) && !targets.contains(&j) {
+            targets.push(j);
+        }
+    }
     b.sort_enemy_targets(unit, &mut targets, None);
+    targets.sort_by_key(|&j| b.actors()[j].blocker() != Some(unit));
     targets.extend(b.ally_targets_in_grid(unit, &c.grid));
     targets.truncate(c.max_targets);
     let locked = b.snapshot_targets(unit, &targets).targets;
@@ -198,7 +208,11 @@ fn draw_sword(b: &mut Battle, unit: usize) {
             if !b.actors()[target].is_alive() || b.actors()[target].deployment() != slot.deployment {
                 break;
             }
-            let mut hit = DamageEvent::new(Some(unit), kind, b.actors()[unit].attack() * scale);
+            let mut hit = DamageEvent::classified(
+                Some(unit), kind, b.actors()[unit].attack() * scale,
+                DamagePath::Melee,
+                AttackType::Normal,
+            );
             hit.is_skill = true;
             hit.tags = vec!["skill"];
             b.deal_damage(target, hit);
@@ -206,55 +220,28 @@ fn draw_sword(b: &mut Battle, unit: usize) {
     }
 }
 
-pub(super) fn install(h: &mut Hooks) {
-    // talents[0]: each deployment starts its own 呵斥 timer.
-    h.on_deploy.on(0, false, |b, i, _| {
-        let a = &b.actors()[i];
-        let Some(c) = a.unit_config::<Chen>() else {
-            return;
-        };
-        let (interval, sp, self_sp, deployment) = (c.sp_interval, c.sp, c.self_sp, a.deployment());
-        if interval <= 0. || sp <= 0. {
-            return;
-        }
-        b.every_owned_effect(i, interval, false, move |b| {
-            let a = &b.actors()[i];
-            if !a.is_alive() || a.deployment() != deployment {
-                return false;
-            }
-            // Allies whose skill charges by attacking or by being hit, hidden ones included.
-            let mates: Vec<_> = allies_for(b, i)
-                .into_iter()
-                .filter(|&j| {
-                    matches!(
-                        b.actors()[j].skill_sp_type(),
-                        Some(SpType::Attack | SpType::Hurt)
-                    )
-                })
-                .collect();
-            for j in mates {
-                b.gain_skill_points(j, sp, SpSource::Talent, SpGainOptions::default());
-            }
-            if self_sp > 0. {
-                b.gain_skill_points(i, self_sp, SpSource::Talent, SpGainOptions::default());
-            }
-            true
+/// Only the active SP effect advances its timer. A waiting effect starts with a full interval.
+fn install_talent(b: &mut Battle, i: usize) {
+    let c = b.actors()[i].unit_config::<Chen>().unwrap();
+    let (interval, sp, extra) = (c.sp_interval, c.sp, c.self_sp);
+    if interval <= 0. || sp <= 0. {
+        return;
+    }
+    install_sp_aura(b, i, SpAura {
+        key: "chen:reprimand",
+        interval,
+        grant: simcore_engine::engine::Grant::unranked(sp),
+        accepts: |a| matches!(a.skill_sp_type(), Some(SpType::Attack | SpType::Hurt)),
+    });
+    if extra > 0. {
+        recheck_on_deploy(b, i, "chen:self", interval, move |b, i| {
+            b.gain_skill_points(i, extra, SpSource::Talent, SpGainOptions::default());
         });
-    });
-    // install: SWO-X multiplies damage before mitigation.
-    h.on_damage_hit.on(0, false, |b, j, dmg| {
-        let Some(i) = dmg.source else {
-            return;
-        };
-        let a = &b.actors()[i];
-        if let Some(c) = a.unit_config::<Chen>()
-            && b.actors()[j].is_enemy()
-            && (dmg.is_skill || a.active)
-        {
-            dmg.multiplier *= c.skill_mul;
-        }
-    });
-    h.on_main_attack_hit.on(0, false, |b, i, j, hit| {
+    }
+}
+
+pub(super) fn install(h: &mut Hooks) {
+    h.on_attack_buffs.on(0, false, |b, i, j, hit| {
         let a = &b.actors()[i];
         if hit.is_skill()
             && a.skill_definition().is_some_and(|skill| skill.id == S1)

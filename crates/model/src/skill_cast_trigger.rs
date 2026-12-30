@@ -56,7 +56,7 @@ pub struct CastTrigger {
 }
 
 /// (skill id without level suffix, trigger), sorted by id.
-pub const CAST_TRIGGERS: [(&str, CastTrigger); 61] = [
+pub const CAST_TRIGGERS: [(&str, CastTrigger); 64] = [
     ("skchr_archet_2", CastTrigger { min: 1, target: CastTarget::Enemies { range: CastRange::Ability { extendable: true }, motion: Motion::Any, blocked: false } }),
     ("skchr_blaze2_1", CastTrigger { min: 1, target: CastTarget::Allies { range: CastRange::Ability { extendable: false }, motion: Motion::Any, operators: true, hp_at_most: 1.0, exclude_owner: false, injured: false, without: &[], without_own: &[] } }),
     ("skchr_bldsk_1", CastTrigger { min: 1, target: CastTarget::Allies { range: CastRange::Ability { extendable: false }, motion: Motion::Any, operators: false, hp_at_most: 0.5, exclude_owner: false, injured: true, without: &[], without_own: &[] } }),
@@ -80,6 +80,8 @@ pub const CAST_TRIGGERS: [(&str, CastTrigger); 61] = [
     ("skchr_excu2_3", CastTrigger { min: 1, target: CastTarget::OwnerWithout(&["excu2:multi-attack"]) }),
     ("skchr_glady_3", CastTrigger { min: 1, target: CastTarget::Enemies { range: CastRange::Ability { extendable: false }, motion: Motion::Any, blocked: false } }),
     ("skchr_greyy2_2", CastTrigger { min: 1, target: CastTarget::Enemies { range: CastRange::Ability { extendable: false }, motion: Motion::Ground, blocked: false } }),
+    ("skchr_haak_2", CastTrigger { min: 1, target: CastTarget::Allies { range: CastRange::Ability { extendable: false }, motion: Motion::Any, operators: false, hp_at_most: 1.0, exclude_owner: true, injured: false, without: &[], without_own: &[] } }),
+    ("skchr_haak_3", CastTrigger { min: 1, target: CastTarget::Allies { range: CastRange::Ability { extendable: false }, motion: Motion::Any, operators: false, hp_at_most: 1.0, exclude_owner: true, injured: false, without: &[], without_own: &[] } }),
     ("skchr_hbound_1", CastTrigger { min: 1, target: CastTarget::Owner }),
     ("skchr_hbound_2", CastTrigger { min: 1, target: CastTarget::Owner }),
     ("skchr_irene_2", CastTrigger { min: 1, target: CastTarget::Enemies { range: CastRange::Ability { extendable: false }, motion: Motion::Ground, blocked: true } }),
@@ -114,14 +116,15 @@ pub const CAST_TRIGGERS: [(&str, CastTrigger); 61] = [
     ("sktok_ebnhlz_token", CastTrigger { min: 1, target: CastTarget::Unsupported }),
     ("sktok_ironmn_pile3", CastTrigger { min: 1, target: CastTarget::Unsupported }),
     ("sktok_nasti_nstchr", CastTrigger { min: 0, target: CastTarget::Unsupported }),
+    ("sktok_necras_skeltn_3", CastTrigger { min: 1, target: CastTarget::Enemies { range: CastRange::Ability { extendable: true }, motion: Motion::Ground, blocked: true } }),
     ("sktok_wang_1", CastTrigger { min: 0, target: CastTarget::Unsupported }),
     ("sktok_wang_2", CastTrigger { min: 0, target: CastTarget::Unsupported }),
     ("sktok_wang_3", CastTrigger { min: 0, target: CastTarget::Unsupported }),
     ("sktok_wisdel_wward", CastTrigger { min: 1, target: CastTarget::Unsupported }),
 ];
 
-/// Skill ids that cast without a target search, sorted.
-pub const NO_CAST_TRIGGER: [&str; 554] = [
+/// Skills that cast without searching for targets, sorted by ID.
+pub const NO_CAST_TRIGGER: [&str; 546] = [
     "skchr_accast_1",
     "skchr_accast_2",
     "skchr_accast_3",
@@ -300,8 +303,6 @@ pub const NO_CAST_TRIGGER: [&str; 554] = [
     "skchr_gvial2_2",
     "skchr_gvial2_3",
     "skchr_haak_1",
-    "skchr_haak_2",
-    "skchr_haak_3",
     "skchr_halo2_1",
     "skchr_halo2_2",
     "skchr_halo2_3",
@@ -617,21 +618,17 @@ pub const NO_CAST_TRIGGER: [&str; 554] = [
     "skcom_heal_up",
     "skcom_magic_rage",
     "skcom_quickattack",
-    "sktok_accrate",
-    "sktok_achplat",
     "sktok_angel2_target_1",
     "sktok_angel2_target_2",
     "sktok_angel2_target_3",
     "sktok_bgsnow_1",
     "sktok_bgsnow_2",
     "sktok_bgsnow_3",
-    "sktok_blower",
     "sktok_cathy_catsld_1",
     "sktok_cathy_catsld_2",
     "sktok_closur_ourbase1",
     "sktok_closur_ourbase2",
     "sktok_closur_ourbase3",
-    "sktok_cnnon",
     "sktok_empty",
     "sktok_ironmn_pile1",
     "sktok_ironmn_pile2",
@@ -642,7 +639,6 @@ pub const NO_CAST_TRIGGER: [&str; 554] = [
     "sktok_mgllan_drone1",
     "sktok_mgllan_drone2",
     "sktok_mgllan_drone3",
-    "sktok_mire",
     "sktok_mitm_trshrb_1",
     "sktok_mitm_trshrb_2",
     "sktok_mlyss_wtrman_1",
@@ -657,7 +653,6 @@ pub const NO_CAST_TRIGGER: [&str; 554] = [
     "sktok_nearl2_3",
     "sktok_necras_skeltn_1",
     "sktok_necras_skeltn_2",
-    "sktok_necras_skeltn_3",
     "sktok_phatm2_encdool_2",
     "sktok_phatom_1",
     "sktok_phatom_2",
@@ -678,8 +673,7 @@ pub const NO_CAST_TRIGGER: [&str; 554] = [
     "sktok_weedy_token",
 ];
 
-/// The cast trigger of a skill, looked up without its `[n]` level suffix: `Some(None)` when it has none,
-/// `None` when the skill is unknown.
+/// Trigger by skill ID. `Some(None)` means no trigger. `None` means the skill is unknown.
 pub fn cast_trigger(skill: &str) -> Option<Option<&'static CastTrigger>> {
     let id = skill.split_once('[').map_or(skill, |(id, _)| id);
     if let Ok(at) = CAST_TRIGGERS.binary_search_by(|(key, _)| (*key).cmp(id)) {

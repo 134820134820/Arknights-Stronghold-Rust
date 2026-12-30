@@ -11,7 +11,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use simcore::field::FieldInput;
-use simcore_model::rng::derive;
+use simcore_model::{rng::derive, wave_content::Frame};
 
 pub(super) struct Opening<'a> {
     pub kind: &'static str,
@@ -136,9 +136,7 @@ impl Match {
             &self.gd,
             self.state.round,
             &wave,
-            &ps.bounties,
-            &owner,
-            None,
+            &[(&ps.bounties, &owner)],
         );
         for s in &mut spawns {
             s["ownerPlayerId"] = json!(owner);
@@ -173,7 +171,7 @@ impl Match {
     }
 
     fn normal_header(&self, wave: &Wave, field_id: String, seed: u32) -> Value {
-        let mut flags = self.gd.fight_flags(self.state.round);
+        let mut flags = self.gd.fight_flags(self.state.round, Frame::FIELD);
         flags["layerGainsEnabled"] = json!(true);
         self.battle_header(json!({
             "seed":seed,"fieldId":field_id,"rect":{"r0":9,"r1":12,"c0":0,"c1":10},

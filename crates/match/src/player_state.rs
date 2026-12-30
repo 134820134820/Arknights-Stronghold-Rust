@@ -45,6 +45,11 @@ impl Piece {
         self.dir.as_deref().unwrap_or(crate::board::DEFAULT_DIR)
     }
 
+    /// An item that merges only once the next preparation starts.
+    pub(crate) fn merge_deferred(&self) -> bool {
+        self.extra.get("deferMerge").is_some_and(crate::truthy)
+    }
+
     pub fn count(&self) -> i32 {
         self.count.filter(|&n| n != 0).unwrap_or(1)
     }
@@ -112,7 +117,6 @@ pub struct PlayerState {
     pub stats: Map<String, Value>,
     pub eliminated_round: Option<i32>,
     pub credited_kills: f64,
-    pub lp_at_final: Option<f64>,
     pub last_result: Value,
     pub legality_stale: bool,
     /// How often this preparation has read the lineup so far. See `Match::lineup`.
@@ -159,7 +163,7 @@ impl Seat {
             return Err("seat and playerId are assigned by the match".into());
         }
         if fields.values().any(Value::is_null) {
-            return Err("omit unspecified account fields instead of null".into());
+            return Err("omit account fields with null values".into());
         }
         fields.insert("seat".into(), json!(seat));
         fields.insert("playerId".into(), json!(format!("p{seat}")));
@@ -245,7 +249,6 @@ impl PlayerState {
             .collect(),
             eliminated_round: None,
             credited_kills: 0.,
-            lp_at_final: None,
             last_result: Value::Null,
             legality_stale: false,
             lineup_reads: 0,
@@ -257,14 +260,14 @@ impl PlayerState {
         if let Some(name) = seat.name {
             ps.deferred.insert("name".into(), json!(name));
         }
-        if !ps.set_loadout(gd, &seat.loadout, &seat.ops) {
-            return Err(format!("invalid loadout or ops for seat {}", ps.seat));
-        }
+        ps.set_loadout(gd, &seat.loadout, &seat.ops)
+            .map_err(|err| format!("seat {}: {err}", ps.seat))?;
         if !seat.not_owned.is_null() && !ps.set_not_owned(gd, &seat.not_owned) {
             return Err(format!("invalid notOwned for seat {}", ps.seat));
         }
-        if !seat.diy.is_null() && !ps.set_diy(gd, &seat.diy) {
-            return Err(format!("invalid DIY roster for seat {}", ps.seat));
+        if !seat.diy.is_null() {
+            ps.try_set_diy(gd, &seat.diy)
+                .map_err(|err| format!("seat {}: {err}", ps.seat))?;
         }
         ps.bonds = compute_bonds(gd, &ps);
         Ok(ps)

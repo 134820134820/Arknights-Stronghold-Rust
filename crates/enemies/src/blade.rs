@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{BuffTicker, StatusEvent};
+use simcore_engine::engine::{NoTarget, StatusEvent};
 use simcore_model::math::hypot;
 
 #[derive(Clone, Debug)]
@@ -60,10 +60,6 @@ struct Blade {
     fly_at: f64,
 }
 
-#[derive(Debug)]
-struct DiveSource(usize);
-
-// The nearest living leader this blade belongs to.
 fn leader(b: &Battle, i: usize) -> Option<usize> {
     let (x, y) = b.actors()[i].position();
     let distance = |a: &Actor| hypot(a.x - x, a.y - y);
@@ -78,6 +74,7 @@ fn leader(b: &Battle, i: usize) -> Option<usize> {
 // Stun the units in the 3x3 area around the tile.
 fn stun_blast(b: &mut Battle, source: usize, blade: usize, (r, c): (i32, i32), p: &Params) {
     let dt = b.dt();
+    let burn = format!("boss:bladeDiveDot:{}", b.actors()[blade].key());
     let targets: Vec<_> = b
         .actors()
         .iter()
@@ -92,28 +89,21 @@ fn stun_blast(b: &mut Battle, source: usize, blade: usize, (r, c): (i32, i32), p
         b.status(source, j, Status::Stun, p.stun);
         if p.dot > 0. && p.duration > 0. {
             let a = b.actor_mut(j);
-            a.content_mut().insert(DiveSource(source));
-            let mut buff = Buff::new("boss:bladeDiveDot", Value::Null);
+            let mut buff = Buff::new(burn.as_str(), Value::Null);
             buff.left = p.duration;
-            buff.ticker = Some(BuffTicker {
-                interval: 1.,
-                // It hurts as it lands and then every interval: 0, 1, .. up to `dot_duration`.
-                acc: 1. - dt,
-                data: p.dot,
-                tick: |b, j, buff| {
-                    let Some(source) = b.actors()[j].content().get::<DiveSource>() else {
-                        return;
-                    };
-                    let Some(ticker) = buff.ticker else {
-                        return;
-                    };
-                    let mut hit = DamageEvent::new(Some(source.0), DamageType::Phys, ticker.data);
-                    hit.can_dodge = false;
-                    hit.ignore_select = true;
-                    hit.tags.extend(["enemyAbility", "bladeDive"]);
-                    b.deal_damage(j, hit);
-                },
-            });
+            buff.ticker = Some(Cadence::new(1., First::After(dt)).ticker(p.dot, |b, j, buff| {
+                let Some(ticker) = buff.ticker else {
+                    return;
+                };
+                let mut hit = DamageEvent::classified(
+                    None, DamageType::Phys, ticker.data,
+                    DamagePath::NotApplicable,
+                    AttackType::Normal,
+                );
+                hit.ignore_select = true;
+                hit.tags.extend(["enemyAbility", "bladeDive"]);
+                b.deal_damage(j, hit);
+            }));
             a.put(buff);
         }
     }
@@ -223,6 +213,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     attack_profile: Some(|_, _| EnemyAttackProfile {
         no_air_targets: true,
+        no_target: NoTarget::PlayOut,
         ..Default::default()
     }),
     lock_targets: Some(|b, i, _, targets| {

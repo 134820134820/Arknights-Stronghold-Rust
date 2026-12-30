@@ -1,6 +1,7 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use simcore_engine::{
-    engine::{Battle, DamageEvent, Flag},
+    engine::{Battle, Buff, DamageEvent, Flag, SkillActivation},
     math::hypot,
 };
 
@@ -8,17 +9,20 @@ pub(super) const SKILLS: &[&str] = &["Skill", "Skill_2"];
 #[derive(Debug, Clone, Copy)]
 struct Flyer {
     radius: f64,
+    reach: f64,
     speed: f64,
     burn: f64,
     fragile: f64,
     flame: f64,
-    splash: f64,
 }
+const FLAMES: &str = "acloon_s_2";
+const SEARCH: f64 = 0.25;
 #[derive(Debug, Default)]
 struct Hover {
-    lock: Option<usize>,
-    pulse: f64,
-    dy: f64,
+    /// The enemy she flies to, and the time to her next look at it.
+    trace: Option<usize>,
+    search: f64,
+    link: Option<usize>,
     keys_at: Option<(f64, f64)>,
     keys: Vec<u16>,
 }
@@ -39,8 +43,8 @@ pub(super) fn configure(
         .or_else(|| skills.iter().find(|s| s["prefabKey"] == "Skill"))
         .ok_or("missing channel")?;
     let bb = &selected["bb"];
-    // The flyer opens its channel in place and flame_tick applies the hits, so the skill has no cast of its own.
     k.cast = Ok(SkillCast::without_record(Some(true)));
+    k.rule = SkillTrigger::Never;
     k.begin_anim = 0.;
     k.kind = SkillKind::Duration;
     k.sp_type = SpType::Time;
@@ -60,24 +64,19 @@ pub(super) fn configure(
     p.no_attack = false;
     p.heal_count = 0;
     p.max_targets = n(t, "1.attack@max_target", 1.).floor().max(1.) as usize;
-    let r = n(&raw["stats"], "rangeRadius", 0.);
+    let radius = n(&raw["stats"], "rangeRadius", 0.);
+    p.radius = Some(radius);
+    u.init_actor_state = Some(|state| state.insert(Hover::default()));
     u.install_owned_hooks = Some(install_yanyou);
     u.kit_config = Some(std::sync::Arc::new(Flyer {
-        radius: if r > 0. { r } else { 2. },
+        radius,
+        reach: n(bb, "range_radius", radius),
         speed: n(&raw["stats"], "moveSpeed", 1.) * 0.5,
         burn: n(t, "2.ep_damage_ratio", 0.),
         fragile: n(t, "2.damage_scale", n(t, "2.ep_damage_scale", 1.)),
         flame: n(bb, "atk_scale", 0.),
-        splash: n(bb, "range_radius", 0.),
     }));
     Ok(())
-}
-fn lock_of(b: &Battle, i: usize) -> Option<usize> {
-    b.actors()[i]
-        .content
-        .get::<Hover>()?
-        .lock
-        .filter(|&j| b.can_target_with_profile(i, j))
 }
 fn top_aggro_enemy(b: &Battle, i: usize) -> Option<usize> {
     let mut best = None;
@@ -114,66 +113,114 @@ fn refresh_keys(b: &mut Battle, i: usize, radius: f64) {
     s.keys_at = Some(at);
     s.keys = keys;
 }
+/// Follow the highest-priority enemy until it enters attack range. Attacks and channeling hold the caster in place.
 fn hover(b: &mut Battle, i: usize, c: Flyer) {
-    let dt = b.dt();
+    let (now, dt) = (b.time(), b.dt());
     let a = &b.actors()[i];
-    if !a.hidden
-        && !a.flag(Flag::Stun)
-        && !a.flag(Flag::NoMove)
-        && c.speed > 0.
-        && let Some(j) = lock_of(b, i).or_else(|| top_aggro_enemy(b, i))
-    {
-        let (x, y) = a.position();
-        let t = &b.actors()[j];
-        let dx = t.x - x;
-        let dy = t.y + a.content.get::<Hover>().unwrap().dy - y;
-        let d = hypot(dx, dy);
-        if d > 0.250001 {
-            let step = (d - 0.25).min(c.speed * dt);
-            let [r0, r1, c0, c1] = b.battlefield().rect;
-            let a = b.actor_mut(i);
-            a.hover_to(
-                (x + dx / d * step).clamp(c0.into(), c1.into()),
-                (y + dy / d * step).clamp(r0.into(), r1.into()),
-            );
-        }
+    if a.hidden || a.active || a.flag(Flag::Stun) || a.flag(Flag::NoMove) || a.in_attack_state(now) {
+        return;
     }
-    refresh_keys(b, i, c.radius);
-
+    let (x, y) = a.position();
+    let near = |j: usize| b.actors()[j].overlaps_circle(x, y, c.radius);
+    let s = a.content.get::<Hover>().unwrap();
+    let held = s.trace.filter(|&j| b.can_target_with_profile(i, j));
+    let mut search = s.search - dt;
+    let mut trace = held;
+    let mut reached = false;
+    if held.is_none() || search <= 1e-9 {
+        trace = held.filter(|&j| near(j)).or_else(|| top_aggro_enemy(b, i));
+        reached = trace.is_some_and(near);
+        search = if reached { 0. } else { SEARCH };
+    }
+    let goal = trace.filter(|_| !reached).map(|j| b.actors()[j].position());
+    let [r0, r1, c0, c1] = b.battlefield().rect;
+    let a = b.actor_mut(i);
+    let s = a.content_mut().get_or_default::<Hover>();
+    (s.trace, s.search) = (trace, search);
+    if let Some((tx, ty)) = goal {
+        let (dx, dy) = (tx - x, ty - y);
+        let step = (c.speed * dt / hypot(dx, dy).max(1e-9)).min(1.);
+        a.set_position((
+            (x + dx * step).clamp(c0.into(), c1.into()),
+            (y + dy * step).clamp(r0.into(), r1.into()),
+        ));
+        refresh_keys(b, i, c.radius);
+    }
 }
 /// The enemies under her take more elemental damage.
 fn hold_fragile(b: &mut Battle, i: usize, fragile: f64) {
     let a = &b.actors()[i];
-    let at = (a.alive && !a.hidden).then(|| a.position());
-    let foes = at.map_or_else(Vec::new, |at| b.foes_overlapping_circle(at, 1.5));
+    let up = a.alive && !a.hidden;
+    let (x, y) = a.position();
+    let foes = b.aura_members(
+        i,
+        "fragile",
+        |b, j| {
+            let e = &b.actors()[j];
+            up && e.is_enemy() && e.alive && !e.hidden && e.overlaps_circle(x, y, 1.5)
+        },
+        |b, j| !b.actors()[j].is_target_free(),
+    );
     b.lease_status_on(&foes, Status::ElementalFragile, i, fragile);
 }
-fn flame_tick(b: &mut Battle, i: usize, c: Flyer) {
-    let dt = b.dt();
-    let Some(j) = lock_of(b, i).filter(|_| !b.actors()[i].flag(Flag::Silence)) else {
+fn channel_target(b: &Battle, i: usize, c: Flyer) -> Option<usize> {
+    let hp = |j: usize| b.actors()[j].hp();
+    b.foes_in_collider_radius(b.actors()[i].position(), c.reach)
+        .into_iter()
+        .filter(|&j| !b.actors()[j].is_flying() && b.can_target_with_profile(i, j))
+        .reduce(|best, j| if hp(j) > hp(best) { j } else { best })
+}
+fn open_channel(b: &mut Battle, i: usize, c: Flyer) {
+    let a = &b.actors()[i];
+    if a.active || a.in_attack_state(b.time()) || !b.auto_skill_ready(i) {
+        return;
+    }
+    if let Some(j) = channel_target(b, i, c) {
+        b.actor_mut(i).content_mut().get_or_default::<Hover>().link = Some(j);
+        if !b.activate_ready_skill(i, SkillActivation::Explicit) {
+            b.actor_mut(i).content_mut().get_or_default::<Hover>().link = None;
+        }
+    }
+}
+/// Stun or silence on the caster, or death or levitation of the target, ends the link.
+fn hold_link(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    let free = !a.flag(Flag::Stun) && !a.flag(Flag::Silence);
+    let link = a.content.get::<Hover>().and_then(|s| s.link).filter(|&j| {
+        let e = &b.actors()[j];
+        free && e.alive && !e.hidden && !e.flag(Flag::Levitate)
+    });
+    let Some(j) = link else {
         b.end_skill(i);
         return;
     };
-    if b.actors()[i].hidden || b.actors()[i].flag(Flag::Stun) {
+    if b.actors()[j].buffs().iter().any(|f| f.key == FLAMES) {
         return;
     }
-    let s = b.actor_mut(i).content_mut().get_or_default::<Hover>();
-    s.pulse += dt;
-    if s.pulse < 1. - 1e-9 {
-        return;
+    let mut flames = Buff::new(FLAMES, serde_json::json!({}));
+    flames.source = Some(i);
+    flames.ticker = Some(Cadence::delayed(1.).ticker(0., burn_around));
+    b.actor_mut(j).put(flames);
+}
+fn drop_link(b: &mut Battle, i: usize) {
+    let link = b.actor_mut(i).content_mut().get_or_default::<Hover>().link.take();
+    if let Some(j) = link
+        && b.actors()[j].buffs().iter().any(|f| f.key == FLAMES && f.source == Some(i))
+    {
+        b.actor_mut(j).remove(FLAMES);
     }
-    s.pulse -= 1.;
-    let (x, y) = b.actors()[j].position();
-    let mut targets = if c.splash > 0. {
-        b.foes_in_radius((x, y), c.splash)
-    } else {
-        vec![]
+}
+fn burn_around(b: &mut Battle, j: usize, flames: &Buff) {
+    let Some(i) = flames.source else { return };
+    let Some(c) = b.actors()[i].unit_config::<Flyer>().copied() else {
+        return;
     };
-    if !targets.contains(&j) {
-        targets.insert(0, j);
-    }
-    for t in targets {
-        let mut d = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack() * c.flame);
+    for t in b.centre_foes_in_radius(b.actors()[j].position(), c.reach) {
+        let mut d = DamageEvent::classified(
+            Some(i), DamageType::Arts, b.actors()[i].attack() * c.flame,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
+        );
         d.is_skill = true;
         d.tags.push("flame");
         b.deal_damage(t, d);
@@ -191,48 +238,12 @@ fn install_yanyou(b: &mut Battle, owner: usize) {
             return;
         }
         if let Some(c) = b.actors()[i].unit_config::<Flyer>().copied() {
-            let previous = b.actors()[..i]
-                .iter()
-                .filter(|a| a.unit_config::<Flyer>().is_some())
-                .count();
-            let a = b.actor_mut(i);
-            a.set_flying_ally(true);
-            a.content_mut().insert(Hover {
-                dy: if previous == 0 {
-                    0.
-                } else if previous % 2 == 1 {
-                    0.8
-                } else {
-                    -0.8
-                },
-                ..Default::default()
-            });
+            b.actor_mut(i).set_flying_ally(true);
             refresh_keys(b, i, c.radius);
         }
     });
     if burn > 0. {
-        h.on_damage_applied
-            .on_owned(owner, 0, false, |b, j, d, amount, _| {
-                let i = b.hook_owner().unwrap();
-                if d.source != Some(i) {
-                    return;
-                }
-                if b.actors()[j].is_enemy()
-                    && b.actors()[j].hp() > 0.
-                    && amount > 0.
-                    && !matches!(d.kind, DamageType::Element | DamageType::Elemental)
-                    && let Some(c) = b.actors()[i].unit_config::<Flyer>().filter(|c| c.burn > 0.)
-                {
-                    let mut hit = DamageEvent::new(
-                        Some(i),
-                        DamageType::Element,
-                        b.actors()[i].attack() * c.burn,
-                    );
-                    hit.element = Some("burn");
-                    hit.tags.push("yanyou");
-                    b.deal_damage(j, hit);
-                }
-            });
+        h.on_damage_output.add_element(owner, "burn", burn, "yanyou");
     }
     h.on_element_hit.on_owned(owner, 0, false, |b, i, d| {
         if b.hook_owner() == Some(i) {
@@ -244,37 +255,29 @@ fn install_yanyou(b: &mut Battle, owner: usize) {
         let a = &b.actors()[i];
         if a.alive {
             let c = *a.unit_config::<Flyer>().unwrap();
+            open_channel(b, i, c);
             hover(b, i, c);
         }
     });
-    h.on_skill_open.on_owned(owner, 0, false, |b, i, _| {
-        if b.hook_owner() != Some(i) {
-            return;
-        }
-        if b.actors()[i].unit_config::<Flyer>().is_some() {
-            let target = b.attack_candidates(i, None).first().copied();
-            let s = b.actor_mut(i).content_mut().get_or_default::<Hover>();
-            s.lock = target;
-            s.pulse = 1.;
-            if target.is_none() {
-                b.end_skill(i);
-            }
-        }
-    });
-    h.on_skill_tick.on_owned(owner, 0, false, |b, i, _| {
-        if b.hook_owner() != Some(i) {
-            return;
-        }
-        if let Some(c) = b.actors()[i].unit_config::<Flyer>().copied() {
-            flame_tick(b, i, c);
-        }
-    });
+    h.on_skill_tick.for_unit(owner, |b, i, _| hold_link(b, i));
     h.on_skill_end.on_owned(owner, 0, false, |b, i, _| {
         if b.hook_owner() != Some(i) {
             return;
         }
-        if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Hover>() {
-            s.lock = None;
+        drop_link(b, i);
+    });
+    h.on_death.on_owned(owner, 0, false, |b, i| {
+        if b.hook_owner() == Some(i) {
+            drop_link(b, i);
         }
     });
+}
+
+#[test]
+fn flame_buildup_classification() {
+    let hit = DamageEvent::buildup(1, "burn", 10.);
+    assert_eq!(
+        (hit.kind, hit.path, hit.attack_type),
+        (DamageType::Element, DamagePath::NotApplicable, AttackType::None),
+    );
 }

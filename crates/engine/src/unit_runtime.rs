@@ -100,8 +100,8 @@ mod card_deployment_cost_tests {
 
 #[derive(Debug, Default)]
 struct UnitRuntime {
+    death_attack: f64,
     stored_energy: usize,
-    periodic_progress: f64,
     funnel_target: Option<(usize, f64)>,
     funnel_maximum: Option<f64>,
     released_ramps: Vec<(usize, f64)>,
@@ -124,28 +124,52 @@ pub(super) enum FunnelImpact {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UnitImpact {
-    pub(super) source_attack: Option<u32>,
+    pub(super) cast: Option<AttackCast>,
     pub(super) attack_scale: f64,
     pub(super) main_target: Option<usize>,
+    pub strike: usize,
+    pub(super) launch: Option<Launch>,
     pub(super) path: AttackPath,
     pub(super) funnel: Option<FunnelImpact>,
-    pub(super) funnel_body_hits: Option<std::num::NonZeroUsize>,
     pub chain: Option<Chain>,
     pub splash: f64,
     pub(super) live_splash: bool,
     pub(super) splash_hits_fly: bool,
+    pub(super) splash_hits_invisible: bool,
     pub energy: usize,
     pub main_damage_dealt: f64,
     pub bonus_arts_scale: f64,
     push: Option<f64>,
     target_atk_debuff: Option<(f64, f64)>,
+    combat: bool,
     /// The attack was made with the skill's profile; a projectile keeps it after the skill ends.
     skill: bool,
 }
 
+/// Source attributes saved at launch.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Launch {
+    pub(super) shock_gap: u32,
+    pub(super) atk: f64,
+    pub(super) fixed: bool,
+}
+
 impl UnitImpact {
+    pub(super) fn projectile(b: &Battle, i: usize, fixed: bool) -> Self {
+        Self {
+            cast: Some(b.unit_attack(i)),
+            launch: Some(Launch { atk: b.actors[i].attack(), fixed, shock_gap: 0 }),
+            skill: true,
+            ..Self::default()
+        }
+    }
+
     pub fn source_attack(self) -> Option<u32> {
-        self.source_attack
+        self.cast?.number
+    }
+
+    pub fn attack(self) -> AttackCast {
+        self.cast.expect("released attack")
     }
 
     /// Effective profile scale fixed at launch, before live attack modifiers.
@@ -167,8 +191,12 @@ impl UnitImpact {
     }
 }
 
+/// The tile a `SpiritSkill` was cast on.
+#[derive(Clone, Copy, Debug)]
+pub struct SpiritTile(pub Option<Tile>);
+
 #[derive(Debug)]
-pub(super) struct SpiritPulse {
+struct SpiritPulse {
     source: usize,
     anchor: (f64, f64),
     skill: SpiritSkill,
@@ -182,6 +210,21 @@ impl Actor {
     /// SP cost after active modifiers and rounding.
     pub fn current_sp_cost(&self) -> Option<f64> {
         self.skill_definition().map(|skill| self.sp_cost(skill))
+    }
+
+    pub fn skill_sp_ratio(&self) -> f64 {
+        let Some(skill) = self.skill_definition() else {
+            return 0.;
+        };
+        let cost = self.sp_cost(skill);
+        if cost <= 0. || skill.kind == SkillKind::Passive {
+            return 0.;
+        }
+        if self.charges >= skill.charges {
+            return 1.;
+        }
+        // Full charges and the unfinished bar are stored separately.
+        (self.charges as f64 * cost + self.sp) / (skill.charges as f64 * cost)
     }
 
     pub fn base_attack_speed(&self) -> f64 {
@@ -199,7 +242,7 @@ impl Actor {
         if k.kind == SkillKind::Passive {
             return;
         }
-        // A cost change alters the maximum SP, not the SP held. Stored charges are split again at the new
+        // Changing the cost updates maximum SP and preserves held SP. Charges are split at the new
         // price. Any excess stays on the last bar until the next SP reduction.
         self.charges = 0;
         self.sp = total;
@@ -274,6 +317,10 @@ impl Actor {
         self.attacks
     }
 
+    pub fn attack_mode(&self) -> usize {
+        self.attack_mode
+    }
+
     pub fn add_ammo(&mut self, count: usize) {
         if self.active
             && self
@@ -283,15 +330,31 @@ impl Actor {
                 .is_some_and(|k| k.kind == SkillKind::Ammo)
         {
             if count > 0 && self.last_round {
-                // nothing to refill once the magazine is about to close
-                if self.time_left <= self.dt() + 1e-9 {
+                // Refills stop as the magazine closes.
+                if self.time_left() <= self.dt() + 1e-9 {
                     return;
                 }
                 self.last_round = false;
                 self.set_skill_time_left(None);
             }
             self.ammo = self.ammo.saturating_add(count);
+            self.ammo_spent = self.ammo_spent.saturating_sub(count);
         }
+    }
+
+    /// Limit refunds to rounds spent and one full magazine per cast.
+    pub fn refillable_ammo(&self) -> usize {
+        self.ammo_spent.min((self.ammo + self.ammo_spent).saturating_sub(self.ammo_refilled))
+    }
+
+    pub fn recover_ammo(&mut self, count: usize) {
+        self.add_ammo(count.min(self.ammo_spent));
+    }
+
+    pub fn refill_ammo(&mut self, count: usize) {
+        let count = count.min(self.refillable_ammo());
+        self.ammo_refilled += count;
+        self.add_ammo(count);
     }
 
     pub fn funnel_target(&self) -> Option<(usize, f64)> {
@@ -327,7 +390,7 @@ impl Actor {
             .funnel_maximum = maximum;
     }
 
-    /// Initial redeployments can restore stored SP instead of accepting starting grants.
+    /// Initial redeployments can restore stored SP.
     pub fn has_carried_skill_points(&self) -> bool {
         self.carry.sp.is_some()
     }
@@ -420,7 +483,18 @@ impl Actor {
         self.op.is_some() && self.token.is_none() && !self.alive && !self.removed
     }
 
-    /// While respawning is disabled the redeployment timer never runs out.
+    /// Fraction of the redeployment timer already elapsed.
+    pub(super) fn respawn_progress(&self, now: f64) -> f64 {
+        let Some(unit) = self.op.as_ref().filter(|_| !self.removed) else {
+            return 0.;
+        };
+        if self.seq == 0 || self.respawn <= now {
+            return 1.;
+        }
+        let period = unit.stats.respawn_time * self.mul(Attr::RedeployMul);
+        (1. - (self.respawn - now) / period).clamp(0., 1.)
+    }
+
     pub fn disable_card_respawn(&mut self) -> bool {
         if !self.is_down_card() || !self.respawn.is_finite() {
             return false;
@@ -439,6 +513,9 @@ impl Actor {
         }
     }
 
+    pub fn forgive_recycle(&mut self) {
+        self.recycles = self.recycles.saturating_sub(1);
+    }
     pub fn scale_redeployment_delay(&mut self, now: f64, factor: f64) {
         if self.respawn.is_finite() {
             self.respawn = now + (self.respawn - now).max(0.) * factor;
@@ -492,8 +569,9 @@ impl Battle {
     // Only undeployed guards of the deploying unit's player get the discount.
     pub(super) fn discount_undeployed_guards(&mut self, source: usize, cut: f64, cap: f64) {
         let owner = self.actors[source].field_owner;
-        for actor in &mut self.actors[..self.operator_end] {
-            if actor.field_owner != owner || actor.alive || actor.removed || !actor.is_operator() {
+        for &i in &self.roster.pieces {
+            let actor = &mut self.actors[i];
+            if actor.field_owner != owner || actor.alive || actor.removed {
                 continue;
             }
             if let Some(unit) = actor
@@ -508,40 +586,38 @@ impl Battle {
     }
 
     pub(super) fn spawn_unit_spirit(&mut self, source: usize, skill: SpiritSkill) {
-        let Some(target) = self
-            .targets_filtered(source, false, true, false)
-            .first()
-            .copied()
-        else {
+        let Some(SpiritTile(Some((row, col)))) = self.actors[source].content.get().copied() else {
             return;
         };
-        let actor = &self.actors[target];
-        self.schedule(
-            skill.interval,
-            Action::Spirit(SpiritPulse {
-                source,
-                anchor: (actor.x, actor.y),
-                skill,
-                remaining: skill.count,
-            }),
+        let anchor = (f64::from(col), f64::from(row));
+        self.projectile_from(
+            source, self.actors[source].position(), EnemyShotTarget::Point(anchor.0, anchor.1),
+            skill.speed, true, move |b, _, _, _| {
+                let mut pulse = SpiritPulse { source, anchor, skill, remaining: skill.count };
+                b.start_at_impact(Cadence::new(skill.interval, skill.first), move |b| {
+                    b.spirit_pulse(&mut pulse)
+                });
+            },
         );
     }
 
-    pub(super) fn spirit_pulse(&mut self, pulse: &mut SpiritPulse) -> Option<f64> {
+    fn spirit_pulse(&mut self, pulse: &mut SpiritPulse) -> bool {
         let actor = &self.actors[pulse.source];
         if !actor.alive || !actor.active {
-            return None;
+            return false;
         }
         for j in self.foes_overlapping_circle(pulse.anchor, pulse.skill.radius) {
             if !self.actors[j].alive {
                 continue;
             }
             let atk = self.actors[pulse.source].s.atk;
-            self.damage_non_attack(
+            self.deal_skill_damage(
                 pulse.source,
                 j,
                 DamageType::Arts,
                 atk * pulse.skill.arts_scale,
+                DamagePath::Ranged,
+                AttackType::Normal,
             );
             if pulse.skill.neural_scale > 0.0
                 && self.actors[j].alive
@@ -550,16 +626,18 @@ impl Battle {
                     .iter()
                     .any(|buff| buff.key == "neuralBurst")
             {
-                self.damage_non_attack(
+                self.deal_skill_damage(
                     pulse.source,
                     j,
                     DamageType::Elemental,
                     atk * pulse.skill.neural_scale,
+                    DamagePath::NotApplicable,
+                    AttackType::Normal,
                 );
             }
         }
         pulse.remaining -= 1;
-        (pulse.remaining > 0).then_some(pulse.skill.interval)
+        pulse.remaining > 0
     }
 
     fn unit_attacks_allies(&self, i: usize) -> bool {
@@ -656,9 +734,11 @@ impl Battle {
         let Some(unit) = actor.op.clone() else {
             return;
         };
-        let (x, y, atk) = (actor.x, actor.y, actor.s.atk);
+        let (x, y) = actor.position();
+        let Some(atk) = actor.content().get::<UnitRuntime>().map(|state| state.death_attack) else { return };
         for talent in &unit.talents {
             let Talent::DeathArts {
+                delay,
                 scale,
                 radius,
                 stun,
@@ -666,19 +746,25 @@ impl Battle {
             else {
                 continue;
             };
-            // The talent hits every enemy present in
-            // the circle, including invisible, sleeping
-            // and otherwise untargetable enemies.
-            let caught: Vec<usize> = self
-                .field_foes()
-                .filter_map(|(j, a)| (!a.hidden && a.overlaps_circle(x, y, radius)).then_some(j))
-                .collect();
-            for j in caught {
-                self.damage_non_attack(i, j, DamageType::Arts, atk * scale);
-                if self.actors[j].alive && stun > 0.0 {
-                    self.status(i, j, Status::Stun, stun);
+            self.after_effect(delay, false, move |b| {
+                // The talent hits every enemy present in
+                // the circle, including invisible, sleeping
+                // and otherwise untargetable enemies.
+                let caught: Vec<usize> = b
+                    .field_foes()
+                    .filter_map(|(j, a)| (!a.hidden && a.overlaps_circle(x, y, radius)).then_some(j))
+                    .collect();
+                for j in caught {
+                    b.deal_skill_damage(
+                        i, j, DamageType::Arts, atk * scale,
+                        DamagePath::NotApplicable,
+                        AttackType::Normal,
+                    );
+                    if b.actors[j].alive && stun > 0.0 {
+                        b.status(i, j, Status::Stun, stun);
+                    }
                 }
-            }
+            });
         }
     }
 
@@ -751,7 +837,6 @@ impl Battle {
         let now = self.time();
         let actor = &mut self.actors[i];
         if let Some(state) = actor.fields.content.get_mut::<UnitRuntime>() {
-            state.periodic_progress = 0.0;
             state.released_ramps.clear();
         }
         if skill.kind == SkillKind::Ammo {
@@ -784,46 +869,6 @@ impl Battle {
         if let Some(release) = &skill.release_funnel {
             self.unit_released_funnel_tick(i, release);
         }
-        let Some(periodic) = &skill.periodic_damage_to_bound else {
-            return;
-        };
-        let dt = self.dt();
-        self.actors[i]
-            .fields
-            .content
-            .get_or_default::<UnitRuntime>()
-            .periodic_progress += dt;
-        for _ in 0..8 {
-            let progress = &mut self.actors[i]
-                .fields
-                .content
-                .get_or_default::<UnitRuntime>()
-                .periodic_progress;
-            if *progress < periodic.interval - 1e-9 {
-                break;
-            }
-            *progress -= periodic.interval;
-            // Targetable enemies in the current range, in index order: range tiles first, then arrival.
-            let all = targeting::Aim {
-                can_hit_fly: true,
-                ..Default::default()
-            };
-            let keys = self.actors[i].range_keys.clone();
-            for j in self.enemies_in_keys(&keys, all) {
-                if !self.actors[j].flag(Flag::Bind) {
-                    continue;
-                }
-                let mut event = DamageEvent::from_tags(
-                    Some(i),
-                    DamageType::Arts,
-                    self.actors[i].s.atk * periodic.scale,
-                    vec!["dot"],
-                );
-                event.is_skill = true;
-                event.can_dodge = false;
-                self.deal_damage(j, event);
-            }
-        }
     }
 
     fn unit_released_funnel_tick(&mut self, i: usize, release: &ReleasedFunnel) {
@@ -841,7 +886,7 @@ impl Battle {
         // it again on the body's next attack during the skill.
         {
             state.cooldown -= dt;
-            if state.target.is_some_and(|j| !self.actors[j].alive) {
+            if state.target.is_some_and(|j| !self.actors[j].is_selectable_foe()) {
                 state.target = None;
             } else {
                 if let Some(j) = state.target.filter(|_| state.cooldown <= 1e-9) {
@@ -855,7 +900,11 @@ impl Battle {
                     let scale = f.next_scale(state.scale);
                     state.scale = Some(scale);
                     let amount = actor.s.atk * actor.mul(Attr::AtkScaleMul) * scale;
-                    self.damage_non_attack(i, j, DamageType::Arts, amount);
+                    self.deal_skill_damage(
+                        i, j, DamageType::Arts, amount,
+                        DamagePath::Ranged,
+                        AttackType::Normal,
+                    );
                     if let Some(stun) = release.stun(self.actors[j].alive, &mut self.rng) {
                         self.status(i, j, Status::Stun, stun);
                     }
@@ -877,7 +926,6 @@ impl Battle {
         if !self.actors[i].fields.active {
             return;
         }
-        let interval = self.actors[i].attack_period();
         if let Some(state) = self.actors[i]
             .fields
             .content
@@ -887,7 +935,7 @@ impl Battle {
         {
             state.target = Some(j);
             state.scale = None;
-            state.cooldown = interval;
+            state.cooldown = 0.;
         }
     }
 
@@ -898,9 +946,12 @@ impl Battle {
         };
         let skill = c.skill.as_ref().filter(|k| actor.uses_skill_attack(k));
         UnitImpact {
-            source_attack: None,
+            cast: None,
+            combat: actor.cd_of_combat,
             attack_scale: 1.,
+            strike: 0,
             main_target: None,
+            launch: None,
             path: AttackPath::Melee,
             funnel: (c.profile.funnel.is_some()
                 && !skill.is_some_and(|k| k.attack.suppress_funnel || k.release_funnel.is_some()))
@@ -913,10 +964,6 @@ impl Battle {
                     FunnelImpact::Secondary
                 },
             ),
-            funnel_body_hits: skill.and_then(|k| match k.attack.funnel_attack {
-                FunnelAttack::BodyHits(hits) => Some(hits),
-                _ => None,
-            }),
             chain: skill.and_then(|k| k.attack.chain).or(c.profile.chain),
             splash: skill
                 .and_then(|k| k.attack.splash_radius)
@@ -925,6 +972,7 @@ impl Battle {
             splash_hits_fly: !(c.profile.ground_only || c.profile.splash_ground_only)
                 && (self.attack_aim(i).can_hit_fly
                     || skill.is_some_and(|k| k.attack.splash_hits_fly)),
+            splash_hits_invisible: skill.is_some_and(|k| k.attack.splash_hits_invisible),
             energy: 0,
             main_damage_dealt: 0.,
             bonus_arts_scale: 0.,
@@ -981,7 +1029,7 @@ impl Battle {
         Some(scale)
     }
 
-    pub(super) fn unit_after_hit(&mut self, i: usize, j: usize, impact: UnitImpact) {
+    pub(super) fn unit_attack_buffs(&mut self, i: usize, j: usize, impact: UnitImpact) {
         if !self.actors[j].alive || self.actors[j].enemy.is_none() {
             return;
         }
@@ -1034,6 +1082,52 @@ impl Battle {
         }
     }
 
+    pub(super) fn apply_unit_trait(&self, i: usize, j: usize, hit: &mut DamageEvent) {
+        let Some(c) = &self.actors[i].op else {
+            return;
+        };
+        let p = &c.profile;
+        let target = &self.actors[j];
+        let mut scale = 1.0;
+        if target.is_enemy() && target.is_flying() {
+            scale *= p.fly_scale;
+        }
+        if let Some(blocker) = target.blocker {
+            scale *= p.blocked_scale;
+            if self.actors[blocker].summon_owner() == Some(i) {
+                scale *= match p.trait_behavior {
+                    Some(simcore_model::unit_content::TraitBehavior::OwnedSummonBlockRange { blocked_scale }) => {
+                        blocked_scale
+                    }
+                    _ => p.reinforcement_scale.unwrap_or(1.),
+                };
+            }
+        }
+        if target.blocker != Some(i) {
+            scale *= p.unblocked_scale;
+        }
+        if let Some((_, bonus)) = &p.front_scale
+            && target.is_enemy()
+        {
+            use simcore_model::unit_content::TraitBehavior::Focus;
+            let marked = if matches!(p.trait_behavior, Some(Focus { own_mark: true })) {
+                self.in_aura(i, FRONT, j)
+            } else {
+                self.active_pieces().any(|(k, marker)| {
+                    marker.op.as_ref().is_some_and(|other| other.character_id == c.character_id)
+                        && self.in_aura(k, FRONT, j)
+                })
+            };
+            if marked {
+                scale *= bonus;
+                if hit.kind == DamageType::Phys && matches!(p.trait_behavior, Some(Focus { .. })) {
+                    hit.ignore_dodge();
+                }
+            }
+        }
+        hit.amount *= scale;
+    }
+
     pub(super) fn unit_attack_scale(&mut self, i: usize, j: usize, impact: UnitImpact) -> f64 {
         let source = &self.actors[i];
         let Some(c) = &source.op else {
@@ -1041,22 +1135,7 @@ impl Battle {
         };
         let Some(scale) = c.profile.ranged_scale else {
             let target = &self.actors[j];
-            let mut scale = if target.is_enemy() && target.is_flying() {
-                c.profile.fly_scale
-            } else {
-                1.0
-            };
-            if target.blocker.is_some() {
-                scale *= c.profile.blocked_scale;
-            }
-            if let Some((grid, bonus)) = &c.profile.front_scale {
-                if self.inside_range(i, j, grid) {
-                    scale *= bonus;
-                }
-            }
-            if target.blocker != Some(i) {
-                scale *= c.profile.unblocked_scale;
-            }
+            let mut scale = 1.0;
             if let Some((chance, critical)) = c.profile.impact_critical {
                 if target.alive && self.rng.draw() < chance {
                     scale *= critical;
@@ -1064,11 +1143,10 @@ impl Battle {
             }
             return scale;
         };
-        if self.actors[j].blocker == Some(i)
-            || self.inside_range(i, j, &[[0, 0], [0, 1]])
+        if impact.combat
             || c.skill.as_ref().is_some_and(|k| {
                 k.attack.ignore_ranged_scale
-                    && if k.attack.ranged_scale_at_launch {
+                    && if k.attack.ranged_scale_at_launch || self.launcher_gone(i, impact) {
                         impact.skill
                     } else {
                         source.active
@@ -1084,14 +1162,21 @@ impl Battle {
 
 pub(super) fn install(h: &mut hooks::Hooks) {
     hooks::attack_events::install(h);
-    // Heal multipliers apply at ordinary priority. The barrier handler runs at -100, so the overflow it
-    // converts already includes them.
-    h.on_heal.on(0, false, Battle::scale_skill_heal);
-    h.on_heal.on(-100, false, Battle::pour_heal_barrier);
+    h.on_heal.modifier(None, 0, Battle::scale_skill_heal);
+    h.on_heal.modifier(None, -100, Battle::pour_heal_barrier);
+    h.on_kill_victim.on(-100, false, |b, _, j| {
+        let a = &mut b.actors[j];
+        if a.op.as_ref().is_some_and(|u| u.talents.iter().any(|t| matches!(t, Talent::DeathArts { .. }))) {
+            a.fields.content.get_or_default::<UnitRuntime>().death_attack = a.s.atk;
+        }
+    });
     h.on_ally_death.on(0, false, Battle::unit_death);
-    h.on_attack_hit.on(0, false, Battle::unit_after_hit);
+    h.on_attack_buffs.on(0, false, Battle::unit_attack_buffs);
     h.on_skill_open.on(0, false, |b, i, k| {
         b.unit_skill_started(i, k);
     });
-    h.on_skill_tick.on(0, false, Battle::unit_skill_tick);
+    h.on_skill_tick.when(
+        |_, k| k.release_funnel.is_some(),
+        Battle::unit_skill_tick,
+    );
 }

@@ -29,8 +29,16 @@ struct ChargeSpec {
 #[derive(Clone, Debug)]
 struct Hidden {
     confession: f64,
-    link: Option<(f64, f64)>,
+    link: Option<Link>,
     call: Option<SpringCall>,
+}
+
+#[derive(Clone, Debug)]
+struct Link {
+    initial: f64,
+    cooldown: f64,
+    interval: f64,
+    amount: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -60,11 +68,11 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
             let link = input.skill("3");
             Hidden {
                 confession: input.talent_or("4.damage_scale", 1.),
-                link: (!link.is_null()).then(|| {
-                    (
-                        num(&link["bb"], "interval", 1.),
-                        num(&link["bb"], "value", 0.),
-                    )
+                link: (!link.is_null()).then(|| Link {
+                    initial: num(link, "initCooldown", 0.),
+                    cooldown: num(link, "cooldown", 0.),
+                    interval: num(&link["bb"], "interval", 1.).max(CLIP_FRAME),
+                    amount: num(&link["bb"], "value", 0.),
                 }),
                 call: (!call.is_null()).then(|| SpringCall {
                     initial: num(call, "initCooldown", 0.),
@@ -84,45 +92,29 @@ struct Gun {
     charge: Option<Charge>,
     /// The charge found nobody to run at and is over.
     rearm: bool,
-    contacts: Vec<(usize, f64)>,
+    /// The springs its rays go to.
+    rays: Vec<usize>,
+    /// Whom it marked as it came, None before that.
+    marked: Option<Vec<usize>>,
 }
 
 #[derive(Debug)]
 struct Charge {
-    target: usize,
+    /// Its slot and deployment.
+    target: (usize, u32),
     /// The tile it walks to, None once it follows its own route again.
     goal: Option<Tile>,
-    look_at: f64,
+    look: Schedule,
     until: f64,
-    touching: Vec<usize>,
 }
 
-// Allies under the charge. This is an area selection, so airborne allies count too.
-fn trampled(battle: &Battle, enemy: usize) -> Vec<usize> {
-    let (x, y) = battle.actors()[enemy].position();
-    battle
-        .actors()
-        .iter()
-        .enumerate()
-        .filter_map(|(target, a)| {
-            (a.overlaps_circle(x, y, CHARGE_RADIUS) && a.is_ally_aura_target()).then_some(target)
-        })
-        .collect()
-}
-
-/// The charge strikes whoever enters its circle: once per contact, and again after leaving it. `touching` holds the units
-/// struck in the contact they are still in.
-pub(super) fn trample(battle: &mut Battle, enemy: usize, touching: &mut Vec<usize>, amount: f64) {
-    let (x, y) = battle.actors()[enemy].position();
-    touching.retain(|&target| {
-        let actor = &battle.actors()[target];
-        actor.is_alive() && actor.overlaps_circle(x, y, CHARGE_RADIUS)
-    });
-    for target in trampled(battle, enemy) {
-        if !touching.contains(&target) {
-            touching.push(target);
-            unselected_hit(battle, enemy, target, amount, &[]);
-        }
+pub(super) fn trample(battle: &mut Battle, enemy: usize, on: bool, amount: f64) {
+    const ONCE: Cadence = Cadence::immediate(f64::INFINITY);
+    let inside = super::helpers::circle_aura(battle, enemy, "charge", on, CHARGE_RADIUS)
+        ;
+    let now = battle.time();
+    for target in battle.pulse_targets(enemy, "charge", now, if on { &inside } else { &[] }, ONCE) {
+        unselected_hit(battle, enemy, target, amount, &[]);
     }
 }
 
@@ -133,8 +125,11 @@ fn unselected_hit(
     amount: f64,
     tags: &[&'static str],
 ) {
-    let mut hit = DamageEvent::new(Some(enemy), DamageType::Phys, amount);
-    hit.can_dodge = false;
+    let mut hit = DamageEvent::classified(
+        Some(enemy), DamageType::Phys, amount,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
+    );
     hit.is_skill = true;
     hit.ignore_select = true;
     hit.tags.push("enemyAbility");
@@ -172,11 +167,12 @@ fn tick_charge(battle: &mut Battle, enemy: usize, params: &Params) {
     }
     if let Some(mut running) = gun.charge.take() {
         let amount = battle.actors()[enemy].attack() * spec.scale;
-        trample(battle, enemy, &mut running.touching, amount);
+        trample(battle, enemy, true, amount);
         let mut reached = false;
-        if now >= running.look_at - 1e-9 {
-            running.look_at += TRACE_LOOK;
-            if !battle.actors()[running.target].is_alive() {
+        if running.look.due(now) {
+            let (target, deployment) = running.target;
+            let mark = &battle.actors()[target];
+            if !mark.is_alive() || mark.deployment() != deployment {
                 running.goal = None;
                 battle.stop_trace(enemy);
             }
@@ -185,6 +181,7 @@ fn tick_charge(battle: &mut Battle, enemy: usize, params: &Params) {
                 .is_some_and(|(row, col)| hypot(f64::from(col) - x, f64::from(row) - y) <= TRACE_REACHED);
         }
         if reached || now >= running.until - 1e-9 {
+            trample(battle, enemy, false, 0.);
             battle.stop_trace(enemy);
             let actor = battle.actor_mut(enemy);
             actor.remove("boss:charge");
@@ -200,14 +197,6 @@ fn tick_charge(battle: &mut Battle, enemy: usize, params: &Params) {
 /// ground to charge at it is over again, and the skill is spent.
 fn cast_charge(battle: &mut Battle, enemy: usize, spec: &ChargeSpec) -> Option<f64> {
     let now = battle.time();
-    let actor = &battle.actors()[enemy];
-    let charging = actor.content().get::<Gun>().is_none_or(|gun| gun.charge.is_some());
-    if charging || !skill_timer_out(actor, "1", spec.initial) || !can_cast_skill(actor, now, "1") {
-        return None;
-    }
-    if !(0..battle.actors().len()).any(|j| battle.enemy_can_target(enemy, j, true)) {
-        return None;
-    }
     begin_skill(battle.actor_mut(enemy), "1", spec.cooldown, 0.);
     let ground = (0..battle.actors().len())
         .filter(|&target| battle.enemy_can_target(enemy, target, true) && battle.low_ground(target))
@@ -225,14 +214,14 @@ fn cast_charge(battle: &mut Battle, enemy: usize, spec: &ChargeSpec) -> Option<f
         (2. * battle.rng_draw() - 1.) * TRACE_OFFSET,
     );
     let goal = battle.trace_ground_tile(enemy, tile, offset);
+    let deployment = battle.actors()[target].deployment();
     let actor = battle.actor_mut(enemy);
     let gun = actor.content_mut().get_mut::<Gun>()?;
     gun.charge = Some(Charge {
-        target,
+        target: (target, deployment),
         goal,
-        look_at: now + TRACE_LOOK,
+        look: Cadence::delayed(TRACE_LOOK).starting(now),
         until: now + spec.duration,
-        touching: Vec::new(),
     });
     let mut buff = Buff::new("boss:charge", json!({"moveFlat": spec.speed}));
     buff.left = spec.duration;
@@ -241,24 +230,65 @@ fn cast_charge(battle: &mut Battle, enemy: usize, spec: &ChargeSpec) -> Option<f
     Some(0.)
 }
 
-/// The call, picked in the place of an attack once a spring stands: the springs come running, and the leader stands
-/// channelling all the while.
-fn cast_call(b: &mut Battle, unit: usize, call: &SpringCall) -> Option<f64> {
-    let actor = &b.actors()[unit];
-    if !skill_timer_out(actor, "2", call.initial) || !can_cast_skill(actor, b.time(), "2") {
-        return None;
-    }
-    let springs: Vec<_> = (0..b.actors().len())
-        .filter(|&i| b.actors()[i].alive && super::actrpa::is_spring(&b.actors()[i]))
-        .collect();
-    if springs.is_empty() {
-        return None;
-    }
+fn cast_call(b: &mut Battle, unit: usize, call: &SpringCall) -> f64 {
     begin_skill(b.actor_mut(unit), "2", call.cooldown, call.duration);
-    for spring in springs {
+    for spring in standing_springs(b).collect::<Vec<_>>() {
         super::actrpa::start_dash(b, spring, unit, call.duration, call.speed);
     }
-    Some(call.duration)
+    call.duration
+}
+
+fn cast_rays(b: &mut Battle, unit: usize, link: &Link) -> f64 {
+    let springs = standing_springs(b).collect();
+    let actor = b.actor_mut(unit);
+    begin_skill(actor, "3", link.cooldown, 0.);
+    if let Some(gun) = actor.content_mut().get_mut::<Gun>() {
+        gun.rays = springs;
+    }
+    0.
+}
+
+fn standing_springs(b: &Battle) -> impl Iterator<Item = usize> + '_ {
+    (0..b.actors().len()).filter(|&i| b.actors()[i].alive && super::actrpa::is_spring(&b.actors()[i]))
+}
+
+#[derive(Clone, Copy)]
+enum Cast<'a> {
+    Charge(&'a ChargeSpec),
+    Call(&'a SpringCall),
+    Rays(&'a Link),
+}
+
+fn pick_skill<'a>(b: &mut Battle, unit: usize, params: &'a Params) -> Option<Cast<'a>> {
+    let actor = &b.actors()[unit];
+    let ready = |key, initial| skill_timer_out(actor, key, initial) && can_cast_skill(actor, b.time(), key);
+    let hidden = params.hidden.as_ref();
+    let mut casts = Vec::new();
+    if let Some(spec) = &params.charge
+        && ready("1", spec.initial)
+        && actor.content().get::<Gun>().is_some_and(|gun| gun.charge.is_none())
+        && (0..b.actors().len()).any(|j| b.enemy_can_target(unit, j, true))
+    {
+        casts.push(Cast::Charge(spec));
+    }
+    let springs = standing_springs(b).next().is_some();
+    if let Some(call) = hidden.and_then(|h| h.call.as_ref())
+        && springs
+        && ready("2", call.initial)
+    {
+        casts.push(Cast::Call(call));
+    }
+    if let Some(link) = hidden.and_then(|h| h.link.as_ref())
+        && springs
+        && ready("3", link.initial)
+    {
+        casts.push(Cast::Rays(link));
+    }
+    if casts.len() > 1 {
+        let k = (b.rng_draw() * casts.len() as f64) as usize;
+        return Some(casts[k]);
+    }
+    casts.pop()
 }
 
 pub(super) fn is_gun(actor: &Actor) -> bool {
@@ -268,11 +298,23 @@ pub(super) fn is_gun(actor: &Actor) -> bool {
         .is_some()
 }
 
+/// Mark the other hunters and springs present one frame after arrival.
+fn mark(b: &mut Battle, unit: usize) {
+    let marked = |i: usize, actor: &Actor| {
+        i != unit && actor.alive && (is_gun(actor) || super::actrpa::is_spring(actor))
+    };
+    let all = b.actors().iter().enumerate().filter(|&(i, a)| marked(i, a)).map(|(i, _)| i).collect();
+    if let Some(gun) = b.actor_mut(unit).content_mut().get_mut::<Gun>() {
+        gun.marked.get_or_insert(all);
+    }
+}
+
+fn marked(b: &Battle, unit: usize) -> &[usize] {
+    b.actors()[unit].content().get::<Gun>().and_then(|gun| gun.marked.as_deref()).unwrap_or(&[])
+}
+
 fn confession(b: &mut Battle, unit: usize, scale: f64) {
-    let shielded = b.actors()[unit].alive
-        && b.actors().iter().enumerate().any(|(i, actor)| {
-            i != unit && actor.alive && (is_gun(actor) || super::actrpa::is_spring(actor))
-        });
+    let shielded = b.actors()[unit].alive && marked(b, unit).iter().any(|&i| b.actors()[i].alive);
     let mods = shielded.then(|| json!({"physTakenMul":scale,"artsTakenMul":scale}));
     b.hold_own(unit, "boss:confession", mods);
 }
@@ -292,11 +334,8 @@ fn links(b: &mut Battle, gun: usize, interval: f64, amount: f64) {
     let dt = b.dt();
     let from = b.actors()[gun].position();
     let mut targets = Vec::new();
-    for spring in b
-        .actors()
-        .iter()
-        .filter(|a| a.alive && super::actrpa::is_spring(a))
-    {
+    let rays = b.actors()[gun].content().get::<Gun>().map_or(&[][..], |gun| &gun.rays);
+    for spring in rays.iter().map(|&i| &b.actors()[i]).filter(|a| a.alive) {
         for (i, ally) in b.actors().iter().enumerate() {
             if ally.alive
                 && !ally.is_hidden()
@@ -310,23 +349,8 @@ fn links(b: &mut Battle, gun: usize, interval: f64, amount: f64) {
     }
     // The line's damage effect is attached on entry, removed on exit and
     // shared by overlapping rays. Only time in contact counts.
-    let Some(state) = b.actor_mut(gun).content_mut().get_mut::<Gun>() else {
-        return;
-    };
-    state.contacts.retain(|(i, _)| targets.contains(i));
-    targets.retain(|&target| {
-        let Some((_, elapsed)) = state.contacts.iter_mut().find(|(i, _)| *i == target) else {
-            state.contacts.push((target, dt));
-            return false;
-        };
-        *elapsed += dt;
-        if *elapsed + 1e-9 < interval {
-            return false;
-        }
-        *elapsed -= interval;
-        true
-    });
-    for target in targets {
+    let clock = Cadence::delayed(interval).aura_including_entry(dt);
+    for target in b.pulse_targets(gun, "faithLink", b.time(), &targets, clock) {
         unselected_hit(b, gun, target, amount, &["faithLink"]);
     }
 }
@@ -362,7 +386,10 @@ pub(super) const HOOKS: Hooks = Hooks {
             return;
         };
         if let Some(scale) = params.hidden.as_ref().map(|h| h.confession) {
-            battle.hold_aura_on(enemy, Watch::ANYONE, move |b| confession(b, enemy, scale));
+            battle.hold_aura_on(enemy, Watch::ANYONE, move |b| {
+                mark(b, enemy);
+                confession(b, enemy, scale);
+            });
         }
         let actor = battle.actor_mut(enemy);
         super::helpers::aspd_floor(actor, params.raw_zero_aspd, 0.);
@@ -371,14 +398,13 @@ pub(super) const HOOKS: Hooks = Hooks {
             stacks: 0.,
             charge: None,
             rearm: false,
-            contacts: Vec::new(),
+            rays: Vec::new(),
+            marked: None,
         });
-        battle.schedule_boss_mirror(enemy, "boss_battle_multi_player");
     }),
     // Replaces the attack's target only when the gun's own radius holds a target.
     lock_targets: Some(|battle, enemy, _, targets| aim(battle, enemy, targets)),
-    // The current strike already counts toward the new attack speed.
-    after_attack: Some(|battle, enemy, ability, targets| {
+    after_attack: Some(|battle, enemy, ability, targets, _| {
         let Some(params) = ability.config::<Params>() else {
             return;
         };
@@ -415,19 +441,23 @@ pub(super) const HOOKS: Hooks = Hooks {
             if let Some(call) = params.hidden.as_ref().and_then(|h| h.call.as_ref()) {
                 tick_skill(actor, "2", call.initial);
             }
+            if let Some(link) = params.hidden.as_ref().and_then(|h| h.link.as_ref()) {
+                tick_skill(actor, "3", link.initial);
+            }
             tick_charge(battle, enemy, params);
-            if let Some((interval, amount)) = params.hidden.as_ref().and_then(|h| h.link) {
-                links(battle, enemy, interval.max(CLIP_FRAME), amount);
+            if let Some(link) = params.hidden.as_ref().and_then(|h| h.link.as_ref()) {
+                links(battle, enemy, link.interval, link.amount);
             }
         }
     }),
     // Both skills take the place of an attack, each with a trigger of its own.
     attack_turn: Some(|battle, enemy, ability, _| {
         let params = ability.config::<Params>()?;
-        if let Some(turn) = params.charge.as_ref().and_then(|spec| cast_charge(battle, enemy, spec)) {
-            return Some(turn);
+        match pick_skill(battle, enemy, params)? {
+            Cast::Charge(spec) => cast_charge(battle, enemy, spec),
+            Cast::Call(call) => Some(cast_call(battle, enemy, call)),
+            Cast::Rays(link) => Some(cast_rays(battle, enemy, link)),
         }
-        cast_call(battle, enemy, params.hidden.as_ref()?.call.as_ref()?)
     }),
     ..Hooks::EMPTY
 };

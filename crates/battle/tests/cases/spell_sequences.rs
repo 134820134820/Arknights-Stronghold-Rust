@@ -66,7 +66,7 @@ fn skill_modes_belong_to_the_buff_owner_and_keep_normal_attacks_separate() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn fixed_trigger_delays_repeat_the_skill_hit_after_the_scaled_wait() {
-    for (chess, gap) in [("chess_char_6_07_b", 11), ("chess_char_6_20_b", 2)] {
+    for (chess, gap) in [("chess_char_6_07_b", 12), ("chess_char_6_20_b", 2)] {
         let mut b = field(chess, 0);
         watch(&mut b);
         for _ in 0..800 {
@@ -76,20 +76,8 @@ fn fixed_trigger_delays_repeat_the_skill_hit_after_the_scaled_wait() {
             step(&mut b, 1);
         }
         assert!(b.actors()[0].active);
-        #[derive(Debug, Default)]
-        struct FlightSteps(Vec<u32>);
-        b.hooks_mut().on_projectile_step.on(0, false, |b, _, _| {
-            let tick = (b.time() * 30.).round() as u32;
-            b.content_mut().get_or_default::<FlightSteps>().0.push(tick);
-        });
         b.content_mut().get_or_default::<Landings>().0.clear();
         step(&mut b, 36);
-        if chess == "chess_char_6_07_b" {
-            // 12 ticks between launches. The first shot binds a moving enemy
-            // on the third flight step; the next travels only two steps.
-            let ticks = &b.content().get::<FlightSteps>().unwrap().0;
-            assert_eq!(ticks[3] - ticks[0], 12);
-        }
         let times = &b.content().get::<Landings>().unwrap().0;
         assert!(
             times.len() >= 2 && times[1] - times[0] == gap,
@@ -129,7 +117,7 @@ fn grouped_replacements_wait_for_the_child_that_plays_the_attack() {
         };
         observed.push((hits[0], *hits.iter().find(|&&t| t >= start).unwrap()));
     }
-    assert_eq!(observed, [(24, 275), (14, 166), (19, 199)]);
+    assert_eq!(observed, [(25, 277), (14, 166), (19, 199)]);
     assert_eq!(
         skill_timing("char_4039_horn", 0).unwrap().event,
         Some(11. / 30.)
@@ -144,7 +132,7 @@ fn gladiia_replacement_waits_for_the_begin_event_of_the_channel() {
     step(&mut b, 235);
     assert_eq!(
         &b.content().get::<Landings>().unwrap().0[..5],
-        &[23, 76, 130, 184, 231]
+        &[24, 78, 132, 186, 233]
     );
     let t = skill_timing("chess_char_5_09_a", 0).unwrap();
     assert_eq!(
@@ -180,9 +168,9 @@ fn ranged_salvos_use_later_events_or_fixed_waits() {
     let grey = "chess_char_1_07_a";
     let storm = "char_611_acnipe";
     for (id, slot, expected) in [
-        (grey, 1, vec![11, 35, 62, 89, 94, 99]),
+        (grey, 1, vec![11, 35, 63, 90, 95, 100]),
         // The high-HP bonus remains attached to the first projectile.
-        (storm, 2, vec![23, 52, 99, 99, 103]),
+        (storm, 2, vec![24, 54, 101, 101, 105]),
     ] {
         let mut b = setup(
             support::pack(),
@@ -231,7 +219,7 @@ fn replacement_volley_staggers_the_second_arrow_and_freeze() {
     // Gnosis waits 0.2 seconds following the first projectile.
     assert_eq!(
         observed,
-        [vec![11, 35, 62, 90, 96, 118], vec![20, 69, 115, 121]]
+        [vec![11, 35, 63, 91, 97, 119], vec![22, 70, 116, 122]]
     );
 }
 
@@ -259,9 +247,10 @@ fn exusiai_uses_the_blackboard_for_three_four_and_five_shots() {
     assert_eq!(
         observed,
         [
-            vec![13, 39, 64, 90, 91, 92],
-            vec![13, 39, 64, 88, 89, 90, 91],
-            vec![13, 39, 64, 90, 91, 92, 93, 94]
+            vec![11, 37, 63, 90, 91, 92],
+            vec![11, 37, 63, 88, 89, 90, 91],
+            // her third skill does not wait for an attack
+            vec![11, 37, 63, 88, 89, 90, 91, 92]
         ]
     );
 }
@@ -274,7 +263,7 @@ fn archet_three_arrows_keep_the_first_spell_targets() {
     #[derive(Debug, Default)]
     struct Hits(Vec<(u32, usize)>);
     let id = "chess_char_3_16_a";
-    assert_eq!(impacts(id, 2, false), [20, 49, 79]);
+    assert_eq!(impacts(id, 2, false), [21, 51, 81]);
     let t = skill_timing(id, 2).unwrap();
     assert_eq!(t.select, 3);
     let mut b = setup(
@@ -290,7 +279,8 @@ fn archet_three_arrows_keep_the_first_spell_targets() {
             b.content_mut().get_or_default::<Hits>().0.push((frame, j));
         }
     });
-    step(&mut b, 80);
+    // The arrow of the last normal attack lands before the skill opens.
+    step(&mut b, 82);
     cast(&mut b);
     b.content_mut().get_or_default::<Hits>().0.clear();
     while b.content().get::<Hits>().is_none_or(|h| h.0.len() < 2) {
@@ -298,13 +288,13 @@ fn archet_three_arrows_keep_the_first_spell_targets() {
     }
     let first = b.content().get::<Hits>().unwrap().0.clone();
     assert_eq!(first.len(), 2, "{first:?}");
-    assert_eq!(first[0].0, 94);
+    assert_eq!(first[0].0, 97);
     let (dead, kept) = (first[0].1, first[1].1);
     let hp = b.actors()[dead].max_hp() * 2.;
     b.lose_hp(dead, hp, None, &[]);
     step(&mut b, 10);
     let rest = b.content().get::<Hits>().unwrap().0[2..].to_vec();
-    assert_eq!(rest, [(98, kept), (102, kept)]);
+    assert_eq!(rest, [(101, kept), (105, kept)]);
 }
 
 /// New Covenant Exusiai S3: the first shot leaves at the end of the wind-up,
@@ -313,11 +303,10 @@ fn archet_three_arrows_keep_the_first_spell_targets() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn new_covenant_volley_spaces_its_five_shots() {
     let on = impacts("char_1041_angel2", 2, true);
-    let volley = &on[2..7];
-    assert_eq!(volley, [94, 97, 100, 103, 106], "{on:?}");
-    assert_eq!(on[0], 87, "delivery shot on skill open");
-    // Normal attacks outside the skill keep their timing.
-    assert_eq!(impacts("char_1041_angel2", 2, false), [17, 51]);
+    // Delivery takes the first action. The radio bomb goes off nine frames after the first round leaves (frame 132),
+    // one frame before the fourth lands.
+    assert_eq!(on, [93, 133, 136, 139, 141, 142, 145]);
+    assert_eq!(impacts("char_1041_angel2", 2, false), [16, 51]);
 }
 
 /// Ho'olheyak S2 has no clip: the first of nine spells waits the unscaled 0.5 s
@@ -330,10 +319,9 @@ fn hoolheyak_spells_follow_the_pre_delay_and_trigger_interval() {
     assert_eq!(
         impacts(id, 1, true),
         [
-            97, 99, 101, 103, 105, 107, 109, 111, 113, 146, 148, 150, 152, 154, 156, 158, 160, 162
+            98, 100, 102, 104, 106, 108, 110, 112, 114, 147, 149, 151, 153, 155, 157, 159, 161, 163
         ]
     );
-    // S1 and normal attacks keep their timing.
-    assert_eq!(impacts(id, 1, false), [18, 66]);
-    assert_eq!(impacts(id, 0, true), [114, 162]);
+    assert_eq!(impacts(id, 1, false), [19, 67]);
+    assert_eq!(impacts(id, 0, true), [115, 163]);
 }

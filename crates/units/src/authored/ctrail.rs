@@ -66,7 +66,7 @@ fn ground(b: &mut Battle, i: usize) {
 
 pub(super) fn install(h: &mut Hooks) {
     h.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             ground(b, i);
         }
     });
@@ -98,7 +98,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.release(i);
         }
     });
-    h.on_damage_hit.on(0, false, |b, _, hit| {
+    h.on_damage_hit.from_kit::<Flight>(0, false, |b, _, hit| {
         // While airborne, scale damage before defence, including damage outside ordinary attacks.
         if let Some(i) = hit.source {
             let a = &b.actors()[i];
@@ -132,7 +132,7 @@ pub(super) fn install(h: &mut Hooks) {
             *targets = selected;
         }
     });
-    h.on_attack_hit.on(0, false, |b, i, j, impact| {
+    h.on_attack_buffs.on(0, false, |b, i, j, impact| {
         if let Some(c) = b.actors()[i]
             .unit_config::<Flight>()
             .filter(|c| c.second && impact.is_skill())

@@ -24,7 +24,7 @@ fn bolt_targets(pack: &Pack, tiles: &[(i64, i64)]) -> Vec<usize> {
 }
 
 /// The operators stand on the given (row, col) tiles in deployment order. One `key` spawns and is pinned at
-/// row 9, col 9. Returns the time and ally of each skill hit (not its melee attack) in the first 30 seconds.
+/// row 9, col 9. Returns the time and ally of each skill hit in the first 30 seconds.
 fn shots(pack: &Pack, key: &'static str, tiles: &[(i64, i64)]) -> Vec<(f64, usize)> {
     run(pack, key, tiles).0
 }
@@ -51,7 +51,7 @@ fn run(pack: &Pack, key: &'static str, tiles: &[(i64, i64)]) -> (Vec<(f64, usize
         .on_damage_taken
         .on(0, false, |b: &mut Battle, target, d, _| {
             let key = b.content().get::<Shooter>().unwrap().0;
-            if !d.is_attack && d.source.is_some_and(|s| b.actors()[s].key() == key) {
+            if !d.is_attack() && d.source.is_some_and(|s| b.actors()[s].key() == key) {
                 let time = b.time();
                 b.content_mut()
                     .get_or_default::<Bolts>()
@@ -171,8 +171,7 @@ fn bdguad_2_aims_at_the_latest_deployed_ally_on_its_cross() {
     assert!(shots(pack, BDGUAD, &[(10, 7)]).is_empty());
 }
 
-// These row shots can be used only while unblocked: a blocked shooter fights its blocker in melee and
-// never shoots, not even at an ally further along its row.
+// Row shots require an unblocked shooter. A blocked shooter fights its blocker in melee.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn blocked_attack_family_shooters_do_not_shoot() {

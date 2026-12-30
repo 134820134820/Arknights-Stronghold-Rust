@@ -3,8 +3,6 @@ use super::*;
 use simcore_model::{grid::Tile, math::hypot};
 
 const SHIELD: &str = "reg:shield";
-const MIRROR_BRANCH: &str = "boss_battle_multi_player";
-/// Discharge plays a 2.933333 s animation and hits 2.433333 s in.
 const DISCHARGE_CAST: f64 = 88. / 30.;
 const DISCHARGE_EVENT: f64 = 73. / 30.;
 /// ShieldGen plays a 1.666667 s animation that attack speed can shorten but never lengthen; the shield goes
@@ -25,6 +23,7 @@ pub(super) struct Params {
     chain_range: f64,
     charge_cap: f64,
     charge_bonus: f64,
+    power_resets: bool,
     resistance: f64,
     boosted: f64,
     discharge_initial: f64,
@@ -61,6 +60,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
         chain_range: talent("Passive.attack@projectile_range", 1.5),
         charge_cap: talent("Charge.max_stack_cnt", 5.),
         charge_bonus: talent("Charge.atk", 0.2),
+        power_resets: input.key != "enemy_9037_aceel_2",
         resistance: (1. - num(shield, "damage_resistance", 0.4)).max(0.),
         boosted: num(shield, "damage_scale", 1.5),
         discharge_initial: initial,
@@ -77,16 +77,13 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 #[derive(Debug)]
 struct State {
     boost: bool,
-    /// aceel[atk-stack] on the current target: (target, valid stacks).
-    charge: Option<(usize, f64)>,
+    charge: Option<(usize, u32, f64)>,
     jump: Option<(usize, f64)>,
-    weather: f64,
+    weather: Beat,
     discharge: f64,
     /// A Discharge cast in progress.
     cast: Option<DischargeCast>,
-    /// Time on the shield's trigger.
-    listener: f64,
-    /// Animation time left of the boosted attack after its hit.
+    listener: Beat,
     power: Option<f64>,
     spawn_col: i32,
 }
@@ -136,19 +133,21 @@ fn call_thunder(b: &mut Battle, i: usize, p: &Params, col: i32, side: i32) {
     b.after_effect(THUNDER_DELAY, false, move |b| {
         for j in 0..b.actors().len() {
             if b.enemy_area_selectable(i, j) && on_cross(best, b.actors()[j].tile(), 2) {
-                arts_and_neural(b, i, j, scale, element);
+                arts_and_neural(b, i, j, scale, element, DamagePath::Ranged);
             }
         }
     });
 }
 
-fn arts_and_neural(b: &mut Battle, i: usize, j: usize, scale: f64, ratio: f64) {
+fn arts_and_neural(b: &mut Battle, i: usize, j: usize, scale: f64, ratio: f64, path: DamagePath) {
     hurt(
         b,
         Some(i),
         j,
         b.actors()[i].attack() * scale,
         DamageType::Arts,
+        path,
+        AttackType::Normal,
     );
     elem(b, i, j, b.actors()[i].attack() * ratio, "neural");
 }
@@ -183,11 +182,9 @@ fn shield_gen(b: &mut Battle, i: usize, p: &Params) {
     let Some(s) = a.content_mut().get_mut::<State>() else {
         return;
     };
-    s.listener += dt;
-    if s.listener < SHIELD_LISTENER - 1e-9 {
+    if !s.listener.advance(dt, Cadence::delayed(SHIELD_LISTENER)) {
         return;
     }
-    s.listener -= SHIELD_LISTENER;
     let discharge_in_combat = s.cast.as_ref().is_some_and(|cast| cast.combat);
     let shielded = a.buffs().iter().any(|buff| buff.key == SHIELD);
     let in_combat = a.blocker().is_some() || a.in_attack_state(now) || discharge_in_combat;
@@ -209,10 +206,7 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
     let Some(s) = a.content_mut().get_mut::<State>() else {
         return;
     };
-    s.weather += dt;
-    let strike = p.weather_period > 0. && s.weather + 1e-9 >= p.weather_period;
-    if strike {
-        s.weather = 0.;
+    if p.weather_period > 0. && s.weather.advance(dt, Cadence::delayed(p.weather_period)) {
         let col = s.spawn_col;
         let side = b.actors()[i]
             .route_destination()
@@ -274,7 +268,7 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
             *left -= dt * rate;
             if *left <= 1e-9 {
                 s.power = None;
-                restart = true;
+                restart = p.power_resets;
             }
         }
         s.discharge -= dt * rate;
@@ -295,7 +289,7 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
     if let Some(targets) = fire {
         for j in targets {
             if b.actors()[j].is_alive() && !b.actors()[j].is_hidden() {
-                arts_and_neural(b, i, j, p.discharge_scale, p.discharge_element);
+                arts_and_neural(b, i, j, p.discharge_scale, p.discharge_element, DamagePath::Melee);
             }
         }
     }
@@ -314,17 +308,17 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
 }
 
 fn dealt(b: &mut Battle, i: usize, target: usize, p: &Params) {
-    // Each attack that deals damage adds a stack on
-    // its target, up to five. Switching targets drops
-    // the old target's stacks.
+    // Each attack that deals damage adds a stack on its target, up to five.
+    // Switching targets drops the old target's stacks.
+    let deployment = b.actors()[target].deployment();
     if p.chained > 0.
         && let Some(s) = b.actor_mut(i).content_mut().get_mut::<State>()
     {
         let before = s
             .charge
-            .filter(|(t, _)| *t == target)
-            .map_or(0., |(_, n)| n);
-        s.charge = Some((target, (before + 1.).min(p.charge_cap)));
+            .filter(|&(t, d, _)| (t, d) == (target, deployment))
+            .map_or(0., |(_, _, n)| n);
+        s.charge = Some((target, deployment, (before + 1.).min(p.charge_cap)));
     }
     let jump = b
         .actor_mut(i)
@@ -367,6 +361,8 @@ fn dealt(b: &mut Battle, i: usize, target: usize, p: &Params) {
                 j,
                 b.actors()[i].attack() * decay * charge,
                 DamageType::Arts,
+                DamagePath::Ranged,
+                AttackType::Normal,
             );
             elem(b, i, j, b.actors()[i].attack() * p.ratio * decay, "neural");
             from = j;
@@ -387,14 +383,13 @@ pub(super) const HOOKS: Hooks = Hooks {
             boost: false,
             charge: None,
             jump: None,
-            weather: 0.,
+            weather: Beat::default(),
             discharge: p.discharge_initial,
             cast: None,
-            listener: 0.,
+            listener: Beat::default(),
             power: None,
             spawn_col: col,
         });
-        b.schedule_boss_mirror(i, MIRROR_BRANCH);
     }),
     tick_hidden: true,
     attack_profile: Some(|a, _| EnemyAttackProfile {
@@ -413,7 +408,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             a.attack_swing()
                 .map_or(0., |(_, rest)| rest)
         };
-        if event.is_attack
+        let deployment = b.actors()[j].deployment();
+        if event.is_attack()
             && let Some(p) = ability.config::<Params>()
             && let Some(s) = b.actor_mut(i).content_mut().get_mut::<State>()
         {
@@ -425,7 +421,7 @@ pub(super) const HOOKS: Hooks = Hooks {
                 // Scale the attack before mitigation using the stacks
                 // already on its main target. The first hit gets no
                 // bonus because it adds its own stack only after damage.
-                let stacks = s.charge.filter(|(t, _)| *t == j).map_or(0., |(_, n)| n);
+                let stacks = s.charge.filter(|&(t, d, _)| (t, d) == (j, deployment)).map_or(0., |(_, _, n)| n);
                 event.amount *= 1. + stacks * p.charge_bonus;
                 s.jump = Some((j, stacks));
             }

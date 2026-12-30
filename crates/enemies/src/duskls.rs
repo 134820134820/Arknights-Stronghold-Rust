@@ -13,9 +13,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
-const REBIRTH: f64 = 1.;
 const EMBER: &str = "ab:ember";
-const REBORN: &str = "ab:ember:reborn";
 const HIT_COUNT: &str = "ab:hitCount";
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -85,17 +83,6 @@ fn prevent_death(battle: &mut Battle, i: usize, ability: &EnemyAbility) -> bool 
     battle.actor_mut(i).put(ember);
     battle.schedule_wave(REBIRTH + delay, Revive(i), false);
     true
-}
-
-fn enter_rebirth(battle: &mut Battle, i: usize) {
-    let actor = battle.actor_mut(i);
-    let mut reborn = Buff::new(REBORN, Value::Null);
-    reborn.flags = json!({"invulnerable":true,"untargetable":true,"unblockable":true,"noMove":true,"noDisplace":true});
-    reborn.left = REBIRTH;
-    actor.put(reborn);
-
-    battle.release(i);
-    battle.actor_mut(i).clear_route();
 }
 
 #[derive(Debug)]

@@ -5,6 +5,8 @@ use serde_json::{Map, Value, json};
 use simcore_model::rng::{Rng, derive};
 
 mod preview;
+#[cfg(test)]
+pub(crate) use preview::announced_wave;
 
 const ACLOON: &str = "enemy_9012_acloon";
 const DEFAULT_PLACEHOLDERS: [(&str, &str, bool); 6] = [
@@ -15,10 +17,10 @@ const DEFAULT_PLACEHOLDERS: [(&str, &str, bool); 6] = [
     ("EF", "elite", true),
     ("SF", "special", true),
 ];
-const MIN_ACTION_INTERVAL_RATIO: f64 = 0.05;
-const MAX_ACTION_UNITS: i32 = 50; // most units in one spawn action
-const UNITE_OWNER_STEP: f64 = 0.5;
-const UNITE_MAX_UNIT_STEP: f64 = 5.;
+const MIN_ACTION_INTERVAL_RATIO: f32 = 0.05;
+const MAX_ACTION_UNITS: i32 = 50;
+const UNITE_OWNER_STEP: f32 = 0.5;
+const UNITE_MAX_UNIT_STEP: f32 = 5.;
 const BOSS_MID_COL: f64 = 10.;
 
 pub fn weighted_pick<'a, T>(rng: &mut Rng, pairs: &'a [(T, f64)]) -> Option<&'a T> {
@@ -385,8 +387,12 @@ fn time(row: &Value) -> f64 {
 fn interval(row: &Value) -> f64 {
     number(&row["interval"]).max(0.)
 }
-fn window(row: &Value) -> f64 {
-    f64::from(positive_int(&row["count"], 1)) * interval(row)
+fn window(row: &Value) -> f32 {
+    positive_int(&row["count"], 1) as f32 * interval(row) as f32
+}
+
+fn action_step(window: f32, count: usize) -> f32 {
+    (window / count as f32).max(MIN_ACTION_INTERVAL_RATIO * window)
 }
 
 fn template_spawns(
@@ -413,10 +419,10 @@ fn template_spawns(
         let is_boss = tag == "boss";
         let is_part = tag == "part";
         let n = int(&s["count"]).unwrap_or(1).clamp(1, MAX_ACTION_UNITS);
-        let interval = interval(s);
+        let interval = interval(s) as f32;
         let time = time(s);
         let route = int(&s["routeIndex"]).unwrap_or(0);
-        let window = f64::from(n) * interval;
+        let window = n as f32 * interval;
         let (mut key, mut count, mut step) = (key0, n, interval);
         if !is_boss
             && !is_part
@@ -439,7 +445,7 @@ fn template_spawns(
                 continue;
             };
             count = replaced_count(gd, key0, n, new_key);
-            step = (window / f64::from(count)).max(MIN_ACTION_INTERVAL_RATIO * window);
+            step = action_step(window, count as usize);
             key = new_key;
         }
         if gd.enemy(key).is_none() {
@@ -450,6 +456,12 @@ fn template_spawns(
             s["slot"].clone()
         } else {
             json!(class_of(gd, key))
+        };
+        // Schedule the leader and its parts immediately.
+        let (time, step) = if is_boss || truthy(&s["group"]) {
+            (0., 0.)
+        } else {
+            (time, step)
         };
         let mut spec = json!({"time":time,"enemyKey":key,"routeIndex":route,"count":count,
             "interval":if count > 1 {step} else {0.},"mods":mods,"actionIndex":i,
@@ -684,12 +696,8 @@ pub(crate) fn side_ok(route: &Value, side: Option<&str>) -> bool {
         _ => true,
     }
 }
-pub fn route_by_motion(routes: &[Value], fly: bool, side: Option<&str>) -> i32 {
-    routes
-        .iter()
-        .position(|r| motion_ok(r, fly) && side_ok(r, side))
-        .or_else(|| routes.iter().position(|r| motion_ok(r, fly)))
-        .unwrap_or(0) as i32
+pub fn route_by_motion(routes: &[Value], fly: bool) -> i32 {
+    routes.iter().position(|r| motion_ok(r, fly)).unwrap_or(0) as i32
 }
 
 fn host_action<'a>(
@@ -720,19 +728,18 @@ pub fn bounty_spawns(
     wave: &Wave,
     bounties: &[Value],
     player: &str,
-    side: Option<&str>,
 ) -> Vec<Value> {
-    bounty_plan(gd, round, wave, bounties, player, side).0
+    bounty_plan(gd, round, wave, &[(bounties, player)]).0
 }
 
 struct Run<T> {
     value: T,
-    start: usize,
+    start: f32,
     len: usize,
 }
-fn runs_of<T: Copy + Eq>(list: &[T]) -> Vec<Run<T>> {
+fn runs_of<T: Copy + Eq>(list: &[T], mut start: f32, step: f32) -> Vec<Run<T>> {
     let mut out: Vec<Run<T>> = Vec::new();
-    for (start, &value) in list.iter().enumerate() {
+    for &value in list {
         if let Some(last) = out.last_mut().filter(|last| last.value == value) {
             last.len += 1;
         } else {
@@ -742,12 +749,12 @@ fn runs_of<T: Copy + Eq>(list: &[T]) -> Vec<Run<T>> {
                 len: 1,
             });
         }
+        start += step;
     }
     out
 }
 struct Retime {
-    time: f64,
-    step: f64,
+    step: f32,
     runs: Vec<Run<Option<usize>>>,
 }
 
@@ -755,9 +762,7 @@ fn bounty_plan(
     gd: &GameData,
     round: i32,
     wave: &Wave,
-    bounties: &[Value],
-    player: &str,
-    side: Option<&str>,
+    seats: &[(&[Value], &str)],
 ) -> (Vec<Value>, std::collections::BTreeMap<usize, Retime>) {
     let scale = scale_for(gd, round);
     let routes = &wave.routes;
@@ -767,8 +772,12 @@ fn bounty_plan(
             .and_then(|id| gd.wave(id))
             .unwrap_or(&Value::Null),
     );
+    let bounties: Vec<_> = seats
+        .iter()
+        .flat_map(|&(list, player)| list.iter().map(move |bounty| (bounty, player)))
+        .collect();
     let mut groups: Vec<(_, Vec<_>)> = Vec::new();
-    for (i, bounty) in bounties.iter().enumerate() {
+    for (i, (bounty, _)) in bounties.iter().enumerate() {
         let c = &bounty["card"];
         let Some(key) = c["enemyKey"].as_str().filter(|key| gd.enemy(key).is_some()) else {
             continue;
@@ -813,33 +822,29 @@ fn bounty_plan(
                 list.insert((i + 1) * list.len() / (total + 1), Some(index));
             }
         }
-        let step = if window > 0. {
-            (window / list.len() as f64).max(MIN_ACTION_INTERVAL_RATIO * window)
-        } else {
-            0.
-        };
+        let step = action_step(window, list.len());
         let mut own_runs = Vec::new();
-        for run in runs_of(&list) {
+        for run in runs_of(&list, time as f32, step) {
             let Some(i) = run.value else {
                 own_runs.push(run);
                 continue;
             };
-            let b = &bounties[i];
+            let (b, player) = bounties[i];
             let c = &b["card"];
             let key = c["enemyKey"].as_str().unwrap();
             let fly = is_fly_key(gd, key);
             let preferred = hs.and_then(|s| int(&s["routeIndex"])).filter(|&i| {
                 routes
                     .get(i as usize)
-                    .is_some_and(|r| motion_ok(r, fly) && side_ok(r, side))
+                    .is_some_and(|r| motion_ok(r, fly))
             });
-            let route = preferred.unwrap_or_else(|| route_by_motion(routes, fly, side));
+            let route = preferred.unwrap_or_else(|| route_by_motion(routes, fly));
             let mut mods = round_mods(&scale, false);
             mods["slot"] = json!(class_of(gd, key));
             if let Some(id) = b.get("id") {
                 mods["bountyId"] = id.clone();
             }
-            let mut spec = json!({"time":time + run.start as f64 * step,"enemyKey":key,"routeIndex":route,
+            let mut spec = json!({"time":run.start,"enemyKey":key,"routeIndex":route,
                 "count":run.len,"interval":if run.len>1 {step} else {0.},"mods":mods,"tag":"bounty","ownerPlayerId":player,
                 "preview":preview_info(gd,key,routes.get(route as usize).unwrap_or(&Value::Null),false,Some(leader))});
             if let Some(i) = idx {
@@ -855,7 +860,6 @@ fn bounty_plan(
             retime.insert(
                 i,
                 Retime {
-                    time,
                     step,
                     runs: own_runs,
                 },
@@ -865,15 +869,14 @@ fn bounty_plan(
     (specs, retime)
 }
 
+/// Insert each bounty into its group and redistribute the spawns across the window once per field.
 pub fn with_bounties(
     gd: &GameData,
     round: i32,
     wave: &Wave,
-    bounties: &[Value],
-    player: &str,
-    side: Option<&str>,
+    seats: &[(&[Value], &str)],
 ) -> Vec<Value> {
-    let (specs, retime) = bounty_plan(gd, round, wave, bounties, player, side);
+    let (specs, retime) = bounty_plan(gd, round, wave, seats);
     let mut out = Vec::new();
     for s in &wave.spawns {
         let rt = int(&s["actionIndex"])
@@ -882,7 +885,7 @@ pub fn with_bounties(
         if let Some(rt) = rt {
             for run in &rt.runs {
                 let mut s = s.clone();
-                s["time"] = json!(rt.time + run.start as f64 * rt.step);
+                s["time"] = json!(run.start);
                 s["count"] = json!(run.len);
                 s["interval"] = json!(if run.len > 1 { rt.step } else { 0. });
                 out.push(s);
@@ -895,24 +898,8 @@ pub fn with_bounties(
     out
 }
 
-/// A leader field's spawns, with each seat's `(bounties, playerId)` in pairing order. With one seat the
-/// bounties go into their host actions as in a normal field. A paired field adds each seat's bounties on
-/// its own half.
-pub fn boss_field_spawns(
-    gd: &GameData,
-    round: i32,
-    wave: &Wave,
-    seats: &[(&[Value], &str)],
-) -> Vec<Value> {
-    if let [(bounties, player)] = seats {
-        return with_bounties(gd, round, wave, bounties, player, Some("L"));
-    }
-    let mut spawns = wave.spawns.clone();
-    for (j, (bounties, player)) in seats.iter().enumerate() {
-        let side = if j == 0 { "L" } else { "R" };
-        spawns.extend(bounty_spawns(gd, round, wave, bounties, player, Some(side)));
-    }
-    spawns
+pub fn preview_of(spawns: &[Value]) -> Vec<Value> {
+    preview_spawns(spawns.iter())
 }
 
 pub(crate) fn visible_spawn(s: &Value) -> bool {
@@ -1010,29 +997,27 @@ pub fn build_unite_wave(gd: &GameData, leaked: &[Value], helpers: i32, _time_lim
     } in groups
     {
         let a = idx.map(|idx| &list[idx]).filter(|a| truthy(a));
-        let time = a.map_or(3., time);
+        let mut time = a.map_or(3., time) as f32;
         let window = a.map_or(40., window);
         let most = owners
             .iter()
             .map(|(_, units)| units.len())
             .max()
             .unwrap_or(1);
-        let step = (window / most as f64)
-            .max(MIN_ACTION_INTERVAL_RATIO * window)
-            .min(UNITE_MAX_UNIT_STEP);
+        let step = action_step(window, most).min(UNITE_MAX_UNIT_STEP);
         let route = a
             .and_then(|a| int(&a["routeIndex"]))
-            .unwrap_or_else(|| route_by_motion(routes, fly, None));
+            .unwrap_or_else(|| route_by_motion(routes, fly));
         let route = if (route as usize) < routes.len() {
             route
         } else {
             0
         };
-        for (k, (_, units)) in owners.into_iter().enumerate() {
-            let start = time + k as f64 * UNITE_OWNER_STEP;
-            for (i, l) in units.into_iter().enumerate() {
+        for (_, units) in owners {
+            let mut delay = time;
+            for l in units {
                 let key = l["enemyKey"].as_str().unwrap();
-                let mut spec = json!({"time":start+i as f64*step,"enemyKey":key,"routeIndex":route,"count":1,"interval":0,
+                let mut spec = json!({"time":delay,"enemyKey":key,"routeIndex":route,"count":1,"interval":0,
                     "mods":if truthy(&l["mods"]) { l["mods"].clone() } else { json!({"slot":class_of(gd,key)}) },
                     "preview":preview_info(gd,key,routes.get(route as usize).unwrap_or(&Value::Null),false,None)});
                 if let Some(id) = l.get("sourcePlayerId") {
@@ -1055,10 +1040,11 @@ pub fn build_unite_wave(gd: &GameData, leaked: &[Value], helpers: i32, _time_lim
                     spec["tag"] = json!("bounty");
                 }
                 spawns.push(spec);
+                delay += step;
             }
+            time += UNITE_OWNER_STEP;
         }
     }
-    spawns.sort_by(|a, b| time(a).total_cmp(&time(b)));
     json!({"templateId":template_id,"spawns":spawns,"routes":routes})
 }
 
@@ -1162,7 +1148,7 @@ fn an_unreplaced_template_enemy_is_an_invalid_action_that_still_hosts_bounties()
     assert!(invalid(&w, 0) && invalid(&w, 1));
     // The invalid N action still hosts a ground bounty at its own time.
     let bounty = json!({"id":"b","card":{"enemyKey":"grunt","count":1,"coin":1,"payout":"kill"}});
-    let spawns = with_bounties(&gd, 1, &w, &[bounty], "p", None);
+    let spawns = with_bounties(&gd, 1, &w, &[(&[bounty], "p")]);
     assert_eq!(spawns.len(), 1);
     assert_eq!(
         (spawns[0]["tag"].as_str(), spawns[0]["time"].as_f64()),

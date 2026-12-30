@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageCancellation, DamageEvent, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, StatusEvent};
 
 const S1: &str = "skchr_acsupo_1";
 const S2: &str = "skchr_acsupo_2";
@@ -21,12 +21,6 @@ struct Raidian {
 
 #[derive(Debug, Default)]
 struct LureOwners(Vec<usize>);
-
-#[derive(Debug)]
-struct LureRoll {
-    attack: u32,
-    miss: bool,
-}
 
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -86,11 +80,8 @@ fn s3_active(b: &Battle, i: usize) -> bool {
 }
 
 fn hold_enemies(b: &mut Battle, i: usize, c: Raidian) {
-    let foes = if s3_active(b, i) && !b.actors()[i].is_hidden() {
-        b.range_targets_in_index_order(i, false)
-    } else {
-        Vec::new()
-    };
+    let on = s3_active(b, i) && !b.actors()[i].is_hidden();
+    let foes = b.aura_foes(i, "acsupo:s3", on, |e| !e.is_target_free());
     if c.fragile > 0. {
         b.lease_status_on(&foes, Status::Fragile, i, c.fragile);
     }
@@ -107,75 +98,42 @@ fn hold_allies(b: &mut Battle, i: usize, c: Raidian) {
     let u = &b.actors()[i];
     let (r, col) = u.tile();
     let on = u.is_alive() && !u.is_hidden();
-    let speed = c.ally_speed * if s3_active(b, i) { c.boost } else { 1. };
-    let all = 0..b.actors().len();
-    b.lease_strongest(
-        all,
-        SYNC,
-        i,
-        speed,
-        |b, j| {
-            let a = &b.actors()[j];
-            let (ar, ac) = a.tile();
-            on && j != i
-                && a.is_operator()
-                && a.is_alive()
-                && !a.is_device()
-                && !a.is_isolated()
-                && (r - ar).abs() + (col - ac).abs() == 1
-        },
-        |_, _| json!({"aspd":speed}),
-    );
+    let boosted = s3_active(b, i);
+    for (key, enabled, speed) in [
+        (SYNC, on && !boosted, c.ally_speed),
+        ("acsupo:t1:boost", on && boosted, c.ally_speed * c.boost),
+    ] {
+        b.lease_aura(
+            0..b.actors().len(),
+            key,
+            None,
+            Some(i),
+            |b, j| {
+                let a = &b.actors()[j];
+                let (ar, ac) = a.tile();
+                enabled && j != i && a.is_operator() && a.is_alive() && !a.is_device()
+                    && (r - ar).abs() + (col - ac).abs() == 1
+            },
+            || {
+                let mut buff = Buff::new(key, json!({"aspd":speed}));
+                buff.source = Some(i);
+                buff
+            },
+        );
+    }
 }
 
-fn lure_hit(b: &mut Battle, _: usize, d: &mut DamageEvent) {
+fn lure(b: &Battle, i: usize, kind: DamageType) -> f64 {
     let Some(LureOwners(owners)) = b.content().get::<LureOwners>() else {
-        return;
+        return 0.;
     };
-    let Some(i) = d.source else { return };
-    let e = &b.actors()[i];
-    if !e.is_enemy()
-        || !d.is_attack
-        || d.cancel
-        || !matches!(d.kind, DamageType::Phys | DamageType::Arts)
-    {
-        return;
-    }
-    let prev = d.source_attack.and_then(|attack| {
-        e.content()
-            .get::<LureRoll>()
-            .filter(|roll| roll.attack == attack)
-    });
-    let miss = if let Some(roll) = prev {
-        roll.miss
-    } else {
-        let mut cut: f64 = 0.;
-        for &j in owners {
+    combined_miss(owners.iter()
+        .filter_map(|&j| {
             let unit = &b.actors()[j];
-            if let Some(c) = unit.unit_config::<Raidian>()
-                && unit.is_alive()
-                && !unit.is_hidden()
-                && b.can_target_with_profile(j, i)
-                && b.body_in_current_range(j, i)
-            {
-                cut = cut.max(if d.kind == DamageType::Arts {
-                    c.arts_cut
-                } else {
-                    c.phys_cut
-                });
-            }
-        }
-        let miss = cut > 0. && b.rng_draw() < cut.min(1.);
-        if let Some(attack) = d.source_attack {
-            b.actor_mut(i)
-                .content_mut()
-                .insert(LureRoll { attack, miss });
-        }
-        miss
-    };
-    if miss && d.cancel_for(DamageCancellation::Miss) {
-        b.stop_propagation();
-    }
+            let c = unit.unit_config::<Raidian>()?;
+            (unit.is_alive() && !unit.is_hidden() && b.can_target_with_profile(j, i) && b.body_in_current_range(j, i))
+                .then_some(if kind == DamageType::Arts { c.arts_cut } else { c.phys_cut })
+        }))
 }
 
 fn install_raidian(b: &mut Battle, i: usize) {
@@ -187,8 +145,7 @@ fn install_raidian(b: &mut Battle, i: usize) {
     }
     if c.phys_cut > 0. || c.arts_cut > 0. {
         if b.content().get::<LureOwners>().is_none() {
-            // Registered once, when the first owner is installed, which fixes its place among equal priorities.
-            b.hooks_mut().on_damage_hit.on(300, false, lure_hit);
+            b.lower_accuracy(lure);
         }
         b.content_mut().get_or_default::<LureOwners>().0.push(i);
     }

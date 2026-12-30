@@ -7,13 +7,13 @@ pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_bpipe_2", "s
 struct Bagpipe {
     chance: f64,
     talent_scale: f64,
-    initial_sp: f64,
     low_hp: f64,
     low_hp_scale: f64,
+    landed_sp: f64,
 }
 
-#[derive(Debug, Default)]
-struct Loading(bool);
+const EXTRA: &str = "bpipe:extra";
+const VANGUARD_SP: &str = "bpipe:vanguardSp";
 
 pub(super) fn configure(
     u: &mut UnitContent,
@@ -46,73 +46,69 @@ pub(super) fn configure(
     }
     let talents = &d["talents"];
     let trait_bb = &d["traitBb"];
+    u.talents.push(Talent::RosterValue {
+        key: VANGUARD_SP,
+        value: n(&talents[1]["bb"], "sp", 6.),
+        covers: |_, _, profession| profession == "PIONEER",
+    });
     u.kit_config = Some(std::sync::Arc::new(Bagpipe {
         chance: n(&talents[0]["bb"], "prob", 0.25),
         talent_scale: n(&talents[0]["bb"], "atk_scale", 1.3),
-        initial_sp: n(&talents[1]["bb"], "sp", 6.),
         low_hp: n(trait_bb, "hp_ratio", 0.),
         low_hp_scale: n(trait_bb, "atk_scale", 0.),
+        landed_sp: n(&talents[1]["bb"], "bpipe_e_2[locate].sp", 0.),
     }));
     u.install_owned_hooks = Some(install_bagpipe);
     Ok(())
 }
 
-fn install_bagpipe(b: &mut Battle, owner: usize) {
-    let cfg = *b.actors()[owner].unit_config::<Bagpipe>().unwrap();
-    let h = b.hooks_mut();
-    h.on_before_attack
-        .on_owned(owner, 0, false, |b, i, targets, _, profile| {
-            if b.hook_owner() != Some(i) {
-                return;
-            }
-            let Some(c) = b.actors()[i].unit_config::<Bagpipe>().copied() else {
-                return;
-            };
-            let boost = b.rng_draw() < c.chance;
-            b.actor_mut(i).content_mut().get_or_default::<Loading>().0 = boost;
-            if boost {
-                let mut extra = b.unsorted_range_targets(i);
-                extra.retain(|j| !targets.contains(j));
-                b.sort_enemy_targets(i, &mut extra, profile.priority);
-                targets.extend(extra.first().copied());
-            }
-        });
-    h.on_damage_hit.on_owned(owner, 0, false, |b, _, hit| {
-        let i = b.hook_owner().unwrap();
-        if hit.source == Some(i)
-            && hit.is_attack
-            && b.actors()[i].content.get::<Loading>().is_some_and(|v| v.0)
-        {
-            // A successful talent roll scales the attack before defence.
-            hit.amount *= b.actors()[i].unit_config::<Bagpipe>().unwrap().talent_scale;
-        }
-    });
-    h.on_attack.on_owned(owner, 0, false, |b, i, _, _, _| {
-        if b.hook_owner() == Some(i) {
-            b.actor_mut(i).content_mut().get_or_default::<Loading>().0 = false;
-        }
-    });
-    h.on_deploy.on_owned(owner, 0, false, |b, i, _| {
-        let source = b.hook_owner().unwrap();
-        let a = &b.actors()[i];
-        if a.field_seat() == b.actors()[source].field_seat()
-            && a.is_operator()
-            && a.profession() == Some("PIONEER")
-            && a.skill_definition().is_some()
-        {
-            let sp = b.actors()[source]
-                .unit_config::<Bagpipe>()
-                .unwrap()
-                .initial_sp;
+pub(super) fn install(h: &mut Hooks) {
+    h.on_deploy.on(0, false, |b, i, _| {
+        if let Some(sp) = b.roster_value(i, VANGUARD_SP) {
             b.gain_skill_points(i, sp, SpSource::Init, SpGainOptions::default());
         }
     });
-    if cfg.low_hp > 0. && cfg.low_hp_scale > 0. {
-        h.on_damage_hit.on_owned(owner, 0, false, |b, target, hit| {
-            let i = b.hook_owner().unwrap();
-            if hit.source != Some(i) || !hit.is_attack {
-                return;
+}
+
+fn install_bagpipe(b: &mut Battle, owner: usize) {
+    let cfg = *b.actors()[owner].unit_config::<Bagpipe>().unwrap();
+    let h = b.hooks_mut();
+    h.on_damage_calculate.from_unit(owner, 0, false, |b, i, target, hit| {
+        let Some(cast) = hit.attack() else { return };
+        if hit.tags.contains(&EXTRA) {
+            return;
+        }
+        let c = *b.actors()[i].unit_config::<Bagpipe>().unwrap();
+        if b.rng_draw() >= c.chance {
+            return;
+        }
+        hit.amount *= c.talent_scale;
+        let mut others = b.unsorted_range_targets(i);
+        others.retain(|&j| j != target);
+        b.sort_enemy_targets(i, &mut others, None);
+        let Some(&other) = others.first() else {
+            return;
+        };
+        let amount = b.actors()[i].attack() * c.talent_scale;
+        let mut extra = cast.damage(
+            DamageType::Phys, amount,
+            hit.path,
+            AttackType::Normal,
+        );
+        extra.is_skill = hit.is_skill;
+        extra.tags = vec![EXTRA];
+        b.deal_damage(other, extra);
+    });
+    if cfg.landed_sp > 0. {
+        h.on_located.on_owned(owner, 0, false, |b, i, _| {
+            if b.hook_owner() == Some(i) {
+                let sp = b.actors()[i].unit_config::<Bagpipe>().unwrap().landed_sp;
+                b.gain_skill_points(i, sp, SpSource::Talent, SpGainOptions::default());
             }
+        });
+    }
+    if cfg.low_hp > 0. && cfg.low_hp_scale > 0. {
+        h.on_damage_calculate.from_unit(owner, 0, false, |b, i, target, hit| {
             let c = b.actors()[i].unit_config::<Bagpipe>().unwrap();
             let enemy = &b.actors()[target];
             if enemy.is_enemy() && enemy.hp_ratio() <= c.low_hp {

@@ -28,8 +28,6 @@ struct Rosmon {
 }
 #[derive(Debug, Clone)]
 struct Gear {
-    life: f64,
-    limit: usize,
     def: f64,
     stun: f64,
     grid: Range,
@@ -40,13 +38,11 @@ fn gear(u: &mut UnitContent, d: &Value) {
         .into_iter()
         .flatten()
         .map(|t| &t["bb"])
-        .find(|t| t["duration"].is_number())
+        .find(|t| t["def"].is_number())
         .unwrap_or(&Value::Null);
     u.profile.no_attack = true;
     u.install_owned_hooks = Some(install_gear);
     u.kit_config = Some(std::sync::Arc::new(Gear {
-        life: n(t, "duration", 0.),
-        limit: n(&d["stats"], "deployLimit", 2.) as usize,
         def: n(t, "def", 0.),
         stun: n(&d["skill"]["bb"], "stun", 0.),
         grid: grid(&d["skill"]["rangeGrid"]).unwrap_or_else(|| SQUARE.to_vec()),
@@ -119,12 +115,9 @@ fn install_gear(b: &mut Battle, owner: usize) {
         }
         let c = b.actors()[i].unit_config::<Gear>().unwrap().clone();
         for j in b.side_units_in_grid(i, Some(&c.grid), Some(true), 0, false) {
-            if c.stun > 0. {
+            if c.stun > 0. && !b.actors()[j].is_flying() {
                 b.status(i, j, Status::Stun, c.stun);
             }
-        }
-        if c.life > 0. {
-            b.expire_token_after(i, c.life);
         }
     });
     if v != 0. {
@@ -157,17 +150,60 @@ fn stable_key(i: usize) -> String {
     format!("rosmon:stable:{}", i + 1)
 }
 
-fn install_rosmon(b: &mut Battle, owner: usize) {
-    b.hooks_mut().on_death.on_owned(owner, 0, false, |b, i| {
-        detach_ally_aura(b, i, &stable_key(i));
-    });
-    let mode = b.actors()[owner].unit_config::<Rosmon>().unwrap().mode;
-    let h = b.hooks_mut();
-    h.on_damage_taken.on_owned(owner, 0, false, |b, j, e, _| {
-        let i = b.hook_owner().unwrap();
-        if e.source != Some(i) {
+#[derive(Debug, Default)]
+struct Stable {
+    attached: bool,
+    /// Which attachment this is: its pick waits a frame.
+    round: u32,
+}
+
+/// Pick one ally a frame after the aura activates. Keep that slot reserved until the aura ends.
+fn stabilise(b: &mut Battle, i: usize, atk: f64) {
+    let me = &b.actors()[i];
+    let seat = me.field_seat();
+    let wanted = me.alive
+        && !me.hidden
+        && b.active_pieces().any(|(_, a)| a.field_seat() == seat && a.profession() == Some("CASTER"));
+    let state = b.actor_mut(i).content_mut().get_or_default::<Stable>();
+    if state.attached == wanted {
+        return;
+    }
+    state.attached = wanted;
+    state.round += 1;
+    let round = state.round;
+    if !wanted {
+        for j in b.ally_indices().collect::<Vec<_>>() {
+            b.withdraw_strongest(j, &stable_key(i), i);
+        }
+        return;
+    }
+    let give = move |b: &mut Battle, j: usize| {
+        b.apply_strongest(j, &stable_key(i), f64::INFINITY, atk, json!({"atkPct":atk}), Some(i));
+    };
+    give(b, i);
+    b.after_effect(0., false, move |b| {
+        if !b.actors()[i].content.get::<Stable>().is_some_and(|s| s.attached && s.round == round) {
             return;
         }
+        let casters: Vec<_> = b
+            .active_pieces()
+            .filter(|(_, a)| a.profession() == Some("CASTER"))
+            .map(|(j, _)| j)
+            .collect();
+        if !casters.is_empty() {
+            let j = casters[(b.rng_draw() * casters.len() as f64) as usize];
+            give(b, j);
+        }
+    });
+}
+
+fn install_rosmon(b: &mut Battle, owner: usize) {
+    let Rosmon { mode, stable, .. } = *b.actors()[owner].unit_config::<Rosmon>().unwrap();
+    if stable != 0. {
+        b.hold_aura_on(owner, Watch::ANYONE, move |b| stabilise(b, owner, stable));
+    }
+    let h = b.hooks_mut();
+    h.on_damage_taken.from_unit(owner, 0, false, |b, i, j, e, _| {
         let Some(c) = b.actors()[i].unit_config::<Rosmon>().copied() else {
             return;
         };
@@ -176,11 +212,15 @@ fn install_rosmon(b: &mut Battle, owner: usize) {
         }
         if c.mode == 1
             && e.is_skill
-            && e.is_attack
+            && e.is_attack()
             && e.normal_or_splash()
             && b.actors()[j].hp() > 0.
         {
-            let mut d = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].s.atk * c.extra);
+            let mut d = DamageEvent::classified(
+                Some(i), DamageType::Arts, b.actors()[i].s.atk * c.extra,
+                DamagePath::NotApplicable,
+                AttackType::Normal,
+            );
             d.is_skill = true;
             d.tags = vec!["skill"];
             b.deal_damage(j, d);
@@ -188,39 +228,11 @@ fn install_rosmon(b: &mut Battle, owner: usize) {
         if b.actors()[i].active
             && c.stun > 0.
             && b.actors()[j].alive
-            && (e.is_attack || e.tags.contains(&"aftershock"))
+            && (e.is_attack() || e.tags.contains(&"aftershock"))
             && b.rng_draw() < c.prob
         {
             b.status(i, j, Status::Stun, c.stun);
         }
-    });
-    h.on_deploy.on_owned(owner, 0, false, |b, i, _| {
-        if b.hook_owner() != Some(i) {
-            return;
-        }
-        let c = *b.actors()[i].unit_config::<Rosmon>().unwrap();
-        if c.stable == 0. {
-            return;
-        }
-        b.after_effect(0., false, move |b| {
-            if !b.actors()[i].alive {
-                return;
-            }
-            let seat = b.actors()[i].field_seat();
-            let casters: Vec<_> = b
-                .deployment_members(false)
-                .filter(|(_, a)| a.field_seat() == seat && a.profession() == Some("CASTER"))
-                .map(|(j, _)| j)
-                .collect();
-            if !casters.is_empty() {
-                let j = casters[(b.rng_draw() * casters.len() as f64) as usize];
-                for k in [i, j] {
-                    b.apply_strongest(
-                        k, &stable_key(i), f64::INFINITY, c.stable, json!({"atkPct":c.stable}), Some(i),
-                    );
-                }
-            }
-        });
     });
     if mode == 3 {
         // Select S3 targets
@@ -249,26 +261,9 @@ fn install_rosmon(b: &mut Battle, owner: usize) {
             b.actor_mut(i)
                 .set_aftershock_profile(c.radius.max(1.5), c.shocks + c.bonus);
         } else if c.mode == 3 {
-            for _ in 0..2 {
-                if let Some(p) = b.preferred_melee_summon_tile(i) {
-                    if let Some(new) = b.spawn_kit_token(i, GEAR, p, gear) {
-                        let limit = b.actors()[new].unit_config::<Gear>().unwrap().limit;
-                        let mut deployed: Vec<_> = b
-                            .actors()
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, a)| {
-                                a.alive && a.key() == GEAR && a.summon_owner() == Some(i)
-                            })
-                            .map(|(j, a)| (a.deployment(), j))
-                            .collect();
-                        deployed.sort_unstable();
-                        let excess = deployed.len().saturating_sub(limit);
-                        for (_, old) in deployed.into_iter().take(excess) {
-                            b.withdraw_token(old);
-                        }
-                    }
-                }
+            let tiles = b.free_melee_summon_tiles(i).collect();
+            for p in b.better_enemy_tiles(i, tiles).into_iter().take(2) {
+                b.spawn_kit_token(i, GEAR, p, gear);
             }
         }
     });
@@ -276,12 +271,17 @@ fn install_rosmon(b: &mut Battle, owner: usize) {
         if b.hook_owner() != Some(i) {
             return;
         }
-        if let Some(c) = b.actors()[i]
-            .unit_config::<Rosmon>()
-            .filter(|c| c.mode == 2)
-            .copied()
-        {
+        let c = *b.actors()[i].unit_config::<Rosmon>().unwrap();
+        if c.mode == 2 {
             b.actor_mut(i).set_aftershock_profile(c.radius, c.shocks);
+        } else if c.mode == 3 {
+            let gears: Vec<_> = b
+                .ally_indices()
+                .filter(|&j| b.actors()[j].key() == GEAR && b.actors()[j].summon_owner() == Some(i))
+                .collect();
+            for j in gears {
+                b.withdraw_token(j);
+            }
         }
     });
 }

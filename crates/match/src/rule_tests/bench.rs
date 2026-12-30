@@ -51,3 +51,35 @@ fn six_kazimierz_operators_send_the_hand_into_battle_input() {
     assert_eq!(rows[0]["idx"], 2);
     assert!(rows[0]["uid"].is_u64() && !rows[0]["skillIndex"].is_null());
 }
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn shu_on_the_board_or_in_the_hand_sends_the_hand_into_battle_input() {
+    let mut m = game(season());
+    m.players[0].hand[2] = Some(chess(&mut m, "chess_char_1_03_a"));
+    put_board(&mut m, &["chess_char_5_05_a"]); // 黍
+    let input = m.battle_input(0, "L", 0, &Default::default(), false);
+    assert_eq!(input["bench"][0]["idx"], 2);
+
+    let mut m = game(season());
+    m.players[0].hand[3] = Some(chess(&mut m, "chess_char_5_05_a"));
+    put_board(&mut m, &["chess_char_1_03_a"]);
+    let input = m.battle_input(0, "L", 0, &Default::default(), false);
+    assert_eq!(input["bench"][0]["idx"], 3);
+
+    let mut m = game(season());
+    m.players[0].hand[2] = Some(chess(&mut m, "chess_char_1_03_a"));
+    put_board(&mut m, &["chess_char_1_03_a"]);
+    let input = m.battle_input(0, "L", 0, &Default::default(), false);
+    assert!(input.get("bench").is_none(), "{}", input["bench"]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_deck_talent_in_the_hand_sends_the_hand_into_battle_input() {
+    let mut m = game(season());
+    m.players[0].hand[4] = Some(chess(&mut m, "chess_char_3_11_a")); // 斯卡蒂
+    put_board(&mut m, &["chess_char_1_03_a"]);
+    let input = m.battle_input(0, "L", 0, &Default::default(), false);
+    assert_eq!(input["bench"][0]["idx"], 4);
+}

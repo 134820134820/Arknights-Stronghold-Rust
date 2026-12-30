@@ -1,4 +1,4 @@
-use super::helpers::{area_allies, elem, hurt};
+use super::helpers::{area_allies, elem, projectile_hit};
 use super::*;
 use simcore_model::math::hypot;
 
@@ -68,7 +68,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             };
             seen.push(next);
             let amount = battle.actors()[source].attack() * scale;
-            hurt(battle, Some(source), next, amount, DamageType::Arts);
+            projectile_hit(battle, source, next, amount, DamageType::Arts);
             let element = battle.actors()[source].attack() * p.ratio * scale;
             elem(battle, source, next, element, "apoptosis");
             previous = next;
@@ -78,7 +78,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     // After a delay, a defeated mage is replaced on the tile where it fell.
     death: Some(|battle, source, ability, _| {
         if let Some(p) = ability.config::<Params>() {
-            battle.replace_on_tile(source, p.delay, 1, REBIRTH_OFFSET);
+            battle.replace_on_tile(source, p.delay, 1, REBIRTH_OFFSET, false);
         }
     }),
     ..Hooks::EMPTY

@@ -1,5 +1,4 @@
 use super::*;
-use simcore_engine::engine::BuffTicker;
 
 #[derive(Clone, Debug)]
 pub(super) struct Params {
@@ -26,7 +25,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 
 #[derive(Debug, Default)]
 struct Pompeii {
-    held: f64,
+    held: Beat,
 }
 
 fn burn(battle: &mut Battle, target: usize, buff: &Buff) {
@@ -37,8 +36,12 @@ fn burn(battle: &mut Battle, target: usize, buff: &Buff) {
         .config::<Params>()
         .unwrap()
         .dot;
-    let mut event = DamageEvent::new(Some(source), DamageType::Arts, amount);
-    event.can_dodge = false;
+    let mut event = DamageEvent::classified(
+        None, DamageType::Arts, amount,
+        DamagePath::NotApplicable,
+        AttackType::Buff,
+    );
+    event.no_sp = true;
     event.tags = vec!["enemyAbility"];
     battle.deal_damage(target, event);
 }
@@ -57,13 +60,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         if p.duration > 0. {
             let mut buff = Buff::new("ab:burnDot", Value::Null);
             buff.left = p.duration;
-            buff.ticker = Some(BuffTicker {
-                interval: p.interval,
-                acc: 0.,
-                data: i as f64,
-                tick: burn,
-            });
-            battle.actor_mut(j).put(buff);
+            buff.ticker = Some(Cadence::delayed(p.interval).ticker(i as f64, burn));
+            battle.actor_mut(j).extend_periodic(buff);
         }
     }),
     tick_hidden: true,
@@ -75,17 +73,15 @@ pub(super) const HOOKS: Hooks = Hooks {
         let can_act = !actor.is_hidden() && !actor.flag(Flag::Stun) && !actor.is_born();
         let state = actor.content_mut().get_or_default::<Pompeii>();
         if !blocked {
-            state.held = 0.;
+            state.held.reset();
             return;
         }
         if !can_act {
             return;
         }
-        state.held += dt;
-        if state.held + 1e-9 < p.blast_interval {
+        if !state.held.advance(dt, Cadence::delayed(p.blast_interval)) {
             return;
         }
-        state.held = 0.;
         let (x, y) = actor.position();
         let targets: Vec<_> = battle
             .actors()
@@ -99,8 +95,11 @@ pub(super) const HOOKS: Hooks = Hooks {
             })
             .collect();
         for j in targets {
-            let mut event = DamageEvent::new(Some(i), DamageType::Arts, p.blast);
-            event.can_dodge = false;
+            let mut event = DamageEvent::classified(
+                Some(i), DamageType::Arts, p.blast,
+                DamagePath::NotApplicable,
+                AttackType::Splash,
+            );
             event.is_skill = true;
             event.tags = vec!["enemyAbility", "splash"];
             battle.deal_damage(j, event);

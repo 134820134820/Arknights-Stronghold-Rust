@@ -1,4 +1,4 @@
-use crate::{combat::DeathReason, json::list, rng::Rng, state::ContentState};
+use crate::{combat::{DeathReason, prd_constant}, json::list, rng::Rng, state::ContentState};
 use serde_json::{Map, Value, json};
 use std::any::TypeId;
 use std::collections::{BTreeMap, HashSet};
@@ -237,9 +237,7 @@ pub struct BleedSynergy {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HitModifiers {
-    pub weak_hit: bool,
-    pub weak_enemy_hit: bool,
-    pub weak_enemy_calculation: bool,
+    pub weak_damage: bool,
 }
 
 #[derive(Debug, Default)]
@@ -404,7 +402,7 @@ impl PlayerEffects {
             .and_then(|v| v.get(unit))
             .copied()
             .unwrap_or_default();
-        modifiers.weak_hit |= self
+        modifiers.weak_damage |= self
             .hooks::<WeakEquipment>()
             .iter()
             .any(|hook| hook.0 == unit);
@@ -444,9 +442,6 @@ impl PlayerEffects {
 
 #[derive(Clone, Copy, Debug)]
 pub struct WeakEquipment(pub usize);
-
-#[derive(Clone, Copy, Debug)]
-pub struct DeathInRangeSp(pub usize, pub f64);
 
 #[derive(Clone, Copy, Debug)]
 pub struct OpeningExit(pub usize);
@@ -584,14 +579,8 @@ impl ConcealOnDamage {
             used: false,
         }
     }
-    pub fn on_damage(&mut self, event: DamageEvent) -> Option<f64> {
-        if self.used
-            || event.target != self.unit
-            || event.amount.is_nan()
-            || event.amount <= 0.0
-            || !event.target_alive
-            || event.is_hp_loss
-        {
+    pub fn on_damage(&mut self, target: usize) -> Option<f64> {
+        if self.used || target != self.unit {
             return None;
         }
         self.used = true;
@@ -673,13 +662,15 @@ impl ReviveOnExit {
     pub fn priority(&self) -> u8 {
         self.priority
     }
-    pub fn sp_on_exit(&self, unit: usize, reason: DeathReason) -> f64 {
+
+    pub fn is_counted(&self) -> bool {
+        !matches!(self.trigger, ReviveTrigger::Roll { .. })
+    }
+
+    /// SP the other operators gain when this bond effect ends.
+    pub fn exit_sp(&self, unit: usize) -> f64 {
         match &self.trigger {
-            ReviveTrigger::Roll { eligible, sp, .. }
-                if reason == DeathReason::Killed && eligible.get(unit) == Some(&true) =>
-            {
-                *sp
-            }
+            ReviveTrigger::Roll { eligible, sp, .. } if eligible.get(unit) == Some(&true) => *sp,
             _ => 0.0,
         }
     }
@@ -694,9 +685,10 @@ impl ReviveOnExit {
         answered: bool,
         removed: bool,
         layers: &BondLayers,
+        misses: &mut u32,
         rng: &mut Rng,
     ) -> bool {
-        if answered || removed {
+        if answered || removed || matches!(reason, DeathReason::Raid | DeathReason::ForcedExit) {
             return false;
         }
         match &mut self.trigger {
@@ -705,7 +697,7 @@ impl ReviveOnExit {
                 limit,
                 used,
             } => {
-                if reason != DeathReason::Killed || unit != *wearer || used.get() >= *limit {
+                if unit != *wearer || used.get() >= *limit {
                     return false;
                 }
                 used.set(used.get() + 1);
@@ -715,9 +707,7 @@ impl ReviveOnExit {
                 unit: recipient,
                 left,
             } => {
-                let granted = reason == DeathReason::Killed
-                    && *left > 0
-                    && recipient.is_none_or(|index| unit == index);
+                let granted = *left > 0 && recipient.is_none_or(|index| unit == index);
                 if granted {
                     *left -= 1;
                 }
@@ -730,10 +720,13 @@ impl ReviveOnExit {
                 probability: (base, per_layer),
                 ..
             } => {
-                let chance = (*base + *per_layer * layers.live(bond)).clamp(0., 1.);
-                reason == DeathReason::Killed
-                    && eligible.get(unit) == Some(&true)
-                    && rng.draw() < chance
+                let constant = prd_constant(*base + *per_layer * layers.live(bond));
+                if eligible.get(unit) != Some(&true) || constant <= 0. {
+                    return false;
+                }
+                let passed = rng.draw() < f64::from(*misses + 1) * constant;
+                *misses = if passed { 0 } else { *misses + 1 };
+                passed
             }
         }
     }
@@ -879,6 +872,7 @@ mod tests {
     #[test]
     fn revive_attempt_and_success_use_distinct_state() {
         let mut rng = Rng::new(7);
+        let mut misses = 0;
         let mut layers = BondLayers::new(&json!({"bond":{"active":true,"layers":0}}), true);
         let mut counted = ReviveOnExit {
             priority: 13,
@@ -896,21 +890,40 @@ mod tests {
                 sp: 5.0,
             },
         };
-        assert!(!counted.on_exit(0, DeathReason::Retreat, false, false, &layers, &mut rng));
+        for reason in [DeathReason::Raid, DeathReason::ForcedExit] {
+            assert!(!counted.on_exit(0, reason, false, false, &layers, &mut misses, &mut rng));
+        }
         // the one counted revive is spent as its card is handed out
-        assert!(counted.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
-        assert!(!counted.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
-        assert_eq!(rolled.sp_on_exit(0, DeathReason::Killed), 5.0);
-        assert!(!rolled.on_exit(0, DeathReason::Retreat, false, false, &layers, &mut rng));
-        assert!(!rolled.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
+        assert!(counted.on_exit(0, DeathReason::Retreat, false, false, &layers, &mut misses, &mut rng));
+        assert!(!counted.on_exit(0, DeathReason::Killed, false, false, &layers, &mut misses, &mut rng));
+        assert_eq!(rolled.exit_sp(0), 5.0);
+        assert!(!rolled.on_exit(0, DeathReason::Killed, false, false, &layers, &mut misses, &mut rng));
         layers.settle("bond", 100., 100., 999., None);
-        assert!(rolled.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
-        // A second knock-out rolls again.
-        assert!(rolled.on_exit(0, DeathReason::Killed, false, false, &layers, &mut rng));
+        assert!(rolled.on_exit(0, DeathReason::Killed, false, false, &layers, &mut misses, &mut rng));
+        assert!(rolled.on_exit(0, DeathReason::Retreat, false, false, &layers, &mut misses, &mut rng));
+        assert!(!rolled.on_exit(0, DeathReason::Raid, false, false, &layers, &mut misses, &mut rng));
         // A knock-out an earlier revive already answered does not roll.
         let after_roll = rng.0;
-        assert!(!rolled.on_exit(0, DeathReason::Killed, true, false, &layers, &mut rng));
+        assert!(!rolled.on_exit(0, DeathReason::Killed, true, false, &layers, &mut misses, &mut rng));
         assert_eq!(rng.0, after_roll);
+    }
+
+    // The chance climbs with each miss and is back at the start after a success, whoever falls and in between fields.
+    #[test]
+    fn revive_rolls_share_one_climbing_chance() {
+        let layers = BondLayers::new(&json!({"bond":{"active":true,"layers":0}}), true);
+        let mut rolled = ReviveOnExit::roll(10, vec![true, true], "bond", (0.18, 0.004), 0.);
+        let longest = (1. / prd_constant(0.18)).ceil() as u32;
+        let (mut rng, mut misses, mut passed, mut gap) = (Rng::new(7), 0, 0, 0);
+        for i in 0..100_000 {
+            gap += 1;
+            if rolled.on_exit(i % 2, DeathReason::Killed, false, false, &layers, &mut misses, &mut rng) {
+                (passed, gap) = (passed + 1, 0);
+            }
+            assert!(gap < longest);
+            assert_eq!(misses, gap);
+        }
+        assert!((17_700..18_300).contains(&passed), "{passed}");
     }
 
     // at 40+ layers a member's +12 and the all-operator +15 come from one shared Dice.
@@ -1015,14 +1028,8 @@ mod tests {
             duration: 15.0,
             used: false,
         };
-        assert_eq!(
-            disguise.on_damage(DamageEvent {
-                is_hp_loss: true,
-                ..hit
-            }),
-            None
-        );
-        assert_eq!(disguise.on_damage(hit), Some(15.0));
-        assert_eq!(disguise.on_damage(hit), None);
+        assert_eq!(disguise.on_damage(1), None);
+        assert_eq!(disguise.on_damage(2), Some(15.0));
+        assert_eq!(disguise.on_damage(2), None);
     }
 }

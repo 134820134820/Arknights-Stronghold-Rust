@@ -1,4 +1,4 @@
-// Lent item copies: their stat buffs and live-layer supplements.
+use simcore_engine::engine::Cadence;
 use super::*;
 use simcore_engine::engine::{Battle, Buff, hooks::Watch};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
@@ -40,12 +40,11 @@ impl ItemScope {
         &self,
         battle: &mut Battle,
         owner: usize,
-        interval: f64,
-        immediate: bool,
+        clock: Cadence,
         mut tick: impl FnMut(&mut Battle, &Self) + 'static,
     ) {
         let scope = self.clone();
-        battle.every_owned_effect(owner, interval, immediate, move |battle| {
+        battle.schedule_periodic(clock, Some(owner), move |battle| {
             if scope
                 .0
                 .as_ref()
@@ -67,6 +66,22 @@ impl ItemScope {
     ) {
         let scope = self.clone();
         battle.hold_block_aura_on(owner, Watch::ANYONE, move |battle| {
+            if scope.0.as_ref().is_none_or(|state| !state.borrow().disposed) {
+                refresh(battle, &scope);
+            }
+        });
+    }
+
+    /// `Battle::hold_aura_on` for as long as the item is worn: at the end of a frame only. A unit that falls loses its
+    /// block before its fall is reported, and the buffs an aura has put on it have to be there then.
+    pub(super) fn hold_at_frame_end(
+        &self,
+        battle: &mut Battle,
+        owner: usize,
+        refresh: impl Fn(&mut Battle, &Self) + 'static,
+    ) {
+        let scope = self.clone();
+        battle.hold_aura_on(owner, Watch::ANYONE, move |battle| {
             if scope.0.as_ref().is_none_or(|state| !state.borrow().disposed) {
                 refresh(battle, &scope);
             }
@@ -165,27 +180,30 @@ impl ShadowListeners {
 #[derive(Debug, Default)]
 struct ShadowGrants {
     grants: BTreeMap<(usize, String), ShadowGrant>,
-    sequence: u64,
 }
 
 #[derive(Debug)]
 struct ShadowGrant {
-    sequence: u64,
     field_lease: Option<HookLease>,
     seat_lease: Option<HookLease>,
     scope: ItemScope,
 }
 
 impl ShadowItem {
-    pub(crate) fn read(id: &str, item: &Value) -> Result<Option<Self>, String> {
-        let tier = number(&item["tier"]).or_else(|| id.split('_').nth(2)?.parse().ok());
-        if !enabled(&item["active"]) || tier.is_none_or(|tier| tier > 5.) {
+    pub(crate) fn read(
+        id: &str,
+        lender: crate::synergies::SeatPiece<'_>,
+        slot: usize,
+        item: &Value,
+    ) -> Result<Option<Self>, String> {
+        if !enabled(&item["active"]) {
             return Ok(None);
         }
         // Only the effects that can be taken back when the loan ends.
         if !matches!(
             s(&item["behavior"]),
-            "" | "eff_acarm118"
+            "" | "eff_acarm117"
+                | "eff_acarm118"
                 | "eff_acarm131"
                 | "eff_acgarm131"
                 | "eff_acarm063"
@@ -205,7 +223,7 @@ impl ShadowItem {
         }
         let special = behavior(s(&item["behavior"]));
         let mut result = Self {
-            tag: format!("item:{id}@lend"),
+            tag: lender.loan_tag(slot, id),
             stats: Vec::new(),
             reactions: Vec::new(),
             field_listeners: ShadowListeners::default(),
@@ -259,8 +277,10 @@ impl ShadowItem {
                 "act3autochess_equip_acarm136_ability" => Some(chess_item_2_09_e_a::lend),
                 "act2autochess_equip_acarm121_ability" => Some(attributes::lend_side),
                 "act3autochess_equip_acarm141_global_buff" => Some(chess_item_5_08_e_a::lend),
+                "act3autochess_equip_acarm134_ability" => Some(acarm134::lend),
                 "act3autochess_equip_acarm147_global_buff" => Some(acarm147::lend),
                 "act3autochess_equip_acarm137_global_buff" => Some(acarm137::lend),
+                "act1autochess_equip_acarm079_global_buff" => Some(attributes::lend_ultimate),
                 _ => None,
             };
             if let Some(start) = timer {
@@ -274,7 +294,6 @@ impl ShadowItem {
                 BREATH => result.reactions.push((BREATH, row["p"].clone())),
                 "attr_common_global_buff"
                 | "act1autochess_equip_acarm056_global_buff"
-                | "act1autochess_equip_acarm050_global_buff"
                 | "magic_penetrate_global_buff"
                 | "act1autochess_equip_acarm054_global_buff" => {
                     let mods = attributes::stat_mods(&row["p"]);
@@ -299,7 +318,15 @@ impl ShadowItem {
                 "act3autochess_equip_acarm133_global_buff" => {
                     result.damage.extend(chess_item_3_14_e_a::params(&row["p"]));
                 }
-                "act3autochess_equip_acarm134_ability"
+                "act3autochess_equip_acarm145_ability"
+                | "act3autochess_equip_acarm145_global_buff"
+                | "act3autochess_equip_acarm148_global_buff"
+                | "act3autochess_equip_acarm148_ability"
+                | "act3autochess_equip_acarm149_global_buff"
+                | "act3autochess_equip_acarm151_ability"
+                | "act3autochess_equip_acarm153_global_buff"
+                | "act3autochess_equip_acarm154_global_buff"
+                | "act3autochess_equip_acarm156_global_buff"
                 | "act3autochess_equip_acarm144_global_buff"
                 | "act3autochess_equip_acarm150_global_buff"
                 | "act3autochess_equip_acarm152_global_buff"
@@ -308,29 +335,34 @@ impl ShadowItem {
                 | "act3autochess_equip_acarm143_ability"
                 | "act1vautochess_equip_acarm024_global_buff"
                 | "act1autochess_equip_acarm049_global_buff"
+                | attributes::TEA
                 | "silence_attachment" => {
                     let apply = lookup(key).ok_or_else(|| unsupported("shadow equipment", id))?;
-                    let listeners = if matches!(
-                        key,
-                        "act3autochess_equip_acarm134_ability"
-                            | "act1autochess_equip_acarm059_global_buff"
-                            | "act3autochess_equip_acarm143_ability"
-                            | "act1vautochess_equip_acarm024_global_buff"
-                            | "act1autochess_equip_acarm049_global_buff"
-                            | "silence_attachment"
-                            | "act3autochess_equip_acarm144_global_buff"
-                            | "act3autochess_equip_acarm150_global_buff"
-                            | "act3autochess_equip_acarm152_global_buff"
-                            | "act3autochess_equip_acarm158_global_buff"
-                    ) {
-                        &mut result.seat_listeners
-                    } else {
-                        &mut result.field_listeners
-                    };
-                    listeners.buffs.push((apply, key.into(), row["p"].clone()));
+                    result
+                        .seat_listeners
+                        .buffs
+                        .push((apply, key.into(), row["p"].clone()));
                     match key {
+                        "act3autochess_equip_acarm149_global_buff" => {
+                            result.tracks.push(format!("{}:kine", result.tag));
+                        }
+                        "act3autochess_equip_acarm153_global_buff" => {
+                            result
+                                .timers
+                                .push((chess_item_6_09_e_a::lend, row["p"].clone()));
+                        }
+                        "act3autochess_equip_acarm154_global_buff" => {
+                        }
                         "act1vautochess_equip_acarm024_global_buff" => {
                             result.tracks.push(format!("{}:stacks", result.tag));
+                        }
+                        "act3autochess_equip_acarm145_ability" => {
+                            result
+                                .timers
+                                .push((chess_item_6_05_e_a::lend, row["p"].clone()));
+                        }
+                        attributes::TEA => {
+                            result.timers.push((attributes::lend_tea, row["p"].clone()));
                         }
                         "act1autochess_equip_acarm049_global_buff" => {
                             result
@@ -347,109 +379,97 @@ impl ShadowItem {
         Ok(Some(result))
     }
 
-    pub(crate) fn lend(&self, b: &mut Battle, target: usize, duration: f64) {
+    /// Gives `target` this piece's effects until `take_back`.
+    pub(crate) fn lend(&self, b: &mut Battle, target: usize) {
         let Some((_, local)) = b.owner_effects(target) else {
             return;
         };
         let seat = b.field_slot(target);
-        let key = (target, self.tag.clone());
-        let grants = b.effects_mut().state.get_or_default::<ShadowGrants>();
-        grants.sequence += 1;
-        let sequence = grants.sequence;
-        if let Some(grant) = grants.grants.get_mut(&key) {
-            grant.sequence = sequence;
-        } else {
-            let scope = ItemScope::loan();
-            let mut installed = Vec::new();
-            let field_lease =
-                self.field_listeners
-                    .lend(b.effects_mut(), target, &self.tag, &mut installed);
-            let effects = b.field_effects_mut(seat);
-            let seat_lease = self
-                .seat_listeners
-                .lend(effects, local, &self.tag, &mut installed);
-            if self.revive {
-                effects.sort_hooks_by_key::<ReviveOnExit, _>(|hook| {
-                    std::cmp::Reverse(hook.priority())
-                });
-            }
-            b.effects_mut()
-                .state
-                .get_or_default::<ShadowGrants>()
-                .grants
-                .insert(
-                    key.clone(),
-                    ShadowGrant {
-                        sequence,
-                        field_lease,
-                        seat_lease,
-                        scope: scope.clone(),
-                    },
-                );
-            for f in self.stats.iter().chain(&installed) {
-                let mut buff = Buff::new(&f.key, f.mods.clone());
-                buff.flags = f.flags.clone();
-                buff.persist = true;
-                scope.buff(b, target, buff);
-            }
-            for key in &self.tracks {
-                scope.track(target, key);
-            }
-            for (start, p) in &self.timers {
-                start(b, target, &self.tag, p, &scope);
-            }
-            for (kind, p) in &self.hammers {
-                attributes::lend_hammer(b, target, *kind, p, &scope);
-            }
-            for &proc in &self.damage {
-                if let Some(hook) = proc.register(b, target) {
-                    scope.on_dispose(move |_| hook.remove());
-                }
-            }
-            for (kind, p) in &self.reactions {
-                match *kind {
-                    SUPPLEMENT => {
-                        if let Some(hook) = acarm131::lend(b, target, &self.tag, p) {
-                            scope.on_dispose(move |_| hook.remove());
-                        }
-                    }
-                    GLOVE => chess_item_2_10_e_a::lend(b, target, &self.tag, p),
-                    BREATH => acarm138::lend(b, target, &self.tag, p),
-                    _ => unreachable!(),
-                }
+        let scope = ItemScope::loan();
+        let mut installed = Vec::new();
+        let field_lease =
+            self.field_listeners
+                .lend(b.effects_mut(), target, &self.tag, &mut installed);
+        let effects = b.field_effects_mut(seat);
+        let seat_lease = self
+            .seat_listeners
+            .lend(effects, local, &self.tag, &mut installed);
+        if self.revive {
+            effects.sort_hooks_by_key::<ReviveOnExit, _>(|hook| {
+                std::cmp::Reverse(hook.priority())
+            });
+        }
+        b.effects_mut()
+            .state
+            .get_or_default::<ShadowGrants>()
+            .grants
+            .insert(
+                (target, self.tag.clone()),
+                ShadowGrant {
+                    field_lease,
+                    seat_lease,
+                    scope: scope.clone(),
+                },
+            );
+        for f in self.stats.iter().chain(&installed) {
+            let mut buff = Buff::new(&f.key, f.mods.clone());
+            buff.flags = f.flags.clone();
+            buff.persist = true;
+            scope.buff(b, target, buff);
+        }
+        for key in &self.tracks {
+            scope.track(target, key);
+        }
+        for (start, p) in &self.timers {
+            start(b, target, &self.tag, p, &scope);
+        }
+        for (kind, p) in &self.hammers {
+            attributes::lend_hammer(b, target, *kind, p, &scope);
+        }
+        for &proc in &self.damage {
+            if let Some(hook) = proc.register(b, target) {
+                scope.on_dispose(move |_| hook.remove());
             }
         }
-        let reactions: Vec<_> = self.reactions.iter().map(|(kind, _)| *kind).collect();
-        b.after_effect(duration, false, move |b| {
-            let grants = &mut b
-                .effects_mut()
-                .state
-                .get_or_default::<ShadowGrants>()
-                .grants;
-            if !grants
-                .get(&key)
-                .is_some_and(|grant| grant.sequence == sequence)
-            {
-                return;
-            }
-            let Some(grant) = grants.remove(&key) else {
-                return;
-            };
-            if let Some(lease) = grant.field_lease {
-                b.effects_mut().unload_hooks(lease);
-            }
-            if let Some(lease) = grant.seat_lease {
-                b.field_effects_mut(seat).unload_hooks(lease);
-            }
-            grant.scope.dispose(b);
-            for kind in reactions {
-                match kind {
-                    SUPPLEMENT => acarm131::dispose(local, &key.1, b.field_effects_mut(seat)),
-                    GLOVE => chess_item_2_10_e_a::dispose(b, target, &key.1),
-                    BREATH => acarm138::dispose(b, target, &key.1),
-                    _ => unreachable!(),
+        for (kind, p) in &self.reactions {
+            match *kind {
+                SUPPLEMENT => {
+                    if let Some(hook) = acarm131::lend(b, target, &self.tag, p) {
+                        scope.on_dispose(move |_| hook.remove());
+                    }
                 }
+                GLOVE => chess_item_2_10_e_a::lend(b, target, &self.tag, p),
+                BREATH => acarm138::lend(b, target, &self.tag, p),
+                _ => unreachable!(),
             }
-        });
+        }
+    }
+
+    pub(crate) fn take_back(&self, b: &mut Battle, target: usize) {
+        let key = (target, self.tag.clone());
+        let grants = &mut b.effects_mut().state.get_or_default::<ShadowGrants>().grants;
+        let Some(grant) = grants.remove(&key) else {
+            return;
+        };
+        let seat = b.field_slot(target);
+        if let Some(lease) = grant.field_lease {
+            b.effects_mut().unload_hooks(lease);
+        }
+        if let Some(lease) = grant.seat_lease {
+            b.field_effects_mut(seat).unload_hooks(lease);
+        }
+        grant.scope.dispose(b);
+        for (kind, _) in &self.reactions {
+            match *kind {
+                SUPPLEMENT => {
+                    if let Some((effects, local)) = b.owner_effects_mut(target) {
+                        acarm131::dispose(local, &self.tag, effects);
+                    }
+                }
+                GLOVE => chess_item_2_10_e_a::dispose(b, target, &self.tag),
+                BREATH => acarm138::dispose(b, target, &self.tag),
+                _ => unreachable!(),
+            }
+        }
     }
 }

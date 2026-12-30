@@ -163,6 +163,33 @@ impl Flow {
         })
     }
 
+    /// Apply a complete layout at the current preparation decision.
+    /// Clone the returned flow to play several battles from the same position.
+    /// An unchanged layout is an error. End preparation explicitly when ready.
+    pub fn arranged(mut self, layout: Value) -> Result<Self, String> {
+        let d = self
+            .decision
+            .filter(|d| d.kind == DecisionKind::Prep)
+            .ok_or("layout requires prep")?;
+        let steps = self.game.plan_layout(d.seat, &layout)?;
+        if steps.is_empty() {
+            return Err(
+                "layout already matches the board. Choose another action or explicitly end prep."
+                    .into(),
+            );
+        }
+        for step in steps {
+            let Boundary::Decision(next) = self.advance()? else {
+                return Err("layout crossed a decision boundary".into());
+            };
+            if next.kind != d.kind || next.seat != d.seat {
+                return Err("seat or phase changed during layout".into());
+            }
+            self.step(next.id, &step.action())?;
+        }
+        Ok(self)
+    }
+
     pub fn step(&mut self, id: u64, action: &Value) -> Result<(), String> {
         let d = self
             .decision
@@ -678,6 +705,34 @@ mod tests {
         let _ = decision(&mut flow, DecisionKind::InfoReady);
         flow.game.state.sim_errors = 1;
         assert!(flow.advance().unwrap_err().contains("1 battle errors"));
+    }
+
+    #[test]
+    fn clones_of_an_arranged_board_keep_independent_prep_decisions() {
+        let mut m = game(1);
+        m.state.round = 1;
+        m.players[0].deploy_cap_min = 2;
+        let piece = m
+            .state
+            .new_piece(crate::player_state::PieceKind::Chess, "test");
+        let uid = piece.uid;
+        m.players[0].board.push(("10,4".into(), piece));
+        let wave = build_normal_wave(&m.gd, &mut simcore_model::rng::Rng(1), &Value::Null, 1);
+        m.state.phase = Phase::Prep;
+        m.state.wave = wave.into();
+        let mut source = Flow::resume(m);
+        source.request(0, DecisionKind::Prep);
+        let layout = json!({"pieces":[{"uid":uid,"row":10,"col":4,"dir":"DOWN"}],"summons":[]});
+        let arranged = source.clone().arranged(layout.clone()).unwrap();
+        let mut first = arranged.clone();
+        let d = decision(&mut first, DecisionKind::Prep);
+        first.step(d.id, &json!(["end"])).unwrap();
+        let mut second = arranged;
+        assert!(!second.game.players[0].ready);
+        assert_eq!(second.game.players[0].board[0].1.dir(), "DOWN");
+        assert_eq!(decision(&mut second, DecisionKind::Prep), d);
+        assert!(second.arranged(layout).is_err());
+        assert_ne!(source.game.players[0].board[0].1.dir(), "DOWN");
     }
 
     #[test]

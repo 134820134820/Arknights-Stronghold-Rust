@@ -17,12 +17,11 @@ pub(super) fn apply(i: usize, p: Option<&Value>, effects: &mut PlayerEffects) {
 
 pub(super) fn register(b: &mut Battle, unit: usize, chance: f64, duration: f64) -> Subscription {
     b.hooks_mut()
-        .on_damage_taken
-        .on_owned(unit, 0, false, move |b, target, hit, amount| {
-            if hit.source == Some(unit)
-                && hit.kind != DamageType::Element
+        .on_damage_output
+        .from_unit(unit, 0, false, move |b, unit, target, hit, amount| {
+            if hit.kind != DamageType::Element
                 && !hit.tags.contains(&"hpLoss")
-                && amount > 0.
+                && *amount > 0.
                 && b.actors()[target].is_enemy()
                 && b.has_hp(target)
                 && (chance >= 1. || b.rng_draw() < chance)

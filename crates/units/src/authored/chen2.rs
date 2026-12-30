@@ -1,8 +1,9 @@
+use simcore_engine::engine::{Cadence, Schedule};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, stage::COLS};
 use simcore_engine::math::powi;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 pub(super) const SKILLS: &[&str] = &["skchr_chen2_1", "skchr_chen2_2", "skchr_chen2_3"];
 const HOLIDAY: &str = "talent:chen2:holiday";
 // Slime left by S2 and S3: pulse interval and effect duration, in seconds.
@@ -21,8 +22,17 @@ struct Slime {
     defense: f64,
 }
 
+#[derive(Debug)]
+struct SlimeField {
+    owner: usize,
+    keys: Vec<u16>,
+    next: Schedule,
+    until: f64,
+}
 #[derive(Debug, Default)]
-struct SlimeFields(Vec<(usize, BTreeMap<u16, f64>)>);
+struct SlimeFields(Vec<SlimeField>);
+const SLIME_INTERVAL: f64 = 0.2;
+const SLIME_TIME: f64 = 0.25;
 
 #[derive(Debug, Default)]
 struct Water(bool);
@@ -91,7 +101,7 @@ pub(super) fn configure(
     }
     u.kit_config = Some(std::sync::Arc::new(Chen {
         self_spare: n(t, "e_spareshot_chen.prob", base),
-        sniper_spare: n(t, "chen2_t_002[spareshot][sniper].prob", base),
+        sniper_spare: n(t, "chen2_t_002[spareshot][sniper].prob", n(t, "prob", 0.)),
         other_spare: n(t, "chen2_t_002[spareshot][other].prob", 0.),
         shot,
         slime,
@@ -232,39 +242,38 @@ fn def_factor(actor: &simcore_engine::engine::Actor, key: &str) -> f64 {
     (1. + pct).max(0.) * mul
 }
 
-/// The ground enemies on slime are slowed and lose DEF while they stand on it; the slime outlives its source.
-fn hold_slime(b: &mut Battle) {
+/// Every hit of a slime slows the ground enemies on it and lowers their DEF; the slime outlives its source.
+fn slime_hits(b: &mut Battle) {
     let mut fields = std::mem::take(b.content_mut().get_or_default::<SlimeFields>());
     let now = b.time();
-    for (i, tiles) in &mut fields.0 {
-        tiles.retain(|_, until| *until > now + 1e-9);
-        let Some(slime) = b.actors()[*i].unit_config::<Chen>().and_then(|c| c.slime) else {
+    fields.0.retain(|f| f.until > now + 1e-9);
+    let mut hits = BTreeSet::new();
+    for f in &mut fields.0 {
+        if !f.next.due(now) {
             continue;
-        };
-        let key = format!("chen2:slime#{}", *i + 1);
-        let all = 0..b.actors().len();
-        b.lease_strongest_by(
-            all,
-            &key,
-            *i,
-            |b, j| {
-                let enemy = &b.actors()[j];
-                let on = enemy.is_enemy()
-                    && enemy.alive
-                    && !enemy.hidden
-                    && !enemy.is_flying()
-                    && enemy
-                        .body_tiles()
-                        .any(|(r, c)| tiles.contains_key(&((r * COLS + c) as u16)));
-                on.then(|| {
-                    let factor = def_factor(enemy, &key);
-                    if factor > 1e-6 { slime.defense / factor } else { slime.defense }
-                })
-            },
-            |_, _, defense| json!({"moveMul": (1. + slime.movement).max(0.), "defFlat": defense}),
-        );
+        }
+        hits.extend(b.actors().iter().enumerate().filter_map(|(j, enemy)| {
+            (enemy.is_enemy()
+                && enemy.alive
+                && !enemy.hidden
+                && !enemy.is_flying()
+                && enemy.body_tiles().any(|(r, c)| f.keys.contains(&((r * COLS + c) as u16))))
+            .then_some((f.owner, j))
+        }));
     }
     b.content_mut().insert(fields);
+    for (i, j) in hits {
+        let Some(slime) = b.actors()[i].unit_config::<Chen>().and_then(|c| c.slime) else {
+            continue;
+        };
+        let key = format!("chen2:slime#{}", i + 1);
+        let factor = def_factor(&b.actors()[j], &key);
+        let defense = if factor > 1e-6 { slime.defense / factor } else { slime.defense };
+        let mut buff = Buff::new(&key, json!({"moveMul": (1. + slime.movement).max(0.), "defFlat": defense}));
+        buff.source = Some(i);
+        buff.left = SLIME_TIME;
+        b.actor_mut(j).put(buff);
+    }
 }
 
 fn leave_slime(b: &mut Battle, i: usize, slime: Slime) {
@@ -273,35 +282,29 @@ fn leave_slime(b: &mut Battle, i: usize, slime: Slime) {
     }
     // One ownerless hook for every source's slime, from the first shot on.
     if b.content().get::<SlimeFields>().is_none() {
-        b.hooks_mut().on_tick.on(0, false, |b, _| hold_slime(b));
+        b.hooks_mut().on_tick.on(0, false, |b, _| slime_hits(b));
     }
-    let until = b.time() + slime.life;
+    let now = b.time();
     let keys = b.actors()[i].range_keys().to_vec();
-    let fields = &mut b.content_mut().get_or_default::<SlimeFields>().0;
-    let index = fields
-        .iter()
-        .position(|(owner, _)| *owner == i)
-        .unwrap_or_else(|| {
-            fields.push((i, BTreeMap::new()));
-            fields.len() - 1
-        });
-    fields[index]
-        .1
-        .extend(keys.into_iter().map(|key| (key, until)));
+    let field = SlimeField { owner: i, keys, next: Cadence::immediate(SLIME_INTERVAL).starting(now), until: now + slime.life };
+    b.content_mut().get_or_default::<SlimeFields>().0.push(field);
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_damage_hit.on(0, false, |b, j, d| {
-        if !d.is_attack {
-            return;
-        }
+    h.on_damage_calculate.from_kit::<Chen>(0, false, |b, j, d| {
         let Some(i) = d.source else {
             return;
         };
         let Some(c) = b.actors()[i].unit_config::<Chen>() else {
             return;
         };
-        if (d.is_skill && !matches!(c.shot, Shot::Charge { .. })) || front(b, i, j, c) {
+        if b.actors()[j].is_enemy() && (b.initial_roster()).any(|k| {
+            let a = &b.actors()[k];
+            let Some(other) = a.unit_config::<Chen>() else { return false };
+            a.is_alive() && !a.is_hidden() && (front(b, k, j, other)
+                || (a.ammo_skill_running() && !matches!(other.shot, Shot::Charge { .. })
+                    && b.in_garrison_range(k, j, false)))
+        }) {
             d.amount *= c.front_scale;
         }
     });

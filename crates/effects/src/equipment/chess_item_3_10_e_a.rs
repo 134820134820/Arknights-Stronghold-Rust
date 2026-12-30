@@ -1,5 +1,5 @@
 use super::*;
-use simcore_model::combat::Status;
+use simcore_model::combat::{DamageType, Status};
 
 #[derive(Clone, Copy, Debug)]
 struct Grenade {
@@ -22,18 +22,25 @@ pub(super) fn apply(i: usize, p: Option<&Value>, effects: &mut PlayerEffects) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_attack.on(0, false, |b, unit, targets, _, _| {
+    h.on_damage_output.from_actor(|b, i| b.owner_effects(i).is_some_and(|(effects, local)| {
+            effects.seat_hooks::<Grenade>().iter().any(|item| item.unit == local)
+        }), 0, false, |b, target, hit, amount| {
+        let Some(unit) = hit.source else { return };
+        if hit.kind == DamageType::Element
+            || hit.tags.contains(&"hpLoss")
+            || *amount <= 0.
+            || !b.actors()[target].is_enemy()
+            || !b.has_hp(target)
+        {
+            return;
+        }
         let elapsed = b.time() - b.actors()[unit].deployed_at();
         let Some((effects, local)) = b.owner_effects(unit) else {
             return;
         };
         for item in effects.seat_hooks::<Grenade>().to_vec() {
             if item.unit == local && elapsed <= item.window + 1e-9 {
-                for &target in targets {
-                    if b.actors()[target].is_enemy() && b.actors()[target].alive {
-                        b.status(unit, target, Status::Stun, item.stun);
-                    }
-                }
+                b.status(unit, target, Status::Stun, item.stun);
             }
         }
     });

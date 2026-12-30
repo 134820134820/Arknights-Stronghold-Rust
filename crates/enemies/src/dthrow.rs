@@ -1,6 +1,6 @@
 use super::helpers::area_allies;
 use super::*;
-use simcore_engine::engine::{DamageEvent, EnemyShotTarget};
+use simcore_engine::engine::EnemyShotTarget;
 #[derive(Clone, Debug)]
 pub(super) struct Params {
     delay: f64,
@@ -20,41 +20,33 @@ pub(super) const HOOKS: Hooks = Hooks {
     prepare_strike: Some(|_, _, _, _, p| {
         p.defer_hit = true;
     }),
-    after_attack: Some(|b, i, a, targets| {
-        let atk = b.actors()[i].attack();
+    after_attack: Some(|b, i, a, targets, _| {
+        let shell_power = b.payload(i);
         let p = a.config::<Params>().unwrap();
         let (r, delay) = (p.radius, p.fuse);
         for &(j, _) in targets {
             let (x, y) = b.actors()[j].position();
-            b.enemy_projectile(
+            let shell = b.enemy_projectile(
                 i,
                 EnemyShotTarget::Point(x, y),
-                12.,
+                8.,
                 false,
                 move |b, _, _, _| {
-                    b.after_effect(delay, false, move |b| {
-                        let area: Vec<_> = area_allies(b, i, x, y, r).collect();
-                        for j in area {
-                            let mut d = DamageEvent::new(Some(i), DamageType::Phys, atk);
-                            d.can_dodge = false;
-                            d.tags = vec!["enemyAbility", "shell"];
-                            b.deal_damage(j, d);
-                        }
-                    });
+                    let atk = shell_power.attack(b);
+                    let area: Vec<_> = area_allies(b, i, x, y, r).collect();
+                    for j in area {
+                        let mut d = shell_power.hit(b, DamageType::Phys, atk, DamagePath::Ranged, AttackType::Normal);
+                        d.tags = vec!["enemyAbility", "shell"];
+                        b.deal_damage(j, d);
+                    }
                 },
             );
+            b.linger_projectile(shell, delay);
         }
     }),
     death: Some(|b, i, a, _| {
-        let (x, y) = b.actors()[i].position();
         let delay = a.config::<Params>().unwrap().delay;
-        if delay > 0. {
-            b.after_effect(delay, true, move |b| {
-                b.spawn_deathrattle_child_at(i, x, y);
-            });
-        } else {
-            b.spawn_deathrattle_child_at(i, x, y);
-        }
+        b.replace_on_tile(i, delay, 1, 0.1, false);
     }),
     ..Hooks::EMPTY
 };

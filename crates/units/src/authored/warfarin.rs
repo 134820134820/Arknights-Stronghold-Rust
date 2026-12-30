@@ -1,7 +1,8 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, Battle, Buff, BuffTicker, DeathReason,
+    Battle, Buff, DeathReason,
 };
 use simcore_engine::engine::{SpGainOptions, SpSource};
 
@@ -71,21 +72,16 @@ fn plasma(b: &mut Battle, source: usize, target: usize, cfg: Plasma) {
     let mut buff = Buff::new("bldsk:plasma", json!({"atkPct": cfg.atk}));
     buff.left = cfg.duration;
     buff.source = Some(source);
-    buff.ticker = Some(BuffTicker {
-        interval: cfg.interval,
-        acc: 0.,
-        data: cfg.ratio,
-        tick: |b, target, buff| {
-            if let Some(ticker) = buff.ticker {
-                let amount = b.actor_mut(target).effective_max_hp() * ticker.data;
-                b.apply_skipped_loss(target, amount, None, &["skill", "plasma"]);
-            }
-        },
-    });
+    buff.ticker = Some(Cadence::delayed(cfg.interval).ticker(cfg.ratio, |b, target, buff| {
+        if let Some(ticker) = buff.ticker {
+            let amount = b.actor_mut(target).effective_max_hp() * ticker.data;
+            b.apply_skipped_loss(target, amount, None, &["skill", "plasma"]);
+        }
+    }));
     b.actor_mut(target).put(buff);
 }
 
-fn pick_ally(b: &mut Battle, source: usize, eligible: impl Fn(&Actor) -> bool) -> Option<usize> {
+fn pick_ally(b: &mut Battle, source: usize) -> Option<usize> {
     let candidates: Vec<_> = b
         .actors()
         .iter()
@@ -102,8 +98,7 @@ fn pick_ally(b: &mut Battle, source: usize, eligible: impl Fn(&Actor) -> bool) -
             if i == source {
                 return false;
             }
-            // Isolated allies are excluded, then the talent checks SP eligibility.
-            !a.is_isolated() && eligible(a)
+            !a.is_isolated()
         })
         .map(|(i, _)| i)
         .collect();
@@ -133,30 +128,20 @@ fn install_owned(b: &mut Battle, i: usize) {
             };
             let (self_sp, gift) = (c.self_sp, c.gift);
             b.gain_skill_points(i, self_sp, SpSource::Talent, SpGainOptions::default());
-            if let Some(target) = pick_ally(b, i, |a| {
-                a.skill_definition().is_some_and(|k| {
-                    k.kind != SkillKind::Passive
-                        && !(a.active
-                            && matches!(
-                                k.kind,
-                                SkillKind::Duration | SkillKind::Ammo | SkillKind::Toggle
-                            ))
-                })
-            }) {
+            if let Some(target) = pick_ally(b, i) {
                 b.gain_skill_points(target, gift, SpSource::Talent, SpGainOptions::default());
             }
         });
     if low_hp_heal {
         b.hooks_mut()
             .on_heal
-            .on_owned(i, 0, false, |b, i, t, amount, _| {
+            .modifier(i, 0, |b, i, t, amount, _| {
                 let owner = b.hook_owner().unwrap();
                 if i != Some(owner) {
                     return;
                 }
                 let i = owner;
                 if let Some(cfg) = b.actors()[i].unit_config::<Warfarin>()
-                    && i != t
                     && cfg.heal_scale > 0.
                     && cfg.heal_threshold > 0.
                     && b.actors()[t].hp_ratio() <= cfg.heal_threshold + 1e-9
@@ -206,7 +191,7 @@ fn install_owned(b: &mut Battle, i: usize) {
                 if b.hook_owner() != Some(i) || b.actors()[i].unit_config::<Warfarin>().and_then(|c| c.plasma).is_none() {
                     return;
                 }
-                let target = pick_ally(b, i, |_| true);
+                let target = pick_ally(b, i);
                 b.set_spell_targets(i, target.into_iter().collect());
             });
         b.hooks_mut()

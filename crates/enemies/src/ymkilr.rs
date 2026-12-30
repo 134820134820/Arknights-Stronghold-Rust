@@ -23,6 +23,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 #[derive(Debug)]
 struct ShadowMark {
     armed: bool,
+    striking: bool,
     was_stealthed: bool,
 }
 
@@ -30,11 +31,11 @@ pub(super) const HOOKS: Hooks = Hooks {
     spawn: Some(|battle, i, ability| spawn(battle.actor_mut(i), ability)),
     before_tick: Some(tick),
     hit_out: Some(|battle, i, _, ability, event| {
-        if event.is_attack && event.path == Some(AttackPath::Melee) {
+        if event.is_attack() && event.path == DamagePath::Melee {
             event.amount *= marked_scale(&battle.actors()[i], ability);
         }
     }),
-    after_attack: Some(after_attack),
+    attack_begins: Some(|b, i, _| begin(b.actor_mut(i))),
     ..Hooks::EMPTY
 };
 
@@ -45,12 +46,15 @@ fn spawn(actor: &mut Actor, _: &EnemyAbility) {
     actor.put(buff);
     actor.content_mut().insert(ShadowMark {
         armed: true,
+        striking: false,
         was_stealthed: true,
     });
 }
 
 fn tick(actor: &mut Actor, _: &EnemyAbility) {
-    let stealthed = actor.stealthed();
+    let stealthed = actor.stealthed()
+        && actor.buffs().iter().any(|v| v.key == stealth::STEALTH_BUFF)
+        && !actor.buffs().iter().any(|v| v.key == "stealthOff:ab:stealth");
     if let Some(mark) = actor.content_mut().get_mut::<ShadowMark>() {
         mark.armed |= stealthed && !mark.was_stealthed;
         mark.was_stealthed = stealthed;
@@ -64,14 +68,15 @@ fn marked_scale(actor: &Actor, ability: &EnemyAbility) -> f64 {
             actor
                 .content()
                 .get::<ShadowMark>()
-                .is_some_and(|mark| mark.armed)
+                .is_some_and(|mark| mark.striking)
         })
         .map_or(1., |params| params.scale)
 }
 
-fn after_attack(battle: &mut Battle, i: usize, _: &EnemyAbility, _: &[(usize, u32)]) {
-    if let Some(mark) = battle.actors_mut()[i].content_mut().get_mut::<ShadowMark>() {
-        mark.armed = false;
+// InvisibleCombat consumes the mark at cast start, even if interrupted before impact.
+fn begin(actor: &mut Actor) {
+    if let Some(mark) = actor.content_mut().get_mut::<ShadowMark>() {
+        mark.striking = std::mem::take(&mut mark.armed);
     }
 }
 
@@ -84,17 +89,20 @@ mod tests {
         let mut actor = Actor::new("enemy_1299_ymkilr".into(), (0, 0), Default::default());
         let ability = EnemyAbility::new(0, Params { scale: 2. });
         spawn(&mut actor, &ability);
+        begin(&mut actor);
         assert_eq!(marked_scale(&actor, &ability), 2.);
-        actor.content_mut().get_mut::<ShadowMark>().unwrap().armed = false;
         tick(&mut actor, &ability);
+        begin(&mut actor);
         assert_eq!(marked_scale(&actor, &ability), 1.);
         let mut reveal = Buff::new("reveal", Value::Null);
         reveal.flags = json!({"reveal":true});
         actor.put(reveal);
         tick(&mut actor, &ability);
+        begin(&mut actor);
         assert_eq!(marked_scale(&actor, &ability), 1.);
         actor.remove("reveal");
         tick(&mut actor, &ability);
+        begin(&mut actor);
         assert_eq!(marked_scale(&actor, &ability), 2.);
     }
 }

@@ -108,7 +108,7 @@ fn net(mut b: Battle, mut at: impl FnMut(&mut Battle, u32)) -> Net {
         let now = (b.time() / b.dt()).round() as u32;
         let net = b.content_mut().get_or_default::<Net>();
         let now = now - net.start;
-        if d.source == Some(0) && d.kind == DamageType::Phys && net.struck == 0 {
+        if d.source == Some(0) && d.kind == DamageType::Phys && net.struck == 0 && now > 1 {
             net.struck = now;
         }
         if d.source == Some(0) && d.kind == DamageType::Arts && d.amount > 100. {
@@ -163,13 +163,13 @@ fn gladiias_tornado_comes_with_the_cast() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn gladiias_net_is_thrown_at_her_attack_speed() {
-    assert_eq!(gladiia(|_, _| {}).pulled, Some(278));
+    assert_eq!(gladiia(|_, _| {}).pulled, Some(279));
     let fast = gladiia(|b, frame| {
         if frame == 200 {
             faster(b);
         }
     });
-    assert_eq!(fast.pulled, Some(272));
+    assert_eq!(fast.pulled, Some(273));
 }
 
 // The same steps on the leader fight's frame: 10 + 1 + 160 + 8 + 6.
@@ -187,7 +187,7 @@ fn gladiias_net_keeps_its_seconds_on_the_longer_frame() {
     spec["routes"] = json!([{"motion":"WALK","start":[3,10],"end":[3,7],"steps":[]}]);
     let b = build(support::pack(), spec, |_| {});
     assert_eq!(b.dt(), 0.05);
-    assert_eq!(net(b, |_, _| {}).pulled, Some(186));
+    assert_eq!(net(b, |_, _| {}).pulled, Some(187));
 }
 
 // The skill lasts two attack intervals and 8 s, 11.6 s: neither an attack nor SP comes before.
@@ -220,9 +220,9 @@ fn gladiias_net_needs_her_able_to_attack_as_it_starts() {
     };
     assert_eq!(held(250, json!({"stun":true}), 0.4), None);
     assert_eq!(held(250, json!({"disarm":true}), 0.4), None);
-    assert_eq!(held(5, json!({"stun":true}), 1.), Some(278));
-    assert_eq!(held(200, json!({"stun":true}), 1.), Some(278));
-    assert_eq!(held(258, json!({"disarm":true}), 1.), Some(278));
+    assert_eq!(held(5, json!({"stun":true}), 1.), Some(279));
+    assert_eq!(held(200, json!({"stun":true}), 1.), Some(279));
+    assert_eq!(held(258, json!({"disarm":true}), 1.), Some(279));
 }
 
 // After a stun in the wind-up the clip plays anew, the attack interval bounding the wait; a net in the air closes all
@@ -237,8 +237,15 @@ fn a_stun_puts_gladiias_throw_off() {
             }
         })
     };
-    assert_eq!(stunned(261, 0.5).pulled, Some(292));
+    assert_eq!(stunned(261, 0.5).pulled, Some(293));
     let long = stunned(261, 4.);
-    assert_eq!((long.pulled, long.ended), (Some(320), 379));
-    assert_eq!(stunned(270, 1.).pulled, Some(278));
+    // The cast waits 1 s for a net that is gone as it leaves, less than the sequence lasts.
+    assert_eq!((long.pulled, long.ended), (None, 348));
+    assert_eq!(stunned(270, 1.).pulled, None);
+    let silenced = gladiia(|b, frame| {
+        if frame == 270 {
+            hold(b, json!({"silence":true}), 1.);
+        }
+    });
+    assert_eq!(silenced.pulled, None);
 }

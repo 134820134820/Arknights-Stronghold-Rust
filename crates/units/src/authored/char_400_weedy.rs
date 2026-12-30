@@ -1,6 +1,8 @@
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::*;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DamageEvent, PushDirection, UnitImpact, hooks::Hooks,
+    AttackType, Battle, Buff, Payload, PushDirection, UnitImpact, hooks::Hooks,
 };
 use std::rc::Rc;
 #[path = "weedy_cannon.rs"]
@@ -40,7 +42,6 @@ pub(super) fn configure(
         }
         skill.max_targets = Some(1);
         skill.attack.enabled = true;
-        skill.attack.projectile = Some(Projectile::Bomb);
         skill.attack.splash_radius = Some(WATER_SPLASH);
         skill.attack.hit_all_blocked = Some(false);
     }
@@ -55,7 +56,7 @@ pub(super) fn configure(
         force: n(bb, "force", 0.0),
         atk_scale: n(bb, "atk_scale", 1.0),
         rupture: Rupture {
-            source: 0,
+            source: None,
             per_tile: n(bb, "value", 0.0) * n(bb, "dist", 1.0),
             interval: Some(n(bb, "interval", 0.066))
                 .filter(|v| *v > 0.0)
@@ -63,7 +64,7 @@ pub(super) fn configure(
             x: 0.0,
             y: 0.0,
             moved: 0.0,
-            acc: 0.0,
+            acc: Beat::default(),
         },
         duration: n(bb, "duration", 0.0),
         grid: grid(&d["skill"]["rangeGrid"])
@@ -98,13 +99,13 @@ struct Weedy {
 /// 移动创伤 state on the enemy: the first application's source and per-tile damage stay.
 #[derive(Clone, Copy, Debug, Default)]
 struct Rupture {
-    source: usize,
+    source: Option<Payload>,
     per_tile: f64,
     interval: f64,
     x: f64,
     y: f64,
     moved: f64,
-    acc: f64,
+    acc: Beat,
 }
 
 /// PUS-Y: blocked enemies counted right before the attack.
@@ -142,18 +143,17 @@ fn flush(battle: &mut Battle, e: usize) {
         .content_mut()
         .get_or_default::<Rupture>();
     let m = std::mem::take(&mut r.moved);
-    let (src, per) = (r.source, r.per_tile);
+    let Some(src) = r.source else { return };
+    let per = r.per_tile;
     if !(m > 1e-9) || m > RUPTURE_MAX_STEP || !battle.actors()[e].alive {
         return;
     }
-    // This damage over time from the skill is not a normal damage instance.
-    let mut damage = DamageEvent::from_tags(
-        Some(src),
-        DamageType::True,
-        m * per,
-        vec!["skill", "dot", RUPTURE_KEY],
+    let mut damage = src.hit(
+        battle, DamageType::True, m * per,
+        DamagePath::NotApplicable,
+        AttackType::Buff,
     );
-
+    damage.tags = vec!["skill", "dot", RUPTURE_KEY];
     damage.is_skill = true;
     damage.can_dodge = false;
     battle.deal_damage(e, damage);
@@ -166,9 +166,7 @@ fn rupture_tick(battle: &mut Battle, e: usize, _: &Buff) {
         .actor_mut(e)
         .content_mut()
         .get_or_default::<Rupture>();
-    r.acc += dt;
-    if r.acc + 1e-9 >= r.interval {
-        r.acc -= r.interval;
+    if r.acc.advance(dt, Cadence::delayed(r.interval)) {
         flush(battle, e);
     }
 }
@@ -178,10 +176,11 @@ fn rupture_expire(battle: &mut Battle, e: usize, _: &Buff) {
     flush(battle, e);
 }
 
-fn rupture(battle: &mut Battle, src: usize, e: usize, duration: f64, mut r: Rupture) {
+fn rupture(battle: &mut Battle, src: Payload, e: usize, duration: f64, mut r: Rupture) {
     if !battle.actors()[e].alive || !(duration > 0.0) || !(r.per_tile > 0.0) {
         return;
     }
+    let source = src.source(battle);
     let a = battle.actor_mut(e);
     let dt = a.dt();
     if let Some(mut b) = a.buffs().iter().find(|b| b.key == RUPTURE_KEY).cloned() {
@@ -189,54 +188,31 @@ fn rupture(battle: &mut Battle, src: usize, e: usize, duration: f64, mut r: Rupt
         a.put(b);
         return;
     }
-    r.source = src;
+    r.source = Some(src);
     (r.x, r.y) = (a.x, a.y);
     a.content_mut().insert(r);
     let mut b = Buff::new(RUPTURE_KEY, Value::Null);
     b.left = duration;
-    b.source = Some(src);
-    b.ticker = Some(BuffTicker {
-        interval: dt,
-        acc: 0.0,
-        data: 0.0,
-        tick: rupture_tick,
-    });
+    b.source = source;
+    b.ticker = Some(Cadence::delayed(dt).ticker(0.0, rupture_tick));
     b.on_expire = Some(rupture_expire);
     a.put(b);
 }
 
-// S3 液氮大炮: the enemy of the 4-1 with the shortest remaining path (the cannon: the nearest), then every foe within
-// 1.2 of where the shell lands.
-fn nitrogen_target(battle: &Battle, shooter: usize, i: usize, c: &Weedy) -> Option<usize> {
-    let cands = battle.grid_targets(shooter, &c.grid, false);
-    let mut target = None;
-    let mut best = f64::INFINITY;
-    for &e in &cands {
-        let v = if shooter == i {
-            battle.remaining(e)
-        } else {
-            let a = &battle.actors()[shooter];
-            let t = &battle.actors()[e];
-            simcore_engine::math::hypot(a.x - t.x, a.y - t.y)
-        };
-        if v < best - 1e-9 || ((v - best).abs() <= 1e-9 && target.is_some_and(|t| e < t)) {
-            best = v;
-            target = Some(e);
-        }
-    }
-    target
+// 液氮大炮 follows the target or its last position and hits within 1.2 tiles on arrival.
+fn nitrogen_target(battle: &Battle, shooter: usize, c: &Weedy) -> Option<usize> {
+    battle.grid_targets(shooter, &c.grid, false).first().copied()
 }
 
 /// Tiles per second.
 const SHELL_SPEED: f64 = 8.;
 
-// S3 shell, fired by 温蒂 and by her cannons. It chases the target, or flies to the last place it stood if
-// it dies, and hits a circle of radius 1.2 only on arrival.
-fn nitrogen_shell(battle: &mut Battle, shooter: usize, i: usize, c: &Weedy, force: f64, t: usize) {
+fn nitrogen_shell(battle: &mut Battle, shooter: usize, c: &Weedy, force: f64, t: usize) {
     let from = battle.actors()[shooter].position();
     let c = c.clone();
-    let shot = battle.projectile_from(shooter, from, t, SHELL_SPEED, true, move |b, _, x, y| {
-        nitrogen_burst(b, shooter, i, &c, force, (x, y))
+    let shell = battle.payload(shooter);
+    let shot = shell.fly_from(battle, from, t, SHELL_SPEED, true, move |b, _, x, y| {
+        nitrogen_burst(b, shell, &c, force, (x, y))
     });
     // The cast lasts until the shell is gone.
     battle.cast_waits_for_shot(shooter, shot);
@@ -244,20 +220,22 @@ fn nitrogen_shell(battle: &mut Battle, shooter: usize, i: usize, c: &Weedy, forc
 
 fn nitrogen_burst(
     battle: &mut Battle,
-    shooter: usize,
-    i: usize,
+    shell: Payload,
     c: &Weedy,
     force: f64,
     (x, y): (f64, f64),
 ) {
-    let amount = battle.actors()[i].s.atk * c.atk_scale;
-
+    let amount = shell.attack(battle) * c.atk_scale;
     let victims = battle.foes_overlapping_circle((x, y), NITRO_SPLASH);
     for e in victims {
         if !battle.actors()[e].alive {
             continue;
         }
-        let mut d = DamageEvent::new(Some(i), DamageType::Arts, amount);
+        let mut d = shell.hit(
+            battle, DamageType::Arts, amount,
+            DamagePath::Ranged,
+            AttackType::Normal,
+        );
         d.is_skill = true;
         d.tags = vec!["skill", "weedy:nitro"];
         battle.deal_damage(e, d);
@@ -265,8 +243,10 @@ fn nitrogen_burst(
             continue;
         }
         // before the push: the push's displacement counts
-        rupture(battle, i, e, c.duration, c.rupture);
-        battle.push_enemy(shooter, e, force, PushDirection::Facing, false);
+        rupture(battle, shell, e, c.duration, c.rupture);
+        if let Some(shooter) = shell.source(battle) {
+            battle.push_enemy(shooter, e, force, PushDirection::Facing, false);
+        }
     }
 }
 
@@ -324,18 +304,11 @@ fn s2_hit(battle: &mut Battle, i: usize, j: usize, impact: UnitImpact) {
 pub(super) fn install(hooks: &mut Hooks) {
     cannon::install(hooks);
     hooks.on_attack_hit.on(0, false, s2_hit);
-    hooks
-        .on_before_attack
-        .on(0, false, |b, i, _, is_skill, profile| {
-            if is_skill && config(b, i).is_some_and(|c| c.s2_force.is_some()) {
-                profile.ranged = true;
-            }
-        });
     hooks.on_skill_open.on(0, false, |b, i, k| {
         // S3 chooses its target and calls the cannons at the start of the cast.
         if k.id == S3 {
             if let Some(c) = config(b, i) {
-                let target = nitrogen_target(b, i, i, &c);
+                let target = nitrogen_target(b, i, &c);
                 b.set_spell_targets(i, target.into_iter().collect());
                 cannon::trigger_within(b, i, c.token_dist);
             }
@@ -356,7 +329,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             return;
         };
         let force = c.force + bonus(&c, b.actors()[i].blocked_count());
-        nitrogen_shell(b, i, i, &c, force, t);
+        nitrogen_shell(b, i, &c, force, t);
     });
     hooks.on_attack_hit.on(0, false, s1_hit);
     hooks.on_before_attack.on(100, false, |b, i, _, _, _| {
@@ -369,7 +342,7 @@ pub(super) fn install(hooks: &mut Hooks) {
     hooks.on_located.on(0, false, |b, i, initial| {
         let Some(c) = config(b, i) else { return };
         if c.refund > 0.0 && !initial && !b.low_ground(i) {
-            b.add_dp(i, c.cost * c.refund);
+            b.add_dp(i, (c.cost * c.refund).floor());
         }
     });
 }

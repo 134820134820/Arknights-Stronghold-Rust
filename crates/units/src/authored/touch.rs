@@ -56,7 +56,7 @@ fn install_touch(b: &mut Battle, unit: usize) {
     let h = b.hooks_mut();
     if c.healing_sp > 0. {
         h.on_heal
-            .on_owned(unit, -200, false, |b, source, j, _, opts| {
+            .modifier(unit, -200, |b, source, j, _, opts| {
                 let i = b.hook_owner().unwrap();
                 if source == Some(i) && !opts.regen && !b.actors()[j].device {
                     let c = *b.actors()[i].unit_config::<Touch>().unwrap();
@@ -97,7 +97,7 @@ fn install_touch(b: &mut Battle, unit: usize) {
     // PHY-X applies to the recipient of each heal, except regeneration.
     if c.module_threshold > 0. && c.module_boost != 1. {
         h.on_heal
-            .on_owned(unit, 10, false, |b, source, j, amount, opts| {
+            .modifier(unit, 10, |b, source, j, amount, opts| {
                 let i = b.hook_owner().unwrap();
                 let c = b.actors()[i].unit_config::<Touch>().unwrap();
                 if source == Some(i)
@@ -109,7 +109,7 @@ fn install_touch(b: &mut Battle, unit: usize) {
             });
     }
     h.on_heal
-        .on_owned(unit, 0, false, |b, source, j, amount, opts| {
+        .modifier(unit, 0, |b, source, j, amount, opts| {
             let i = b.hook_owner().unwrap();
             let c = b.actors()[i].unit_config::<Touch>().unwrap();
             if source == Some(i)
@@ -121,8 +121,8 @@ fn install_touch(b: &mut Battle, unit: usize) {
             }
         });
     h.on_attack_heal
-        .on_owned(unit, 0, false, |b, i, j, _, amount, first| {
-            if b.hook_owner() != Some(i) || !first || amount <= 0. || !b.actors()[i].active {
+        .on_owned(unit, 0, false, |b, i, j, _, amount, _| {
+            if b.hook_owner() != Some(i) || amount <= 0. || !b.actors()[i].active {
                 return;
             }
             let Some(cfg) = b.actors()[i].unit_config::<Touch>().copied() else {

@@ -1,3 +1,5 @@
+use simcore_engine::engine::{First, Schedule};
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::{
@@ -12,7 +14,6 @@ const S3: &str = "skchr_demetr_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const BOND: &str = "token_10065_demetr_dmtpos";
 const MEANS: &str = "talent:demetr:means";
-const SLUGGISH: &str = "talent:demetr:means:sluggish";
 const STREET: &str = "talent:demetr:street";
 const ASPD: &str = "trait:demetr:aspd";
 const UNDEAD: &str = "skill:demetr:undeadable";
@@ -63,7 +64,7 @@ struct Demetr {
 struct Dash {
     home: Tile,
     bond: Option<usize>,
-    next: f64,
+    next: Schedule,
     last_hit: Option<(usize, f64)>,
     retarget: bool,
     undead: bool,
@@ -192,16 +193,10 @@ fn sync_means(b: &mut Battle, j: usize) {
             strongest = Some(*s);
         }
     }
-    let sluggish = live
-        .iter()
-        .filter(|s| s.count >= s.params.skill_cap)
-        .filter_map(|s| parent_left(a, s.source).map(|left| (s.source, left)))
-        .max_by(|x, y| x.1.total_cmp(&y.1));
     let a = b.actor_mut(j);
     a.content_mut().insert(MeansStacks(live));
     let Some(top) = strongest else {
         a.remove(MEANS);
-        a.remove(SLUGGISH);
         return;
     };
     let mut buff = Buff::new(
@@ -212,15 +207,18 @@ fn sync_means(b: &mut Battle, j: usize) {
     buff.left = f64::INFINITY;
     buff.source = Some(top.source);
     a.put(buff);
-    if let Some((source, left)) = sluggish {
-        // This sluggish is a separate buff that cuts movement speed by 80%.
-        let mut buff = Buff::new(SLUGGISH, json!({"moveMul":0.2}));
-        buff.left = left;
-        buff.source = Some(source);
-        a.put(buff);
-    } else {
-        a.remove(SLUGGISH);
-    }
+}
+
+fn hold_sluggish(b: &mut Battle, source: usize) {
+    let all = 0..b.actors().len();
+    b.lease_timed_status(source, all, Status::Sluggish, |b, j| {
+        let a = &b.actors()[j];
+        a.alive
+            && a.content().get::<MeansStacks>().is_some_and(|s| {
+                s.0.iter().any(|s| s.source == source && s.count >= s.params.skill_cap)
+            })
+            && parent_left(a, source).is_some()
+    });
 }
 
 fn apply_means(b: &mut Battle, i: usize, j: usize, params: Means) {
@@ -250,6 +248,9 @@ fn apply_means(b: &mut Battle, i: usize, j: usize, params: Means) {
     stacks.0.retain(|s| s.source != i);
     stacks.0.push(stack);
     sync_means(b, j);
+    if stack.count >= params.skill_cap {
+        hold_sluggish(b, i);
+    }
 }
 
 /// Stacks over the usual cap last only while the skill that raised it does.
@@ -274,6 +275,11 @@ fn means_tick(b: &mut Battle) {
             sync_means(b, j);
         }
     }
+    for i in b.ally_indices().collect::<Vec<_>>() {
+        if b.actors()[i].unit_config::<Demetr>().is_some() {
+            hold_sluggish(b, i);
+        }
+    }
 }
 
 fn set_street(b: &mut Battle, i: usize, probability: f64) {
@@ -292,8 +298,7 @@ fn deploy_street(b: &mut Battle, i: usize) {
     let deployment = a.deployment();
     set_street(b, i, probability);
     if decay > 0. && remaining > 0 {
-        // A new deployment stops the previous one-second clock.
-        b.every_owned_effect(i, 1., false, move |b| {
+        b.schedule_periodic(Cadence::delayed(1.), Some(i), move |b| {
             let a = &b.actors()[i];
             if !a.alive || a.deployment() != deployment {
                 return false;
@@ -410,7 +415,7 @@ fn fly_to(b: &mut Battle, i: usize, dash: &mut Dash, cfg: &Demetr) -> bool {
     if !move_to(b, i, dash, tile) {
         return false;
     }
-    dash.next = b.time() + cfg.idle;
+    dash.next = Cadence::new(cfg.interval, First::After(cfg.idle)).starting(b.time());
     true
 }
 
@@ -423,7 +428,7 @@ fn start_dash(b: &mut Battle, i: usize) {
     let mut dash = Dash {
         home: tile,
         bond: None,
-        next: b.time() + cfg.idle,
+        next: Cadence::new(cfg.interval, First::After(cfg.idle)).starting(b.time()),
         last_hit: None,
         retarget: false,
         undead: false,
@@ -443,12 +448,10 @@ fn tick_dash(b: &mut Battle, i: usize) {
         return;
     };
     if !(std::mem::take(&mut dash.retarget) && fly_to(b, i, &mut dash, &cfg))
-        && now + 1e-9 >= dash.next
+        && dash.next.due(now)
         && !fly_to(b, i, &mut dash, &cfg)
     {
-        while dash.next <= now + 1e-9 {
-            dash.next += cfg.interval;
-        }
+        while dash.next.due(now) {}
     }
     dash_state(b, i).current = Some(dash);
 }
@@ -490,7 +493,7 @@ pub(super) fn install(h: &mut Hooks) {
         refresh_aspd(b, i);
     });
     h.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             refresh_aspd(b, i);
         }
     });
@@ -499,18 +502,18 @@ pub(super) fn install(h: &mut Hooks) {
             refresh_aspd(b, i);
         }
     });
-    h.on_damage_hit.on(10, false, |b, j, d| {
+    h.on_damage_hit.from_kit::<Demetr>(10, false, |b, j, d| {
         if let Some(i) = d.source
             && let Some(cfg) = b.actors()[i].unit_config::<Demetr>()
             && cfg.means.pct > 0.
-            && d.is_attack
+            && d.is_attack()
             && b.actors()[j].is_enemy()
             && b.actors()[j].alive
         {
             apply_means(b, i, j, cfg.means);
         }
     });
-    h.on_damage_hit.on(0, false, |b, j, d| {
+    h.on_damage_hit.from_kit::<Demetr>(0, false, |b, j, d| {
         let Some(i) = d.source else { return };
         let Some(cfg) = b.actors()[i].unit_config::<Demetr>() else {
             return;
@@ -530,7 +533,7 @@ pub(super) fn install(h: &mut Hooks) {
             if probability > 0. && scale != 1. && b.rng_draw() < probability {
                 d.amount *= scale;
             }
-            if d.is_attack {
+            if d.is_attack() {
                 let now = b.time();
                 if let Some(dash) = &mut dash_state(b, i).current {
                     dash.last_hit = Some((j, now));
@@ -549,12 +552,12 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_before_skill_cleanup.on(0, false, finish_dash);
-    h.on_damaged.on(0, false, |b, i, j, _, _, _, _| {
+    h.on_damaged.from_kit::<Demetr>(0, false, |b, i, j, _, _, _, _| {
         if let Some(i) = i
             && b.actors()[j].is_enemy()
             && let Some(cfg) = b.actors()[i].unit_config::<Demetr>()
         {
-            let next = b.time() + cfg.idle;
+            let next = Cadence::new(cfg.interval, First::After(cfg.idle)).starting(b.time());
             if let Some(dash) = &mut dash_state(b, i).current {
                 dash.next = next;
             }
@@ -592,17 +595,17 @@ pub(super) fn install(h: &mut Hooks) {
             b.release_held(i);
         }
     });
-    h.on_fatal.on(-50, false, |b, i, _, _, prevented| {
-        if *prevented || b.actors()[i].unit_config::<Demetr>().is_none() {
+    h.on_fatal.on(fatal_order::SKILL, false, |b, i, _, _, outcome| {
+        if b.actors()[i].unit_config::<Demetr>().is_none() {
             return;
         }
         if skill_on(b, i, S3)
             && let Some(dash) = &mut dash_state(b, i).current
         {
-            *prevented = true;
+            outcome.hold();
             if !std::mem::replace(&mut dash.undead, true) {
                 let mut buff = Buff::new(UNDEAD, Value::Null);
-                buff.flags = json!({"untargetable":true,"noBlock":true,"healFree":true});
+                buff.flags = json!({"undeadable":true,"untargetable":true,"noBlock":true,"healFree":true});
                 b.actor_mut(i).put(buff);
                 b.after_effect(0., false, move |b| {
                     if dash_state(b, i).current.as_ref().is_some_and(|s| s.undead) {
@@ -616,7 +619,7 @@ pub(super) fn install(h: &mut Hooks) {
             .and_then(|s| s.grace_until)
             .is_some_and(|until| b.time() < until - 1e-9)
         {
-            *prevented = true;
+            outcome.hold();
         }
     });
 }

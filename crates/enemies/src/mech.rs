@@ -1,21 +1,18 @@
 // A leader with armor plates and summoned gears.
 use super::helpers::{area_allies, hurt};
 use super::*;
-use simcore_model::{grid::Tile, math::hypot};
+use simcore_engine::engine::Deployment;
+use simcore_model::grid::Tile;
 use std::collections::HashSet;
 
 const ARMOR: &str = "enemy_9027_acfnca";
 const GEAR: &str = "enemy_9028_acfncb";
-/// The squad summon is a 3.466667 s cast with its event at 2.0 s, the same with or without plates.
-const SQUAD_CAST: f64 = 104. / 30.;
+/// The squad appears two seconds into the cast, with or without armor.
+const SQUAD_CAST: Cast = Cast::AttackSpeed { clip: 104. / 30., max_scale: Some(1.) };
 const SQUAD_EVENT: f64 = 2.;
-/// The leader's launch cast and its event, and the cast that brings new plates.
-const LAUNCH_CAST: f64 = 100. / 30.;
+const LAUNCH_CAST: Cast = Cast::AttackSpeed { clip: 100. / 30., max_scale: None };
 const LAUNCH_EVENT: f64 = 25. / 30.;
-const SUMMON_CAST: f64 = 2.5;
-/// The ordinary leader calls its plates with the same clip, apart from its attacks: nothing but its death stops it.
-const ARMOR_CAST: Cast = Cast::AttackSpeed { clip: SUMMON_CAST, max_scale: Some(1.) };
-/// A plate's own wind-up before it moves.
+const ARMOR_CAST: Cast = Cast::AttackSpeed { clip: 2.5, max_scale: Some(1.) };
 const PLATE_LAUNCH: f64 = 25. / 30.;
 /// A falling plate slams at the first time and has landed at the second: it is no longer invincible and slows operators.
 const PLATE_SLAM: f64 = 1.1;
@@ -25,9 +22,8 @@ const PLATE_LOOK: f64 = 0.5;
 // Fallback edges when a plate has no assigned destination.
 const PLATE_LEFT_EDGE: f64 = 0.2;
 const PLATE_RIGHT_EDGE: f64 = simcore_engine::engine::stage::COLS as f64 - 1.2;
-// Reach of each chain hop from the previous target.
-const CHAIN_RANGE: f64 = 2.5;
-// Collision half extents, and the order in which neighbouring tiles are tried.
+const BOUNCE_RANGE: f64 = 1.7;
+const BOUNCE_SPEED: f64 = 4.;
 const PLATE_HALF: f64 = 1.475;
 const SLAM_HALF: f64 = 0.45;
 const BOUND_HALF: f64 = 1.45;
@@ -50,8 +46,8 @@ pub(super) enum Params {
         half: f64,
         cut: f64,
         gear: String,
-        jumps: usize,
-        chain: f64,
+        strikes: usize,
+        falloff: f64,
         armor_launch: f64,
         armor_repeat: f64,
         armor_sp: f64,
@@ -68,7 +64,6 @@ pub(super) enum Params {
         limit: u32,
         slam: f64,
         bound: f64,
-        launch_sp: f64,
     },
     Gear(f64),
 }
@@ -84,7 +79,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
             limit: talent("Falldown.max_valid_stack_cnt", 5.) as u32,
             slam: num(&input.skill("FalldownImpl")["bb"], "atk_scale", 1.),
             bound: num(&input.skill("Bound")["bb"], "attack_speed", -100.),
-            launch_sp: num(input.skill("Launch"), "spCost", f64::INFINITY),
         },
         GEAR => Params::Gear(talent("FirstAtkDouble.damage_scale", 2.)),
         _ => {
@@ -100,8 +94,8 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
                     .or(input.record["gear"].as_str())
                     .unwrap_or(GEAR)
                     .to_owned(),
-                jumps: (talent("Summon.attack@hit_times", 0.) as usize).min(8),
-                chain: talent("Summon.attack@chain.atk_scale", 0.8),
+                strikes: talent("Summon.attack@hit_times", 1.) as usize,
+                falloff: talent("Summon.attack@chain.atk_scale", 0.8),
                 armor_launch: num(launch, "initCooldown", f64::INFINITY),
                 armor_repeat: num(launch, "cooldown", f64::INFINITY),
                 armor_sp: num(input.skill("SkSummonArmor"), "spCost", f64::INFINITY),
@@ -124,7 +118,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 
 #[derive(Debug)]
 struct Leader {
-    armor_check: Option<f64>,
+    armor_check: Option<Beat>,
     /// When the ordinary leader's plates come (ARMOR_CAST).
     armor_at: Option<f64>,
     launch: f64,
@@ -147,22 +141,22 @@ impl Leader {
 struct LeaderCast {
     clip: super::helpers::AttackClip,
     kind: CastKind,
+    /// When its spell comes and when it is over.
+    times: (f64, f64),
 }
 #[derive(Clone, Copy, Debug)]
 enum CastKind {
-    /// The tiles locked when it began.
-    Squad([Option<Tile>; 2]),
-    /// The hidden leader's launch and new plates take the place of an attack like the squad, each on its own clip.
+    /// The operators locked when it began, each a slot and its deployment.
+    Squad([Option<(usize, u32)>; 2]),
     Launch,
     Armor,
 }
 impl CastKind {
-    /// Its clip's event and end. The clip of the new plates has no event, so they come as it ends.
-    fn times(self, frame: Frame) -> (f64, f64) {
+    fn times(self, leader: &Actor) -> (f64, f64) {
         match self {
-            Self::Squad(_) => (event_delay(frame, SQUAD_EVENT, 1.), SQUAD_CAST),
-            Self::Launch => (event_delay(frame, LAUNCH_EVENT, 1.), LAUNCH_CAST),
-            Self::Armor => (SUMMON_CAST, SUMMON_CAST),
+            Self::Squad(_) => (SQUAD_CAST.at(leader, SQUAD_EVENT), SQUAD_CAST.seconds(leader)),
+            Self::Launch => [LAUNCH_CAST.at(leader, LAUNCH_EVENT); 2].into(),
+            Self::Armor => [ARMOR_CAST.seconds(leader); 2].into(),
         }
     }
 }
@@ -174,13 +168,12 @@ struct Plate {
     launched: bool,
     /// It has seen an operator level with it or ahead, so it comes down past the last one.
     seen: bool,
-    look: f64,
+    look: Beat,
     /// The column it comes down at once it gets there.
     fall_at: Option<f64>,
     /// Time since it began to come down.
     falling: Option<f64>,
     landed: bool,
-    launch: f64,
     passed: HashSet<usize>,
     damage: f64,
     pending: f64,
@@ -262,6 +255,28 @@ fn gear_near(b: &mut Battle, i: usize, target: usize, key: &str) {
     }
 }
 
+fn bounce(b: &mut Battle, shot: Landing, struck: Vec<Deployment>, strikes: usize, falloff: f64) {
+    if struck.len() >= strikes { return }
+    let Some(last) = struck.last().and_then(|t| t.live(b)) else { return };
+    let from @ (x, y) = b.actors()[last].position();
+    let near: Vec<_> = area_allies(b, shot.source(b), x, y, BOUNCE_RANGE).filter(|&j| j != last).collect();
+    let fresh: Vec<_> = near.iter().copied().filter(|&j| !struck.contains(&b.deployed_ref(j))).collect();
+    let pool = if fresh.is_empty() { near } else { fresh };
+    if pool.is_empty() {
+        return;
+    }
+    let next = pool[(b.rng_draw() * pool.len() as f64) as usize];
+    shot.payload().fly_from(b, from, next, BOUNCE_SPEED, false, move |b, reached, _, _| {
+        let Some(next) = reached else { return };
+        let mut struck = struck.clone();
+        let scale = falloff.powi(struck.len() as i32);
+        let hit = shot.strike(b, DamageType::Phys, scale, DamagePath::Ranged, AttackType::Normal);
+        struck.push(b.deployed_ref(next));
+        b.deal_damage(next, hit);
+        bounce(b, shot, struck, strikes, falloff);
+    });
+}
+
 fn plates(b: &Battle, i: usize) -> impl Iterator<Item = usize> + '_ {
     b.actors().iter().enumerate().filter_map(move |(j, a)| {
         (a.alive
@@ -300,13 +315,18 @@ fn kill_plates(b: &mut Battle, i: usize) {
     }
 }
 
-fn highest_block(b: &Battle, i: usize, side: i32) -> Option<Tile> {
+fn highest_block(b: &Battle, i: usize, side: i32) -> Option<(usize, u32)> {
     let col = b.actors()[i].tile().1;
     let blocker = b.actors()[i].blocker();
     b.actors()
         .iter()
         .enumerate()
-        .filter(|&(j, a)| (a.tile().1 - col).signum() == side && b.enemy_can_target(i, j, true))
+        .filter(|&(j, a)| {
+            a.is_operator()
+                && !a.is_flying()
+                && (a.tile().1 - col).signum() == side
+                && b.enemy_can_target(i, j, true)
+        })
         .max_by(|&(j, a), &(k, z)| {
             a.block_capacity()
                 .total_cmp(&z.block_capacity())
@@ -323,7 +343,7 @@ fn highest_block(b: &Battle, i: usize, side: i32) -> Option<Tile> {
                 )
                 .then(k.cmp(&j))
         })
-        .map(|(_, a)| a.tile())
+        .map(|(j, a)| (j, a.deployment()))
 }
 
 fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
@@ -343,14 +363,13 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
         return;
     };
     let can_cast = castable(b, i) && b.actors()[i].can_cast_enemy_skill(b.time(), false);
-    let armored = plates(b, i).any(|j| b.actors()[j].content().get::<Plate>().is_some_and(|p| !p.launched));
+    let armored = b.actors()[i].enemy_mode() == 1;
     let low = *half > 0. && b.actors()[i].hp_ratio() <= *half + 1e-9;
     // A ready squad summon is cast in place of the basic attack, at the moment that attack would begin:
     // the frame before its wind-up starts.
     let attack_due = b.actors()[i].attack_due(b.time());
     let rate = b.actors()[i].slow_down();
     let (now, armor_cast) = (b.time(), ARMOR_CAST.seconds(&b.actors()[i]));
-    let frame = b.frame();
     let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() else {
         return;
     };
@@ -359,11 +378,7 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
     // The hidden leader always starts with plates.
     let mut summon = false;
     if let Some(left) = &mut s.armor_check {
-        if *left <= 1e-9 {
-            summon = *hidden || low;
-            *left += 0.5;
-        }
-        *left -= dt;
+        summon = left.at_frame_start(dt, Cadence::immediate(0.5)) && (*hidden || low);
         if summon {
             s.armor_check = None;
         }
@@ -372,14 +387,12 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
         summon = false;
         s.armor_at = Some(now + armor_cast);
     }
-    let mut start = None;
-    // The cooldown is spent as the cast begins and does not recover while it runs. The basic attack's
-    // interval restarts when the cast ends.
+    let mut ready = Vec::new();
     let mut fire = None;
     let mut cast_end = false;
     let running = s.cast.as_ref().map(|cast| cast.kind);
     if let Some(cast) = s.cast.as_mut() {
-        let (event, end) = cast.kind.times(frame);
+        let (event, end) = cast.times;
         let (on_attack, ended) = cast.clip.advance(dt, can_cast, event, end);
         if on_attack {
             fire = Some(cast.kind);
@@ -402,34 +415,39 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
     if armor_on && s.cast.take().is_some() {
         s.squad = *squad_period;
     }
-    if can_cast && running.is_none() {
-        s.squad -= dt;
-    }
-    // The launch timer runs only while the armor is on, at the slowed rate. A stun or another hold on
-    // casting does not stop the timer; only the cast waits.
+    // The launch timer advances while the armor is on, even during a stun.
     if armored && !matches!(running, Some(CastKind::Launch)) {
         s.launch -= dt * rate;
     }
-    // The SP comes back whatever the leader does but cast.
+    // The hidden leader's squad runs on a timer of its own, held by its own cast alone. The SP comes back whatever the
+    // leader does but cast.
     if running.is_none() {
         s.replace -= dt;
+        if *squad_sp {
+            s.squad -= dt;
+        }
+    }
+    if !*squad_sp && !matches!(running, Some(CastKind::Squad(_))) {
+        s.squad -= dt * rate;
     }
     if can_cast && attack_due && running.is_none() {
-        // Launch, new plates, squad, in this order.
-        start = if s.launch <= 1e-9 && armored {
-            Some(CastKind::Launch)
-        } else if s.replace <= 1e-9 {
-            Some(CastKind::Armor)
-        } else if s.squad <= 1e-9 {
-            Some(CastKind::Squad([None; 2]))
-        } else {
-            None
-        };
+        if s.launch <= 1e-9 && armored {
+            ready.push(CastKind::Launch);
+        }
+        if s.replace <= 1e-9 {
+            ready.push(CastKind::Armor);
+        }
+        if s.squad <= 1e-9 {
+            ready.push(CastKind::Squad([None; 2]));
+        }
     }
+    let mut start = if ready.len() > 1 {
+        Some(ready[(b.rng_draw() * ready.len() as f64) as usize])
+    } else {
+        ready.pop()
+    };
     if summon || armor_on {
         armor_pair(b, i);
-    }
-    if armor_on {
         b.actor_mut(i).switch_enemy_mode(1);
     }
     if cast_end {
@@ -442,9 +460,10 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
         let targets = [highest_block(b, i, -1), highest_block(b, i, 1)];
         start = targets.iter().any(Option::is_some).then_some(CastKind::Squad(targets));
     }
+    let times = start.map(|kind| kind.times(&b.actors()[i]));
     if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() {
-        if let Some(kind) = start {
-            s.cast = Some(LeaderCast { clip: Default::default(), kind });
+        if let Some((kind, times)) = start.zip(times) {
+            s.cast = Some(LeaderCast { clip: Default::default(), kind, times });
         } else if squad && *squad_sp {
             s.squad = *squad_period;
         }
@@ -452,9 +471,17 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
     match fire {
         // The parts come out at the clip's attack event, around the tiles locked as the cast began.
         Some(CastKind::Squad(targets)) => {
-            for (r, c) in targets.into_iter().flatten() {
+            for (j, deployment) in targets.into_iter().flatten() {
+                let target = &b.actors()[j];
+                if !target.is_alive() || target.deployment() != deployment {
+                    continue;
+                }
+                let (r, c) = target.tile();
                 for &(dr, dc) in &AROUND[1..=(*squad_count).min(4)] {
-                    gear(b, i, key, (r + dr, c + dc), (r, c));
+                    let tile = (r + dr, c + dc);
+                    if b.battlefield().can_stand(tile) && b.battlefield().low(tile) {
+                        gear(b, i, key, tile, (r, c));
+                    }
                 }
             }
         }
@@ -467,10 +494,12 @@ fn leader_tick(b: &mut Battle, i: usize, p: &Params) {
                     }
                 });
             }
+            b.actor_mut(i).switch_enemy_mode(0);
         }
         Some(CastKind::Armor) => {
             kill_plates(b, i);
             armor_pair(b, i);
+            b.actor_mut(i).switch_enemy_mode(1);
         }
         None => {}
     }
@@ -544,7 +573,6 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
     else {
         return;
     };
-    let can_cast = castable(b, i);
     let born = b.actors()[i].buffs().iter().any(|buff| buff.key == simcore_engine::engine::BORN_STATE);
     let (x, y) = b.actors()[i].position();
     let (row, col) = b.actors()[i].tile();
@@ -578,11 +606,7 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
         next += s.dir * speed * dt;
         // Operators ahead, over the rows the plate covers.
         let dir = s.dir as i32;
-        s.look -= dt;
-        let look = s.look <= 1e-9;
-        if look {
-            s.look += PLATE_LOOK;
-        }
+        let look = s.look.advance(dt, Cadence::immediate(PLATE_LOOK));
         let (seen, waiting) = (s.seen, s.fall_at.is_none());
         let centre = next - s.dir * 0.5;
         let mut passed = std::mem::take(&mut s.passed);
@@ -650,6 +674,8 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
                 j,
                 b.actors()[i].attack() * slam,
                 DamageType::Phys,
+                DamagePath::Melee,
+                AttackType::Normal,
             );
         }
     }
@@ -663,20 +689,18 @@ fn plate_tick(b: &mut Battle, i: usize, p: &Params) {
             && (y - (host.y + 1.)).abs() <= 2. * PLATE_HALF
         {
             kill_plates(b, parent);
-            return;
-        }
-    }
-    // The launch does not start while the plate is silenced.
-    let can_launch = can_cast_skill(&b.actors()[i], b.time(), "Launch");
-    if can_cast && let Some(s) = b.actor_mut(i).content_mut().get_mut::<Plate>() {
-        s.launch -= dt;
-        if s.launch <= 1e-9 && can_launch {
-            s.launched = true;
         }
     }
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
+    on_landing: Some(|b, shot, _, ability| {
+        if let Some(&Params::Leader { strikes, falloff, .. }) = ability.config()
+            && strikes > 1 && let Some(j) = shot.main_target()
+        {
+            bounce(b, shot, vec![b.deployed_ref(j)], strikes, falloff);
+        }
+    }),
     spawn: Some(|b, i, ability| match ability.config::<Params>() {
         Some(Params::Leader {
             armor_launch,
@@ -684,13 +708,12 @@ pub(super) const HOOKS: Hooks = Hooks {
             squad_clock,
             ..
         }) => {
-            // The leader is self-bound (自缚), unblockable and immune to displacement.
             let mut bound = Buff::new("reg:selfBound", Value::Null);
             bound.persist = true;
             bound.flags = json!({"selfBound":true,"unblockable":true,"noDisplace":true});
             b.actor_mut(i).put(bound);
             b.actor_mut(i).content_mut().insert(Leader {
-                armor_check: Some(0.),
+                armor_check: Some(Beat::default()),
                 armor_at: None,
                 launch: *armor_launch,
                 replace: *armor_sp,
@@ -699,9 +722,9 @@ pub(super) const HOOKS: Hooks = Hooks {
                 fresh: true,
             })
         }
-        Some(&Params::Armor { ref launch_sp, bound, .. }) => {
+        Some(&Params::Armor { bound, .. }) => {
             b.hold_aura(i, move |b| hold_bound(b, i, bound));
-            b.hooks_mut().on_hp_removed.on_owned(i, 0, false, plate_damage);
+            b.hooks_mut().on_hp_removed.to_unit(i, 0, false, plate_damage);
             let a = b.actor_mut(i);
             let mut hold = Buff::new("reg:hold", Value::Null);
             hold.flags = json!({"untargetable":true,"noMove":true});
@@ -713,11 +736,10 @@ pub(super) const HOOKS: Hooks = Hooks {
                 dest: None,
                 launched: false,
                 seen: false,
-                look: 0.,
+                look: Beat::default(),
                 fall_at: None,
                 falling: None,
                 landed: false,
-                launch: *launch_sp,
                 passed: HashSet::new(),
                 damage: 0.,
                 pending: 0.,
@@ -758,7 +780,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     hit_out: Some(|b, i, _, ability, event| {
         if let Some(Params::Gear(scale)) = ability.config::<Params>()
-            && event.is_attack
+            && event.is_attack()
             && !b.actors()[i].flag(Flag::Silence)
             && let Some(used) = b.actor_mut(i).content_mut().get_mut::<GearUsed>()
             && !used.0
@@ -767,61 +789,20 @@ pub(super) const HOOKS: Hooks = Hooks {
             event.multiplier *= scale;
         }
     }),
-    after_attack: Some(|b, i, _, _| {
+    after_attack: Some(|b, i, _, _, _| {
         let now = b.time();
         if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Leader>() {
             s.armor_strike(now);
         }
     }),
     dealt: Some(
-        |b, i, target, ability, event, _| match ability.config::<Params>() {
+        |b, i, target, ability, _, _| match ability.config::<Params>() {
             Some(Params::Gear(_)) => {
                 if let Some(used) = b.actor_mut(i).content_mut().get_mut::<GearUsed>() {
                     used.0 = true;
                 }
             }
-            Some(Params::Leader {
-                gear: key,
-                jumps,
-                chain,
-                ..
-            }) => {
-                gear_near(b, i, target, key);
-                let mut from = target;
-                let mut seen = vec![target];
-                let mut mul = *chain;
-                for _ in 0..*jumps {
-                    let (x, y) = b.actors()[from].position();
-                    let next = area_allies(b, i, x, y, CHAIN_RANGE)
-                        .filter(|j| !seen.contains(j))
-                        .map(|j| (j, hypot(b.actors()[j].x - x, b.actors()[j].y - y)))
-                        .filter(|(_, d)| *d <= CHAIN_RANGE + 1e-9)
-                        .min_by(|(j, d), (k, e)| {
-                            if (d - e).abs() <= 1e-9 {
-                                j.cmp(k)
-                            } else {
-                                d.total_cmp(e)
-                            }
-                        })
-                        .map(|(j, _)| j);
-                    let Some(next) = next else { break };
-                    seen.push(next);
-                    hurt(
-                        b,
-                        Some(i),
-                        next,
-                        b.actors()[i].attack() * mul,
-                        if event.kind == DamageType::Arts {
-                            DamageType::Arts
-                        } else {
-                            DamageType::Phys
-                        },
-                    );
-                    gear_near(b, i, next, key);
-                    from = next;
-                    mul *= chain;
-                }
-            }
+            Some(Params::Leader { gear: key, .. }) => gear_near(b, i, target, key),
             _ => {}
         },
     ),

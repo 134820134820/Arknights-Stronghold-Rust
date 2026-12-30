@@ -3,6 +3,8 @@ use crate::math::powi;
 use simcore_model::projectile_flight::AftershockTiming;
 use simcore_model::unit_content::Aftershocks;
 
+const CONTINUES_HEAL: Cadence = Cadence::delayed(1.);
+
 #[derive(Debug)]
 pub(super) struct HealingTimer {
     source: usize,
@@ -26,60 +28,68 @@ impl Battle {
     ) {
         let r = impact.splash;
         let amount = amount * self.actors[i].op.as_ref().unwrap().profile.splash_scale;
-        // The pass covers the enemies on the field when the shot lands and reads their state live: an earlier hit
-        // can alter the next target.
+        let shot = Landing { point: (x, y), impact };
         let mut pass = FramePass::new(self.n_ops, self.actors.len());
         while let Some(j) = pass.next(&self.frame_order) {
             let a = &self.actors[j];
             if Some(j) == main
                 || !a.is_exposed_enemy()
-                || a.stealthed()
+                || (a.stealthed() && !impact.splash_hits_invisible)
                 || (a.is_flying() && !impact.splash_hits_fly)
             {
                 continue;
             }
             if a.overlaps_circle(x, y, r) {
-                let mut dmg = DamageEvent::new(Some(i), kind, amount);
-                dmg.is_attack = true;
-                dmg.is_skill = impact.is_skill();
-                dmg.source_attack = impact.source_attack;
-                // Only attacks with a dynamic attack type count their secondary hits as splash.
-                if self.actors[i].op.as_ref().unwrap().profile.splash_dynamic {
-                    dmg.attack_type = AttackType::Splash;
-                }
+                let attack_type = if self.actors[i].op.as_ref().unwrap().profile.splash_dynamic {
+                    AttackType::Splash
+                } else {
+                    AttackType::Normal
+                };
+                let mut dmg = impact.attack().bind(shot.hit(self, kind, amount, impact.path.into(), attack_type));
                 dmg.off_target = true;
-                dmg.path = Some(impact.path);
                 dmg.tags.push("splash");
                 self.deal_damage(j, dmg);
-                self.on_splash_attack_hit(i, j, impact);
+                if shot.source(self).is_some() {
+                    self.on_splash_attack_hit(i, j, impact);
+                }
             }
         }
     }
-    pub(super) fn schedule_aftershocks(&mut self, i: usize, (x, y): (f64, f64)) {
+    pub(super) fn shock_gap(&self, i: usize) -> u32 {
+        match self.actors[i].op.as_ref().and_then(|c| c.profile.aftershocks).map(|s| s.timing) {
+            Some(AftershockTiming::Apart(delta)) => self.shot_gap(i, delta),
+            _ => 0,
+        }
+    }
+
+    pub(super) fn schedule_aftershocks(&mut self, i: usize, (x, y): (f64, f64), impact: UnitImpact) {
         let Some(profile) = self.actors[i].op.as_ref().map(|op| &op.profile) else {
             return;
         };
         let Some(Aftershocks { count, scale, timing }) = profile.aftershocks else {
             return;
         };
+        let shot = Landing { point: (x, y), impact };
+        let radius = profile.splash_radius;
+        let r = if radius > 0. { radius } else { 1. };
         for k in 1..=count {
             let delay = match timing {
                 AftershockTiming::AtStop(stay) => stay,
                 AftershockTiming::Apart(delta) => {
-                    f64::from(self.shot_gap(i, delta)) * self.dt() * k as f64
+                    let gap = match impact.launch {
+                        Some(l) if shot.source(self).is_none() => l.shock_gap,
+                        _ => self.shot_gap(i, delta),
+                    };
+                    f64::from(gap) * self.dt() * k as f64
                 }
             };
             self.after_effect(delay, false, move |b| {
-                // Shock count is fixed at impact, but each delayed pulse reads the live profile radius.
-                let radius = b.actors[i].op.as_ref().unwrap().profile.splash_radius;
-                let r = if radius > 0. { radius } else { 1. };
                 for j in b.foes_overlapping_circle((x, y), r) {
                     if b.actors[j].is_flying() {
                         continue;
                     }
-                    let mut dmg =
-                        DamageEvent::new(Some(i), DamageType::Phys, b.actors[i].s.atk * scale);
-                    // The aftershock keeps the normal attack type.
+                    let mut dmg = shot.damage(b, DamageType::Phys, scale, DamagePath::Ranged, AttackType::Normal);
+                    dmg.is_skill = false;
                     dmg.off_target = true;
                     dmg.tags.push("aftershock");
                     b.deal_damage(j, dmg);
@@ -91,15 +101,7 @@ impl Battle {
     fn shot_gap(&self, i: usize, delta: f64) -> u32 {
         let frame = self.frame();
         let a = &self.actors[i];
-        let record = a.op.as_ref().and_then(|op| {
-            let windup = op.attack_windup.as_ref()?;
-            let skill = op.skill.as_ref().filter(|k| a.uses_skill_attack(k));
-            match skill.and_then(|k| windup.skills.iter().find(|(id, _)| *id == k.id)) {
-                Some((_, record)) => *record,
-                None => windup.default,
-            }
-        });
-        match record {
+        match self.attack_state(i).and_then(|(_, record)| record) {
             Some(t) => t.delta_ticks(frame, delta, a.interval(), a.slow_down()),
             // An ability without a clip keeps its playback scale at 1.
             None => self.frame().wait(delta as f32),
@@ -112,7 +114,7 @@ impl Battle {
         kind: DamageType,
         amount: f64,
         c: Chain,
-        source_attack: Option<u32>,
+        cast: AttackCast,
     ) {
         let aim = self.base_aim(i);
         let mut visited = vec![j];
@@ -135,13 +137,12 @@ impl Battle {
             }
             let Some(t) = best else { break };
             self.attack_damage_with_skill(
-                i,
+                cast,
                 t,
                 kind,
                 amount * powi(1. - c.falloff, k as i32),
                 AttackPath::Melee,
                 false,
-                source_attack,
             );
             if c.sluggish > 0. {
                 self.status(i, t, Status::Sluggish, c.sluggish);
@@ -179,10 +180,8 @@ impl Battle {
         }
         best
     }
-    /// One scale runs down the chain. Every later link multiplies it by the falloff; a link on the healer
-    /// herself multiplies it by `self_scale` as well, and that factor stays for the rest of the chain. The
-    /// link right after her is a free jump: it keeps the scale and takes no hop slot.
-    pub(super) fn heal_sequence(&mut self, i: usize, j: usize, base: f64) -> Vec<usize> {
+    /// Healing scales accumulate along the chain. The free jump after the healer keeps the current scale.
+    pub(super) fn heal_sequence(&mut self, i: usize, j: usize, base: f64, recovery: bool) -> Vec<usize> {
         let chain = self.actors[i]
             .op
             .as_ref()
@@ -214,7 +213,7 @@ impl Battle {
             if n > 0 && !(extra && seen[n - 1] == i) {
                 scale *= 1. - falloff;
             }
-            if target == i {
+            if target == i && !recovery {
                 scale *= self_scale;
             }
             self.heal(i, target, base * scale, false);
@@ -226,31 +225,52 @@ impl Battle {
         self.pay_nonlethal_hp_cost(i, loss);
     }
     pub(super) fn recovery_cast(&mut self, i: usize, dur: f64, scale: f64) {
-        let (targets, melee) = self.target_selection(i);
-        if !targets.is_empty() {
-            self.ally_attack(i, targets, melee, false, Some((dur, scale)));
+        // Prefer the lowest HP ratio, then the nearest ally.
+        let (x, y) = self.actors[i].position();
+        let distance = |a: &Actor| (a.x - x).powi(2) + (a.y - y).powi(2);
+        let target = self
+            .deployed_units()
+            .filter(|&(j, a)| {
+                !a.hidden
+                    && !a.device
+                    && !a.heal_free_for(i)
+                    && (j == i
+                        || !(a.flag(Flag::Isolated)
+                            || (a.flag(Flag::NoHeal) && !a.heals_through(i))
+                            || a.op.as_ref().is_some_and(|c| c.profile.no_heal)))
+                    && self.in_current_range(i, j)
+            })
+            .min_by(|(_, a), (_, b)| {
+                a.hp_ratio()
+                    .total_cmp(&b.hp_ratio())
+                    .then_with(|| distance(a).total_cmp(&distance(b)))
+                    .then(a.birth_order().cmp(&b.birth_order()))
+            })
+            .map(|(j, _)| j);
+        if let Some(j) = target {
+            self.ally_attack(i, vec![j], false, false, Some((dur, scale)));
         }
     }
     // Camouflage only while the recipient is not blocking, checked every 0.1 s. It switches on and off
     // without clearing camouflage from other sources.
     pub(super) fn recovery_camouflage(&mut self, i: usize, j: usize, duration: f64) {
+        if let Some(at) = self.actors[j].buff_index("turdus:camouflage") {
+            let running = &mut self.actors[j].fields.buffs[at];
+            running.left = running.left.max(duration);
+            return;
+        }
         let mut buff = Buff::new("turdus:camouflage", Value::Null);
         buff.left = duration;
         buff.source = Some(i);
-        buff.flags = json!({"camou": !self.actors[j].is_blocking()});
-        buff.ticker = Some(BuffTicker {
-            interval: 0.1,
-            acc: 0.,
-            data: 0.,
-            tick: |b, j, buff| {
-                let enabled = !b.actors[j].is_blocking();
-                if buff.flags["camou"] != enabled {
-                    let mut updated = buff.clone();
-                    updated.flags["camou"] = json!(enabled);
-                    b.actors[j].put(updated);
-                }
-            },
-        });
+        buff.flags = json!({"camou": false});
+        buff.ticker = Some(Cadence::delayed(0.1).ticker(0., |b, j, buff| {
+            let enabled = !b.actors[j].is_blocking();
+            if buff.flags["camou"] != enabled {
+                let mut updated = buff.clone();
+                updated.flags["camou"] = json!(enabled);
+                b.actors[j].put(updated);
+            }
+        }));
         self.actors[j].put(buff);
     }
 
@@ -290,7 +310,7 @@ impl Battle {
             }
             if !fresh.is_empty() {
                 self.schedule(
-                    1.,
+                    CONTINUES_HEAL.delay(),
                     Action::Recovery(HealingTimer {
                         source: i,
                         deployment,
@@ -312,14 +332,14 @@ impl Battle {
         }
         // a buff still running until its end can be refilled; the next pulse heals it if it lasts
         timer.targets.retain(|t| t.2 > now + 1e-6);
-        (!timer.targets.is_empty()).then_some(1.)
+        (!timer.targets.is_empty()).then_some(CONTINUES_HEAL.interval)
     }
     /// Returns when the next stack is due.
     pub(super) fn tick_stacking_speed(&mut self) -> f64 {
         let dt = self.dt();
         let now = self.time() + self.dt();
         let mut next = hooks::ON_CHANGE;
-        for &i in &self.stacking_speed_units {
+        for &i in &self.roster.stacking_speed {
             let a = &mut self.actors[i];
             if !a.alive {
                 continue;
@@ -328,6 +348,7 @@ impl Battle {
             for t in &c.talents {
                 if let Talent::TimedAttackSpeed {
                     interval,
+                    first,
                     step,
                     cap,
                 } = t
@@ -335,10 +356,11 @@ impl Battle {
                     if *interval <= 0. {
                         continue;
                     }
-                    let count =
-                        (((now - a.deployed_at + 1e-9) / interval).floor() as usize).min(*cap);
+                    let clock = Cadence::new(*interval, *first);
+                    let (stacks, due) = clock.count_and_next(now - a.deployed_at);
+                    let count = stacks.min(*cap);
                     if count < *cap {
-                        next = next.min(a.deployed_at + (count + 1) as f64 * interval - dt - 1e-9);
+                        next = next.min(a.deployed_at + due - dt - 1e-9);
                     }
                     if count > 0 {
                         let aspd = count as f64 * step;

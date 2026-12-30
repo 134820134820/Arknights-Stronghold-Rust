@@ -1,3 +1,4 @@
+use simcore_engine::engine::{Cadence, Schedule};
 use super::*;
 use simcore_engine::engine::{Attr, Battle, Buff, CLIP_FRAME, DamageEvent, hooks::Hooks};
 
@@ -88,7 +89,7 @@ pub(super) fn configure(
         interval: n(bb, "interval", 0.5).max(CLIP_FRAME),
         count: n(bb, "chain.max_target", 4.0).floor().max(1.0) as usize,
         hop: num(&tb["skill@chain.atk_scale"]).unwrap_or(1.0 - profile.falloff),
-        sluggish: n(bb, "sluggish", 0.0),
+        sluggish: num(&tb["skill@sluggish"]).unwrap_or(n(bb, "sluggish", 0.0)),
     });
     let t0 = &d["talents"][0]["bb"];
     let t1 = &d["talents"][1]["bb"];
@@ -120,7 +121,7 @@ struct Cloud {
     centre: (i32, i32),
     atk: f64,
     elapsed: f64,
-    next: f64,
+    next: Schedule,
     until: f64,
 }
 
@@ -192,7 +193,7 @@ fn spell_storm(b: &mut Battle, i: usize) {
         centre: b.actors()[t].tile(),
         atk: b.actors()[i].attack(),
         elapsed: 0.,
-        next: st.interval,
+        next: Cadence::delayed(st.interval).starting(0.),
         until: st.duration,
     };
     b.actor_mut(i)
@@ -219,8 +220,11 @@ fn strike(b: &mut Battle, i: usize, st: &Storm, cloud: Cloud) {
     let mut amount = cloud.atk * st.scale;
     loop {
         let t = *visited.last().unwrap();
-        let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
-        hit.is_attack = true;
+        let mut hit = b.unit_attack(i).damage(
+            DamageType::Arts, amount,
+            DamagePath::Ranged,
+            AttackType::Normal,
+        );
         hit.is_skill = true;
         hit.tags = vec!["skill", "storm"];
         b.deal_damage(t, hit);
@@ -265,14 +269,13 @@ fn storm_tick(b: &mut Battle, i: usize) {
     let mut kept = Vec::new();
     for mut cloud in clouds {
         cloud.elapsed += dt;
-        if cloud.elapsed + 1e-9 >= cloud.next && cloud.next <= cloud.until + 1e-9 {
-            cloud.next += st.interval;
+        if cloud.next.next_at() <= cloud.until + 1e-9 && cloud.next.due(cloud.elapsed) {
             // The storm ends when its caster leaves.
             if up(b, i) {
                 strike(b, i, &st, cloud);
             }
         }
-        if cloud.next <= cloud.until + 1e-9 && up(b, i) {
+        if cloud.next.next_at() <= cloud.until + 1e-9 && up(b, i) {
             kept.push(cloud);
         }
     }
@@ -282,11 +285,7 @@ fn storm_tick(b: &mut Battle, i: usize) {
 }
 
 // 机理分析: an attack on a target at or above hp_ratio marks it; marked targets take ×damage_scale.
-fn enhance(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
-    let i = battle.hook_owner().unwrap();
-    if d.source != Some(i) {
-        return;
-    }
+fn enhance(battle: &mut Battle, i: usize, target: usize, d: &mut DamageEvent) {
     let Some(c) = battle.actors()[i].unit_config::<Config>() else {
         return;
     };
@@ -295,7 +294,7 @@ fn enhance(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
         return;
     }
     let key = format!("pasngr:enhance:{}", i + 1);
-    if d.is_attack && battle.actors()[target].hp_ratio() >= thr - 1e-9 {
+    if d.is_attack() && battle.actors()[target].hp_ratio() >= thr - 1e-9 {
         let mut b = Buff::new(&key, Value::Null);
         b.left = dur;
         b.source = Some(i);
@@ -330,7 +329,7 @@ fn install_owned(b: &mut Battle, owner: usize) {
         .unit_config::<Config>()
         .is_some_and(|c| c.storm.is_some());
     let h = b.hooks_mut();
-    h.on_damage_hit.on_owned(owner, 0, false, enhance);
+    h.on_damage_hit.from_unit(owner, 0, false, enhance);
     if storm {
         h.on_skill_open.on_owned(owner, 0, false, |b, i, k| {
             if k.id == S3 && b.hook_owner() == Some(i) {

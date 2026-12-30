@@ -1,8 +1,8 @@
 //! Skills that spend SP, for enemies that gain SP by attacking.
 //!
 //! The SP belongs to the enemy: one pool for all its skills. Each attack that has a target gains SP
-//! once, up to the maximum, as it strikes; a ranged attack gains it when the shot is launched, not when
-//! it lands. No SP is gained from the moment a skill is cast until its cast ends, so a skill's own hit
+//! once, up to the maximum, as it strikes. A ranged attack gains SP at launch.
+//! SP gain pauses for the entire cast, so a skill's own hit
 //! gains nothing, however far its shot then flies. A skill needs enough SP, its cooldown over and the
 //! enemy free to cast. This is asked on the frame the main attack is ready (attack_turn), and the cast
 //! takes that attack's place.
@@ -13,6 +13,8 @@ const SP_DATA: &[(&str, f64, f64)] = &[
     ("enemy_1183_mlasrt", 3., 0.),
     ("enemy_1362_dfat", 3., 0.),
     ("enemy_1362_dfat_2", 3., 0.),
+    ("enemy_1376_ltndru", 2., 0.),
+    ("enemy_1376_ltndru_2", 2., 0.),
     ("enemy_1516_jakill", 3., 0.),
     ("enemy_9019_actrpb", 4., 0.),
     ("enemy_9020_actrpc", 2., 0.),
@@ -79,7 +81,7 @@ pub(super) struct SpSkill {
 }
 
 impl SpSkill {
-    /// The skill whose prefabKey is `key`; the enemy's record must have it.
+    /// The skill identified by `key`; the enemy's record must have it.
     pub(super) fn read(input: &AbilityInput<'_>, key: &'static str) -> Self {
         let skill = input.skill(key);
         assert!(!skill.is_null(), "{} has no skill {key}", input.key);
@@ -134,7 +136,7 @@ impl SpSkill {
 }
 
 /// A skill that replaces a normal strike without changing its attack cycle. SP starts at zero and caps
-/// at one skill cost. Silence is checked when the skill is chosen, not when the strike lands.
+/// at one skill cost. Silence is checked when the skill is chosen.
 #[derive(Debug, Default)]
 pub(super) struct ChargedStrike {
     sp: f64,

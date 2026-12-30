@@ -1,6 +1,9 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, BuffTicker, CLIP_FRAME, HealOptions};
+use simcore_engine::engine::{
+    Battle, Buff, CLIP_FRAME, DamageEvent, HealOptions, InjuryReaction, InjurySettled, Pull,
+};
 use simcore_model::projectile_flight::flight;
 
 const S1: &str = "skchr_gvial2_1";
@@ -18,7 +21,6 @@ struct Gavial {
     heal_hp: f64,
     heal_normal: f64,
     heal_low: f64,
-    blocked_scale: f64,
     module_hp: f64,
     blocked_vulnerability: f64,
     module_resist: f64,
@@ -31,6 +33,8 @@ struct Gavial {
 
 #[derive(Debug, Default)]
 struct Debt(f64);
+
+const DEFER: &str = "gvial:defer";
 
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -69,7 +73,6 @@ pub(super) fn configure(
         heal_hp: n(t1, "hp_ratio", 0.5),
         heal_normal: n(t1, "heal_scale_1", if tier5 { 1. } else { 1.2 }),
         heal_low: n(t1, "heal_scale_2", if tier5 { 1. } else { 1.4 }),
-        blocked_scale: n(tb, "atk_scale", 0.),
         blocked_vulnerability: n(t1, "damage_scale", 1.),
         module_hp: n(tb, "hp_ratio", 0.),
         module_resist: n(tb, "damage_resistance", 0.),
@@ -88,7 +91,7 @@ pub(super) fn configure(
 
 fn axe(b: &mut Battle, i: usize, c: Gavial) {
     let a = &b.actors()[i];
-    let extra = a.blocked_count().saturating_sub(1) as f64;
+    let extra = a.blocked_count() as f64;
     let key = if c.tier5 { "gvial2:axe" } else { "gvial:t1" };
     let atk = c.atk + c.atk_add * extra;
     let def = c.def + c.def_add * extra;
@@ -109,11 +112,14 @@ fn bleed(b: &mut Battle, i: usize, buff: &Buff) {
 
 fn install_gavial(b: &mut Battle, i: usize) {
     let c = *b.actors()[i].unit_config::<Gavial>().unwrap();
-    if c.tier5 {
+    if c.tier5 || c.module_resist > 0. {
         b.hooks_mut().on_deploy.on_owned(i, 0, false, |b, i, _| {
             if b.hook_owner() == Some(i) {
                 let c = *b.actors()[i].unit_config::<Gavial>().unwrap();
-                axe(b, i, c);
+                physical_guard(b, i, c.module_hp, c.module_resist);
+                if c.tier5 {
+                    axe(b, i, c);
+                }
             }
         });
     }
@@ -123,7 +129,7 @@ fn install_gavial(b: &mut Battle, i: usize) {
         }
     });
     let h = b.hooks_mut();
-    h.on_heal.on_owned(i, 0, false, |b, _, i, amount, _| {
+    h.on_heal.modifier(i, 0, |b, _, i, amount, _| {
         if b.hook_owner() == Some(i) {
             let c = b.actors()[i].unit_config::<Gavial>().unwrap();
             *amount *= if b.actors()[i].hp_ratio() < c.heal_hp {
@@ -133,20 +139,6 @@ fn install_gavial(b: &mut Battle, i: usize) {
             };
         }
     });
-    if c.blocked_scale > if c.tier5 { 1. } else { 0. } {
-        h.on_damage_hit.on_owned(i, 0, false, |b, j, d| {
-            let i = b.hook_owner().unwrap();
-            // Scale damage against a blocked enemy before
-            // defence, including when another ally blocks it.
-            // The bonus can also apply outside normal attacks.
-            if d.source == Some(i) && d.kind != DamageType::Element {
-                let c = b.actors()[i].unit_config::<Gavial>().unwrap();
-                if b.actors()[j].blocker().is_some() {
-                    d.amount *= c.blocked_scale;
-                }
-            }
-        });
-    }
     if c.blocked_vulnerability > 1. {
         // Enemies she blocks take more physical damage from any source.
         h.on_damage_hit.on_owned(i, 0, false, |b, j, hit| {
@@ -156,41 +148,39 @@ fn install_gavial(b: &mut Battle, i: usize) {
             }
         });
     }
-    if c.module_hp > 0. && c.module_resist > 0. {
-        h.on_damage_hit.on_owned(i, 0, false, |b, j, d| {
-            if b.hook_owner() == Some(j) && d.kind == DamageType::Phys {
-                let target = &b.actors()[j];
-                let c = target.unit_config::<Gavial>().unwrap();
-                // Strictly above the lower bound, with a tolerance of 1e-5.
-                if target.hp_ratio() > c.module_hp - 1e-5 {
-                    d.multiplier *= 1. - c.module_resist;
-                }
-            }
+    if c.module_resist > 0. {
+        h.on_hp_tick(i, |b, i, _| {
+            let c = *b.actors()[i].unit_config::<Gavial>().unwrap();
+            physical_guard(b, i, c.module_hp, c.module_resist);
         });
     }
     if c.defer > 0. {
-        h.on_damage_hit.on_owned(i, -5, false, |b, i, d| {
-            if b.hook_owner() == Some(i) && b.actors()[i].active {
-                let c = b.actors()[i].unit_config::<Gavial>().unwrap();
-                d.multiplier *= 1. - c.defer;
-                d.mark::<Debt>(i);
-            }
-        });
-        h.on_damage_taken.on_owned(i, 0, false, |b, i, d, amount| {
-            if b.hook_owner() == Some(i) && d.marked_by::<Debt>(i) && amount > 0. {
-                let ratio = b.actors()[i].unit_config::<Gavial>().unwrap().defer;
-                b.actor_mut(i).content_mut().get_or_default::<Debt>().0 +=
-                    (amount * ratio) / (1. - ratio);
-            }
-        });
         h.on_skill_open.on_owned(i, 0, false, |b, i, k| {
             if b.hook_owner() == Some(i) && k.id == S3 {
                 b.actor_mut(i).content_mut().get_or_default::<Debt>().0 = 0.;
+                let mut buff = Buff::new(DEFER, Value::Null);
+                buff.injury.priority = -3000;
+                buff.injury.reaction = Some(InjuryReaction {
+                    ready: |_, _, _| true,
+                    apply: defer_damage,
+                });
+                b.actor_mut(i).put(buff);
             }
         });
         h.on_before_skill_cleanup.on_owned(i, 0, false, cleanup);
     }
-    if c.heal_on_hit.is_some() || c.pull.is_some() {
+    if c.heal_on_hit.is_some() {
+        h.on_damage_applied.from_unit(i, 0, false, |b, i, j, _, amount, _| {
+            let a = &b.actors()[i];
+            if j == i || !a.active || !a.alive {
+                return;
+            }
+            if let Some(ratio) = a.unit_config::<Gavial>().and_then(|c| c.heal_on_hit) {
+                b.heal_with_options(i, i, amount * ratio, HealOptions::SELF);
+            }
+        });
+    }
+    if c.pull.is_some() {
         h.on_attack_hit.on_owned(i, 0, false, |b, i, j, hit| {
             if b.hook_owner() != Some(i) {
                 return;
@@ -199,35 +189,38 @@ fn install_gavial(b: &mut Battle, i: usize) {
             let Some(c) = a.unit_config::<Gavial>().copied() else {
                 return;
             };
-            if let Some(ratio) = c
-                .heal_on_hit
-                .filter(|_| a.active && a.alive && hit.main_damage_dealt > 0.)
-            {
-                b.heal_with_options(i, i, hit.main_damage_dealt * ratio, HealOptions::SELF);
-            }
             let target = &b.actors()[j];
             if let Some(force) = c.pull.filter(|_| {
                 hit.is_skill() && target.alive && target.is_enemy() && target.blocker().is_none()
             }) {
-                // S2 throws the harpoon as the hit lands on an unblocked target; the pull begins when it
-                // arrives.
-                let from = b.actors()[i].position();
                 let speed = flight("projectile_chr_gvial2_s2").speed;
-                b.projectile_from(i, from, j, speed, false, move |b, target, _, _| {
-                    if let Some(j) = target.filter(|_| b.actors()[i].alive) {
-                        b.pull_to_front(i, j, force);
-                        b.release_hook(i, j);
-                    }
+                b.linked_projectile(i, j, speed, move |b, i, j, _| {
+                    let front = b.front(i);
+                    b.pull_enemy(i, j, Pull { lets_go: false, silenceable: false, ..Pull::hook(force, front) });
                 });
             }
         });
     }
 }
 
+fn defer_damage(
+    b: &mut Battle,
+    i: usize,
+    _: Option<usize>,
+    _: &DamageEvent,
+    damage: &mut f64,
+) -> Option<InjurySettled> {
+    let before = *damage;
+    *damage *= 1. - b.actors()[i].unit_config::<Gavial>()?.defer;
+    b.actor_mut(i).content_mut().get_or_default::<Debt>().0 += before - *damage;
+    None
+}
+
 fn cleanup(b: &mut Battle, i: usize) {
     if b.hook_owner() != Some(i) {
         return;
     }
+    b.actor_mut(i).remove(DEFER);
     let a = &b.actors()[i];
     let Some(c) = a.unit_config::<Gavial>().copied().filter(|c| c.defer > 0.) else {
         return;
@@ -238,12 +231,7 @@ fn cleanup(b: &mut Battle, i: usize) {
         let mut buff = Buff::new("gvial:bleed", Value::Null);
         buff.left = c.bleed_duration + 1e-6;
         buff.independent_limit = Some(10);
-        buff.ticker = Some(BuffTicker {
-            interval: c.bleed_interval,
-            acc: 0.,
-            data: debt * c.bleed_interval / c.bleed_duration,
-            tick: bleed,
-        });
+        buff.ticker = Some(Cadence::delayed(c.bleed_interval).ticker(debt * c.bleed_interval / c.bleed_duration, bleed));
         b.actor_mut(i).put(buff);
     }
 }

@@ -189,7 +189,8 @@ fn seat_phase_order_quota_and_skill_visibility() {
             skill["trigger"] = json!({"rule":"OFFICIAL","conditions":["ALWAYS"]});
             skill["initSp"] = skill["spCost"].clone();
         });
-        let phase = (lead * 30.) as u32;
+        // The two seats' pieces land one after another before the lead begins.
+        let phase = (b.lead_in() * 30.).round() as u32;
         to(&mut b, phase.max(1));
         for i in [7, 6, 4, 2, 1, 0] {
             prepare_return(&mut b, i);
@@ -204,7 +205,7 @@ fn seat_phase_order_quota_and_skill_visibility() {
         b.hooks_mut()
             .on_before_skill_activate
             .on(100, false, |b, i, _, _| {
-                if i == 3 && b.tick == (b.lead_in() * 30.) as u32 + 6 {
+                if i == 3 && b.tick == (b.lead_in() * 30.).round() as u32 + 6 {
                     assert!(b.actors()[4].alive);
                     assert!(b.available_dp(4) < 100.);
                 }
@@ -583,6 +584,10 @@ fn wang_s3(pack: &Pack, rounds: usize, foe: bool) -> Battle {
     });
     to(&mut b, 1);
     if foe {
+        // In their own column the foe sets off the stone and its follower together.
+        until(&mut b, |b| b.actors().iter().any(|a| a.is_enemy() && !a.hidden));
+        let j = b.actors().iter().position(|a| a.is_enemy()).unwrap();
+        b.reposition_enemy(j, (6., 9.));
         until(&mut b, |b| !b.actors()[1].alive);
     } else {
         prepare_return(&mut b, 1);
@@ -644,4 +649,47 @@ fn wang_s3_ends_without_a_stone_in_hand() {
     until(&mut b, |b| !b.actors()[0].active);
     assert_eq!(b.tick - placed, 12 + 9 * 2);
     assert_eq!(b.summon_stock(0), 3.);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_felled_rally_point_waits_for_its_own_recovery() {
+    let pack = support::pack();
+    for (host, id, seconds) in [
+        (operator(1, "chess_char_6_19_a", 10, 5), "token_10030_mlyss_wtrman", 25),
+        (operator(1, "chess_char_3_14_a", 10, 5), "token_10028_vigil_wolf", 25),
+        (operator(1, "chess_char_5_21_a", 10, 5), "token_10066_closur_ourbase", 15),
+    ] {
+        let units = json!([host, token(2, 1, id, 9, 5)]);
+        let mut b = battle(pack, &[units], 0., |_, _| {});
+        to(&mut b, 450);
+        assert!(b.actors()[1].alive, "{id}");
+        b.retreat(1, DeathReason::Killed, false, false);
+        assert!(!b.actors()[1].alive, "{id}");
+        let dp = b.available_dp(0);
+        to(&mut b, 450 + seconds * 30 - 1);
+        assert!(!b.actors()[1].alive, "{id}");
+        to(&mut b, 450 + seconds * 30 + 10);
+        assert!(b.actors()[1].alive, "{id}");
+        assert!(b.available_dp(0) >= dp, "{id}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_seaborn_cools_down_from_its_withdrawal() {
+    let pack = support::pack();
+    let units = json!([
+        operator(1, "chess_char_6_03_a", 10, 5),
+        token(2, 1, "token_10017_skadi2_dedant", 9, 5)
+    ]);
+    let mut b = battle(pack, &[units], 0., |_, _| {});
+    to(&mut b, 700);
+    assert!(b.actors()[1].alive);
+    to(&mut b, 1600);
+    assert!(!b.actors()[1].alive);
+    let dp = b.available_dp(0);
+    to(&mut b, 1670);
+    assert!(b.actors()[1].alive);
+    assert!(b.available_dp(0) < dp);
 }

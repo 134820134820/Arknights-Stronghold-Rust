@@ -1,7 +1,6 @@
 use super::*;
 use simcore_engine::engine::hooks::Watch;
-use simcore_engine::engine::{DamageEvent, Flag, HealOptions};
-use simcore_model::combat::DamageType;
+use simcore_engine::engine::{Flag, HealOptions};
 use std::collections::BTreeMap;
 
 #[derive(Debug)]
@@ -138,13 +137,9 @@ fn sync_flawless(battle: &mut Battle, damaged: Option<usize>) {
     }
 }
 
-// Each pick contributes to the recipient's heal before the full-HP check.
-fn recover_after_damage(battle: &mut Battle, unit: usize, damage: &DamageEvent, amount: f64) {
+fn recover_on_damage(battle: &mut Battle, unit: usize) {
     let target = &battle.actors()[unit];
-    if !(amount > 0.)
-        || damage.kind == DamageType::Element
-        || damage.tags.contains(&"hpLoss")
-        || !unmasked_in(target)
+    if !unmasked_in(target)
         || !target.is_alive()
         || target.is_hidden()
         || target.current_hp() <= 0.
@@ -178,7 +173,7 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
             }
             let mut rows = BTreeMap::new();
             for (_, actor) in battle
-                .deployment_members(false)
+                .active_pieces()
                 .filter(|(_, a)| a.field_seat() == Some(seat))
             {
                 *rows.entry(actor.tile().0).or_insert(0) += 1;
@@ -212,19 +207,17 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
                 .on_battle_start
                 .on(-10, false, |b| sync_flawless(b, None));
         }
-        // Runs after the bond, garrison and equipment damage listeners.
-        if recovery || flawless {
+        if recovery {
+            battle
+                .hooks_mut()
+                .on_damage_landing
+                .on(-2, false, |b, unit, _, _| recover_on_damage(b, unit));
+        }
+        if flawless {
             battle
                 .hooks_mut()
                 .on_damage_taken
-                .on(-2, false, move |b, unit, damage, amount| {
-                    if recovery {
-                        recover_after_damage(b, unit, damage, amount);
-                    }
-                    if flawless {
-                        sync_flawless(b, Some(unit));
-                    }
-                });
+                .on(-2, false, |b, unit, _, _| sync_flawless(b, Some(unit)));
         }
     });
     hooks.on_effect_setup.on(0, true, |battle| {

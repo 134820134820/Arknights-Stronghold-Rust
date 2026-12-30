@@ -4,7 +4,7 @@ pub const ENEMY: f64 = 0.1;
 
 pub fn enemy_radius(key: &str) -> f64 {
     match key {
-        "enemy_1428_lrsoul" => 0.25,
+        "enemy_1428_lrsoul" | "trap_039_dstnta" => 0.25,
         _ => ENEMY,
     }
 }

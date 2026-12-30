@@ -1,6 +1,10 @@
+use simcore_engine::engine::{Cadence, First};
+use simcore_engine::engine::Schedule;
 use super::*;
+use simcore_engine::engine::DamageEvent;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, CLIP_FRAME, HealOptions, TileCoverage, hooks::Hooks};
+use std::collections::BTreeMap;
+use simcore_engine::engine::{Actor, Battle, Buff, CLIP_FRAME, HealOptions, Pull, TileCoverage, hooks::Hooks};
 const S1: &str = "skchr_ulpia_1";
 const S2: &str = "skchr_ulpia_2";
 const S3: &str = "skchr_ulpia_3";
@@ -18,7 +22,6 @@ struct Kit {
     heal: [f64; 2],
     threshold: f64,
     heal_skill: f64,
-    blocked: f64,
     cap: usize,
     blood: Value,
     share: Value,
@@ -30,6 +33,8 @@ struct Kit {
 struct Anchor {
     home: Option<((i32, i32), Option<usize>)>,
 }
+#[derive(Debug, Default)]
+struct Share(BTreeMap<usize, (u32, Schedule)>);
 #[derive(Debug)]
 struct BoardMarker;
 #[derive(Debug, Default)]
@@ -97,7 +102,6 @@ pub(super) fn configure(
         } else {
             1.
         },
-        blocked: n(tb, "damage_scale", 1.),
         cap: n(t1, "max_stack_cnt", 9.).max(1.) as usize,
         blood: mods(n(t1, "max_hp", 0.), n(t1, "atk", 0.)),
         share: mods(
@@ -142,14 +146,49 @@ fn abyssal(a: &Actor) -> bool {
         )
     )
 }
+/// Bring other Abyssal Hunters up to his stack count after 0.04 s, then once per second.
+fn share_blood(b: &mut Battle, i: usize, c: &Kit) {
+    let now = b.time();
+    let source = &b.actors()[i];
+    let mut hunters = Vec::new();
+    if source.alive && !source.hidden {
+        hunters.extend(b.actors().iter().enumerate().filter_map(|(j, a)| {
+            (j != i && a.alive && !a.hidden && a.is_operator() && abyssal(a)).then_some((j, a.deployment()))
+        }));
+    }
+    let blood = source.buffs().iter().find(|f| f.key == "ulpia:blood").map_or(0, |f| f.stacks).min(c.share_cap);
+    let key = format!("ulpia:bloodShare:{}", i + 1);
+    let mut old = std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<Share>().0);
+    let mut held = BTreeMap::new();
+    for (j, deployment) in hunters {
+        let mut next = match old.remove(&j) {
+            Some((d, next)) if d == deployment => next,
+            _ => Cadence::new(1., First::After(0.04)).starting(now),
+        };
+        if next.due(now) {
+            let stacks = b.actors()[j].buffs().iter().find(|f| f.key == key).map_or(0, |f| f.stacks);
+            if stacks != blood {
+                let mut buff = Buff::new(&key, c.share.clone());
+                buff.stacks = blood;
+                buff.source = Some(i);
+                b.actor_mut(j).put(buff);
+            }
+        }
+        held.insert(j, (deployment, next));
+    }
+    for j in old.into_keys() {
+        b.actor_mut(j).remove(&key);
+    }
+    b.actor_mut(i).content_mut().get_or_default::<Share>().0 = held;
+}
 fn aim(b: &mut Battle, i: usize, c: &Kit) {
-    let list = b.grid_targets(i, &c.range, true);
-    let main = list
-        .iter()
-        .find(|&&j| !b.in_current_range(i, j) && b.actors()[j].blocker.is_none())
-        .or_else(|| list.iter().find(|&&j| b.actors()[j].blocker.is_none()))
-        .or(list.first());
-    b.set_spell_targets(i, main.copied().into_iter().collect());
+    let blocked = b.attack_candidates(i, None).into_iter().find(|&j| b.actors()[j].blocker() == Some(i));
+    let main = blocked.or_else(|| {
+        let mut list = b.grid_targets(i, &c.range, true);
+        b.sort_enemy_targets(i, &mut list, Some(TargetPriority::Farthest));
+        list.first().copied()
+    });
+    b.set_spell_targets(i, main.into_iter().collect());
 }
 /// The net takes `max_target` of the ground enemies touching a 0.8 circle on its target, the target always among
 /// them, the farthest from him first.
@@ -169,10 +208,10 @@ fn pull(b: &mut Battle, i: usize, main: usize, c: &Kit) {
             .then(a.cmp(&z))
     });
     for j in near.into_iter().take(c.limit) {
-        b.pull_to_front(i, j, c.force);
-        b.release_hook(i, j);
+        let front = b.front(i);
+        b.pull_enemy(i, j, Pull::hook(c.force, front));
         if b.actors()[j].alive {
-            b.damage_non_attack(i, j, DamageType::Phys, b.actors()[i].s.atk * c.scale);
+            b.deal_damage(j, anchor_strike(i, b.actors()[i].s.atk * c.scale));
         }
     }
 }
@@ -230,7 +269,7 @@ fn land_anchor(b: &mut Battle, i: usize, c: &Kit, home: (i32, i32), (dr, dc): (i
     let p = front(stop);
     let targets = b.foes_overlapping_circle((p.1.into(), p.0.into()), c.radius);
     for j in targets {
-        b.damage_non_attack(i, j, DamageType::Phys, b.actors()[i].s.atk * c.scale);
+        b.deal_damage(j, anchor_strike(i, b.actors()[i].s.atk * c.scale));
         if b.actors()[j].alive {
             b.status(i, j, Status::Stun, c.stun);
         }
@@ -351,21 +390,19 @@ pub(super) fn install(h: &mut Hooks) {
 }
 
 fn install_ulpia(b: &mut Battle, owner: usize) {
-    let blocked = b.actors()[owner].unit_config::<Kit>().unwrap().blocked;
+    let kit = b.actors()[owner].unit_config::<Kit>().unwrap().clone();
     let h = b.hooks_mut();
-    h.on_damage_taken
-        .on_owned(owner, 0, false, |b, i, damage, amount| {
+    if kit.share.as_object().is_some_and(|m| !m.is_empty()) {
+        h.on_tick.on_owned(owner, 0, false, move |b, _| share_blood(b, owner, &kit));
+    }
+    h.on_damage_landing
+        .to_unit(owner, 0, false, |b, i, _, _| {
             if b.hook_owner() != Some(i) {
                 return;
             }
             let a = &b.actors()[i];
             if let Some(c) = a.unit_config::<Kit>() {
-                if a.alive
-                    && a.hp() > 0.
-                    && amount > 0.
-                    && damage.kind != DamageType::Element
-                    && !damage.tags.contains(&"hpLoss")
-                {
+                if a.alive && a.hp() > 0. {
                     let v = c.heal[usize::from(a.hp_ratio() <= c.threshold)]
                         * if a.active { c.heal_skill } else { 1. };
                     b.heal_with_options(i, i, v, HealOptions::SELF);
@@ -393,28 +430,8 @@ fn install_ulpia(b: &mut Battle, owner: usize) {
                 json!({"blockCnt":c.extra_block}),
             ));
         }
-        if c.share.as_object().is_some_and(|m| !m.is_empty()) {
-            for a in 0..b.actors().len() {
-                let ally = &b.actors()[a];
-                if a != i && ally.alive && !ally.hidden && ally.is_operator() && abyssal(ally) {
-                    stack(b.actor_mut(a), "ulpia:bloodShare", &c.share, c.share_cap);
-                }
-            }
-        }
     });
 
-    if blocked != 1. {
-        h.on_damage_hit.on_owned(owner, 0, false, |b, j, d| {
-            if d.source != b.hook_owner() {
-                return;
-            }
-            if let Some(c) = d.source.and_then(|i| b.actors()[i].unit_config::<Kit>()) {
-                if b.actors()[j].blocker.is_some() {
-                    d.multiplier *= c.blocked;
-                }
-            }
-        });
-    }
     h.on_skill_open.on_owned(owner, 0, false, |b, i, k| {
         if b.hook_owner() == Some(i) && (k.id == S1 || k.id == S3) {
             let c = b.actors()[i].unit_config::<Kit>().unwrap().clone();
@@ -432,12 +449,7 @@ fn install_ulpia(b: &mut Battle, owner: usize) {
         let Some(&j) = b.spell_targets(i).first() else { return };
         if b.actors()[j].alive {
             let c = b.actors()[i].unit_config::<Kit>().unwrap().clone();
-            // The net flies at a constant 10 tiles per second.
-            let id = b.projectile_from(i, b.actors()[i].position(), j, 10., false, move |b, j, _, _| {
-                if let Some(main) = j {
-                    pull(b, i, main, &c);
-                }
-            });
+            let id = b.linked_projectile(i, j, 10., move |b, i, main, _| pull(b, i, main, &c));
             b.actor_mut(i).content_mut().insert(Net(Some(id)));
         }
     });
@@ -475,4 +487,16 @@ fn install_ulpia(b: &mut Battle, owner: usize) {
             }
         }
     });
+}
+
+fn anchor_strike(source: usize, amount: f64) -> DamageEvent {
+    let mut hit = DamageEvent::classified(
+        Some(source),
+        DamageType::Phys,
+        amount,
+        DamagePath::Ranged,
+        AttackType::Normal,
+    );
+    hit.is_skill = true;
+    hit
 }

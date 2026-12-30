@@ -111,17 +111,13 @@ fn install_mountain(b: &mut Battle, owner: usize) {
                 b.actor_mut(i).content_mut().get_or_default::<Critical>().0 = crit;
             }
         });
-    h.on_attack_scale.on_owned(owner, 0, false, |b, i, amount| {
-        if b.hook_owner() != Some(i) {
-            return;
-        }
+    h.on_attack_scale.from_unit(owner, 0, false, |b, i, amount| {
         let a = &b.actors()[i];
         if a.content.get::<Critical>().is_some_and(|c| c.0) {
             *amount *= a.unit_config::<Mountain>().unwrap().scale;
         }
     });
-    // The talent weakens at the first contact; S3's knockback comes with the last.
-    h.on_main_attack_hit
+    h.on_strike_hit
         .on_owned(owner, 0, false, |b, i, j, _| {
             if b.hook_owner() != Some(i) {
                 return;

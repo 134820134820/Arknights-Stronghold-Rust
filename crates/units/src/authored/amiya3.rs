@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{AttackPath, Battle, Buff, DamageEvent, HealOptions, hooks::Hooks};
+use simcore_engine::engine::{Battle, Buff, HealOptions, hooks::Hooks};
 
 pub(super) const SKILLS: &[&str] = &["skchr_amiya3_1", "skchr_amiya3_2"];
 
@@ -27,7 +27,6 @@ struct Opening {
 struct Casts {
     count: usize,
     limit: usize,
-    volley: bool,
 }
 
 pub(super) fn configure(
@@ -41,13 +40,6 @@ pub(super) fn configure(
     let opening = if k.id == SKILLS[1] {
         k.attack.damage = Some(DamageType::True);
         k.max_targets = Some(2);
-        unit.attack_condition = Some(|b, i, check| {
-            matches!(check, AttackCheck::Target(_))
-                || b.actors()[i]
-                    .content
-                    .get::<Casts>()
-                    .is_none_or(|c| !c.volley)
-        });
         Some(Opening {
             scale: n(bb, "atk_scale", 1.),
             duration: n(bb, "amiya3_s_2[debuff].duration", 0.),
@@ -58,6 +50,8 @@ pub(super) fn configure(
             uses: n(bb, "skill_max_trigger_time", 1.).max(1.) as usize,
         })
     } else {
+        k.begin_anim = 5. / 30.;
+        k.begin_anim_back = Some(7. / 30.);
         k.attack.enabled = true;
         push_mod(&mut k.mods, "aspd", n(bb, "attack_speed", 0.));
         None
@@ -89,19 +83,14 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 if amount == 0. {
                     continue;
                 }
+                let allies = b.aura_allies(i, key, on, |_, _| true);
                 let all = 0..b.actors().len();
                 b.lease_strongest(
                     all,
                     key,
                     i,
                     amount,
-                    |b, j| {
-                        let a = &b.actors()[j];
-                        on && a.alive
-                            && !a.is_enemy()
-                            && !a.is_device()
-                            && (i == j || !a.is_isolated())
-                    },
+                    |_, j| allies.contains(&j),
                     |_, _| serde_json::json!({(stat): amount}),
                 );
             }
@@ -131,70 +120,83 @@ fn install_owner(b: &mut Battle, owner: usize) {
             let casts = b.actor_mut(i).content_mut().get_or_default::<Casts>();
             casts.count += 1;
             casts.limit = c.uses;
-            casts.volley = true;
-            let mut count = 0;
-            for j in b.unsorted_range_targets(i) {
-                if !b.actors()[j].alive {
-                    continue;
-                }
-                let mut hit =
-                    DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack() * c.scale);
-                hit.is_attack = true;
-                hit.is_skill = true;
-                hit.path = Some(AttackPath::Melee);
-                hit.tags.push("amiya3:open");
-                let hp = b.actor_mut(j).effective_max_hp();
-                let before = b.actors()[j].hp().min(hp);
-                b.deal_damage(j, hit);
-                if b.actors()[j].hp() < before {
-                    count += 1;
-                }
-                if b.actors()[j].alive && c.duration > 0. {
-                    // S2 applies flat attack-speed and percentage
-                    // movement-speed changes together on hit.
-                    let mut f = Buff::new(
-                        "amiya3:s2",
-                        serde_json::json!({"aspd":c.aspd, "movePct": -c.slow}),
-                    );
-                    f.left = c.duration;
-                    f.source = Some(i);
-                    b.actor_mut(j).put(f);
-                }
+        });
+        h.on_skill_spell.on_owned(owner, 0, false, |b, i, _| {
+            if b.hook_owner() != Some(i) {
+                return;
             }
-            let atk = count.min(c.cap) as f64 * c.attack_per_hit;
+            let Some(c) = b.actors()[i].unit_config::<Hope>().and_then(|c| c.opening) else {
+                return;
+            };
+            let targets = b.unsorted_range_targets(i);
+            let atk = targets.len().min(c.cap) as f64 * c.attack_per_hit;
             if atk != 0. {
                 b.actor_mut(i)
                     .put(Buff::new("amiya3:s2atk", serde_json::json!({"atkPct":atk})));
             }
-            b.after_effect(0., false, move |b| {
-                b.actor_mut(i)
-                    .content_mut()
-                    .get_or_default::<Casts>()
-                    .volley = false;
+            let locked = b.snapshot_targets(i, &targets);
+            let owner = (b.actors()[i].deployment(), b.actors()[i].skill_casts());
+            b.after_effect(1.1, false, move |b| {
+                let a = &b.actors()[i];
+                if !a.alive
+                    || !a.active
+                    || !a.in_skill_state()
+                    || a.cannot_use_abilities()
+                    || (a.deployment(), a.skill_casts()) != owner
+                {
+                    return;
+                }
+                opening_hit(b, i, c, locked);
             });
         });
         h.on_skill_end.on_owned(owner, 0, false, |b, i, _| {
-            if b.hook_owner() != Some(i) {
-                return;
-            }
-            if b.actors()[i]
-                .unit_config::<Hope>()
-                .is_some_and(|c| c.opening.is_some())
-            {
-                let a = b.actor_mut(i);
-                a.remove("amiya3:s2atk");
-                a.content_mut().get_or_default::<Casts>().volley = false;
+            if b.hook_owner() == Some(i) {
+                b.actor_mut(i).remove("amiya3:s2atk");
             }
         });
     }
 }
 
+fn opening_hit(
+    b: &mut Battle,
+    i: usize,
+    c: Opening,
+    locked: simcore_engine::engine::LaunchSnapshot,
+) {
+    for target in locked.targets {
+        let j = target.actor;
+        if !b.actors()[j].alive || b.actors()[j].deployment() != target.deployment {
+            continue;
+        }
+        if c.duration > 0. {
+            // S2 applies flat attack-speed and percentage
+            // movement-speed changes together on hit.
+            let mut f = Buff::new(
+                "amiya3:s2",
+                serde_json::json!({"aspd":c.aspd, "movePct": -c.slow}),
+            );
+            f.left = c.duration;
+            f.source = Some(i);
+            b.actor_mut(j).put(f);
+        }
+        let mut hit = b.unit_attack(i).damage(
+            DamageType::Arts, b.actors()[i].attack() * c.scale,
+            DamagePath::Melee,
+            AttackType::Normal,
+        );
+        hit.is_skill = true;
+        hit.tags.push("amiya3:open");
+        b.deal_damage(j, hit);
+    }
+}
+
 pub(super) fn install(h: &mut Hooks) {
-    // The S1 hit effect travels with the shot, even after its caster exits.
-    h.on_attack_hit.on(0, false, |b, i, _, impact| {
-        let Some(c) = b.actors()[i]
-            .unit_config::<Hope>()
-            .filter(|c| impact.is_skill() && c.heal > 0.)
+    h.on_damage_calculate.from_kit::<Hope>(0, false, |b, _, hit| {
+        let Some((i, c)) = hit
+            .source
+            .filter(|_| hit.is_attack() && hit.is_skill)
+            .and_then(|i| Some((i, b.actors()[i].unit_config::<Hope>()?)))
+            .filter(|(_, c)| c.heal > 0.)
         else {
             return;
         };

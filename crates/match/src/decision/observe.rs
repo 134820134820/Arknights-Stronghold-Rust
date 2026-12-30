@@ -15,7 +15,7 @@ use crate::{
     player::movement::{DIRECTIONS, Drag},
     player_state::{Piece, PieceKind, PlayerState},
     truthy,
-    waves::{bounty_spawns, preview_spawns},
+    waves::{preview_of, with_bounties},
 };
 use serde_json::{Map, Value, json};
 
@@ -138,26 +138,18 @@ fn bonds<'a>(game: &'a Match, ps: &PlayerState, ally: bool) -> Vec<Bond<'a>> {
 
 fn next_enemies(game: &Match, ps: &PlayerState) -> Result<Vec<Value>, String> {
     let state = &game.state;
-    let (parsed, side) = if !state.boss_waves.is_null() {
+    let parsed = if !state.boss_waves.is_null() {
         let Some(group) = state.boss_group_of(ps) else {
             return Ok(Vec::new());
         };
-        (state.boss_waves.parsed(group.index), Some(group.side))
+        state.boss_waves.parsed(group.index)
     } else if !state.wave.is_null() {
-        (state.wave.parsed(0), None)
+        state.wave.parsed(0)
     } else {
         return Ok(Vec::new());
     };
     let wave = parsed.map_err(|e| format!("invalid wave preview: {e}"))?;
-    let bounties = bounty_spawns(
-        &game.gd,
-        state.round,
-        wave,
-        &ps.bounties,
-        &ps.player_id,
-        side,
-    );
-    Ok(preview_spawns(wave.spawns.iter().chain(&bounties)))
+    Ok(preview_of(&with_bounties(&game.gd, state.round, wave, &[(&ps.bounties, &ps.player_id)])))
 }
 
 fn command_marks(game: &Match, ps: &PlayerState) -> Vec<Value> {
@@ -167,7 +159,7 @@ fn command_marks(game: &Match, ps: &PlayerState) -> Vec<Value> {
         .map(|mark| {
             let mut visible = json!({});
             for key in [
-                "uid", "tag", "row", "col", "enemyId", "coin", "count", "slot", "heal",
+                "uid", "tag", "row", "col", "enemyId", "coin", "count", "slot", "heal", "itemId",
             ] {
                 if let Some(value) = mark.get(key) {
                     visible[key] = value.clone();
@@ -376,6 +368,7 @@ pub(super) fn public<'a>(
     if let Some(share) = game.team_share {
         out["teamShare"] = json!(share);
     }
+    out["teamLp"] = json!(game.team_life_in_view());
     out["nextEnemies"] = Value::Array(next_enemies(game, ps)?);
     out["activeBounties"] = Value::Array(active);
     out["lastBattle"] = last.unwrap_or(Value::Null);

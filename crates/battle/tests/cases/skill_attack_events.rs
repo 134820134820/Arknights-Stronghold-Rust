@@ -58,7 +58,7 @@ fn melee_follow_events_keep_one_attack_but_separate_damage() {
             vec![16, 24, 55, 63],
             vec![15, 18, 47, 50, 79, 82],
             vec![99, 107, 144, 152],
-            vec![124, 129],
+            vec![96, 101], // 焰尾 S3: the new mode's attack is ready at once
             vec![99, 101, 135, 137],
             vec![17, 66], // single-hit control
         ]
@@ -131,6 +131,7 @@ fn replacement_sp_waits_for_playback_but_not_for_registration() {
         let actor = &b.actors()[0];
         assert!(actor.active, "{id}");
         let sp = actor.skill_points();
+        crate::spell_field::probe_sp_unlock(&mut b);
         let first = (1..=80).find(|_| {
             step(&mut b, 1);
             b.actors()[0].skill_points() > sp + 1e-6
@@ -189,11 +190,26 @@ fn flight_uses_the_attack_phase_and_keeps_the_ground_windup() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn hoshiguma_second_skill_separates_three_contacts_from_the_shield_pulse() {
     let mut b = field("char_1044_hsgma2", 1);
-    watch(&mut b);
+    #[derive(Debug, Default)]
+    struct Contacts {
+        shield: Vec<u32>,
+        strikes: Vec<u32>,
+    }
+    b.hooks_mut().on_damage_landing.on(0, false, |b, j, d, _| {
+        if d.source == Some(0) && b.actors()[j].is_enemy() && b.actors()[0].active {
+            let frame = (b.time() * 30.).round() as u32;
+            let hits = b.content_mut().get_or_default::<Contacts>();
+            if d.tags.contains(&"hsgma2:shield") {
+                hits.shield.push(frame);
+            } else {
+                hits.strikes.push(frame);
+            }
+        }
+    });
     step(&mut b, 465);
-    let hits = &b.content().get::<Landings>().unwrap().0;
-    // Previous basic attack, first strike plus shield, two later strikes, next pulse.
-    assert_eq!(&hits[hits.len() - 6..], &[398, 460, 460, 465, 470, 475]);
+    let hits = b.content().get::<Contacts>().unwrap();
+    assert_eq!(hits.shield, [404, 419, 434, 449, 464]);
+    assert_eq!(hits.strikes, [447, 452, 457]);
 }
 
 #[test]
@@ -203,7 +219,7 @@ fn lessing_uses_two_events_only_during_the_duel() {
     watch(&mut b);
     step(&mut b, 570);
     let hits = &b.content().get::<Landings>().unwrap().0;
-    assert_eq!(&hits[hits.len() - 3..], &[508, 516, 558]);
+    assert_eq!(&hits[hits.len() - 3..], &[508, 516, 554]);
     assert_eq!(impacts("char_4011_lessng", 1, false)[..2], [13, 21]);
 }
 
@@ -278,7 +294,7 @@ fn leizi_third_skill_splashes_only_within_the_attack_selector() {
         b.actor_mut(first + 1).set_position((4. + gap, 9.));
         b.content_mut().insert(Landings::default());
         b.hooks_mut().on_damage_landing.on(0, false, |b, _, d, _| {
-            if d.source == Some(0) && d.is_attack {
+            if d.source == Some(0) && d.is_attack() {
                 let frame = (b.time() * 30.).round() as u32;
                 b.content_mut().get_or_default::<Landings>().0.push(frame);
             }
@@ -355,7 +371,7 @@ fn null_skill_attacks_wait_for_their_mode_event() {
     let hits = |id, k, force| impacts(id, k, force);
     // These skills change attack mode, and attack in the new mode, only at a set point of the skill.
     assert_eq!(hits("chess_char_5_07_a", 1, true)[..2], [102, 162]); // Pramanix the Saint S2
-    assert_eq!(hits("chess_char_2_09_a", 0, true)[0], 97); // Miss.Christine S1
+    assert_eq!(hits("chess_char_2_09_a", 0, true)[0], 98); // Miss.Christine S1
     // Specter the Unchained S1 waits in the empty mode until the trigger switch.
     assert_eq!(hits("chess_char_4_10_a", 0, true)[0], 123);
     // Passive skills attack in their mode from deployment.
@@ -364,13 +380,13 @@ fn null_skill_attacks_wait_for_their_mode_event() {
     // Neighbouring loadouts keep their normal attacks.
     assert_eq!(hits("chess_char_3_20_a", 0, false), [14, 44, 74]);
     assert_eq!(hits("char_250_phatom", 0, false), [12, 40, 68]);
-    assert_eq!(hits("chess_char_2_09_a", 0, false), [19, 67]);
+    assert_eq!(hits("chess_char_2_09_a", 0, false), [20, 68]);
     assert_eq!(hits("chess_char_4_10_a", 0, false), [16, 52]);
     // Harold S2 and Quercus S1/S2 heal on their skill clips.
-    assert_eq!(healing_times("chess_char_2_10_a", 1, true), [20, 75]);
-    assert_eq!(healing_times("chess_char_1_11_a", 0, true), [13, 61, 109]);
-    assert_eq!(healing_times("chess_char_1_11_a", 1, true), [18, 53, 88]);
-    assert_eq!(healing_times("chess_char_2_10_a", 1, false), [35]);
+    assert_eq!(healing_times("chess_char_2_10_a", 1, true), [21, 76]);
+    assert_eq!(healing_times("chess_char_1_11_a", 0, true), [14, 62, 110]);
+    assert_eq!(healing_times("chess_char_1_11_a", 1, true), [19, 54, 89]);
+    assert_eq!(healing_times("chess_char_2_10_a", 1, false), [36]);
 }
 
 #[derive(Debug, Default)]
@@ -408,6 +424,5 @@ fn summoned_wolves_and_cart_wait_for_their_attack_event() {
     let cart = token_hits("chess_char_2_17_b", 0, "token_10037_mitm_trshrb");
     assert_eq!(&cart[..3], [18, 57, 96]);
     // The owner's own attacks keep their timing.
-    // The slime comes out on a crate, is held a step past its centre and pushed towards her: a frame less in flight.
-    assert_eq!(impacts("chess_char_3_14_b", 1, false), [13, 43, 73]);
+    assert_eq!(impacts("chess_char_3_14_b", 1, false), [15, 45, 75]);
 }

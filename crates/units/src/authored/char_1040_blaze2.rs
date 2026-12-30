@@ -1,7 +1,9 @@
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::{tier5::*, *};
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Actor, Battle, Buff, BuffTicker, DamageEvent, Flag, HealOptions, SpGainOptions, SpSource,
+    Attr, Actor, Battle, Buff, DamageEvent, Flag, HealOptions, SpGainOptions, SpSource,
     stage::COLS,
 };
 
@@ -36,7 +38,6 @@ struct Blaze {
     move_mul: f64,
     hp_cost: f64,
     burn_bonus: f64,
-    ammo: usize,
     refill: usize,
     melt: f64,
     heal: f64,
@@ -58,7 +59,9 @@ struct Blaze {
 struct State {
     downed: bool,
     tiles: Option<Vec<u16>>,
-    elapsed: f64,
+    /// Tiles her attack struck since the last look at the ground.
+    struck: Vec<u16>,
+    elapsed: Beat,
 }
 
 pub(super) fn configure(
@@ -89,6 +92,7 @@ pub(super) fn configure(
             s.ammo = n(bb, "attack@trigger_time", 18.) as usize;
             s.attack.enabled = true;
             s.attack.splash_radius = Some(SPLASH_RADIUS);
+            s.attack.cached_atk = true;
             SelectedSkill::Ammo
         }
     };
@@ -129,7 +133,6 @@ pub(super) fn configure(
             0.,
         ),
         burn_bonus: n(bb, "attack@atk_scale", 0.),
-        ammo: s.ammo,
         refill: n(bb, "ammo_recover", 0.) as usize,
         melt: n(melt, "ep_damage_scale", 0.),
         heal: n(melt, "hp_ratio", 0.),
@@ -174,7 +177,11 @@ fn burning_hit(b: &mut Battle, j: usize, mut hit: DamageEvent, ratio: f64) {
         .pop()
         .unwrap_or_default();
     if dealt > 0. && ratio > 0. && b.actors()[j].alive {
-        let mut burn = DamageEvent::new(source, DamageType::Element, dealt * ratio);
+        let mut burn = DamageEvent::classified(
+            source, DamageType::Element, dealt * ratio,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
+        );
         burn.credit = credit;
         burn.killer = killer;
         burn.element = Some("burn");
@@ -186,7 +193,11 @@ fn burning_hit(b: &mut Battle, j: usize, mut hit: DamageEvent, ratio: f64) {
 fn element_hit(b: &mut Battle, i: usize, j: usize, scale: f64, tag: &'static str) {
     let amount = b.actors()[i].attack() * scale;
     if amount > 0. && b.actors()[j].alive {
-        let mut hit = DamageEvent::new(Some(i), DamageType::Elemental, amount);
+        let mut hit = DamageEvent::classified(
+            Some(i), DamageType::Elemental, amount,
+            DamagePath::NotApplicable,
+            AttackType::None,
+        );
         hit.element = Some("burn");
         hit.can_dodge = false;
         hit.tags = vec!["element", tag];
@@ -198,8 +209,12 @@ fn element_hit(b: &mut Battle, i: usize, j: usize, scale: f64, tag: &'static str
 fn aid_pulse(b: &mut Battle, bearer: usize, buff: &Buff) {
     let (Some(i), Some(clock)) = (buff.source, buff.ticker) else { return };
     let c = *b.actors()[i].unit_config::<Blaze>().unwrap();
-    for j in b.foes_in_radius(b.actors()[bearer].position(), c.radius) {
-        let mut hit = DamageEvent::sourceless(DamageType::Arts, clock.data * c.arts, None, Some(i));
+    for j in b.centre_foes_in_radius(b.actors()[bearer].position(), c.radius) {
+        let mut hit = DamageEvent::classified_sourceless(
+            DamageType::Arts, clock.data * c.arts, None, Some(i),
+            DamagePath::NotApplicable,
+            AttackType::Normal,
+        );
         hit.is_skill = true;
         hit.tags = vec!["skill", "blazeAid"];
         burning_hit(b, j, hit, c.burn);
@@ -229,12 +244,7 @@ fn spell_aid(b: &mut Battle, i: usize, c: Blaze) {
         let mut buff = Buff::new(AID, Value::Null);
         buff.source = Some(i);
         buff.left = c.duration;
-        buff.ticker = Some(BuffTicker {
-            interval: c.interval,
-            acc: 0.,
-            data: b.actors()[i].attack(),
-            tick: aid_pulse,
-        });
+        buff.ticker = Some(Cadence::delayed(c.interval).ticker(b.actors()[i].attack(), aid_pulse));
         b.actor_mut(j).put_or_extend(buff);
     }
 }
@@ -245,6 +255,7 @@ struct OnTile {
     source: usize,
     enemy: usize,
     tile: u16,
+    burning: bool,
     /// Its next hit, once it is the enabled one.
     next: Option<f64>,
 }
@@ -253,9 +264,19 @@ struct OnTile {
 #[derive(Debug, Default)]
 struct BurningGround(Vec<OnTile>);
 
-/// One frame of S2's burning ground. An enemy takes the effect as it steps on a burning tile and loses it as it
-/// leaves or the skill ends. Only an enemy's oldest one counts: it slows, hits at once and then every second of
-/// its own.
+/// The oldest burn slows and hits on entry, then once per second until the enemy leaves or the skill ends.
+fn quench(b: &mut Battle) {
+    let Some(ground) = b.content_mut().get_mut::<BurningGround>() else {
+        return;
+    };
+    ground.0.iter_mut().for_each(|x| x.burning = false);
+    let mut enemies: Vec<_> = ground.0.iter().map(|x| x.enemy).collect();
+    enemies.dedup();
+    for enemy in enemies {
+        b.actor_mut(enemy).remove(GROUND);
+    }
+}
+
 fn burning_ground(b: &mut Battle, now: f64, slots: &[usize]) {
     let mut lit: Vec<(usize, Vec<u16>)> = Vec::new();
     for &i in slots {
@@ -267,6 +288,11 @@ fn burning_ground(b: &mut Battle, now: f64, slots: &[usize]) {
     }
     if lit.is_empty() && b.content().get::<BurningGround>().is_none_or(|g| g.0.is_empty()) {
         return;
+    }
+    let mut struck: Vec<(usize, Vec<u16>)> = Vec::new();
+    for &(i, _) in &lit {
+        let tiles = std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<State>().struck);
+        struck.push((i, tiles));
     }
     let mut held = std::mem::take(&mut b.content_mut().get_or_default::<BurningGround>().0);
     let mut stood: Vec<usize> = held.iter().map(|x| x.enemy).collect();
@@ -285,17 +311,23 @@ fn burning_ground(b: &mut Battle, now: f64, slots: &[usize]) {
                     && on(a, tile)
                     && !held.iter().any(|x| (x.source, x.enemy, x.tile) == (source, enemy, tile))
                 {
-                    held.push(OnTile { source, enemy, tile, next: None });
+                    held.push(OnTile { source, enemy, tile, burning: true, next: None });
                     stood.push(enemy);
                 }
             }
         }
     }
+    let (mut relit, others): (Vec<_>, Vec<_>) = held.into_iter().partition(|x: &OnTile| {
+        !x.burning && struck.iter().any(|(i, tiles)| *i == x.source && tiles.contains(&x.tile))
+    });
+    held = others;
+    relit.iter_mut().for_each(|x| (x.burning, x.next) = (true, None));
+    held.append(&mut relit);
     stood.sort_unstable();
     stood.dedup();
     let mut due = Vec::new();
     for enemy in stood {
-        let enabled = held.iter_mut().find(|x| x.enemy == enemy);
+        let enabled = held.iter_mut().find(|x| x.enemy == enemy && x.burning);
         let slowed = b.actors()[enemy].buffs().iter().find(|f| f.key == GROUND).map(|f| f.source);
         let Some(x) = enabled else {
             b.actor_mut(enemy).remove(GROUND);
@@ -316,7 +348,11 @@ fn burning_ground(b: &mut Battle, now: f64, slots: &[usize]) {
     for (i, j) in due {
         if b.actors()[j].alive {
             let c = *b.actors()[i].unit_config::<Blaze>().unwrap();
-            let mut hit = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack() * c.arts);
+            let mut hit = DamageEvent::classified(
+                Some(i), DamageType::Arts, b.actors()[i].attack() * c.arts,
+                DamagePath::NotApplicable,
+                AttackType::Normal,
+            );
             hit.is_skill = true;
             hit.tags = vec!["skill", "blazeGround"];
             burning_hit(b, j, hit, c.burn);
@@ -340,6 +376,7 @@ fn revive(b: &mut Battle, i: usize, buff: &Buff) {
     let at = a.position();
     b.actor_mut(i).remove_by_seq(buff.seq);
     state(b, i).downed = false;
+    b.renew_global_buffs(i);
     for j in b.foes_overlapping_circle(at, NEARBY_RADIUS) {
         b.status(i, j, Status::Stun, c.stun);
     }
@@ -369,12 +406,13 @@ fn downed_counter(b: &mut Battle, i: usize, hit: &DamageEvent) {
     {
         return;
     }
-    let mut counter = DamageEvent::new(
+    let mut counter = DamageEvent::classified(
         Some(i),
         DamageType::Arts,
         b.actors()[i].attack() * c.counter,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
     );
-    counter.can_dodge = false;
     counter.tags = vec!["talent", "counter"];
     burning_hit(b, j, counter, c.counter_burn);
 }
@@ -406,7 +444,7 @@ pub(super) fn install(h: &mut Hooks) {
             start_aid(b, i);
         } else {
             let s = state(b, i);
-            s.elapsed = 0.;
+            s.elapsed.reset();
             if c.skill == SelectedSkill::Ground {
                 s.tiles = Some(Vec::new());
             }
@@ -421,8 +459,15 @@ pub(super) fn install(h: &mut Hooks) {
     });
     // The burning tiles go out when S2 ends.
     h.on_before_skill_cleanup.on(0, false, |b, i| {
-        if let Some(s) = b.actor_mut(i).content_mut().get_mut::<State>() {
-            s.tiles = None;
+        let on_field = b.actors()[i].alive;
+        if let Some(s) = b.actor_mut(i).content_mut().get_mut::<State>()
+            && s.tiles.take().is_some()
+        {
+            s.struck.clear();
+            // One who leaves the field takes only her own ground with her.
+            if on_field {
+                quench(b);
+            }
         }
     });
     // S2 sets fire to the tile under each enemy it hits.
@@ -438,6 +483,7 @@ pub(super) fn install(h: &mut Hooks) {
             if !tiles.contains(&key) {
                 tiles.push(key);
             }
+            s.struck.push(key);
         }
     });
     // Each S2 attack costs her HP.
@@ -459,9 +505,7 @@ pub(super) fn install(h: &mut Hooks) {
         else {
             return;
         };
-        state(b, i).elapsed += dt;
-        while b.actors()[i].alive && state(b, i).elapsed >= 1. {
-            state(b, i).elapsed -= 1.;
+        if b.actors()[i].alive && state(b, i).elapsed.advance(dt, Cadence::delayed(1.)) {
             b.apply_skipped_loss(i, b.actors()[i].max_hp() * c.hp_cost, Some(i), &[]);
         }
     });
@@ -495,14 +539,11 @@ fn install_owned(b: &mut Battle, owner: usize) {
             // Heal and apply the module's ATK bonus before resolving
             // the burst damage. The hit therefore benefits from
             // the 10% ATK increase granted by that same burst.
-            if !state(b, i).downed {
-                // The talent can heal through healing restrictions unless the operator is downed.
-                let options = HealOptions {
-                    ignore_heal_free: true,
-                    ..HealOptions::SELF
-                };
-                b.heal_with_options(i, i, b.actors()[i].max_hp() * c.heal, options);
-            }
+            let options = HealOptions {
+                ignore_heal_free: true,
+                ..HealOptions::SELF
+            };
+            b.heal_with_options(i, i, b.actors()[i].max_hp() * c.heal, options);
             if c.melt_atk > 0.
                 && c.melt_duration > 0.
                 && b.actors()[i].alive
@@ -521,7 +562,7 @@ fn install_owned(b: &mut Battle, owner: usize) {
         }
     });
     if c.counter > 0. {
-        h.on_damage_taken.on_owned(owner, 0, false, |b, j, hit, _| {
+        h.on_damage_landing.to_unit(owner, 0, false, |b, j, hit, _| {
             if b.hook_owner() == Some(j) {
                 downed_counter(b, j, hit);
             }
@@ -529,56 +570,53 @@ fn install_owned(b: &mut Battle, owner: usize) {
     }
     // The rebirth talent answers a fatal hit.
     h.on_fatal
-        .on_owned(owner, -50, false, |b, i, _, _, prevented| {
+        .on_owned(owner, fatal_order::TALENT, false, |b, i, _, _, outcome| {
             if b.hook_owner() != Some(i) {
                 return;
             }
             let Some(c) = b.actors()[i].unit_config::<Blaze>().copied() else {
                 return;
             };
-            if *prevented || state(b, i).downed {
+            if *outcome == Fatal::Averted || state(b, i).downed {
                 return;
             }
-            *prevented = true;
+            *outcome = Fatal::Averted;
             state(b, i).downed = true;
             if b.actors()[i].active {
                 b.end_skill(i);
             }
             b.release_held(i);
+            b.shed_effects(i, &[]);
             let mut buff = Buff::new(
                 DOWNED,
                 mods(&[("hpRegenRatio", c.regen), ("blockCnt", -99.)]),
             );
             buff.set_absorption(c.shield);
-            buff.flags = json!({"disarm":true,"noHeal":true,"sleepImmune":true});
-            buff.ticker = Some(BuffTicker {
-                interval: 0.2,
-                acc: 0.,
-                data: f64::from(b.actors()[i].deployment()),
-                tick: revive,
-            });
+            buff.flags = json!({"disarm":true,"noHeal":true,"silence":true,"sleepImmune":true});
+            buff.ticker = Some(Cadence::delayed(0.2).ticker(f64::from(b.actors()[i].deployment()), revive));
             b.actor_mut(i).put(buff);
             // nothing can hurt her while she falls
             let mut undead = Buff::new("blaze2:undead", Value::Null);
             undead.left = UNDEAD;
             undead.flags = json!({"invulnerable":true,"undeadable":true});
+            undead.on_expire = Some(|b, i, _| b.renew_global_buffs(i));
             b.actor_mut(i).put(undead);
         });
+    h.on_before_status.on_owned(owner, 0, false, |b, _, j, event| {
+        event.cancel |= b.hook_owner() == Some(j)
+            && matches!(event.status, Status::Stun | Status::Freeze)
+            && state(b, j).downed;
+    });
     if c.burst_scale > 1. {
-        h.on_damage_hit.on_owned(owner, 0, false, |b, j, hit| {
-            let i = b.hook_owner().unwrap();
-            if hit.source == Some(i) {
-                let c = b.actors()[i].unit_config::<Blaze>().unwrap();
-                burst_damage_up(b, j, hit, c.burst_scale);
-            }
+        h.on_damage_hit.from_unit(owner, 0, false, |b, i, j, hit| {
+            let c = b.actors()[i].unit_config::<Blaze>().unwrap();
+            burst_damage_up(b, j, hit, c.burst_scale);
         });
     }
     if c.skill == SelectedSkill::Ammo {
-        h.on_damage_hit.on_owned(owner, 0, false, |b, j, hit| {
-            let i = b.hook_owner().unwrap();
+        h.on_damage_hit.from_unit(owner, 0, false, |b, i, j, hit| {
             // The last round can land after the skill ends.
-            if hit.source == Some(i)
-                && hit.is_attack
+            if hit.is_attack()
                 && hit.is_skill
                 && !hit.cancel
                 && b.actors()[j].is_enemy()
@@ -594,7 +632,7 @@ fn install_owned(b: &mut Battle, owner: usize) {
                 let a = b.actor_mut(i);
                 if element == "burn" && a.alive && !a.hidden && a.ammo_skill_running() {
                     let c = *a.unit_config::<Blaze>().unwrap();
-                    a.add_ammo(c.refill.min(c.ammo.saturating_sub(a.skill_rounds())));
+                    a.recover_ammo(c.refill);
                 }
             });
     }

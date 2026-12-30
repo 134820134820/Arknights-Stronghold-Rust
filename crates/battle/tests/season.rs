@@ -100,18 +100,17 @@ fn season_wave_and_branch_enemies_have_supported_hooks() {
     let mut spec = base_spec();
     for (id, wave) in season.raw()["waves"].as_object().unwrap() {
         // Validate each definition and its real overrides. Geometry and spawn timing are separate tests.
-        let branches = wave["branches"]
-            .as_object()
+        let branches = season.pack.boss_branches(id)
+            .and_then(serde_json::Value::as_object)
             .into_iter()
             .flat_map(|m| m.values())
             .flat_map(simcore_season::array)
             .flat_map(simcore_season::array);
         let keys = simcore_season::array(&wave["spawns"])
             .iter()
-            .chain(branches)
-            // Predefined stage devices become deviceTile entries, not enemy spawns.
             .filter(|spawn| spawn["action"] != "ACTIVATE_PREDEFINED")
             .map(|spawn| spawn["key"].as_str().unwrap())
+            .chain(branches.filter_map(|spawn| spawn["enemyKey"].as_str()))
             .collect::<std::collections::BTreeSet<_>>();
         assert!(!keys.is_empty(), "{id}");
         spec["waveId"] = id.clone().into();
@@ -183,12 +182,14 @@ mod cases {
     mod aura_lifetime;
     mod autocast;
     mod band_map_effects;
+    mod bond_deployment;
     mod bench_entry;
     mod blaze2_effects;
     mod block_assignment;
     mod boss_exit;
     mod boss_scenes;
     mod box_collision;
+    mod cancelled_hits;
     mod candle_damage;
     mod cast_interruption;
     mod cast_trigger;
@@ -200,17 +201,32 @@ mod cases {
     mod content_interfaces;
     mod control_during_attack;
     mod control_resistance;
+    mod damage_stages;
     mod drone_attacks;
     mod drum_recovery;
     mod elemental_healing;
     mod entrance;
+    mod unit_skills;
+    mod unit_effects;
+    mod unit_rest;
+    mod enemy_ability_rules;
     mod enemy_attack_slots;
     mod enemy_mode_switch;
+    mod enemy_talent_rules;
     mod fatal_hit_protection;
     mod freeling_lifetime;
     mod funnel_dispatch;
+    mod bond_traits;
     mod garrison_grants;
     mod garrison_ranges;
+    mod deferred_damage;
+    mod displacement;
+    mod equipment_bearer_only;
+    mod evasion;
+    mod fear_and_disarm;
+    mod form_change;
+    mod hit_rate;
+    mod lethal_hit;
     mod ground_spread;
     mod halo_links;
     mod ground_steering;
@@ -226,12 +242,14 @@ mod cases {
     mod kill_credit;
     mod kit_clocks;
     mod landing_effects;
+    mod leader_skills;
     mod leaders;
     mod lemuen_wanted;
     mod life_steal;
     mod loss_without_hit;
     mod low_health_modifiers;
     mod magazine_cycle;
+    mod main_turns;
     mod manifold_copy;
     mod module_attacks;
     mod module_defense;
@@ -242,10 +260,15 @@ mod cases {
     mod operator_patients;
     mod pause_aura;
     mod periodic_refresh;
+    mod movement_and_shields;
+    mod summons_and_attacks;
+    mod route_cursor;
     mod precision_ranged;
+    mod projectile_closures;
     mod projectile_contact;
     mod pipe_and_string;
     mod projectile_source;
+    mod bond_effects;
     mod rampage_tick;
     mod reborn_card;
     mod required_blackboard;
@@ -260,6 +283,23 @@ mod cases {
     mod skill_projectiles;
     mod skill_recovery;
     mod skill_strikes;
+    mod equipment_activation;
+    mod status_effects;
+    mod aura_duration;
+    mod attack_effects;
+    mod strike_fatal;
+    mod skills_morphs_drones;
+    mod skills_demkni_horn;
+    mod skills_haruka_qiubai;
+    mod skills_rosmontis_zima;
+    mod skill_timing;
+    mod skills_clemence_mon3trs;
+    mod skills_manifold_harold;
+    mod skills_flametail_saga;
+    mod skills_thumpys_catherines;
+    mod skills_kazemaru_holiday;
+    mod skills_mudrock_misery;
+    mod skills_touch_yanyou;
     mod sourceless_damage;
     mod spell_release;
     mod spell_sequences;
@@ -271,6 +311,7 @@ mod cases {
     mod target_priority;
     mod thorn_sea;
     mod thrown_flights;
+    mod twin_items;
     mod ursus_bleed_clock;
     mod ursus_deferred_loss;
     mod v3_active_range;

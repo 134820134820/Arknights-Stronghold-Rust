@@ -8,7 +8,7 @@
 //! | --- | --- | --- |
 //! | `open` | `directory` (absolute), `clock` (`"device"`) | `version`, `clock`, and the pace of ordinary (`combat`) and leader battles |
 //! | `live_view` | `game_id`, `mode`, `seats`, `seat`, `view`, optional `account`, `confirm`, `verified` | the decision, see below |
-//! | `live_project` | `game_id`, `seat`, `decision_id`, `action` | `expected` observation, `checks` (paths that show the action worked), `readback` (paths only the next view can tell). An `end` adds `replay`, the seat's whole position before the battle. Its `wave` is null while the bounties are unknown and on a team's leader rounds; its `unread` holds `activeTactics` when a teammate may have taken a team tactic unseen |
+//! | `live_project` | `game_id`, `seat`, `decision_id`, `action` | `expected` observation, `checks` (paths that show the action worked), `readback` (paths only the next view can tell). An `end` adds `replay`, the seat's whole position before the battle. Its `wave` uses the visible preview when bounties are known. `carry` holds the remaining seat state. Its `unread` holds `activeTactics` when a teammate may have taken a team tactic unseen |
 //! | `live_plan` | `game_id`, `seat`, `decision_id`, one of `layout` and `action`, optional `unsupported: ["turn"]` | `steps`, empty when the board matches |
 //! | `live_battle` | `game_id`, `seat`, `round`, `result`, `victory` for a leader battle | `issues`, `unknown` |
 //! | `live_export` / `live_import` | `game_id`, `snapshot` | the followed match as text, and back. Decision IDs from before an import are void |
@@ -18,12 +18,12 @@
 //!
 //! # Views
 //!
-//! A view is always complete, not a change. A field that could not be read is left out or `null`, while an empty list
+//! Each view describes the full screen. A field that could not be read is left out or `null`, while an empty list
 //! means it was read and is empty. What the views cannot tell comes back as `null` with its path in `unknown`. A
 //! match may be joined in any round.
 //!
 //! Preparation: `round`, `map` and `self` with
-//! - `lp`, `funds`, `strategy`;
+//! - `lp`, `funds`, `strategy`. In co-op leader rounds, report shared life in `lp`. The observation exposes it as `teamLp` and leaves unknown personal life null.
 //! - `hand` and `temp`, one entry or `null` per slot, and `board`, whose pieces add `row`, `col`, `dir`. A piece is
 //!   `{uid, kind, id}` with `kind` `chess`, `item` or `token`. The caller picks `uid` and keeps it all match. An
 //!   operator lists its equipment in `items`, `[]` for none; a summon names its `owner` and `count`, or leaves `owner` out when two operators could own it;
@@ -72,7 +72,7 @@
 //! - `enemies`: one row per enemy key. `hp`, `atk`, `def`, `res`, `attack_interval` (seconds), `attack_speed` (100 is
 //!   normal), `move_speed`, `range` (tiles; 0 is melee, 99 the whole field), `weight`, `block`, `life_cost`,
 //!   `element_resistance` and `element_reduction` are its numbers; `name`, `rank`, `attack`, `damage`, `elements`,
-//!   `immune`, `flying`, `counted` (among the wave's total) and `friendly` (not an enemy at all) say what it is;
+//!   `immune`, `flying`, `counted` (among the wave's total) and `friendly` (on the player’s side) say what it is;
 //!   `summons` names the enemies it brings, and `traits` holds its tags as `{tag: {value: number}}`.
 //! - `round_scale`: per round `hpMul`, `atkMul`, `speedMul` and, where they apply, `aspdAdd` and `supplyHpMul`. The
 //!   rows are not scaled yet. A leader's HP is final; an enemy tagged `hit_counted` has its scaled HP divided by
@@ -99,6 +99,7 @@
 //! that a program can tell whether a table it has kept is still the same.
 mod choice;
 mod enemy_traits;
+mod gear;
 mod ledger;
 mod pieces;
 mod port;
@@ -194,6 +195,8 @@ struct Reading {
     game: Match,
     kind: DecisionKind,
     frame: Value,
+    // No page since the battle has shown the layers of any bond.
+    bonds_unread: bool,
 }
 
 /// One seat of one match, advanced only by confirmed actions and reported battles.
@@ -275,8 +278,7 @@ impl Live {
                 }
                 let mut issues = Vec::new();
                 if let Some(totals) = result["totals"].as_array()
-                    && let Some(n) = book.enemy_total
-                    && totals.iter().any(|v| v.as_f64() != Some(n))
+                    && totals.iter().any(|v| !book.explains_total(v))
                 {
                     issues.push("enemyTotal");
                 }
@@ -293,7 +295,7 @@ impl Live {
                 mode,
                 seats,
                 seat,
-                view,
+                mut view,
                 account,
             } => {
                 if game_id.trim().is_empty() {
@@ -305,6 +307,13 @@ impl Live {
                     && (b.mode != mode || b.seats != seats || b.seat != seat)
                 {
                     return Err("wrong game mode or seat".into());
+                }
+                let round = view["round"].as_i64().and_then(|n| n.try_into().ok());
+                if round.is_some_and(|n| season.modes.get(&mode).is_ok_and(|gd| gd.is_leader_round(n))) {
+                    seat::name_team_life(&mut view);
+                }
+                if let Some(shop) = view.pointer_mut("/self/shop") {
+                    seat::spell_out_freeze(shop, prior.as_ref().map(|b| &b.player));
                 }
                 if let Some(c) = confirm {
                     let current = self.reading(&game_id, seat, c.decision_id)?;
@@ -479,6 +488,7 @@ fn observed_game(
                 return Err("invalid command mark".into());
             }
             let mut mark = mark.clone();
+            mark.as_object_mut().unwrap().remove("id");
             mark["round"] = json!(round);
             game.players[seat].command_marks.push(mark);
         }

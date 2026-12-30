@@ -1,5 +1,6 @@
+use simcore_engine::engine::Cadence;
 use super::*;
-use simcore_engine::engine::{Battle, Buff, BuffTicker, DamageEvent};
+use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent};
 
 pub(super) const SKILLS: &[&str] = &["skchr_udflow_1", "skchr_udflow_2"];
 
@@ -31,6 +32,7 @@ pub(super) fn configure(
         skill.range = grid(&raw["rangeGrid"]);
         skill.max_targets = Some(n(bb, "attack@max_target", 1.) as usize);
         skill.attack.enabled = true;
+        skill.target_priority = Some(TargetPriority::Forward);
         sluggish = n(bb, "attack@sluggish", 1.);
     }
     unit.install_owned_hooks = Some(install_udflow);
@@ -56,13 +58,17 @@ fn dot_tick(b: &mut Battle, target: usize, buff: &Buff) {
     } else {
         cfg.damage
     };
-    let mut dot = DamageEvent::from_tags(Some(i), DamageType::Arts, amount, vec!["dot"]);
-    dot.can_dodge = false;
+    let mut dot = DamageEvent::classified(
+        Some(i), DamageType::Arts, amount,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
+    );
+    dot.tags = vec!["dot"];
     b.deal_damage(target, dot);
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_attack_hit.on(0, false, |b, i, j, impact| {
+    h.on_attack_buffs.on(0, false, |b, i, j, impact| {
         if impact.is_skill()
             && let Some(cfg) = b.actors()[i].unit_config::<Udflow>().copied()
             && cfg.sluggish > 0.
@@ -77,10 +83,8 @@ fn install_udflow(b: &mut Battle, unit: usize) {
     if cfg.duration > 0. && cfg.damage > 0. {
         b.hooks_mut()
             .on_damage_taken
-            .on_owned(unit, 0, false, |b, j, hit, _| {
-                let i = b.hook_owner().unwrap();
-                if hit.source != Some(i)
-                    || !hit.is_attack
+            .from_unit(unit, 0, false, |b, i, j, hit, _| {
+                if !hit.is_attack()
                     || !b.actors()[j].is_enemy()
                     || !b.actors()[j].alive
                 {
@@ -91,12 +95,7 @@ fn install_udflow(b: &mut Battle, unit: usize) {
                 let mut buff = Buff::new("udflow:dot", Value::Null);
                 buff.left = cfg.duration;
                 buff.source = Some(i);
-                buff.ticker = Some(BuffTicker {
-                    interval: cfg.interval,
-                    acc: 0.,
-                    data: 0.,
-                    tick: dot_tick,
-                });
+                buff.ticker = Some(Cadence::delayed(cfg.interval).ticker(0., dot_tick));
                 b.actor_mut(j).put_or_extend(buff);
             });
     }

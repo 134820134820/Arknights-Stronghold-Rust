@@ -1,16 +1,28 @@
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, BuffTicker, DamageEvent, Flag, HealOptions, SkippedDamageFilter,
-    StaticEnemy,
+    AttackType, Battle, Buff, DamageEvent, Flag, HealOptions, SkippedDamageFilter,
+    StaticEnemy, TileCoverage,
 };
-use simcore_model::math::hypot;
+use simcore_model::grid::Tile;
 
 const S1: &str = "skchr_etlchi_1";
 const S2: &str = "skchr_etlchi_2";
 const S3: &str = "skchr_etlchi_3";
+const CANDLE: &str = "etlchi:candle";
 const CANDLE_MIN_ATK: f64 = 0.35;
-const SICKLE_RADIUS: f64 = 1.5;
+const CANDLE_OFFSET: f64 = 0.35;
+/// The 3 x 3 tiles (x-4) around a sickle bearer.
+fn sickle_foes(b: &Battle, bearer: usize) -> Vec<usize> {
+    let (r, c) = b.actors()[bearer].tile();
+    let around: Vec<_> = (r - 1..=r + 1).flat_map(|y| (c - 1..=c + 1).map(move |x| (y, x))).collect();
+    b.field_foes()
+        .filter(|(_, a)| a.is_area_target() && a.overlaps_tiles(&around, TileCoverage::Occupied))
+        .map(|(j, _)| j)
+        .collect()
+}
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 #[derive(Clone, Debug)]
@@ -36,7 +48,7 @@ struct SickleSkill {
 #[derive(Clone, Copy, Debug)]
 struct Sickles {
     other: Option<usize>,
-    elapsed: f64,
+    elapsed: Beat,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +98,7 @@ pub(super) fn configure(
     } else {
         skill.kind = SkillKind::Duration;
         skill.range = grid(&data["skill"]["rangeGrid"]);
+        unit.profile.take_enemy_buff = Some(CANDLE);
         push_mod(&mut skill.mods, "atkPct", n(bb, "atk", 0.));
         push_mod(&mut skill.mods, "aspd", n(bb, "attack_speed", 0.));
         let key = data["namedTalents"][2]["bbStr"]["take_extra_enemy_key"]
@@ -127,19 +140,19 @@ pub(super) fn configure(
     Ok(())
 }
 
-// 萃血: each tick deals a fixed amount of arts damage that counts as periodic, not as an attack.
+// Each tick of 萃血 deals a fixed amount of arts damage.
 fn dot_tick(battle: &mut Battle, target: usize, buff: &Buff) {
     let Some(ticker) = buff.ticker else { return };
     let source = ticker.data as usize;
     let Some(config) = battle.actors()[source].unit_config::<Entlechia>() else {
         return;
     };
-    let event = DamageEvent::from_tags(
-        Some(source),
-        DamageType::Arts,
-        config.dot,
-        vec!["talent", "dot"],
+    let mut event = DamageEvent::classified(
+        Some(source), DamageType::Arts, config.dot,
+        DamagePath::NotApplicable,
+        AttackType::Buff,
     );
+    event.tags = vec!["talent", "dot"];
     battle.deal_damage(target, event);
 }
 
@@ -151,6 +164,7 @@ fn steal_key(source: usize) -> String {
 // loses is capped, and so is her own gain, however many enemies it comes from.
 fn steal(battle: &mut Battle, source: usize, target: usize, config: Entlechia) {
     let target_actor = &battle.actors()[target];
+    let candle = candle(battle, target).is_some();
     if config.dot > 0. {
         let key = format!("etlchi:dot:{}", source + 1);
         let mut dot = target_actor
@@ -161,16 +175,14 @@ fn steal(battle: &mut Battle, source: usize, target: usize, config: Entlechia) {
             .unwrap_or_else(|| {
                 let mut new = Buff::new(&key, Value::Null);
                 new.left = config.dot_duration;
-                new.ticker = Some(BuffTicker {
-                    interval: config.dot_interval,
-                    acc: 0.,
-                    data: source as f64,
-                    tick: dot_tick,
-                });
+                new.ticker = Some(Cadence::delayed(config.dot_interval).ticker(source as f64, dot_tick));
                 new
             });
         dot.left = dot.left.max(config.dot_duration);
         battle.actor_mut(target).put(dot);
+    }
+    if candle {
+        return;
     }
     let target_actor = &battle.actors()[target];
     let stolen = battle.actors()[source]
@@ -244,7 +256,6 @@ pub(super) fn is_candle(b: &Battle, target: usize) -> bool {
 }
 
 fn start_sickles(b: &mut Battle, owner: usize) {
-    let (x, y) = b.actors()[owner].position();
     let other = b
         .actors()
         .iter()
@@ -259,18 +270,11 @@ fn start_sickles(b: &mut Battle, owner: usize) {
                 && !a.flag(Flag::Isolated)
                 && b.low_ground(i)
         })
-        .map(|(i, a)| {
-            (
-                i,
-                b.foes_in_radius(a.position(), SICKLE_RADIUS).len(),
-                hypot(a.x - x, a.y - y),
-            )
-        })
-        .min_by(|a, b| b.1.cmp(&a.1).then(a.2.total_cmp(&b.2)).then(a.0.cmp(&b.0)))
-        .map(|(i, _, _)| i);
+        .map(|(i, _)| i)
+        .min_by(|&i, &j| b.newest_order(i, j));
     b.actor_mut(owner)
         .content_mut()
-        .insert(Some(Sickles { other, elapsed: 0. }));
+        .insert(Some(Sickles { other, elapsed: Beat::default() }));
 }
 
 fn tick_sickles(b: &mut Battle, owner: usize, _: &SkillContent) {
@@ -288,28 +292,39 @@ fn tick_sickles(b: &mut Battle, owner: usize, _: &SkillContent) {
     else {
         return;
     };
-    state.elapsed += dt;
-    if state.elapsed < config.interval - 1e-9 {
+    if !state.elapsed.advance(dt, Cadence::delayed(config.interval)) {
         return;
     }
     // The minimum interval exceeds a frame, so a tick can emit only one pulse per carrier.
-    state.elapsed -= config.interval;
     for carrier in [Some(owner), state.other].into_iter().flatten() {
         let a = &b.actors()[carrier];
         if !a.alive || a.hidden {
             continue;
         }
         let air = a.flag(Flag::Liftoff);
-        for target in b.foes_in_radius(a.position(), SICKLE_RADIUS) {
+        for target in sickle_foes(b, carrier) {
             if air || !b.actors()[target].is_flying() {
                 let amount = b.actors()[owner].attack() * config.scale;
-                let mut hit = DamageEvent::new(Some(owner), DamageType::Phys, amount);
+                let mut hit = DamageEvent::classified(
+                    Some(owner), DamageType::Phys, amount,
+                    DamagePath::NotApplicable,
+                    AttackType::Normal,
+                );
                 hit.is_skill = true;
                 hit.tags = vec!["skill", "bloodSickle"];
                 b.deal_damage(target, hit);
             }
         }
     }
+}
+
+/// Choose the tile nearest the enemy, then nearest the caster, then first in range order.
+fn candle_tile(b: &Battle, owner: usize, enemy: usize, tiles: &[Tile]) -> Option<Tile> {
+    let steps = |i: usize, (row, col): Tile| {
+        let (r, c) = b.actors()[i].tile();
+        (row - r).abs() + (col - c).abs()
+    };
+    tiles.iter().copied().min_by_key(|&tile| (steps(enemy, tile), steps(owner, tile)))
 }
 
 fn start(b: &mut Battle, owner: usize, skill: &SkillContent) {
@@ -337,11 +352,19 @@ fn start(b: &mut Battle, owner: usize, skill: &SkillContent) {
             .total_cmp(&b.actors()[i].hp())
             .then(i.cmp(&j))
     });
+    let tiles: Vec<_> =
+        b.range_tiles_of(owner).filter(|&tile| b.battlefield().inside(tile)).collect();
     for original in targets.into_iter().take(config.count) {
+        let Some((row, col)) = candle_tile(b, owner, original, &tiles) else {
+            return;
+        };
+        let mut aside = |at: i32| f64::from(at) + (b.rng_draw() * 2. - 1.) * CANDLE_OFFSET;
+        let at = (aside(col), aside(row));
         let target = b.actor_mut(original);
         let (def, res) = target.defenses();
         let request = StaticEnemy {
             key: &config.key,
+            at,
             max_hp: (target.hp() * config.hp_scale).max(1.),
             defense: def * config.def_scale,
             resistance: res * config.res_scale,
@@ -355,8 +378,8 @@ fn start(b: &mut Battle, owner: usize, skill: &SkillContent) {
         actor.content_mut().insert(SkippedDamageFilter(|b, target, event| {
             candle(b, target).is_some_and(|c| Some(c.owner) == event.source)
         }));
-        let mut buff = Buff::new("etlchi:candle", Value::Null);
-        buff.flags = json!({"unblockable": true, "noMove": true});
+        let mut buff = Buff::new(CANDLE, Value::Null);
+        buff.flags = json!({"untargetable": true, "unblockable": true, "noMove": true});
         actor.put(buff);
         b.actor_mut(owner)
             .content_mut()
@@ -382,33 +405,6 @@ fn end(b: &mut Battle, owner: usize, _: bool) {
     }
 }
 
-// Other allies cannot keep a candle as target: it is replaced.
-fn redirect(b: &mut Battle, source: usize, targets: &mut Vec<usize>) {
-    let owner = b.hook_owner().unwrap();
-    if source == owner
-        || b.actors()[source].is_enemy()
-        || !targets
-            .iter()
-            .any(|&i| candle(b, i).is_some_and(|c| c.owner == owner))
-    {
-        return;
-    }
-    let old = std::mem::take(targets);
-    for &target in &old {
-        let original = candle(b, target)
-            .filter(|c| c.owner == owner)
-            .map(|c| c.original);
-        if let Some(i) = original {
-            if b.actors()[i].is_alive() && !targets.contains(&i) && !old.contains(&i) {
-                targets.push(i);
-            }
-        } else if !targets.contains(&target) {
-            targets.push(target);
-        }
-    }
-}
-
-// Only the owner can damage a candle. Hits by anyone else are cancelled before mitigation.
 fn hit(b: &mut Battle, target: usize, damage: &mut DamageEvent) {
     let Some(c) = candle(b, target).filter(|c| Some(c.owner) == b.hook_owner()) else {
         return;
@@ -417,7 +413,9 @@ fn hit(b: &mut Battle, target: usize, damage: &mut DamageEvent) {
         damage.cancel = true;
         return;
     }
-    if matches!(damage.kind, DamageType::Phys | DamageType::Arts) {
+    if damage.attack_type != AttackType::Buff
+        && matches!(damage.kind, DamageType::Phys | DamageType::Arts)
+    {
         let floor = b.actors()[c.owner].attack() * CANDLE_MIN_ATK;
         if b.mitigated_hit_amount(target, damage) < floor {
             damage.kind = DamageType::True;
@@ -456,23 +454,14 @@ fn install_entlechia(b: &mut Battle, owner: usize) {
     });
     hooks
         .on_damage_taken
-        .on_owned(owner, 0, false, |b, target, hit, _| {
-            let source = b.hook_owner().unwrap();
+        .from_unit(owner, 0, false, |b, source, target, hit, _| {
             // Skill and splash damage can steal from
-            // a living enemy. Damage over time and
-            // direct HP loss cannot. Exclude traps,
-            // prop-like enemies and marked candles. In
-            // particular the salt cannon cannot be stolen
-            // from, and a candle passing HP loss to
-            // its body does not trigger a second steal.
-            if hit.source == Some(source)
-                && hit.attack_type != AttackType::Buff
+            if hit.attack_type != AttackType::Buff
                 && hit.kind != DamageType::Element
                 && !hit.tags.contains(&"hpLoss")
                 && b.actors()[target].is_field_enemy()
                 && !b.actors()[target].is_device()
                 && b.actors()[target].alive
-                && candle(b, target).is_none()
             {
                 let actor = &b.actors()[source];
                 if !actor.hidden && actor.alive {
@@ -487,6 +476,12 @@ fn install_entlechia(b: &mut Battle, owner: usize) {
                 .content_mut()
                 .get_or_default::<TalentState>()
                 .reborn = false;
+        }
+    });
+    hooks.on_fatal.on_owned(owner, fatal_order::UNDEADABLE, false, |b, unit, _, _, outcome| {
+        let a = &b.actors()[unit];
+        if b.hook_owner() == Some(unit) && !a.content().get::<TalentState>().is_some_and(|state| state.reborn) {
+            outcome.hold();
         }
     });
     hooks.on_hp_tick(owner, |b, i, _| reborn(b, i));
@@ -508,10 +503,11 @@ fn install_entlechia(b: &mut Battle, owner: usize) {
                 status.cancel = true;
             }
         });
-    hooks.on_damage_hit.on_owned(owner, -20, false, hit);
+    let owns_candle = |b: &Battle, owner, target| candle(b, target).is_some_and(|c| c.owner == owner);
+    hooks.on_damage_hit.to_owned_targets(owner, owns_candle, -20, false, hit);
     hooks
         .on_damage_taken
-        .on_owned(owner, 0, false, |b, target, hit, amount| {
+        .to_owned_targets(owner, owns_candle, 0, false, |b, target, hit, amount| {
             if amount > 0.
                 && hit.kind != DamageType::Element
                 && let Some(candle) = candle(b, target)
@@ -538,11 +534,5 @@ fn install_entlechia(b: &mut Battle, owner: usize) {
                     b.knock_out(i);
                 }
             }
-        });
-    hooks
-        // Default attacks and S3 choose fresh targets for each strike.
-        .on_select_attack_targets
-        .on_owned(owner, 0, false, |b, source, targets| {
-            redirect(b, source, targets);
         });
 }

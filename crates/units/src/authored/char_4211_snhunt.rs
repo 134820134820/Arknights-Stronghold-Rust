@@ -1,10 +1,13 @@
 use super::*;
-use simcore_engine::engine::{Battle, DamageEvent, Flag};
+use simcore_engine::engine::{Battle, Flag};
 
 pub(super) const SKILLS: &[&str] = &["skchr_snhunt_1", "skchr_snhunt_2"];
 
+const BOLT_SPEED: f64 = 10.;
+
 #[derive(Clone, Copy, Debug)]
 struct Hunter {
+    interval: f64,
     max: usize,
     extra: usize,
     attack_scale: f64,
@@ -16,9 +19,9 @@ struct Hunter {
 #[derive(Debug, Default)]
 struct Magazine {
     rounds: usize,
-    reload: f64,
-    reloaded_from_empty: bool,
-    last_attack: Option<f64>,
+    /// Rounds the running reload adds, 0 between reloads.
+    loading: usize,
+    just_reloaded: bool,
 }
 
 pub(super) fn configure(
@@ -37,6 +40,7 @@ pub(super) fn configure(
     let moving_scale = n(bb, "atk_scale_1", 1.);
     unit.install_owned_hooks = Some(install_owner);
     unit.kit_config = Some(std::sync::Arc::new(Hunter {
+        interval: unit.stats.bat,
         max: n(trait_bb, "value", 8.0).max(1.0) as usize,
         extra: n(trait_bb, "extra_add", 0.0).max(0.0) as usize,
         attack_scale: n(trait_bb, "atk_scale", 1.2),
@@ -47,42 +51,36 @@ pub(super) fn configure(
     }));
     // The skill needs at least one bullet in the magazine; so does an attack.
     unit.kit_trigger = Some(|b, i| b.actors()[i].content.get::<Magazine>().is_some_and(|m| m.rounds > 0));
-    unit.attack_condition = Some(|b, i, check| {
-        matches!(check, AttackCheck::Target(_))
-            || b.actors()[i]
-                .content
-                .get::<Magazine>()
-                .is_some_and(|m| m.rounds > 0)
-    });
+    unit.after_reload = Some(|state| state.get::<Magazine>().is_some_and(|m| m.just_reloaded));
     Ok(())
+}
+
+/// Reloading takes one base attack interval at 100 attack speed.
+fn can_attack(b: &mut Battle, i: usize) -> bool {
+    if !b.actors()[i].attack_ready() {
+        return true;
+    }
+    let config = *b.actors()[i].unit_config::<Hunter>().unwrap();
+    let magazine = b.actor_mut(i).content_mut().get_or_default::<Magazine>();
+    let loaded = std::mem::take(&mut magazine.loading);
+    if loaded > 0 {
+        magazine.rounds = (magazine.rounds + loaded).min(config.max);
+        magazine.just_reloaded = true;
+    }
+    let rounds = magazine.rounds;
+    if rounds > 0 && (rounds == config.max || !acquire_candidates(b, i, None).is_empty()) {
+        return true;
+    }
+    let actor = b.actor_mut(i);
+    actor.content_mut().get_or_default::<Magazine>().loading = 1 + if rounds == 0 { config.extra } else { 0 };
+    actor.set_attack_timing(config.interval, None);
+    false
 }
 
 fn install_owner(b: &mut Battle, owner: usize) {
     let config = *b.actors()[owner].unit_config::<Hunter>().unwrap();
+    b.set_attack_action(owner, can_attack);
     let hooks = b.hooks_mut();
-    hooks.on_tick.on_owned(owner, 0, false, |battle, now| {
-        let dt = battle.dt();
-        let unit = battle.hook_owner().unwrap();
-        let actor = battle.actor_mut(unit);
-        let Some(config) = actor.unit_config::<Hunter>().copied() else {
-            return;
-        };
-        if !actor.alive {
-            return;
-        }
-        let magazine = actor.content_mut().get_or_default::<Magazine>();
-        if magazine.rounds < config.max && magazine.last_attack.is_none_or(|last| now - last >= 1.0)
-        {
-            magazine.reload += dt;
-            if magazine.reload >= 1.0 {
-                magazine.reload -= 1.0;
-                magazine.reloaded_from_empty = magazine.rounds == 0;
-                magazine.rounds += 1;
-            }
-        } else {
-            magazine.reload = 0.0;
-        }
-    });
     hooks
         .on_deploy
         .on_owned(owner, 0, false, |battle, unit, _| {
@@ -91,10 +89,7 @@ fn install_owner(b: &mut Battle, owner: usize) {
             }
             let actor = battle.actor_mut(unit);
             if let Some(config) = actor.unit_config::<Hunter>().copied() {
-                let magazine = actor.content_mut().get_or_default::<Magazine>();
-                magazine.rounds = config.max;
-                magazine.reloaded_from_empty = false;
-                magazine.last_attack = None;
+                actor.content_mut().insert(Magazine { rounds: config.max, ..Default::default() });
             }
         });
     hooks
@@ -103,18 +98,16 @@ fn install_owner(b: &mut Battle, owner: usize) {
             if battle.hook_owner() != Some(unit) {
                 return;
             }
-            let now = battle.time();
-            if let Some(magazine) = battle.actor_mut(unit).content_mut().get_mut::<Magazine>() {
-                magazine.rounds = magazine.rounds.saturating_sub(1);
-                magazine.last_attack = Some(now);
+            let actor = battle.actor_mut(unit);
+            let magazine = actor.content_mut().get_or_default::<Magazine>();
+            magazine.rounds = magazine.rounds.saturating_sub(1);
+            if std::mem::take(&mut magazine.just_reloaded) {
+                actor.restart_attack_streak();
             }
         });
     hooks
         .on_attack_scale
-        .on_owned(owner, 0, false, |battle, unit, amount| {
-            if battle.hook_owner() != Some(unit) {
-                return;
-            }
+        .from_unit(owner, 0, false, |battle, unit, amount| {
             if let Some(config) = battle.actors()[unit].unit_config::<Hunter>() {
                 *amount *= config.attack_scale;
             }
@@ -126,7 +119,8 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 return;
             }
             let actor = &battle.actors()[unit];
-            let Some(special) = actor.unit_config::<Hunter>().and_then(|c| c.special) else {
+            let config = *actor.unit_config::<Hunter>().unwrap();
+            let Some(special) = config.special else {
                 return;
             };
             let cast = actor.skill_casts();
@@ -151,11 +145,12 @@ fn install_owner(b: &mut Battle, owner: usize) {
                         .copied()
                 });
                 if let Some(target) = target {
+                    let shot = battle.payload(unit);
                     battle.projectile_from(
                         unit,
                         battle.actors()[unit].position(),
                         target,
-                        16.,
+                        BOLT_SPEED,
                         false,
                         move |battle, target, _, _| {
                             let Some(target) = target else { return };
@@ -164,9 +159,14 @@ fn install_owner(b: &mut Battle, owner: usize) {
                                 || actor.flag(Flag::Stun)
                                 || actor.flag(Flag::NoMove)
                                 || !actor.is_moving();
-                            let amount =
-                                battle.actors()[unit].attack() * special[usize::from(still)];
-                            let mut event = DamageEvent::new(Some(unit), DamageType::Phys, amount);
+                            let amount = shot.attack(battle)
+                                * special[usize::from(still)]
+                                * config.attack_scale;
+                            let mut event = shot.hit(
+                                battle, DamageType::Phys, amount,
+                                DamagePath::Ranged,
+                                AttackType::Normal,
+                            );
                             event.is_skill = true;
                             event.tags = vec!["skill", "snhunt"];
                             battle.deal_damage(target, event);
@@ -196,14 +196,19 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 return;
             };
             // The beast's independent projectile arrives after a fixed 0.1 seconds.
+            let beast = battle.payload(unit);
             battle.after_effect(0.1, false, move |battle| {
                 if battle.actors()[target].alive {
-                    let amount = battle.actors()[unit].s.atk * config.beast_scale;
-                    let mut event = DamageEvent::new(Some(unit), DamageType::Phys, amount);
+                    let amount = beast.attack(battle) * config.beast_scale;
+                    let mut event = beast.hit(
+                        battle, DamageType::Phys, amount,
+                        DamagePath::Ranged,
+                        AttackType::Normal,
+                    );
                     event.is_skill = true;
                     event.tags = vec!["talent", "cloudbeast"];
+                    beast.status(battle, target, Status::Cold, config.cold);
                     battle.deal_damage(target, event);
-                    battle.status(unit, target, Status::Cold, config.cold);
                 }
             });
         });
@@ -223,18 +228,6 @@ fn install_owner(b: &mut Battle, owner: usize) {
                     unit,
                     simcore_engine::engine::SkillActivation::StoredCharge,
                 );
-            }
-        });
-    }
-    if config.extra > 0 {
-        // The trait reload runs before the kit tick hooks. Its 0 -> 1 transition enables this refill.
-        hooks.on_tick.on_owned(owner, 0, false, |battle, _| {
-            let unit = battle.hook_owner().unwrap();
-            let actor = battle.actor_mut(unit);
-            let config = *actor.unit_config::<Hunter>().unwrap();
-            let magazine = actor.content_mut().get_or_default::<Magazine>();
-            if std::mem::take(&mut magazine.reloaded_from_empty) && magazine.rounds == 1 {
-                magazine.rounds = (1 + config.extra).min(config.max);
             }
         });
     }

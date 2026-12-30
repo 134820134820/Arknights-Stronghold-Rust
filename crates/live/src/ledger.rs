@@ -1,7 +1,6 @@
-//! The state kept between requests: one player's rule data and what is still unknown about it.
 use super::*;
 use serde::Serialize;
-use simcore_match::{match_state::Phase, player_state::PlayerState};
+use simcore_match::{match_state::{MatchRng, Phase}, player_state::PlayerState};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Book {
@@ -17,12 +16,17 @@ pub(super) struct Book {
     pub settled: bool,
     pub unknown: std::collections::BTreeSet<String>,
     pub enemy_total: Option<f64>,
+    // Teammates' bounties, which this seat cannot see, add to the total.
+    #[serde(default)]
+    team_battle: bool,
     pub visible: Value,
-    // Paths a random roll changed and no view has shown yet: a draft, a battle or a page covers them.
+    // Variable paths still behind a draft, battle, or another overlay.
     pub unread: std::collections::BTreeSet<String>,
     pub player: PlayerState,
     uid: u64,
     last: Vec<(String, Value)>,
+    #[serde(default)]
+    team_lp: Option<f64>,
     pub context: Value,
 }
 
@@ -44,7 +48,37 @@ pub(super) fn defer_layers(
     }
 }
 
+/// State under `/hidden` on which the possible rolls disagree keeps the value from before the action.
+pub(super) fn keep_known(
+    player: &mut PlayerState,
+    old: &PlayerState,
+    paths: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let text = |e: serde_json::Error| e.to_string();
+    let mut now = serde_json::to_value(&*player).map_err(text)?;
+    let old = serde_json::to_value(old).map_err(text)?;
+    for path in paths.iter().filter_map(|p| p.strip_prefix("/hidden")) {
+        let (parent, key) = path.rsplit_once('/').ok_or("invalid hidden path")?;
+        let Some(Value::Object(row)) = now.pointer_mut(parent) else {
+            continue;
+        };
+        match old.pointer(path) {
+            Some(value) => row.insert(key.into(), value.clone()),
+            None => row.shift_remove(key),
+        };
+    }
+    *player = serde_json::from_value(now).map_err(text)?;
+    Ok(())
+}
+
 impl Book {
+    pub(super) fn has_inventory(&self) -> bool {
+        self.prepared || !self.cold
+    }
+
     pub fn restore(snapshot: &str, game_id: &str, season: &Season) -> Result<Self, String> {
         let b: Self = serde_json::from_str(snapshot).map_err(|e| e.to_string())?;
         if b.schema != 3 || b.game_id != game_id || b.player.seat != b.seat as i32 {
@@ -75,6 +109,7 @@ impl Book {
             settled: false,
             unknown,
             enemy_total: None,
+            team_battle: false,
             visible: Value::Null,
             unread: Default::default(),
             account,
@@ -82,6 +117,7 @@ impl Book {
             player: game.players[seat].clone(),
             uid: game.state.uid_seq,
             last: game.state.last_results.clone(),
+            team_lp: game.state.team_lp,
         }
     }
     fn install(&self, game: &mut Match) {
@@ -90,6 +126,8 @@ impl Book {
         game.players[self.seat] = ps;
         game.state.uid_seq = self.uid;
         game.state.last_results = self.last.clone();
+        game.state.team_lp = self.team_lp;
+        game.recount_pools();
     }
     fn game(&self, season: &Season) -> Result<Match, String> {
         let mut game = observed_game(
@@ -107,6 +145,14 @@ impl Book {
         self.player = game.players[self.seat].clone();
         self.uid = game.state.uid_seq;
         self.last = game.state.last_results.clone();
+        self.team_lp = game.state.team_lp;
+    }
+    /// Whether a battle of this round can show such a total on its enemy counter.
+    pub fn explains_total(&self, seen: &Value) -> bool {
+        self.enemy_total.is_none_or(|n| {
+            let seen = seen.as_f64();
+            seen == Some(n) || self.team_battle && seen.is_some_and(|seen| seen > n)
+        })
     }
     pub fn finish(&mut self, season: &Season) -> Result<(), String> {
         let mut game = self.game(season)?;
@@ -118,6 +164,7 @@ impl Book {
             game_id: self.game_id.clone(),
             seat: self.seat,
             kind: DecisionKind::Prep,
+            bonds_unread: self.unread.contains("/self/bonds"),
         };
         *self = reading
             .confirm(
@@ -127,6 +174,46 @@ impl Book {
                 &[],
             )?
             .map_err(|_| "could not recover end")?;
+        Ok(())
+    }
+    fn unread_survivors(
+        &mut self,
+        game: &Match,
+        result: &Value,
+        victory: Option<bool>,
+    ) -> Result<(), String> {
+        let (units, temp) = (&result["unitsEnd"], &result["tempLayerGains"]);
+        if units.is_array() && temp.is_object() {
+            return Ok(());
+        }
+        let mut least = result.clone();
+        if !least["leaked"].is_array() {
+            least["leaked"] = json!([]);
+        }
+        let mut most = least.clone();
+        if !units.is_array() {
+            let board = game.players[self.seat].board.iter();
+            most["unitsEnd"] = board.map(|(_, p)| json!({"defId":p.id,"alive":true})).collect();
+        }
+        if !temp.is_object() {
+            // A battle gives layers, temporary ones too, to active bonds only.
+            let bonds = game.players[self.seat].bonds.iter();
+            let raised = bonds.filter(|(id, bond)| bond.active && !game.gd.no_stack(id));
+            most["tempLayerGains"] = raised.map(|(id, _)| (id.clone(), json!(999))).collect();
+        }
+        let settle = |result: Value| {
+            let mut game = game.clone();
+            game.settle_observed(self.seat, result, victory.or(Some(false)))?;
+            Ok::<_, String>(game)
+        };
+        let (least, most) = (settle(least)?, settle(most)?);
+        projection::varied_layers(&least, &most, self.seat, &mut self.unknown);
+        projection::varied(
+            &decision::after_action(&least, self.seat)?,
+            &decision::after_action(&most, self.seat)?,
+            "",
+            &mut self.unread,
+        );
         Ok(())
     }
     pub fn battle(
@@ -144,9 +231,9 @@ impl Book {
             return Err("expected battle facts".into());
         }
         let missing = result.get("leaks") == Some(&Value::Null);
+        let life = if game.gd.is_leader_round(round) { "/teamLp" } else { "/self/lp" };
         if missing || !result["layerGains"].is_object() {
-            // Battles add layers to active bonds only. One without a member in the next view stays unknown until
-            // its layers are shown again.
+            // Keep a dormant bond’s balance unresolved until its layers are visible again.
             let raised = self.player.bonds.iter().filter(|(_, bond)| bond.active);
             self.unknown.extend(
                 raised
@@ -154,6 +241,7 @@ impl Book {
                     .map(|(id, _)| format!("/self/bonds/{id}")),
             );
         }
+        self.unread_survivors(&game, &result, victory)?;
         if missing {
             if result.get("leaked").is_some() {
                 return Err("supply leaks or leaked".into());
@@ -163,7 +251,7 @@ impl Book {
                     "/lastBattle",
                     "/self/perfectStreak",
                     "/self/pendingFunds",
-                    "/self/lp",
+                    life,
                 ]
                 .map(String::from),
             );
@@ -189,17 +277,14 @@ impl Book {
         if !result["leaked"].is_array() {
             return Err("missing leak result".into());
         }
-        // A leader battle charges the shared life pool by the field's result, which one seat's report does not
-        // carry. Its life points are read from the next view.
+        // Read back shared life after a leader battle.
         if game.needs_team_lp_readback()
             || round == game.gd.boss_round()
             || Some(round) == game.gd.hidden_round()
         {
-            self.unknown.insert("/self/lp".into());
+            self.unknown.insert(life.into());
         }
         self.unknown.remove("/lastBattle");
-        // Ducks and, in a team, a leaked bounty that teammates bring down also pay this seat. Neither shows in its
-        // own bounties.
         if self.unknown.contains("/activeBounties")
             || (!result["coins"].is_number()
                 && (game.needs_team_lp_readback()
@@ -214,9 +299,12 @@ impl Book {
         if !result["layerGains"].is_object() {
             self.unread.insert("/self/bonds".into());
         }
-        let base = game.clone();
-        game.settle_observed(self.seat, result.clone(), victory)?;
-        // A broken streak is certain. A battle without leaks can still be imperfect.
+        let base = game;
+        let mut alts = projection::rolls(&base, self.seat, |mut game| {
+            game.settle_observed(self.seat, result.clone(), victory)?;
+            Ok(game)
+        })?;
+        let mut game = alts.remove(0);
         if game.state.round != game.gd.boss_round()
             && Some(game.state.round) != game.gd.hidden_round()
             && game.players[self.seat]
@@ -227,12 +315,10 @@ impl Book {
         {
             self.unknown.remove("/self/perfectStreak");
         }
-        if game.rng.meta.0 != base.rng.meta.0 {
+        if game.rng.meta.0 != MatchRng::new(1).meta.0 {
             let expected = decision::after_action(&game, self.seat)?;
-            for seed in 2..=8 {
-                let mut alt = base.clone();
-                alt.rng = simcore_match::match_state::MatchRng::new(seed);
-                alt.settle_observed(self.seat, result.clone(), victory)?;
+            let uncertain_layers = projection::open_layers(&base, &game, &alts, self.seat);
+            for alt in alts {
                 projection::varied(
                     &expected,
                     &decision::after_action(&alt, self.seat)?,
@@ -240,6 +326,12 @@ impl Book {
                     &mut self.unread,
                 );
             }
+            defer_layers(
+                &mut game.players[self.seat],
+                &base.players[self.seat],
+                &mut self.unknown,
+                uncertain_layers,
+            );
         }
         self.player = game.players[self.seat].clone();
         self.uid = game.state.uid_seq;
@@ -247,6 +339,22 @@ impl Book {
         self.settled = true;
         Ok(())
     }
+}
+
+/// Preserve known details when the view shows only the mark.
+fn recognize_marks(seen: Vec<Value>, mut known: Vec<Value>) -> Vec<Value> {
+    seen.into_iter()
+        .map(|mark| {
+            let same = |old: &Value| {
+                let mut facts = mark.as_object().into_iter().flatten();
+                facts.all(|(k, v)| matches!(k.as_str(), "round" | "healSeat") || old[k] == *v)
+            };
+            match known.iter().position(same) {
+                Some(i) => known.remove(i),
+                None => mark,
+            }
+        })
+        .collect()
 }
 
 pub fn read_view(
@@ -262,8 +370,7 @@ pub fn read_view(
     let round: i32 = field(&view, "round")?;
     let prior = prior
         .filter(|b| b.game_id == game_id && b.mode == mode && b.seats == seats && b.seat == seat);
-    // A match joined midway may show unrelated rounds. One followed from the first choice moves on to the next
-    // round only by a reported battle.
+    // After the first choice, advance the history only through reported battles.
     if let Some(b) = prior.filter(|b| b.player.ready || !b.cold)
         && !(b.round == 0 && round == 1)
         && round != b.round + i32::from(b.settled)
@@ -322,14 +429,20 @@ pub fn read_view(
         );
     }
     let start = prior.is_some_and(|b| b.round != round);
-    // One unknown counter does not make this a match joined midway.
+    let leader = game.gd.is_leader_round(round);
+    // Until a page of a leader's rest shows it, the common life is the sum of lives that this seat may not know.
+    if leader
+        && prior.is_none_or(|b| b.team_lp.is_none())
+        && (seats > 1 || prior.is_none() || unknown.contains("/self/lp"))
+    {
+        unknown.insert("/teamLp".into());
+    }
     let cold = !start && prior.map_or(round > 0, |b| b.cold);
     let mut unread = prior.map(|b| b.unread.clone()).unwrap_or_default();
     let prep = matches!(
         view["choice"]["kind"].as_str(),
         None | Some("command" | "personal")
     );
-    // A page may cover the inventory, which then stays as it was.
     let overlay = view["self"].is_null()
         && matches!(
             view["choice"]["kind"].as_str(),
@@ -344,12 +457,16 @@ pub fn read_view(
         let marks = std::mem::take(&mut game.players[seat].command_marks);
         b.install(&mut game);
         if !view["commandMarks"].is_null() {
-            game.players[seat].command_marks = marks;
+            let known = std::mem::take(&mut game.players[seat].command_marks);
+            game.players[seat].command_marks = recognize_marks(marks, known);
         }
         if start || entering {
             if start {
                 if unknown.remove("/self/pendingFunds") {
                     unknown.insert("/self/funds".into());
+                }
+                if unread.remove("/self/pendingFunds") {
+                    unread.insert("/self/funds".into());
                 }
                 unknown.remove("/self/roundGained");
                 // All expiring overflow has been resolved at prep end.
@@ -357,12 +474,12 @@ pub fn read_view(
                 // Shop roll happens before the intervening choice page.
                 unread.insert("/self/shop/slots".into());
             }
-            // The hidden leader draws new pairs, and the round start already checks where pieces may stand.
             if entering && let Some(field) = view["self"]["deployField"].as_str() {
                 game.players[seat].set_observed_field(field)?;
             }
             let base = game.clone();
-            let advance = |g: &mut Match| {
+            let open = projection::rest_context(unknown.union(&unread).cloned().collect());
+            let advance = |mut g: Match| {
                 if start {
                     g.state.phase = Phase::RoundStart;
                     g.start_round_seats(&[seat]);
@@ -371,9 +488,11 @@ pub fn read_view(
                     g.state.phase = Phase::Prep;
                     g.start_preparation(seat);
                 }
+                Ok(g)
             };
-            advance(&mut game);
-            // A teammate may send an operator at the round start. With a full hand it waits out of sight.
+            let mut alts = projection::rolls(&base, seat, advance)?;
+            game = alts.remove(0);
+            // A teammate’s gift can enter the overflow queue when the hand is full.
             if start
                 && round > 1
                 && seats > 1
@@ -384,27 +503,26 @@ pub fn read_view(
                 projection::unread_gain_layers(&game, &mut unknown);
             }
             let expected = decision::after_action(&game, seat)?;
-            // A rolled equipment can merge with a worn copy.
-            let samples = if game.rng.meta.0 != base.rng.meta.0 {
-                48
-            } else {
-                4
-            };
-            let mut uncertain_layers = Default::default();
-            for seed in 2..=samples {
-                let mut alt = base.clone();
-                alt.rng = simcore_match::match_state::MatchRng::new(seed);
-                advance(&mut alt);
-                projection::varied_layers(&game, &alt, seat, &mut uncertain_layers);
-                projection::varied(
-                    &expected,
-                    &decision::after_action(&alt, seat)?,
-                    "",
-                    &mut unread,
-                );
+            let mut rolls = vec![expected.clone()];
+            let uncertain_layers = projection::open_layers(&base, &game, &alts, seat);
+            let mut hidden_varies = false;
+            for alt in alts {
+                hidden_varies |= projection::hidden(&game.players[seat]) != projection::hidden(&alt.players[seat]);
+                let other = decision::after_action(&alt, seat)?;
+                projection::varied(&expected, &other, "", &mut unread);
+                rolls.push(other);
             }
-            if unread.contains("/self/bonds") {
-                game.players[seat].layers = base.players[seat].layers.clone();
+            let drawn = game.rng.meta.0 != MatchRng::new(1).meta.0;
+            let before = decision::after_action(&base, seat)?;
+            if entering && !overlay && drawn {
+                let arrivals = gear::arrivals(&base, &before, &view);
+                let sample = |seed| projection::roll_toward(base.clone(), seed, &arrivals, advance).map(Some);
+                let found = projection::match_rest(seat, hidden_varies, sample, &view, open, &mut rolls)?;
+                if let Some((roll, _, ambiguous)) = found {
+                    game = roll;
+                    keep_known(&mut game.players[seat], &base.players[seat], &ambiguous)?;
+                    unknown.extend(ambiguous);
+                }
             }
             defer_layers(
                 &mut game.players[seat],
@@ -419,13 +537,24 @@ pub fn read_view(
                     unread.insert("/self/command/usable".into());
                 }
                 let ignore = unknown.union(&unread).cloned().collect();
-                corrections.extend(projection::compare(&expected, &view, &ignore));
+                corrections.extend(gear::reconcile(&base, &before, &expected, &rolls, &view, &ignore));
                 unread.clear();
             }
         }
     }
+    let mut known = None;
     if prep && !overlay {
+        if !view["self"].is_object() {
+            return Err("missing or invalid self".into());
+        }
         let ps = &mut game.players[seat];
+        if prior.is_some() {
+            let names = crate::pieces::recognize(ps, &view["self"]);
+            ps.renumber(&names);
+            let last = names.values().copied().max().unwrap_or(0);
+            game.state.uid_seq = game.state.uid_seq.max(last);
+            known = Some(ps.clone());
+        }
         ps.alive = true;
         ps.eliminated_round = None;
         if view["choice"].is_null() {
@@ -439,6 +568,7 @@ pub fn read_view(
         ps.temp[..visible].fill(None);
         unknown.remove("/self/funds");
         unknown.remove("/self/lp");
+        unknown.remove("/teamLp");
         if view["self"]["strategy"].is_null() {
             view["self"]["strategy"] = json!(ps.band_id);
         }
@@ -446,7 +576,6 @@ pub fn read_view(
     if !view["commandMarks"].is_null() {
         unknown.remove("/commandMarks");
     }
-    // An empty bounty list settles an unknown one. Names alone do not tell the pay, the number or the rounds left.
     if unknown.contains("/activeBounties")
         && view["bountyKeys"].as_array().is_some_and(Vec::is_empty)
         && view["activeBounties"].is_null()
@@ -492,16 +621,43 @@ pub fn read_view(
     let kind = choice::read(&mut game, seat, &view["choice"])?;
     if start && kind == DecisionKind::Card && seats > 1 {
         // choice::read validated indices and restored the season's team flag.
-        // Apply the picks of the seats before this one once, on the first view of the page.
+        // Apply each public pick once across repeated reads and snapshot restores.
         for i in field::<Vec<usize>>(&view["choice"], "taken")? {
             let card = game.state.sp["cards"][i].clone();
             game.receive_team_card(seat, &card);
         }
     }
+    if kind == DecisionKind::Card {
+        let mut seen = json!({});
+        for key in ["lp", "funds"] {
+            if !view["self"][key].is_null() {
+                seen[key] = json!(seat::amount(&view["self"], key)?);
+            }
+        }
+        let ps = &mut game.players[seat];
+        if prior.is_some() && !cold {
+            let expected = json!({"self":{"lp":ps.lp,"funds":ps.funds}});
+            let ignore = unknown.union(&unread).cloned().collect();
+            corrections.extend(projection::compare(&expected, &json!({"self":seen}), &ignore));
+        }
+        for (key, value) in [("lp", &mut ps.lp), ("funds", &mut ps.funds)] {
+            if let Some(n) = seen[key].as_f64() {
+                *value = n;
+                let path = format!("/self/{key}");
+                unknown.remove(&path);
+                unread.remove(&path);
+            }
+        }
+    }
     let allies = visible_allies(&view["allies"], seat, seats)?;
+    // Every seat of a team brings its enemies to the counter of a leader battle.
+    let team = seats > 1 && (Some(round) == game.gd.hidden_round() || round == game.gd.boss_round());
+    let mut seats_known = !team;
     if kind == DecisionKind::Prep && !overlay {
         let complete = install_ally_health(&mut game, seat, &allies);
-        seat::read(&mut game, seat, &view["self"], prior.map(|b| &b.player))?;
+        seats_known |= complete;
+        let life = if leader { seat::amount(&view, "teamLp")? } else { seat::amount(&view["self"], "lp")? };
+        seat::read(&mut game, seat, &view["self"], known.as_ref(), life)?;
         let first = cold && prior.is_none_or(|b| !b.prepared);
         game.settle_observed_layer_rewards(seat, first);
         if game.players[seat].command.is_null() {
@@ -519,19 +675,67 @@ pub fn read_view(
             unknown.insert("/self/command/usable".into());
         }
     }
+    let mut unread_command = false;
+    if kind == DecisionKind::Prep && !overlay {
+        const USES: &str = "/self/command/usesLeft";
+        const COOLDOWN: &str = "/self/command/cooldown";
+        let command = game.command_view(seat);
+        let shown = &view["self"]["command"];
+        if cold && prior.is_none_or(|b| !b.prepared) {
+            if command["usesLeft"].is_number() {
+                unknown.insert(USES.into());
+            }
+            if command["availType"] == "COOLDOWN" {
+                unknown.insert(COOLDOWN.into());
+            }
+        }
+        // A lit button has a use left and no cooldown.
+        let lit = shown["lit"] == true;
+        if shown["usesLeft"].is_number()
+            || lit && command["usesLeft"] == 1.
+            || start && command["availType"] == "ROUND_RESET"
+        {
+            unknown.remove(USES);
+        }
+        if lit || shown["cooldown"].is_number() {
+            unknown.remove(COOLDOWN);
+        }
+        unread_command = !lit
+            && command["usable"] == true
+            && (unknown.contains(USES) || unknown.contains(COOLDOWN));
+    }
+    let covered = kind == DecisionKind::Card || overlay;
+    if covered {
+        let ps = &mut game.players[seat];
+        ps.bonds = simcore_match::bonds_meta::compute_bonds(&game.gd, ps);
+    }
     let mut frame = decision::view(&game, seat, kind)?;
+    if unread_command {
+        unknown.insert("/self/command/usable".into());
+        frame["observation"]["self"]["command"]["targets"] = json!([]);
+        frame["legal"].as_array_mut().unwrap().retain(|a| a[0] != "useCommand");
+    }
+    if leader {
+        frame["observation"]["self"]["lp"] = Value::Null;
+    }
     project_visible(&mut frame, &view, allies, kind, !cold)?;
     if view["self"]["overflowWarning"].is_boolean() && unknown.remove("/self/overflowWarning") {
         frame["observation"]["self"]["overflowWarning"] = view["self"]["overflowWarning"].clone();
     }
-    // One sample of an open random roll is not an observation. `unread` stays until the next full inventory.
     let mut masked = unknown.clone();
     if !prep || overlay {
         masked.extend(unread.iter().filter(|p| !p.starts_with("/choice")).cloned());
     } else {
         unread.clear();
     }
+    if covered && !masked.contains("/self/board") {
+        // Read membership from the board. Keep the last known layer count until a rest page resolves it.
+        masked.remove("/self/bonds");
+    }
     for path in &masked {
+        if covered && path.starts_with("/self/bonds/") {
+            continue;
+        }
         projection::mask(&mut frame["observation"], path);
     }
     frame["unknown"] = json!(masked);
@@ -552,12 +756,11 @@ pub fn read_view(
             .iter()
             .filter_map(|b| b["card"]["enemyKey"].as_str())
             .collect::<std::collections::BTreeSet<_>>();
-        // A training target may be listed among the ordinary enemies instead (see Match::observed_preview).
-        if let Some(kinds) = view["enemyKinds"].as_array() {
+        if let Some(icons) = view["enemyKinds"].as_array() {
             for b in &game.players[seat].bounties {
                 if b["card"]["coin"].as_f64() == Some(0.)
                     && let Some(id) = b["card"]["enemyKey"].as_str()
-                    && kinds.iter().any(|k| k == id)
+                    && icons.iter().any(|k| k == id)
                     && !rows.iter().flatten().any(|k| k == id)
                 {
                     rows.push(vec![id.to_owned()]);
@@ -608,19 +811,14 @@ pub fn read_view(
     if let Some(wave) = frame["observation"]["nextEnemies"].as_array()
         && !wave.is_empty()
         && !book.unknown.contains("/activeBounties")
+        && seats_known
     {
-        book.enemy_total = Some(
-            wave.iter()
-                .filter(|e| e["source"] != "bounty")
-                .filter_map(|e| e["count"].as_f64())
-                .sum::<f64>()
-                + book
-                    .player
-                    .bounties
-                    .iter()
-                    .filter_map(|b| b["card"]["count"].as_f64())
-                    .sum::<f64>(),
-        );
+        let field = wave.iter().filter(|e| e["source"] != "bounty");
+        let field: f64 = field.filter_map(|e| e["count"].as_f64()).sum();
+        let bounties = book.player.bounties.iter();
+        let bounties: f64 = bounties.filter_map(|b| b["card"]["count"].as_f64()).sum();
+        book.enemy_total = Some(game.enemy_counter(field) + bounties);
+        book.team_battle = team;
     }
     book.unread = unread;
     if kind == DecisionKind::Prep {
@@ -635,6 +833,7 @@ pub fn read_view(
         game,
         kind,
         frame: frame.clone(),
+        bonds_unread: book.unread.contains("/self/bonds"),
     };
     Ok((book, reading, frame))
 }

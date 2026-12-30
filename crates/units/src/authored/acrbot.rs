@@ -42,6 +42,7 @@ pub(super) fn configure(
         unit.talents.push(Talent::ReduceDamageFromBlocked { scale });
     }
     unit.talents.push(Talent::DeathArts {
+        delay: 0.7,
         scale: n(t, "atk_scale", 1.0),
         radius: n(t, "projectile_range", 1.7),
         stun: n(t, "stun", 0.0),

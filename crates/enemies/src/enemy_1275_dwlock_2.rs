@@ -1,5 +1,6 @@
-use super::helpers::{area_allies_in_cross, elem, hurt};
+use super::helpers::{area_allies_in_cross, elem};
 use super::*;
+use simcore_engine::engine::AttackType;
 use simcore_model::math::hypot;
 
 const CHANNEL: &str = "ab:channel";
@@ -53,8 +54,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             return None;
         }
         let range = actor.enemy_definition()?.range_radius;
-        let range = if range > 0. { range } else { 2.5 }; // default range
-        let target = *battle.enemy_skill_targets(source, range).first()?;
+        let range = if range > 0. { range } else { 2.5 };
+        let locked = battle.deployed_ref(*battle.enemy_skill_targets(source, range).first()?);
         let bb = &skill["bb"];
         let duration = num(bb, "hit_duration", 0.);
         let scale = num(bb, "atk_scale", 0.);
@@ -75,20 +76,15 @@ pub(super) const HOOKS: Hooks = Hooks {
         actor.put(buff);
         let throw = now + dt + PRE_DELAY;
         let mut connect = f64::INFINITY;
-        let mut pulses = 0.;
-        battle.every_effect(dt, false, move |battle| {
+        let mut pulses = None;
+        battle.schedule_periodic(Cadence::delayed(dt), None, move |battle| {
             let now = battle.time();
             // Silence does not break it: the enemy is immune to silence while casting.
             if !cast_live(&battle.actors()[source], "DeathEye", serial) {
                 battle.actor_mut(source).remove(CHANNEL);
                 return false;
             }
-            if connect.is_infinite() && now + 1e-9 >= throw && battle.actors()[target].is_alive() {
-                let from = battle.actors()[source].position();
-                let to = battle.actors()[target].position();
-                connect = now + hypot(to.0 - from.0, to.1 - from.1) / LINE_SPEED;
-            }
-            if !battle.actors()[target].is_alive() {
+            let Some(target) = locked.live(battle) else {
                 if now + 1e-9 < line_end {
                     return true;
                 }
@@ -96,11 +92,25 @@ pub(super) const HOOKS: Hooks = Hooks {
                 actor.remove(CHANNEL);
                 finish_skill_cast(actor, "DeathEye");
                 return false;
+            };
+            if connect.is_infinite() && now + 1e-9 >= throw {
+                let from = battle.actors()[source].position();
+                let to = battle.actors()[target].position();
+                connect = now + hypot(to.0 - from.0, to.1 - from.1) / LINE_SPEED;
+                pulses = Some(Cadence::immediate(PULSE).starting(connect));
             }
-            if pulses < duration && now + 1e-9 >= connect + pulses * PULSE {
+            if pulses.as_mut().is_some_and(|c| c.due_before(now, connect + duration)) {
                 let amount = battle.actors()[source].attack() * scale;
-                hurt(battle, Some(source), target, amount, DamageType::Arts);
-                pulses += 1.;
+                if amount > 0. {
+                    let mut hit = DamageEvent::classified(
+                        Some(source), DamageType::Arts, amount,
+                        DamagePath::Ranged,
+                        AttackType::Buff,
+                    );
+                    hit.is_skill = true;
+                    hit.tags.push("enemyAbility");
+                    battle.deal_damage(target, hit);
+                }
             }
             if now + 1e-9 < connect + duration {
                 return true;

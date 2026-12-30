@@ -38,7 +38,8 @@ pub(crate) struct CommandPlan {
 enum CommandAction {
     Mark(Value),
     Discount(Value),
-    Replace(usize, &'static str, String),
+    /// The last field: whether the new slot is frozen (`None` follows the shop).
+    Replace(usize, &'static str, String, Option<bool>),
     Copy(String, Vec<String>),
     Layers(Vec<String>, f64),
     Promote(u64),
@@ -101,7 +102,7 @@ impl Match {
             return;
         }
         let skill = command_skill(&self.gd, ps);
-        for mark in &mut ps.command_marks {
+        for mark in ps.command_marks.iter_mut().filter(|m| m["id"].is_null()) {
             let Some(fields) = mark.as_object_mut() else {
                 continue;
             };
@@ -180,6 +181,8 @@ impl Match {
                         None,
                         None,
                     )?,
+                    // The replaced slot thaws while the rest of a frozen shop stays frozen.
+                    Some(false),
                 ),
                 "skill_copy_char_with_equip" => {
                     let p = piece?;
@@ -293,19 +296,11 @@ impl Match {
                         .and_then(|v| v["chess"].as_u64())
                         .or_else(|| self.gd.shop_slots(level)["chess"].as_u64())
                         .unwrap_or(0) as usize;
-                    let exclude = ps
-                        .shop
-                        .slots
-                        .get(i)
-                        .and_then(|s| s["id"].as_str())
-                        .map(str::to_owned)
-                        .into_iter()
-                        .collect::<Vec<_>>();
-                    CommandAction::Replace(
-                        i,
-                        "item",
-                        self.select_item(rng, None, None, level, 6, &exclude)?,
-                    )
+                    let old = ps.shop.slots.get(i).and_then(|s| s["id"].as_str());
+                    let stock = self.owned_stock();
+                    let owned: Vec<_> = stock.iter().collect();
+                    let new = self.item_pool.roll_shop_item(rng, level, &owned, old)?;
+                    CommandAction::Replace(i, "item", new.to_owned(), None)
                 }
                 "skill_mark_shop_equip_tag" => {
                     CommandAction::TagEquip(idx?, json!({"tag":p["tag"],"itemId":slot?["id"]}))
@@ -319,7 +314,7 @@ impl Match {
                     };
                     let new = roll(rng, self.gd.tier_of(old), None, p["bond"].as_str(), None)?;
                     if shop {
-                        CommandAction::Replace(idx?, "chess", new)
+                        CommandAction::Replace(idx?, "chess", new, None)
                     } else {
                         CommandAction::Transform(uid?, new)
                     }
@@ -360,8 +355,8 @@ impl Match {
         match plan.action {
             CommandAction::Mark(data) => self.mark_command(seat, data),
             CommandAction::Discount(data) => self.players[seat].command_discounts.push(data),
-            CommandAction::Replace(i, kind, id) => {
-                self.set_shop_slot(seat, i, kind, Some(&id), None, None);
+            CommandAction::Replace(i, kind, id, frozen) => {
+                self.set_shop_slot(seat, i, kind, Some(&id), None, frozen);
             }
             CommandAction::Copy(id, items) => {
                 let copy = self.acquire_chess(seat, &id, true, "command");
@@ -425,10 +420,13 @@ impl Match {
                 }
             }
             CommandAction::Refresh(ids) => {
+                self.players[seat].shop.frozen = false;
                 self.roll_shop(seat, false);
+                // 奇迹 fills the last operator slot when the refresh settles.
                 for (i, id) in slots_of(&self.players[seat]).into_iter().zip(ids) {
                     self.set_shop_slot(seat, i, "chess", Some(&id), None, None);
                 }
+                self.after_refresh(seat, true, 0.);
             }
             CommandAction::TagEquip(i, data) => {
                 self.set_shop_slot(seat, i, "item", None, None, None);

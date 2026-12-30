@@ -69,10 +69,8 @@ struct Slbell {
     weaken: Option<(f64, f64)>,
 }
 
-/// Enemies her aura affects: body in her current range, visible, targetable and not devices.
-fn covered(battle: &Battle, i: usize, j: usize) -> bool {
-    let x = &battle.actors()[j];
-    x.is_enemy() && x.alive && !x.hidden && !x.device && !x.is_target_free() && battle.in_current_range(i, j)
+fn covered(battle: &mut Battle, i: usize, aura: &'static str, on: bool) -> Vec<usize> {
+    battle.aura_foes(i, aura, on, |e| !e.device && !e.is_target_free())
 }
 
 /// One frame of the skill aura, held while she is up and the skill runs. Each 初雪 applies her own
@@ -84,8 +82,9 @@ fn skill_aura(battle: &mut Battle, i: usize) {
     let (key, m) = (c.key, c.skill_mods.clone());
     let a = &battle.actors()[i];
     let on = a.alive && !a.hidden && a.active;
+    let foes = covered(battle, i, key, on);
     let enemies: Vec<usize> = (0..battle.actors().len()).filter(|&j| battle.actors()[j].is_enemy()).collect();
-    battle.lease_aura(enemies, key, None, Some(i), |b, j| on && covered(b, i, j), || {
+    battle.lease_aura(enemies, key, None, Some(i), |_, j| foes.contains(&j), || {
         let mut buff = Buff::new(key, m.clone());
         buff.source = Some(i);
         buff
@@ -105,17 +104,21 @@ fn fragile_aura(battle: &mut Battle, i: usize) {
     }
     let holder = &battle.actors()[i];
     let on = holder.alive && !holder.hidden;
+    let foes = covered(battle, i, "slbell:fragile", on);
+    first_aura(battle, i, "slbell:fragile", &foes);
     let enemies: Vec<usize> = (0..battle.actors().len()).filter(|&j| battle.actors()[j].is_enemy()).collect();
     battle.lease_status(enemies, Status::Fragile, i, value, |b, j| {
-        on && covered(b, i, j) && b.actors()[j].hp_ratio() < thr
+        b.actors()[j].buff("slbell:fragile").is_some_and(|p| p.source == Some(i))
+            && b.actors()[j].hp_ratio() < thr
     });
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_main_attack_hit.on(0, false, |b, unit, target, _| {
-        if let Some((value, duration)) = b.actors()[unit]
-            .unit_config::<Slbell>()
-            .and_then(|c| c.weaken)
+    hooks.on_damage_output.from_kit::<Slbell>(0, false, |b, target, hit, _| {
+        if let Some(unit) = hit.source
+            && let Some((value, duration)) = b.actors()[unit]
+                .unit_config::<Slbell>()
+                .and_then(|c| c.weaken)
         {
             let mut event = StatusEvent::new(Status::Weaken, duration);
             event.value = Some(value);

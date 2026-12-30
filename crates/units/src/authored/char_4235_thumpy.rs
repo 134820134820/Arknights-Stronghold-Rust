@@ -1,3 +1,5 @@
+use simcore_engine::engine::Cadence;
+use simcore_engine::engine::Schedule;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -11,6 +13,7 @@ pub(super) const SKILLS: &[&str] = &["skchr_thumpy_1", "skchr_thumpy_2", "skchr_
 const GLUE_TRIGGER: &[[i32; 2]] = &[[0, 0], [0, 1], [1, 1], [-1, 1], [0, 2]];
 const BELT_TRIGGER: &[[i32; 2]] = &[[0, 0], [0, 1], [0, 2], [0, 3], [0, 4]];
 const FOAM_CONTACT: f64 = 12. / 30.;
+const FOAM_SWITCH: f64 = 7. / 30.;
 const SOLE: &str = "talent:thumpy:sole";
 const BARRIER: &str = "talent:thumpy:barrier";
 const BELT_BREAK: &str = "skill:thumpy:beltBreak";
@@ -49,9 +52,11 @@ struct Kit {
 struct State {
     marks: HashSet<usize>,
     area: Option<Rc<Area>>,
-    acc: f64,
+    contact_age: f64,
     started: bool,
-    next: std::collections::BTreeMap<(usize, u32), f64>,
+    gripping: bool,
+    gripped: Vec<usize>,
+    next: std::collections::BTreeMap<(usize, u32), Schedule>,
 }
 
 #[derive(Debug, Default)]
@@ -97,6 +102,15 @@ pub(super) fn configure(
         if value != 0. && (key != "blockCnt" || mode == Mode::Belt) {
             push_mod(&mut s.mods, key, value);
         }
+    }
+    if mode == Mode::Glue {
+        u.install_owned_hooks = Some(|b, unit| {
+            let k = cfg(b, unit).unwrap();
+            b.hooks_mut().on_damage_landing.ally_element(
+                unit, DamageType::Phys, "erosion", k.rider, "thumpy:glue",
+                move |b, source, j, _| b.actors()[source].is_operator() && glued(b, unit, j),
+            );
+        });
     }
     u.kit_config = Some(std::sync::Arc::new(Kit {
         mode,
@@ -182,32 +196,44 @@ fn due(b: &mut Battle, unit: usize, k: Kit, targets: &mut Vec<usize>) {
     next.retain(|&(id, seq), _| targets.contains(&id) && b.actors()[id].deployment() == seq);
     targets.retain(|&id| {
         let key = (id, b.actors()[id].deployment());
-        let first = !next.contains_key(&key);
-        let due = next.entry(key).or_insert(now);
-        if now + 1e-9 < *due {
-            return false;
-        }
-        *due += k.interval;
-        if first && k.mode == Mode::Glue {
-            *due -= dt;
-        }
-        true
+        let origin = if k.mode == Mode::Glue { now - dt } else { now };
+        next.entry(key).or_insert_with(|| Cadence::immediate(k.interval).starting(origin)).due(now)
     });
     b.actor_mut(unit).content_mut().get_or_default::<State>().next = next;
 }
 
+fn glued(b: &Battle, unit: usize, id: usize) -> bool {
+    let e = &b.actors()[id];
+    let Some(s) = b.actors()[unit].content().get::<State>() else { return false };
+    s.gripping && e.blocker() == Some(unit)
+        || s.started
+            && !e.is_flying()
+            && s.area.as_ref().is_some_and(|area| e.overlaps_tiles(&area.tiles, TileCoverage::Occupied))
+}
+
+/// Refresh the effects on all blocked enemies when the block list changes. Each effect triggers immediately.
+fn regrip(b: &mut Battle, unit: usize, area: &Area, coverage: TileCoverage) {
+    let mut held = b.actors()[unit].blocked_enemies().to_vec();
+    held.retain(|&id| !b.actors()[id].overlaps_tiles(&area.tiles, coverage));
+    let s = b.actor_mut(unit).content_mut().get_or_default::<State>();
+    if s.gripped != held {
+        s.next.retain(|(id, _), _| !held.contains(id));
+        s.gripped = held;
+    }
+}
+
 fn pulse(b: &mut Battle, unit: usize, k: Kit, area: &Area) {
     if k.mode == Mode::Glue {
+        regrip(b, unit, area, TileCoverage::Occupied);
         let mut targets: Vec<_> = (0..b.actors().len())
             .filter(|&id| {
                 let e = &b.actors()[id];
                 e.is_enemy()
                     && e.alive
                     && !e.hidden
-                    && !e.is_flying()
                     && !e.stealthed()
                     && !e.flag(Flag::Invulnerable)
-                    && e.overlaps_tiles(&area.tiles, TileCoverage::Occupied)
+                    && glued(b, unit, id)
             })
             .collect();
         due(b, unit, k, &mut targets);
@@ -221,6 +247,7 @@ fn pulse(b: &mut Battle, unit: usize, k: Kit, area: &Area) {
             }
         }
     } else {
+        regrip(b, unit, area, TileCoverage::Collider);
         let mut targets = b.enemies_on_tiles(&area.tiles, TileCoverage::Collider, false);
         for &id in b.actors()[unit].blocked_enemies() {
             let e = &b.actors()[id];
@@ -241,10 +268,12 @@ fn pulse(b: &mut Battle, unit: usize, k: Kit, area: &Area) {
 }
 
 fn pulse_hit(b: &mut Battle, unit: usize, target: usize, k: Kit, glue: bool) {
-    let mut hit = DamageEvent::new(
+    let mut hit = DamageEvent::classified(
         Some(unit),
         DamageType::Phys,
         b.actors()[unit].attack() * k.scale,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
     );
     hit.is_skill = true;
     hit.ignore_select = glue;
@@ -292,20 +321,6 @@ fn carry(b: &mut Battle, k: Kit, area: &Area) {
     }
 }
 
-fn erosion(b: &mut Battle, unit: usize, target: usize, ratio: f64, tags: Vec<&'static str>) {
-    if ratio <= 0. {
-        return;
-    }
-    let mut hit = DamageEvent::new(
-        Some(unit),
-        DamageType::Element,
-        b.actors()[unit].attack() * ratio,
-    );
-    hit.element = Some("erosion");
-    hit.tags = tags;
-    b.deal_damage(target, hit);
-}
-
 fn stack(
     b: &mut Battle,
     actor: usize,
@@ -349,7 +364,7 @@ pub(super) fn install(h: &mut Hooks) {
                 .clear();
         }
     });
-    h.on_main_attack_hit.on(0, false, |b, unit, target, hit| {
+    h.on_attack_buffs.on(0, false, |b, unit, target, hit| {
         let Some(k) = cfg(b, unit) else { return };
         if k.mode == Mode::Push
             && hit.is_skill()
@@ -387,9 +402,10 @@ pub(super) fn install(h: &mut Hooks) {
         state.area = Some(Rc::new(area));
         // The belt first acts after 0.5 s.
         state.started = false;
+        state.gripping = false;
+        state.gripped.clear();
         state.next.clear();
-        // Foam: the strike at frame 7 plus the spread, first contact at frame 12; the opening frame ticks too.
-        state.acc = if k.mode == Mode::Belt { k.interval - 0.5 } else { k.interval - FOAM_CONTACT - dt };
+        state.contact_age = if k.mode == Mode::Belt { 0. } else { -dt };
     });
     h.on_skill_tick.on_kit::<Kit>(|b, unit, _| {
         if let Some(k) = cfg(b, unit).filter(|k| k.mode != Mode::Push) {
@@ -418,7 +434,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_damaged
-        .on(10, false, |b, source, target, kind, amount, _, _| {
+        .from_kit::<Kit>(10, false, |b, source, target, kind, amount, _, _| {
             if let Some(unit) = source.filter(|&i| cfg(b, i).is_some())
                 && amount > 0.
                 && kind != DamageType::Element
@@ -433,7 +449,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         });
     h.on_damaged
-        .on(-10, false, |b, source, target, kind, amount, _, _| {
+        .from_kit::<Kit>(-10, false, |b, source, target, kind, amount, _, _| {
             let Some(unit) = source else { return };
             let Some(k) = cfg(b, unit) else { return };
             let e = &b.actors()[target];
@@ -446,34 +462,7 @@ pub(super) fn install(h: &mut Hooks) {
                     b.actor_mut(target).put(lock);
                 }
             } else {
-                erosion(b, unit, target, k.ratio, vec!["talent", "thumpy:theory"]);
-            }
-        });
-    h.on_damaged
-        .on(0, false, |b, source, target, kind, amount, _, _| {
-            let Some(source) = source.filter(|&i| b.actors()[i].is_operator()) else {
-                return;
-            };
-            let e = &b.actors()[target];
-            if kind != DamageType::Phys
-                || amount <= 0.
-                || !e.is_enemy()
-                || e.is_flying()
-                || e.hp() <= 0.
-            {
-                return;
-            }
-            for unit in 0..b.actors().len() {
-                let a = &b.actors()[unit];
-                if unit == source || !a.alive || a.hidden {
-                    continue;
-                }
-                if let Some(k) = cfg(b, unit).filter(|k| k.mode == Mode::Glue && k.rider > 0.)
-                    && let Some(area) = a.content().get::<State>().and_then(|s| s.area.as_ref())
-                    && b.actors()[target].overlaps_tiles(&area.tiles, TileCoverage::Occupied)
-                {
-                    erosion(b, unit, target, k.rider, vec!["skill", "thumpy:glue"]);
-                }
+                b.add_element(unit, target, "erosion", k.ratio, vec!["talent", "thumpy:theory"]);
             }
         });
     h.on_element_burst.on(0, false, |b, _, _, target, element| {
@@ -543,11 +532,13 @@ fn run_area(b: &mut Battle, unit: usize, k: Kit) {
         return;
     };
     if !state.started {
-        state.acc += dt;
-        if state.acc + 1e-9 < k.interval {
+        state.contact_age += dt;
+    let start = if k.mode == Mode::Belt { 0.5 } else { FOAM_CONTACT };
+    state.started = state.contact_age + 1e-9 >= start;
+    state.gripping = k.mode == Mode::Glue && state.contact_age + 1e-9 >= FOAM_SWITCH;
+        if !state.started && !state.gripping {
             return;
         }
-        state.started = true;
     }
     if k.mode == Mode::Belt {
         carry(b, k, &area);

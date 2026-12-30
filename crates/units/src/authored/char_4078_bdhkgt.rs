@@ -1,7 +1,8 @@
 // Operator skill and module implementation for char_4078_bdhkgt.
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackPath, Buff, DamageEvent};
+use simcore_engine::engine::{Buff};
 
 pub(super) const SKILLS: &[&str] = &["skchr_bdhkgt_1", S2];
 const S2: &str = "skchr_bdhkgt_2";
@@ -49,8 +50,6 @@ pub(super) fn configure(
         push_mod(&mut skill.mods, "aspd", n(bb, "attack_speed", 0.));
         None
     };
-    // The normal and S1 projectiles share the speed and circle radius.
-    unit.profile.projectile = Projectile::Chakram;
     unit.profile.splash_radius = 1.;
     let penetration = n(&d["traitBb"], "def_penetrate_fixed", 0.);
     if penetration > 0. {
@@ -135,7 +134,7 @@ impl Wheel {
             .set_skill_time_left(Some(flight + self.duration + 0.9));
         let mut ready = std::collections::BTreeMap::new();
         let deployment = b.actors()[i].deployment();
-        b.every_owned_effect(i, dt, false, move |b| {
+        b.schedule_periodic(Cadence::delayed(dt), Some(i), move |b| {
             let now = b.time();
             let elapsed = now - start;
             if elapsed >= flight + self.duration || b.actors()[i].deployment() != deployment {
@@ -143,25 +142,17 @@ impl Wheel {
             }
             let d = (elapsed * SPEED).min(distance);
             let point = (x + f64::from(dx) * d, y + f64::from(dy) * d);
-            // The wheel ignores camouflage; the caster's own targeting does not.
-            for j in 0..b.actors().len() {
-                let target = &b.actors()[j];
-                if !target.is_enemy()
-                    || !target.alive
-                    || target.hidden
-                    || target.flag(simcore_engine::engine::Flag::Untargetable)
-                    || !target.overlaps_circle(point.0, point.1, self.radius)
-                {
-                    continue;
-                }
+            for j in b.foes_overlapping_circle(point, self.radius) {
                 if ready.get(&j).is_some_and(|&time| now + 1e-9 < time) {
                     continue;
                 }
                 ready.insert(j, now + self.interval);
-                let mut hit = DamageEvent::new(Some(i), DamageType::Phys, damage);
+                let mut hit = b.unit_attack(i).damage(
+                    DamageType::Phys, damage,
+                    DamagePath::Ranged,
+                    AttackType::Normal,
+                );
                 hit.is_skill = true;
-                hit.is_attack = true;
-                hit.path = Some(AttackPath::Ranged);
                 b.deal_damage(j, hit);
                 if b.actors()[j].alive {
                     let mut slow = Buff::new("bdhkgt:s2-slow", json!({"moveMul":1.+self.slow}));

@@ -1,3 +1,4 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -196,15 +197,17 @@ fn cast(b: &mut Battle, i: usize, tile: Tile, c: Leizi, accuse: bool) {
         } else {
             "leizi2:thunder"
         };
-        for j in b.enemies_on_tiles(&[tile], TileCoverage::Collider, true) {
+        for j in b.enemies_on_tiles(&[tile], TileCoverage::Occupied, true) {
             let a = &b.actors()[i];
             if !b.actors()[j].alive || b.actors()[j].flag(Flag::Sleep) {
                 continue;
             }
-            let mut hit = DamageEvent::new(
+            let mut hit = DamageEvent::classified(
                 Some(i),
                 DamageType::Arts,
                 a.attack() * scale * a.mul(Attr::AtkScaleMul),
+                DamagePath::NotApplicable,
+                AttackType::Normal,
             );
             hit.tags = vec!["talent", tag];
             b.deal_damage(j, hit);
@@ -277,14 +280,18 @@ fn tick_currents(b: &mut Battle, i: usize, c: Leizi) {
         if tile != tile_at(current.point)
             && (!b.battlefield().inside(tile)
                 || b.battlefield().terrain_high(tile)
-                || tile == a.tile())
+                || b.ally_indices().any(|k| {
+                    let other = &b.actors()[k];
+                    other.tile() == tile && other.alive && !other.hidden
+                        && other.unit_config::<Leizi>().is_some() && !other.flag(Flag::Liftoff)
+                }))
         {
             current.direction = (-dr, -dc);
         } else {
             current.point = next;
         }
         let active = b.actors()[i].active;
-        for j in b.enemies_on_tiles(&[tile_at(current.point)], TileCoverage::Collider, false) {
+        for j in b.enemies_on_tiles(&[tile_at(current.point)], TileCoverage::Occupied, false) {
             let now = b.time();
             if !b.actors()[j].alive
                 || b.actors()[j].flag(Flag::Sleep)
@@ -298,10 +305,12 @@ fn tick_currents(b: &mut Battle, i: usize, c: Leizi) {
             // The re-hit interval is tracked per enemy and only within this current.
             current.last_hits.insert(j, now);
             let a = &b.actors()[i];
-            let mut hit = DamageEvent::new(
+            let mut hit = DamageEvent::classified(
                 Some(i),
                 DamageType::Arts,
                 a.attack() * c.current_scale * a.mul(Attr::AtkScaleMul),
+                DamagePath::NotApplicable,
+                AttackType::Normal,
             );
             hit.is_skill = true;
             hit.tags = vec!["skill", "leizi2:current"];
@@ -335,10 +344,12 @@ fn strike_arms(b: &mut Battle, i: usize, scale: f64) {
             let arm = [[0, 0], [dr, dc], [2 * dr, 2 * dc], [3 * dr, 3 * dc]];
             for target in b.grid_targets_unsorted(i, &arm, true) {
                 let a = &b.actors()[i];
-                let mut damage = DamageEvent::new(
+                let mut damage = DamageEvent::classified(
                     Some(i),
                     DamageType::Phys,
                     a.attack() * scale * a.mul(Attr::AtkScaleMul),
+                    DamagePath::Melee,
+                    AttackType::Normal,
                 );
                 damage.is_skill = true;
                 damage.tags = vec!["skill", "leizi2:s1"];
@@ -361,8 +372,7 @@ fn deploy(b: &mut Battle, i: usize, _: bool) {
     }
     let seq = b.actors()[i].deployment();
     let mut counts = BTreeMap::new();
-    // Tiles are counted every 31/30 s, in the order of her current range.
-    b.every_owned_effect(i, 31. / 30., false, move |b| {
+    b.schedule_periodic(Cadence::delayed(31. / 30.), Some(i), move |b| {
         let a = &b.actors()[i];
         if !a.alive || a.hidden || a.deployment() != seq {
             return false;
@@ -402,6 +412,17 @@ fn land(b: &mut Battle, i: usize, skill: &SkillContent) {
     let a = b.actor_mut(i);
     a.remove(LIFTOFF);
     a.content_mut().insert(LandUntil(until));
+    let seq = a.deployment();
+    if landing > 0. {
+        let mode = if skill.id == S2 { 4 } else { 7 };
+        b.after_effect(landing, false, move |b| {
+            let a = &b.actors()[i];
+            if a.alive && a.active && a.deployment() == seq {
+                b.switch_attack_mode(i, mode);
+            }
+        });
+    }
+    let a = b.actor_mut(i);
     if c.skill_multiplier != 1. {
         a.put(Buff::new(
             SKILL_UP,
@@ -426,6 +447,7 @@ fn take_off(b: &mut Battle, i: usize, emits: bool) {
         b.after_effect(c.takeoff, false, move |b| {
             if b.actors()[i].deployment() == seq {
                 lift(b, i);
+                b.switch_attack_mode(i, 0);
             }
         });
     }
@@ -521,7 +543,7 @@ pub(super) fn install(h: &mut Hooks) {
             });
         }
     });
-    h.on_attack_landed.on(0, false, |b, i, point, _| {
+    h.on_live_attack_landed.on(0, false, |b, i, point, _| {
         let a = &b.actors()[i];
         if a.active && a.skill_definition().is_some_and(|k| k.id == S3) {
             launch_currents(b, i, point);

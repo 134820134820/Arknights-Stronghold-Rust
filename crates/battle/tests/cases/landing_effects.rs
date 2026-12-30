@@ -5,7 +5,7 @@ use super::bench_entry::{REDEPLOYED, enter_fully, joined, kazimierz_spec, knock_
 use crate::support;
 
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, DamageEvent, SkillActivation, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, SkillActivation, SpGainOptions, SpSource};
 use simcore_model::combat::DamageType;
 use std::collections::BTreeMap;
 
@@ -137,7 +137,7 @@ fn hits(b: &mut Battle, unit: usize) -> [String; 2] {
     let enemy = super::bench_entry::foe(b).unwrap();
     [DamageType::Phys, DamageType::Arts].map(|kind| {
         let before = b.actors()[enemy].hp();
-        b.deal_damage(enemy, DamageEvent::new(Some(unit), kind, 1000.));
+        b.deal_damage(enemy, crate::support::ordinary_damage(Some(unit), kind, 1000.));
         format!("{:.3} {}", before - b.actors()[enemy].hp(), b.dump()["actors"][enemy]["burn"])
     })
 }
@@ -287,7 +287,7 @@ fn map_medics_do_not_take_what_is_for_elite_pieces() {
     });
     assert_eq!(mods(&b, i, "band:band_weakness:attributes"), Value::Null);
     assert_ne!(mods(&b, 0, "band:band_weakness:attributes"), Value::Null);
-    assert!(b.unit_hit_modifiers(i).weak_enemy_hit, "以弱击伤 covers every character");
+    assert!(b.unit_hit_modifiers(i).weak_damage, "以弱击伤 covers every character");
     support::step(&mut b).unwrap();
 
     let (b, i) = with_medic(TOUCH, |side| {
@@ -355,9 +355,9 @@ fn neighbour_and_range_bonds_reach_map_medics() {
     let (b, i) = beside("chess_char_1_13_a", 9, 3, skillful);
     assert_eq!(mods(&b, i, "bond:skillfulShip"), Value::Null);
     let (b, i) = beside("chess_char_4_26_a", 10, 3, bond("docShip", 2, 0));
-    assert_ne!(mods(&b, i, "bond:doc:res"), Value::Null);
+    assert_ne!(mods(&b, i, "protect"), Value::Null);
     let (b, i) = beside("chess_char_4_26_a", 10, 3, bond("docShip", 1, 0));
-    assert_eq!(mods(&b, i, "bond:doc:res"), Value::Null);
+    assert_eq!(mods(&b, i, "protect"), Value::Null);
 }
 
 #[test]
@@ -458,6 +458,40 @@ fn four_sui_with_the_last_one_from_the_hand_wake_shus_talent() {
     }
     let (b, unit) = squad_talent(&[shu, sui[0], sui[1], sui[2]], PLAIN, true);
     assert_eq!(mods(&b, unit, "talent:shu:sui"), json!({"atkPct":0.12}), "the talent covers any operator who joins");
+}
+
+/// The deck counts its Sui once, board and hand together: whoever waits in the hand, Shu included, counts at once.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn sui_in_the_hand_count_for_shus_talent_from_the_opening() {
+    let (shu, yu, dusk) = ("chess_char_5_05_a", "chess_char_4_07_a", "chess_char_6_17_a");
+    let holds = |board: &[&str], hand: &[&str]| {
+        let mut spec = spec(PLAIN, &[], false, |_| {});
+        let side = &mut spec["players"][0];
+        side["units"] = json!(
+            board
+                .iter()
+                .enumerate()
+                .map(|(i, id)| json!({"uid":i + 1,"kind":"chess","chessId":id,"row":9,"col":3 + i,"dir":"LEFT","items":[]}))
+                .collect::<Vec<_>>()
+        );
+        side["bench"] = json!(
+            hand.iter()
+                .enumerate()
+                .map(|(i, id)| json!({"uid":i + 20,"kind":"chess","chessId":id,"items":[],"idx":i,"bonds":["yanShip"]}))
+                .collect::<Vec<_>>()
+        );
+        let b = start(&spec);
+        let units: Vec<_> = (1..=board.len()).map(|uid| joined(&b, uid).unwrap()).collect();
+        let atk = units.iter().all(|&i| mods(&b, i, "talent:shu:sui") == json!({"atkPct":0.12}));
+        let sp = units.iter().all(|&i| b.actors()[i].buffs().iter().any(|f| f.key == "talent:shu:suiSp"));
+        assert_eq!(atk, sp);
+        atk
+    };
+    assert!(holds(&[PLAIN, shu, yu], &[dusk, yu]));
+    assert!(holds(&[PLAIN, yu], &[shu, dusk, yu]));
+    assert!(!holds(&[PLAIN, shu, yu], &[dusk]));
+    assert!(!holds(&[PLAIN, yu, dusk], &[yu, dusk]), "no Shu in the deck");
 }
 
 #[test]
@@ -663,8 +697,9 @@ fn a_piece_from_the_hand_gives_and_takes_every_aura_as_it_lands() {
                             // switcher's fall: only who has it is compared.
                             mods.clear();
                         }
-                        // 魔王's motes are bodies in flight, not an aura: one frame shifts the first contact.
-                        key != "cetsyr:mote:"
+                        // 凛御银灰's opening gift is for those who deploy after her.
+                        // 魔王's motes travel to their targets, so a single frame shifts first contact.
+                        key != "cetsyr:mote:" && key != "svash2:open"
                     });
                 }
                 assert_eq!(open, late, "{neighbour} beside {piece}, frame {frames}");

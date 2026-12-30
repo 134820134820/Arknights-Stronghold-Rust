@@ -1,4 +1,5 @@
 use super::*;
+use simcore_engine::engine::{Battle, DeathReason};
 
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<(), String> {
     let buff = ctx.buff;
@@ -8,8 +9,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
         let start_dead = enabled(&p["start_dead"]);
         let left = p["max_respawn_cnt"]
             .as_i64()
-            .ok_or_else(|| unsupported("command revive count", tag))?
-            + i64::from(start_dead);
+            .ok_or_else(|| unsupported("command revive count", tag))?;
         if left > 0 {
             effects.add_hook(ReviveOnExit::guaranteed(12, Some(unit), left));
         }
@@ -18,6 +18,13 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
         }
     }
     Ok(())
+}
+
+fn rebuild(b: &mut Battle, unit: usize) {
+    if b.actors()[unit].is_alive() {
+        b.retreat(unit, DeathReason::Raid, false, false);
+        b.redeploy_operator(unit, None, None);
+    }
 }
 
 pub(super) fn install_hooks(hooks: &mut Hooks) {
@@ -29,7 +36,7 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
                 })
                 .collect();
             for unit in exits {
-                b.knock_out(unit);
+                rebuild(b, unit);
             }
         }));
     });

@@ -2,7 +2,7 @@
 use crate::support;
 use crate::trait_field::{advance, build, cast, spec, unit, wait_enemies};
 use serde_json::json;
-use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, StatusEvent};
+use simcore_engine::engine::{Attr, Battle, Buff, StatusEvent};
 use simcore_model::combat::{DamageType, Status};
 
 /// `chess` on (10,3) facing right with one enemy on `tile`, its skill cast when `live`.
@@ -114,7 +114,7 @@ fn blaze_counts_bursts_in_her_base_range_during_s3() {
 }
 
 fn burn(b: &mut Battle, enemy: usize) {
-    let mut gauge = DamageEvent::new(Some(0), DamageType::Element, 5000.);
+    let mut gauge = crate::support::ordinary_damage(Some(0), DamageType::Element, 5000.);
     gauge.element = Some("burn");
     b.deal_damage(enemy, gauge);
 }

@@ -1,5 +1,6 @@
+use simcore_engine::engine::Cadence;
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, Buff, BuffTicker, DamageEvent};
+use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent};
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_aosta_2"];
 
@@ -23,6 +24,7 @@ pub(super) fn configure(
         grid(&d["traitRange"]).ok_or("aosta trait front grid missing")?,
         n(&d["traitBb"], "atk_scale", 1.5),
     ));
+    unit.install_owned_hooks = Some(|b, i| hold_front(b, i, |_| true));
     attack_bonus(skill, bb);
     if skill.id == SKILLS[1] {
         skill.attack.enabled = true;
@@ -45,15 +47,18 @@ fn pulse(battle: &mut Battle, target: usize, buff: &Buff) {
         return;
     }
     let mut damage =
-        DamageEvent::sourceless(DamageType::Arts, buff.ticker.as_ref().unwrap().data, None, buff.source);
-    damage.attack_type = AttackType::Buff;
+        DamageEvent::classified_sourceless(
+            DamageType::Arts, buff.ticker.as_ref().unwrap().data, None, buff.source,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
+        );
     damage.is_skill = true;
     damage.tags = vec!["aosta:bleed", "dot"];
     battle.deal_damage(target, damage);
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_damage_hit.on(0, false, |battle, target, damage| {
+    hooks.on_damage_hit.from_kit::<Aosta>(0, false, |battle, target, damage| {
         let Some(source) = damage.source else { return };
         let Some(config) = battle.actors()[source].unit_config::<Aosta>() else {
             return;
@@ -61,12 +66,11 @@ pub(super) fn install(hooks: &mut Hooks) {
         let actor = &battle.actors()[target];
         if config.bleed > 0.0
             && config.duration > 0.0
-            && damage.is_attack
+            && damage.is_attack()
             && !damage.off_target
             && !damage.tags.contains(&"chain")
             && actor.is_enemy()
             && actor.alive
-            && actor.blocker().is_none()
         {
             // A refreshed bleed keeps its first source but takes the new values.
             let mut buff = Buff::new("aosta:bleed", Value::Null);
@@ -84,17 +88,12 @@ pub(super) fn install(hooks: &mut Hooks) {
             } else {
                 1.0
             };
-            buff.ticker = Some(BuffTicker {
-                interval: 1.,
-                acc: 0.,
-                data: attacker.s.atk * config.bleed * scale,
-                tick: pulse,
-            });
+            buff.ticker = Some(Cadence::delayed(1.).ticker(attacker.s.atk * config.bleed * scale, pulse));
             battle.actor_mut(target).extend_periodic(buff);
         }
     });
     hooks
-        .on_attack_hit
+        .on_attack_buffs
         .on(0, false, |battle, source, target, impact| {
             if let Some(config) = battle.actors()[source].unit_config::<Aosta>() {
                 if impact.is_skill() && config.bind > 0.0 {

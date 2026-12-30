@@ -17,14 +17,9 @@ const LISTENER: f64 = 0.3;
 #[derive(Debug)]
 struct Facing {
     direction: f64,
-    /// Time on the facing check, restarted as each form begins; the first check comes after one interval.
-    elapsed: f64,
-    /// Whether the shield is on its back rather than in front (how it starts).
+    elapsed: Beat,
     back: bool,
-    /// Time toward the next Show cast while the shield is on its back; the first comes after one interval.
-    show: f64,
-    /// Position last frame, and the horizontal direction of the last move: none before the first move or when that
-    /// move was almost vertical (|dy| above 0.992 of its length).
+    show: Beat,
     last: (f64, f64),
     move_x: Option<f64>,
 }
@@ -44,26 +39,22 @@ fn listen(battle: &mut Battle, i: usize) {
         facing.move_x = (dy.abs() / moved <= 0.992).then_some(dx.signum());
         facing.last = (x, y);
     }
-    facing.elapsed += dt;
-    if facing.elapsed < LISTENER - 1e-9 {
+    if !facing.elapsed.advance(dt, Cadence::delayed(LISTENER)) {
         return;
     }
-    facing.elapsed -= LISTENER;
     let turn = if facing.back { 1. } else { -1. };
     if facing.move_x.is_some_and(|m| m * turn == facing.direction) {
         facing.back = !facing.back;
-        facing.elapsed = 0.;
-        facing.show = 0.;
+        facing.elapsed.reset();
+        facing.show.reset();
         interrupt_casts(actor);
         return;
     }
+    let col = battle.actors()[i].tile().1;
     let mut balance: i32 = 0;
     for ally in battle.actors() {
         if !ally.is_enemy() && !ally.is_summon() && !ally.is_device() && ally.is_alive() && !ally.is_hidden() {
-            let dx = ally.position().0 - x;
-            if dx.abs() > 1e-6 {
-                balance += if dx > 0. { 1 } else { -1 };
-            }
+            balance += (ally.tile().1 - col).signum();
         }
     }
     if balance != 0 {
@@ -83,11 +74,9 @@ fn show(battle: &mut Battle, i: usize) {
     if !facing.back {
         return;
     }
-    facing.show += dt;
-    if facing.show < SHOW_INTERVAL - 1e-9 {
+    if !facing.show.advance(dt, Cadence::delayed(SHOW_INTERVAL)) {
         return;
     }
-    facing.show -= SHOW_INTERVAL;
     if !actor.can_cast_enemy_skill(now, false) {
         return;
     }
@@ -106,9 +95,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         let last = actor.position();
         actor.content_mut().insert(Facing {
             direction: -1.,
-            elapsed: 0.,
+            elapsed: Beat::default(),
             back: false,
-            show: 0.,
+            show: Beat::default(),
             last,
             move_x: None,
         });

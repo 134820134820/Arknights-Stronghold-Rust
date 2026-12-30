@@ -32,27 +32,103 @@ use std::collections::BTreeMap;
 /// The override group of 失重: one state on a unit, whoever gives it.
 pub const MASS_LOSS: &str = "mass_loss";
 
-/// The clock of one emitter's pulses on one target: the first `first` seconds after the target enters, then every
-/// `interval`.
-#[derive(Clone, Copy, Debug)]
-pub struct AuraClock {
-    pub first: f64,
-    pub interval: f64,
+pub const DEATH_IN_RANGE: &str = "death_in_range";
+
+/// The aura of whom a unit's trait marks in front of it (`UnitProfile::front_scale`).
+pub const FRONT: &str = "front";
+
+#[derive(Debug, Default)]
+struct AuraMembers(BTreeMap<&'static str, (u32, Vec<Deployment>)>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Deployment(pub(super) usize, pub(super) u32);
+
+impl Deployment {
+    pub fn live(self, b: &Battle) -> Option<usize> {
+        let a = &b.actors[self.0];
+        (a.alive && a.deployment() == self.1).then_some(self.0)
+    }
 }
 
-/// Next pulse time of each (emitter, target) pair, per aura of an owner.
+impl Battle {
+    pub fn deployed_ref(&self, i: usize) -> Deployment {
+        Deployment(i, self.actors[i].deployment())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Contact {
+    source: Option<(u32, Deployment)>,
+    target: Deployment,
+}
+
+/// The clocks of each aura of an owner.
 #[derive(Debug, Default)]
-struct AuraClocks(BTreeMap<&'static str, BTreeMap<(usize, usize), Pulse>>);
+struct AuraClocks(BTreeMap<&'static str, ContactClocks>);
+
+/// Store pulse times by emitter and target. Independent effects keep their own clocks.
+#[derive(Debug, Default)]
+pub struct ContactClocks(BTreeMap<Contact, Pulse>);
+
+impl ContactClocks {
+    pub fn due(&mut self, b: &Battle, targets: &[usize], clock: Cadence) -> Vec<usize> {
+        self.run(b.dt(), b.time(), targets.iter().map(|&j| Contact { source: None, target: b.deployed_ref(j) }), |_| clock, None)
+            .into_iter().map(|(_, j)| j).collect()
+    }
+
+    fn run(
+        &mut self,
+        dt: f64,
+        now: f64,
+        inside: impl Iterator<Item = Contact> + Clone,
+        clock: impl Fn(usize) -> Cadence,
+        state: Option<Revision>,
+    ) -> Vec<(usize, usize)> {
+        self.0.retain(|pair, _| inside.clone().any(|p| p == *pair));
+        let mut due = Vec::new();
+        for pair in inside {
+            let emitter = pair.source.map_or(pair.target.0, |(_, e)| e.0);
+            let c = clock(emitter);
+            let pulse = self.0.entry(pair).or_insert(Pulse { next: now + c.delay(), seen: None, value: None });
+            // The pulses slept through.
+            while state.is_some() && pulse.next <= now - dt + 1e-9 {
+                pulse.next += c.interval;
+            }
+            if now + 1e-9 >= pulse.next {
+                pulse.next += c.interval;
+                pulse.seen = state;
+                due.push((emitter, pair.target.0));
+            }
+        }
+        due
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Pulse {
     next: f64,
     /// What `sample_aura`'s caller read at the last pulse.
     seen: Option<Revision>,
+    value: Option<f64>,
 }
 
 impl Actor {
-    /// Out of reach of target selection: untargetable, invulnerable (a sleeper too) or invisible.
+    /// Switching modes clears the attached auras and restarts their clocks.
+    pub(super) fn detach_mode_auras(&mut self) {
+        let Some(keys) = self.unit_content().map(|c| c.mode_auras).filter(|keys| !keys.is_empty()) else {
+            return;
+        };
+        if let Some(members) = self.content_mut().get_mut::<AuraMembers>() {
+            for key in keys {
+                members.0.remove(key);
+            }
+            self.buff_seq.bump(self.is_enemy());
+        }
+        if let Some(clocks) = self.content_mut().get_mut::<AuraClocks>() {
+            clocks.0.retain(|key, _| !keys.contains(key));
+        }
+    }
+
     pub fn is_target_free(&self) -> bool {
         self.flag(Flag::Untargetable)
             || self.flag(Flag::Invulnerable)
@@ -96,6 +172,12 @@ impl Buff {
         self.override_group = Some(group);
         self
     }
+
+    /// This buff with the number its effect works with.
+    pub fn valued(mut self, value: f64) -> Self {
+        self.value = Some(value);
+        self
+    }
 }
 
 impl Battle {
@@ -128,22 +210,80 @@ impl Battle {
         Revision(self.buff_seq.allies())
     }
 
-    /// Living, shown enemies whose body is in `emitter`'s current range, in actor order; with
-    /// `skip_target_free` the target-free ones are left out.
-    pub fn aura_enemies_in_range(&self, emitter: usize, skip_target_free: bool) -> Vec<usize> {
-        self.field_foes()
-            .filter(|&(j, e)| {
-                !e.hidden
-                    && !(skip_target_free && e.is_target_free())
-                    && self.in_current_range(emitter, j)
-            })
-            .map(|(j, _)| j)
-            .collect()
+    /// Return aura members in actor order. Check `admits` only on entry. Refresh each frame, including while the aura is off.
+    pub fn aura_members(
+        &mut self,
+        owner: usize,
+        name: &'static str,
+        inside: impl Fn(&Battle, usize) -> bool,
+        admits: impl Fn(&Battle, usize) -> bool,
+    ) -> Vec<usize> {
+        let seq = self.actors[owner].deployment();
+        let before = self.actors[owner].content.get::<AuraMembers>()
+            .and_then(|m| m.0.get(name))
+            .filter(|(generation, _)| *generation == seq)
+            .map_or(&[][..], |(_, members)| members.as_slice());
+        let now: Vec<_> = (0..self.actors.len())
+            .filter(|&j| inside(self, j) && (before.contains(&self.deployed_ref(j)) || admits(self, j)))
+            .collect();
+        if !now.iter().map(|&j| self.deployed_ref(j)).eq(before.iter().copied()) {
+            let members = now.iter().map(|&j| self.deployed_ref(j)).collect();
+            self.actors[owner].content_mut().get_or_default::<AuraMembers>().0.insert(name, (seq, members));
+        }
+        now
+    }
+
+    /// Whether `owner`'s aura `name` covers `j`, as `aura_members` last found it. It covers nobody from the moment
+    /// `owner` has gone.
+    pub fn in_aura(&self, owner: usize, name: &str, j: usize) -> bool {
+        let a = &self.actors[owner];
+        if !a.alive || a.hidden {
+            return false;
+        }
+        let members = self.actors[owner].content.get::<AuraMembers>().and_then(|m| m.0.get(name));
+        members.is_some_and(|(generation, m)| *generation == a.deployment() && m.contains(&self.deployed_ref(j)))
+    }
+
+    /// `aura_members` for the enemies in `owner`'s current range, while the aura is `on`.
+    pub fn aura_foes(
+        &mut self,
+        owner: usize,
+        name: &'static str,
+        on: bool,
+        admits: impl Fn(&Actor) -> bool,
+    ) -> Vec<usize> {
+        self.aura_members(
+            owner,
+            name,
+            |b, j| {
+                let e = &b.actors[j];
+                on && e.is_enemy() && e.alive && !e.hidden && b.in_current_range(owner, j)
+            },
+            |b, j| admits(&b.actors[j]),
+        )
+    }
+
+    /// Include the owner and visible allies in reach. Skip devices and isolated allies.
+    pub fn aura_allies(
+        &mut self,
+        owner: usize,
+        name: &'static str,
+        on: bool,
+        reaches: impl Fn(&Battle, usize) -> bool,
+    ) -> Vec<usize> {
+        self.aura_members(
+            owner,
+            name,
+            |b, j| {
+                let a = &b.actors[j];
+                on && !a.is_enemy() && a.alive && !a.hidden && !a.device && reaches(b, j)
+            },
+            |b, j| j == owner || !b.actors[j].is_isolated(),
+        )
     }
 
     /// One frame of `owner`'s pulsing aura `key`. `inside` is this frame's (emitter, target) pairs in effect order, or
     /// None while the aura is off (every clock is forgotten). A pair new this frame starts its clock: due
-    /// `clock(emitter).first` after now, then every `interval`; a pair no longer inside forgets its clock. Returns the
     /// pairs due now, in `inside` order. The caller applies their effects after this returns.
     pub fn pulse_aura(
         &mut self,
@@ -151,14 +291,27 @@ impl Battle {
         key: &'static str,
         now: f64,
         inside: Option<&[(usize, usize)]>,
-        clock: impl Fn(usize) -> AuraClock,
+        clock: impl Fn(usize) -> Cadence,
     ) -> Vec<(usize, usize)> {
-        self.pulse(owner, key, now, inside, clock, None)
+        self.pulse(owner, key, now, inside.unwrap_or_default().iter().copied(), clock, None)
+    }
+
+    pub fn pulse_targets(
+        &mut self, owner: usize, key: &'static str, now: f64, targets: &[usize], clock: Cadence,
+    ) -> Vec<usize> {
+        self.pulse(owner, key, now, targets.iter().map(|&j| (owner, j)), |_| clock, None)
+            .into_iter().map(|(_, j)| j).collect()
+    }
+
+    pub fn stop_pulses(&mut self, owner: usize, key: &str) {
+        if let Some(clocks) = self.actors[owner].content_mut().get_mut::<AuraClocks>() {
+            clocks.0.remove(key);
+        }
     }
 
     /// When the first clock of `owner`'s aura `key` is due again (for `hold_timed_aura`).
     pub fn next_pulse(&self, owner: usize, key: &str) -> f64 {
-        self.pulse_clocks(owner, key).map(|p| p.next).fold(ON_CHANGE, f64::min)
+        self.pulse_clocks(owner, key).map(|(_, p)| p.next).fold(ON_CHANGE, f64::min)
     }
 
     /// `pulse_aura` for pulses that only read what `state` numbers and hold what follows from it: a pulse in the same
@@ -168,23 +321,52 @@ impl Battle {
         &mut self,
         owner: usize,
         key: &'static str,
-        now: f64,
-        inside: Option<&[(usize, usize)]>,
-        clock: impl Fn(usize) -> AuraClock,
-        state: Revision,
-    ) -> (Vec<(usize, usize)>, f64) {
-        let due = self.pulse(owner, key, now, inside, clock, Some(state));
-        let next = self
-            .pulse_clocks(owner, key)
-            .filter(|p| !self.unmoved(p.seen, state))
-            .map(|p| p.next)
-            .fold(ON_CHANGE, f64::min);
-        (due, next)
+        targets: &[usize],
+        clock: Cadence,
+        mut sample: impl FnMut(&mut Battle, usize) -> f64,
+    ) -> (BTreeMap<usize, f64>, f64) {
+        let state = self.revision();
+        let pairs = targets.iter().map(|&j| (owner, j));
+        let due = self.pulse(owner, key, self.time(), pairs, |_| clock, Some(state));
+        for (_, j) in due {
+            let contact = self.aura_contact(owner, owner, j);
+            let value = sample(self, j);
+            if let Some(pulse) = self.actors[owner].content_mut().get_mut::<AuraClocks>()
+                .and_then(|clocks| clocks.0.get_mut(key))
+                .and_then(|active| active.0.get_mut(&contact))
+            {
+                pulse.value = Some(value);
+            }
+        }
+        let mut next = ON_CHANGE;
+        let mut held = BTreeMap::new();
+        for (j, pulse) in self.pulse_clocks(owner, key) {
+            if !self.unmoved(pulse.seen, state) {
+                next = next.min(pulse.next);
+            }
+            if let Some(value) = pulse.value {
+                held.insert(j, value);
+            }
+        }
+        (held, next)
     }
 
-    fn pulse_clocks(&self, owner: usize, key: &str) -> impl Iterator<Item = &Pulse> {
+    fn aura_contact(&self, owner: usize, source: usize, target: usize) -> Contact {
+        Contact {
+            source: Some((self.actors[owner].deployment(), self.deployed_ref(source))),
+            target: self.deployed_ref(target),
+        }
+    }
+
+    fn pulse_clocks(&self, owner: usize, key: &str) -> impl Iterator<Item = (usize, &Pulse)> {
         let clocks = self.actors[owner].content.get::<AuraClocks>();
-        clocks.and_then(|c| c.0.get(key)).into_iter().flat_map(|mine| mine.values())
+        clocks.and_then(|c| c.0.get(key)).into_iter().flat_map(|mine| &mine.0)
+            .filter_map(move |(contact, pulse)| {
+                let (generation, emitter) = contact.source?;
+                (self.actors[owner].deployment() == generation
+                    && self.deployed_ref(emitter.0) == emitter
+                    && self.deployed_ref(contact.target.0) == contact.target).then_some((contact.target.0, pulse))
+            })
     }
 
     fn pulse(
@@ -192,34 +374,22 @@ impl Battle {
         owner: usize,
         key: &'static str,
         now: f64,
-        inside: Option<&[(usize, usize)]>,
-        clock: impl Fn(usize) -> AuraClock,
+        inside: impl Iterator<Item = (usize, usize)> + Clone,
+        clock: impl Fn(usize) -> Cadence,
         state: Option<Revision>,
     ) -> Vec<(usize, usize)> {
         let dt = self.dt();
         let clocks = self.actors[owner]
             .content_mut()
             .get_or_default::<AuraClocks>();
-        let Some(inside) = inside else {
+        if inside.clone().next().is_none() {
             clocks.0.remove(key);
             return Vec::new();
         };
-        let mine = clocks.0.entry(key).or_default();
-        mine.retain(|pair, _| inside.contains(pair));
-        let mut due = Vec::new();
-        for &pair in inside {
-            let c = clock(pair.0);
-            let pulse = mine.entry(pair).or_insert(Pulse { next: now + c.first, seen: None });
-            // The pulses slept through.
-            while state.is_some() && pulse.next <= now - dt + 1e-9 {
-                pulse.next += c.interval;
-            }
-            if now + 1e-9 >= pulse.next {
-                pulse.next += c.interval;
-                pulse.seen = state;
-                due.push(pair);
-            }
-        }
+        let mut active = std::mem::take(clocks.0.entry(key).or_default());
+        let contacts = inside.map(|(source, target)| self.aura_contact(owner, source, target));
+        let due = active.run(dt, now, contacts, clock, state);
+        self.actors[owner].content_mut().get_or_default::<AuraClocks>().0.insert(key, active);
         due
     }
 
@@ -412,6 +582,20 @@ impl Battle {
         self.hold_own_buff(i, key, mods.map(|mods| Buff::new(key, mods)));
     }
 
+    /// Apply stat bonuses to a living unit according to its current blocking state.
+    pub fn block_stats<const N: usize>(
+        &mut self,
+        i: usize,
+        key: &'static str,
+        grant: impl Fn(bool) -> Option<[(Attr, f64); N]> + 'static,
+    ) {
+        self.hold_block_aura_on(i, Watch::ANYONE, move |b| {
+            let a = &b.actors[i];
+            let stats = if a.is_alive() { grant(a.is_blocking()) } else { None };
+            b.hold_stats(i, key, stats);
+        });
+    }
+
     /// `hold_own` for one or two numbers, compared without building the buff.
     pub fn hold_stats<const N: usize>(&mut self, i: usize, key: &str, stats: Option<[(Attr, f64); N]>) {
         let old = self.actors[i].buff(key);
@@ -521,19 +705,26 @@ impl Battle {
         &mut self,
         owner: usize,
         candidates: impl IntoIterator<Item = usize>,
+        event: StatusEvent,
+        wants: impl Fn(&Battle, usize) -> bool,
+    ) {
+        let mut leases = std::mem::take(self.actors[owner].content_mut().get_or_default::<StatusLeases>());
+        self.update_status_leases(&mut leases, Some(owner), candidates, event, wants);
+        *self.actors[owner].content_mut().get_or_default::<StatusLeases>() = leases;
+    }
+
+    pub fn update_status_leases(
+        &mut self,
+        leases: &mut StatusLeases,
+        source: Option<usize>,
+        candidates: impl IntoIterator<Item = usize>,
         mut event: StatusEvent,
         wants: impl Fn(&Battle, usize) -> bool,
     ) {
         let dt = self.dt();
-        event.duration = lease_hold(self.dt());
+        event.duration = lease_hold(dt);
         let key = event.status.key();
-        let mut held = std::mem::take(
-            &mut self.actors[owner]
-                .content_mut()
-                .get_or_default::<StatusLeases>()
-                .0,
-        );
-        let mine = held.entry(key).or_default();
+        let mine = leases.0.entry(key).or_default();
         for j in candidates {
             let want = wants(self, j);
             let held = mine.iter().position(|&(m, _)| m == j);
@@ -541,7 +732,7 @@ impl Battle {
             if want {
                 // Another instance than the one held: it was lost, and maybe given again by someone else since.
                 if held.is_none() || at.is_none() {
-                    if !self.apply_status(Some(owner), j, event) {
+                    if !self.apply_status(source, j, event) {
                         continue;
                     }
                     at = self.actors[j].buff_index(key);
@@ -569,10 +760,6 @@ impl Battle {
                 }
             }
         }
-        self.actors[owner]
-            .content_mut()
-            .get_or_default::<StatusLeases>()
-            .0 = held;
     }
 }
 
@@ -583,7 +770,7 @@ pub fn lease_hold(dt: f64) -> f64 {
 
 /// The targets an owner's `lease_timed_status` holds and the instance (`Buff::seq`) on each, per status key.
 #[derive(Debug, Default)]
-struct StatusLeases(BTreeMap<&'static str, Vec<(usize, u64)>>);
+pub struct StatusLeases(BTreeMap<&'static str, Vec<(usize, u64)>>);
 
 /// The seconds a condition has held, for a frame-end listener that sleeps while it does: brought up to date
 /// (`run`) each time the listener is called, it counts the frames slept through too.

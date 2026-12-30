@@ -1,3 +1,5 @@
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -26,7 +28,7 @@ enum Skill {
 
 #[derive(Default, Debug)]
 struct DpClock {
-    acc: f64,
+    acc: Beat,
     given: f64,
 }
 
@@ -116,7 +118,11 @@ fn blast(b: &mut Battle, owner: usize, scale: f64) {
     let tiles = ORTHO.map(|(dy, dx)| (r + dy, c + dx));
     let amount = b.actors()[owner].s.atk * scale;
     for j in b.enemies_on_tiles(&tiles, TileCoverage::Occupied, true) {
-        let mut hit = DamageEvent::new(Some(owner), DamageType::Phys, amount);
+        let mut hit = DamageEvent::classified(
+            Some(owner), DamageType::Phys, amount,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
+        );
         hit.tags.push("mitm:blast");
         b.deal_damage(j, hit);
     }
@@ -133,13 +139,8 @@ fn tick_dp(b: &mut Battle, owner: usize, interval: f64, packets: f64, per: f64) 
     else {
         return;
     };
-    clock.acc += dt;
-    let mut added = 0;
-    while added < 64 && clock.acc + 1e-9 >= interval && clock.given < packets {
-        clock.acc -= interval;
-        clock.given += 1.;
-        added += 1;
-    }
+    let added = clock.acc.advance_many(dt, Cadence::delayed(interval), ((packets-clock.given).ceil() as usize).min(64));
+    clock.given += added as f64;
     for _ in 0..added {
         b.add_dp(owner, per);
     }
@@ -242,6 +243,7 @@ fn car_deployed(b: &mut Battle, owner: usize, car: usize) {
         .get_or_default::<Point>()
         .tile = Some(tile);
     b.set_reinforcement(owner, Some(car));
+    b.actor_mut(car).set_no_attack(false);
     let block = b.actors()[car].unit_config::<Car>().unwrap().block;
     if block != 0. {
         b.actor_mut(car)
@@ -335,7 +337,7 @@ pub(super) fn install(h: &mut Hooks) {
             });
         }
         if b.actors()[owner].unit_config::<Skill>().is_some() {
-            b.every_owned_effect(owner, 0.5, false, move |b| {
+            b.schedule_periodic(Cadence::delayed(0.5), Some(owner), move |b| {
                 try_spawn(b, owner);
                 true
             });
@@ -345,6 +347,7 @@ pub(super) fn install(h: &mut Hooks) {
         if b.actors()[i].unit_config::<Car>().is_some()
             && let Some(owner) = b.actors()[i].summon_owner()
         {
+            b.switch_attack_mode(i, 1);
             car_deployed(b, owner, i);
         }
     });
@@ -366,16 +369,9 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_skill_tick.on_kit::<Skill>(|b, i, _| {
-        if let Some(Skill::Fortify {
-            block,
-            defense,
-            interval,
-            packets,
-            per,
-        }) = b.actors()[i].unit_config::<Skill>().copied()
+        if let Some(Skill::Fortify { interval, packets, per, .. }) = b.actors()[i].unit_config::<Skill>().copied()
         {
             tick_dp(b, i, interval, packets, per);
-            apply_s2(b, i, block, defense);
         }
     });
     h.on_skill_end.on(0, false, |b, i, _| {
@@ -383,7 +379,9 @@ pub(super) fn install(h: &mut Hooks) {
             b.actors()[i].unit_config::<Skill>().copied()
         {
             end_dp(b, i, packets, per);
-            if let Some(car) = living_car(b, i) {
+            if let Some(car) = living_car(b, i)
+                .filter(|&car| b.actors()[car].buffs.iter().any(|v| v.key == S2_BUFF))
+            {
                 b.actor_mut(car).remove(S2_BUFF);
                 b.actor_mut(car).set_no_attack(false);
                 // The tactical kit replaces a recalled car with its own summon.

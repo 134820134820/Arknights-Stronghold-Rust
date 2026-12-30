@@ -1,11 +1,16 @@
+use simcore_engine::engine::Cadence;
 use super::*;
-use simcore_engine::engine::{Battle, Buff, BuffTicker, Flag, HealFilter, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, Flag, HealFilter, StatusEvent, stage::COLS};
+use simcore_model::grid::rotate_offset;
 
 pub(super) const SKILLS: &[&str] = &["skchr_lumen_1", "skchr_lumen_2", "skchr_lumen_3"];
 pub(super) const ABNORMAL: &[&str] = &[
     "stun", "freeze", "cold", "sleep", "silence", "fear", "attract", "tremble", "bind", "levitate",
     "disarm", "palsy", "sluggish", "slow",
 ];
+
+/// Range 2-3, facing right.
+const NEAR: [(i32, i32); 7] = [(1, 0), (1, 1), (0, 0), (0, 1), (0, 2), (-1, 0), (-1, 1)];
 
 #[derive(Debug, Clone, Copy)]
 enum HealSkill {
@@ -32,6 +37,7 @@ struct Lumen {
     high_hp_ratio: f64,
     emergency_scale: f64,
     emergency_cd: f64,
+    far_scale: f64,
 }
 
 #[derive(Debug, Default)]
@@ -105,9 +111,20 @@ pub(super) fn configure(
         high_hp_ratio: n(t0, "hp_ratio", 0.75),
         emergency_scale: n(t1, "heal_scale", 0.0),
         emergency_cd: n(t1, "duration", 12.0),
+        far_scale: n(tb, "heal_scale", 0.8),
     }));
     unit.install_owned_hooks = Some(install_owned);
     Ok(())
+}
+
+fn is_near(b: &Battle, i: usize, target: usize) -> bool {
+    let a = &b.actors()[i];
+    let (r, c) = a.tile();
+    let keys = NEAR.map(|p| {
+        let (dr, dc) = rotate_offset(p, &a.dir);
+        ((r + dr) * COLS + c + dc) as u16
+    });
+    b.body_in_keys(target, &keys)
 }
 
 fn in_range(b: &Battle, i: usize, j: usize) -> bool {
@@ -132,13 +149,17 @@ fn ordered_allies(b: &Battle, i: usize, select: impl Fn(usize) -> bool) -> Vec<u
 // An unhurt ally is no patient, whatever its status.
 fn abnormal_patient(b: &Battle, i: usize) -> Option<usize> {
     ordered_allies(b, i, |j| {
-        b.needs_ally_heal(i, j)
-            && ABNORMAL
-                .iter()
-                .any(|key| b.actors()[j].has_catalogue_status(key))
+        b.needs_ally_heal(i, j) && b.actors()[j].buffs().iter().any(|f| f.resistible)
     })
     .first()
     .copied()
+}
+
+fn purify(b: &mut Battle, j: usize) {
+    let patient = b.actor_mut(j);
+    while let Some(seq) = patient.buffs().iter().find(|f| f.resistible).map(|f| f.seq) {
+        patient.remove_by_seq(seq);
+    }
 }
 
 pub(super) fn cleanse(b: &mut Battle, j: usize) {
@@ -149,7 +170,48 @@ pub(super) fn cleanse(b: &mut Battle, j: usize) {
     }
 }
 
-/// S1's rain stops with Lumen.
+/// The rain stays where it lands. Allies lose its effect on leaving and the rain ends with Lumen.
+fn pour(b: &mut Battle, i: usize, target: usize, (scale, duration, interval): (f64, f64, f64)) {
+    let (x, y) = b.actors()[target].position();
+    let key = format!("lumen:rain:{}", i + 1);
+    let deployment = b.actors()[i].deployment();
+    let end = b.time() + duration;
+    let hold = move |b: &mut Battle| {
+        let left = end - b.time();
+        if left <= 1e-6 {
+            return false;
+        }
+        let dt = b.dt();
+        let falls = b.actors()[i].alive && b.actors()[i].deployment() == deployment;
+        for a in b.actors_mut() {
+            let held = a.buffs().iter().find(|f| f.key == key).map(|f| f.left);
+            let inside = falls
+                && !a.is_enemy()
+                && a.alive
+                && !a.hidden
+                && !a.device
+                && !a.flag(Flag::NoHeal)
+                && !a.flag(Flag::Isolated)
+                && !a.unit_content().is_some_and(|c| c.profile.no_heal)
+                && (a.x - x).abs() <= 1.5
+                && (a.y - y).abs() <= 1.5;
+            if inside && held.is_none_or(|t| t < left - 1.5 * dt) {
+                let mut buff = Buff::new(&key, Value::Null);
+                buff.source = Some(i);
+                buff.left = left;
+                buff.ticker = Some(Cadence::delayed(interval).ticker(scale, rain_tick));
+                a.put(buff);
+            } else if !inside && held.is_some_and(|t| t <= left + 1.5 * dt) {
+                a.remove(&key);
+            }
+        }
+        falls
+    };
+    if hold(b) {
+        b.schedule_periodic(Cadence::delayed(b.dt()), None, hold);
+    }
+}
+
 fn rain_tick(b: &mut Battle, target: usize, buff: &Buff) {
     let source = buff.source.unwrap();
     if b.actors()[source].alive && b.actors()[target].hp() < b.actors()[target].max_hp() {
@@ -196,7 +258,7 @@ fn install_owned(b: &mut Battle, i: usize) {
     }
     b.hooks_mut()
         .on_heal
-        .on_owned(i, -10, false, |b, i, target, amount, opts| {
+        .modifier(i, -10, |b, i, target, amount, opts| {
             let owner = b.hook_owner().unwrap();
             if i != Some(owner) {
                 return;
@@ -205,12 +267,16 @@ fn install_owned(b: &mut Battle, i: usize) {
             let Some(cfg) = b.actors()[i].unit_config::<Lumen>() else {
                 return;
             };
-            if opts.regen || cfg.resist <= 0.0 || cfg.resist_duration <= 0.0 {
+            if opts.regen {
                 return;
             }
-            let a = &b.actors()[target];
-            let after = (a.hp() + *amount).min(a.max_hp()) / a.max_hp();
-            let duration = if after > cfg.high_hp_ratio {
+            if !is_near(b, i, target) {
+                *amount *= cfg.far_scale;
+            }
+            if cfg.resist <= 0.0 || cfg.resist_duration <= 0.0 {
+                return;
+            }
+            let duration = if b.actors()[target].hp_ratio() >= cfg.high_hp_ratio {
                 cfg.high_hp_duration
             } else {
                 cfg.resist_duration
@@ -219,10 +285,20 @@ fn install_owned(b: &mut Battle, i: usize) {
             event.value = Some(cfg.resist);
             b.apply_status(Some(i), target, event);
         });
+    b.hooks_mut().on_deploy.on_owned(i, 0, false, |b, i, _| {
+        if b.hook_owner() != Some(i) {
+            return;
+        }
+        let Some(cooldown) = b.actors()[i].unit_config::<Lumen>().map(|c| c.emergency_cd) else {
+            return;
+        };
+        let next = b.time() + cooldown;
+        b.actor_mut(i).content_mut().get_or_default::<LumenState>().next_emergency = Some(next);
+    });
     b.hooks_mut()
         .on_status_applied
         .on_owned(i, 0, false, |b, _, target, event, _| {
-            if b.actors()[target].is_enemy() || !ABNORMAL.contains(&event.status.key()) {
+            if b.actors()[target].is_enemy() || !event.resistible {
                 return;
             }
             let now = b.time();
@@ -233,6 +309,7 @@ fn install_owned(b: &mut Battle, i: usize) {
             };
             if !a.alive
                 || !b.in_current_range(i, target)
+                || !b.needs_ally_heal(i, target)
                 || a.content
                     .get::<LumenState>()
                     .and_then(|s| s.next_emergency)
@@ -288,7 +365,7 @@ fn install_owned(b: &mut Battle, i: usize) {
                     }
                     b.heal(i, target, b.actors()[i].s.atk * scale, false);
                     if charged {
-                        cleanse(b, target);
+                        purify(b, target);
                     }
                 }
             });
@@ -312,7 +389,7 @@ fn install_owned(b: &mut Battle, i: usize) {
                             .get::<LumenState>()
                             .is_some_and(|s| s.cleanse_attack)
                         {
-                            cleanse(b, target);
+                            purify(b, target);
                         }
                     }
                     HealSkill::Rain {
@@ -320,32 +397,7 @@ fn install_owned(b: &mut Battle, i: usize) {
                         duration,
                         interval,
                     } if scale > 0.0 && duration > 0.0 => {
-                        let (x, y) = b.actors()[target].position();
-                        let key = format!("lumen:rain:{}", i + 1);
-                        for a in b.actors_mut() {
-                            let (dx, dy) = (a.x - x, a.y - y);
-                            if a.is_enemy()
-                                || !a.alive
-                                || a.hidden
-                                || a.device
-                                || a.flag(Flag::NoHeal)
-                                || a.flag(Flag::Isolated)
-                                || a.unit_content().is_some_and(|c| c.profile.no_heal)
-                                || dx * dx + dy * dy > 1.5 * 1.5 + 1e-9
-                            {
-                                continue;
-                            }
-                            let mut buff = Buff::new(&key, Value::Null);
-                            buff.source = Some(i);
-                            buff.left = duration;
-                            buff.ticker = Some(BuffTicker {
-                                interval,
-                                acc: 0.0,
-                                data: scale,
-                                tick: rain_tick,
-                            });
-                            a.put(buff);
-                        }
+                        pour(b, i, target, (scale, duration, interval));
                     }
                     _ => {}
                 }

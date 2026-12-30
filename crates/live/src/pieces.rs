@@ -1,5 +1,4 @@
-//! Rebuild the inventory as it is seen, empty positions included. Reading it grants no summon, merges nothing and
-//! triggers no bond.
+//! Rebuild all visible slots without triggering rewards, merges or milestones.
 
 use crate::field;
 use serde_json::Value;
@@ -60,7 +59,7 @@ pub fn read(
         }
     }
     let ps = &mut game.players[seat];
-    // The view may give the free deployment slots. The match rules know which pieces take one; summons do not.
+    // Convert free deployment slots using the rules for each piece.
     let mut cap = field::<Option<i32>>(me, "deployCap")?;
     if let Some(left) = field::<Option<i32>>(me, "slotsLeft")? {
         let total = ps
@@ -81,22 +80,18 @@ pub fn read(
     if ps.deploy_count() > ps.deploy_cap(&game.gd) {
         return Err("observed board exceeds deployCap".into());
     }
-    // A move may create new pieces, whose IDs must not collide with those read.
+    // Keep identifiers for new pieces distinct from observed ones.
     game.state.uid_seq = old_uid.max(uids.last().copied().unwrap_or(0));
     if let Some(old) = prior {
-        // Commands go through the board in the order pieces were placed.
+        // Public board rows are sorted by tile. Preserve acquisition/move
+        // order for command targeting, which iterates the stored board.
         ps.board.sort_by_key(|(tile, _)| {
             old.board
                 .iter()
                 .position(|(k, _)| k == tile)
                 .unwrap_or(usize::MAX)
         });
-        for piece in ps
-            .board
-            .iter_mut()
-            .map(|(_, p)| p)
-            .chain(ps.hand.iter_mut().chain(&mut ps.temp).flatten())
-        {
+        let recall = |piece: &mut Piece| {
             if let Some(prev) = old
                 .find(piece.uid)
                 .and_then(|loc| old.piece_at(loc))
@@ -107,9 +102,21 @@ pub fn read(
                 piece.meta = prev.meta.clone();
                 piece.extra = prev.extra.clone();
             }
+        };
+        for piece in ps
+            .board
+            .iter_mut()
+            .map(|(_, p)| p)
+            .chain(ps.hand.iter_mut().chain(&mut ps.temp).flatten())
+        {
+            recall(piece);
+            piece.items.iter_mut().flatten().for_each(recall);
         }
     }
-    // How many summons each operator can have, by the rule that grants them on deployment.
+    game.recount_pools();
+    let ps = &mut game.players[seat];
+    // Ask the same game rule that grants tokens when deploying an operator.
+    // This includes DIY operators, the selected skill, and stand-ins.
     let gd = &game.gd;
     let mut limits = BTreeMap::<String, BTreeMap<u64, i32>>::new();
     for (_, p) in ps.board.iter().filter(|(_, p)| p.kind == PieceKind::Chess) {
@@ -124,7 +131,7 @@ pub fn read(
                 .insert(p.uid, field(&stock, "count")?);
         }
     }
-    // Owners whose range covers a deployed summon. One without a range limit is in reach of all.
+    // Masters whose range covers a deployed summon. An unlimited one is in reach of all.
     let mut near = BTreeMap::<u64, BTreeSet<u64>>::new();
     for (key, tok) in ps.board.iter().filter(|(_, p)| p.kind == PieceKind::Token) {
         let tile = board::parse_key(key);
@@ -146,7 +153,7 @@ pub fn read(
         .chain(ps.hand.iter_mut().chain(&mut ps.temp).flatten())
         .filter(|p| p.kind == PieceKind::Token)
         .collect();
-    // Summons with a known owner count first, whatever order they were read in.
+    // Assign explicit and known owners first.
     for tok in &mut summons {
         if tok.owner_uid.is_none() {
             tok.owner_uid = prior
@@ -155,7 +162,7 @@ pub fn read(
                 .and_then(|p| p.owner_uid);
         }
     }
-    // Then the stacks and the summons with the fewest owners in reach.
+    // Then the stacks and the summons with the fewest masters in reach.
     summons.sort_by_key(|p| {
         (
             p.owner_uid.is_none(),
@@ -170,7 +177,6 @@ pub fn read(
         let master = if let Some(uid) = tok.owner_uid {
             uid
         } else {
-            // Two operators of the same kind look alike, so either will do. Take one in reach.
             let near = near.get(&tok.uid);
             stock
                 .iter()
@@ -187,6 +193,100 @@ pub fn read(
         tok.owner_uid = Some(master);
     }
     Ok(())
+}
+
+struct Card<'a> {
+    uid: u64,
+    kind: PieceKind,
+    id: &'a str,
+    /// Area and position. An item worn is at its wearer.
+    place: (u8, u64, u64),
+    worn: Vec<&'a str>,
+}
+
+/// Match pieces by kind and position or equipment. Break ties in order.
+pub fn recognize(old: &PlayerState, me: &Value) -> BTreeMap<u64, u64> {
+    let mut names = BTreeMap::new();
+    let (mut units, mut items) = (Vec::new(), Vec::new());
+    let places = old
+        .board
+        .iter()
+        .filter_map(|(key, p)| {
+            let (row, col) = board::parse_key(key)?;
+            Some(((0, row as u64, col as u64), p))
+        })
+        .chain([&old.hand, &old.temp].into_iter().zip(1..).flat_map(|(slots, area)| {
+            let slots = slots.iter().enumerate();
+            slots.filter_map(move |(i, p)| Some(((area, i as u64, 0), p.as_ref()?)))
+        }));
+    for (place, p) in places {
+        let worn = p.items.iter().flatten().map(|i| i.id.as_str()).collect();
+        let list = if p.kind == PieceKind::Item { &mut items } else { &mut units };
+        list.push(Card { uid: p.uid, kind: p.kind, id: &p.id, place, worn });
+    }
+    let (mut seen_units, mut seen_items) = (Vec::new(), Vec::new());
+    for (area, key) in (0..).zip(["board", "hand", "temp"]) {
+        for (i, row) in me[key].as_array().into_iter().flatten().enumerate() {
+            let place = if area == 0 {
+                (0, row["row"].as_u64().unwrap_or(0), row["col"].as_u64().unwrap_or(0))
+            } else {
+                (area, i as u64, 0)
+            };
+            let gear = row["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let worn = gear.iter().filter_map(|i| i["id"].as_str()).collect();
+            if let (Ok(kind), Some(id), Some(uid)) =
+                (field(row, "kind"), row["id"].as_str(), row["uid"].as_u64())
+            {
+                let list = if kind == PieceKind::Item { &mut seen_items } else { &mut seen_units };
+                list.push(Card { uid, kind, id, place, worn });
+                for (slot, item) in gear.iter().enumerate() {
+                    if let (Some(id), Some(at)) = (item["id"].as_str(), item["uid"].as_u64()) {
+                        let (kind, place) = (PieceKind::Item, (3, uid, slot as u64));
+                        seen_items.push(Card { uid: at, kind, id, place, worn: vec![] });
+                    }
+                }
+            }
+        }
+    }
+    let seen: BTreeSet<u64> = seen_units.iter().chain(&seen_items).map(|c| c.uid).collect();
+    let mut hidden = pair(units, seen_units, &mut names);
+    for p in old.all_chess() {
+        let wearer = names.get(&p.uid).copied().unwrap_or(p.uid);
+        for (slot, item) in p.items.iter().flatten().enumerate() {
+            let (kind, place) = (PieceKind::Item, (3, wearer, slot as u64));
+            items.push(Card { uid: item.uid, kind, id: &item.id, place, worn: vec![] });
+        }
+    }
+    hidden.extend(pair(items, seen_items, &mut names));
+    let mut last = seen.iter().chain(names.keys()).chain(&hidden).copied().max().unwrap_or(0);
+    for uid in hidden.into_iter().filter(|uid| seen.contains(uid)) {
+        last += 1;
+        names.insert(uid, last);
+    }
+    names
+}
+
+fn pair(mut old: Vec<Card>, mut seen: Vec<Card>, names: &mut BTreeMap<u64, u64>) -> Vec<u64> {
+    let same = |a: &Card, b: &Card| a.kind == b.kind && a.id == b.id;
+    let rules: [&dyn Fn(&Card, &Card) -> bool; 4] = [
+        &|a, b| a.uid == b.uid,
+        &|a, b| a.place == b.place && a.worn == b.worn,
+        &|a, b| a.worn == b.worn,
+        &|_, _| true,
+    ];
+    for rule in rules {
+        seen.retain(|b| {
+            let Some(i) = old.iter().position(|a| same(a, b) && rule(a, b)) else {
+                return true;
+            };
+            let a = old.remove(i);
+            if a.uid != b.uid {
+                names.insert(a.uid, b.uid);
+            }
+            false
+        });
+    }
+    old.into_iter().map(|a| a.uid).collect()
 }
 
 fn reserve(row: &Value, taken: &mut BTreeSet<u64>) -> Result<u64, String> {
@@ -232,6 +332,15 @@ fn piece(
             return Err(format!("too many equipped items at uid {uid}"));
         }
         p.items = Some(equipped);
+        p.pool_copies = game.gd.copies_in(id);
+        let ps = &game.players[seat];
+        match field::<Option<f64>>(row, "sellPrice")? {
+            None => ps.restore_fixed_price(&game.gd, &mut p),
+            Some(price) if price != ps.sell_price_of(&game.gd, &p) => {
+                p.meta.insert("sellPrice".into(), price.into());
+            }
+            Some(_) => {}
+        }
     } else if !row["items"].is_null()
         && row["items"]
             .as_array()

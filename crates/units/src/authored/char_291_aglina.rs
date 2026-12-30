@@ -12,6 +12,7 @@ struct Aglina {
     part_time_hp: f64,
     module_sp: f64,
     weightless: bool,
+    out: f64,
 }
 
 pub(super) fn configure(
@@ -40,7 +41,6 @@ pub(super) fn configure(
                 0.0
             };
             bat_layered(&d["skill"], &mut skill.mods, pct);
-            skill.attack.attack_scale = Some(val("damage_scale", 1.0));
             skill.attack.enabled = true;
         }
         _ => {
@@ -58,6 +58,7 @@ pub(super) fn configure(
         part_time_hp: n(&d["namedTalents"][1]["bb"], "hp_recovery_per_sec", 0.0),
         module_sp: n(&d["moduleTalents"], "sp_recovery_per_sec", 0.0),
         weightless: skill.id == "skchr_aglina_3",
+        out: if skill.id == "skchr_aglina_2" { val("damage_scale", 1.0) } else { 1.0 },
     }));
     unit.install_owned_hooks = Some(install_auras);
     Ok(())
@@ -97,13 +98,21 @@ pub(super) fn install(h: &mut Hooks) {
 
 fn install_auras(b: &mut Battle, i: usize) {
     let k = kit(b, i).unwrap();
+    if k.out != 1.0 {
+        b.hooks_mut().on_damage_output.from_unit(i, 0, false, move |b, i, _, _, damage| {
+            if b.actors()[i].active {
+                *damage *= k.out;
+            }
+        });
+    }
     if k.weightless {
         b.hold_aura_on(i, Watch::ANYONE, move |b| weightless(b, i));
     }
     // talents install in order (加速力场, 兼职工作), then the kit's module aura.
     if k.field_aspd != 0.0 {
         b.hold_aura_on(i, Watch::ANYONE, move |b| {
-            let targets = if b.actors()[i].alive { allies_for(b, i) } else { Vec::new() };
+            let on = b.actors()[i].alive;
+            let targets = b.aura_allies(i, "aglina:field", on, |_, _| true);
             b.lease_on(&targets, "aglina:field", i, k.field_aspd, || json!({"aspd":k.field_aspd}));
         });
     }
@@ -111,7 +120,7 @@ fn install_auras(b: &mut Battle, i: usize) {
     if k.part_time_hp > 0.0 {
         b.hold_aura_on(i, Watch::ANYONE, move |b| {
             let on = b.actors()[i].alive && !b.actors()[i].active;
-            let targets = if on { allies_for(b, i) } else { Vec::new() };
+            let targets = b.aura_allies(i, "aglina:parttime", on, |_, _| true);
             b.lease_on(&targets, "aglina:parttime", i, k.part_time_hp, || {
                 json!({"hpRegen":k.part_time_hp})
             });

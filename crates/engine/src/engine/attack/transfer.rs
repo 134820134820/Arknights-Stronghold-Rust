@@ -1,7 +1,7 @@
 use super::super::*;
 use super::helpers::DamageOrigin;
 
-const STEAD_SHARE: &str = "bond:stead:share";
+pub(in crate::engine) const STEAD_SHARE: &str = "bond:stead:share";
 
 impl hooks::HpDamage {
     pub fn reserve(
@@ -32,7 +32,7 @@ impl Battle {
         &mut self,
         origin: DamageOrigin,
         j: usize,
-        event: &DamageEvent,
+        event: &mut DamageEvent,
         mut damage: f64,
     ) -> f64 {
         if damage > 0. {
@@ -64,6 +64,14 @@ impl Battle {
         self.apply_hp_decrease(Some(origin), j, event, damage)
     }
 
+    pub(in crate::engine) fn shares_damage(&self, target: usize) -> bool {
+        self.actors[target].is_operator() && self.owner_effects(target).is_some_and(|(effects, local)| {
+            effects.state.get::<DamageShare>().is_some_and(|share| {
+                share.members.get(local) != Some(&true) && share.ratio > 0.
+            })
+        })
+    }
+
     pub(in crate::engine) fn apply_damage_share(
         &mut self,
         target: usize,
@@ -93,11 +101,15 @@ impl Battle {
         if members.is_empty() {
             return;
         }
+        let (kind, attack_type) = (event.kind, event.attack_type);
         hp.reserve(share.ratio, STEAD_SHARE, move |battle, reserved, tags| {
             let amount = reserved / members.len() as f64;
             for member in members {
-                let mut hit = DamageEvent::new(None, DamageType::True, amount);
-                hit.calculation = Calculation::Resolved;
+                let mut hit = DamageEvent::classified(
+                    None, kind, amount,
+                    DamagePath::NotApplicable,
+                    attack_type,
+                );
                 hit.can_dodge = false;
                 hit.tags = tags.to_vec();
                 battle.resolve_event(DamageOrigin::Share, member, hit);

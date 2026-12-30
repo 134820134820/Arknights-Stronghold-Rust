@@ -1,3 +1,4 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag};
 use simcore_model::{clip::playback_scale, wave_content::event_steps_from};
@@ -25,9 +26,12 @@ struct Counter {
     busy: f64,
 }
 
-/// The counter is the skill's attack: out of the skill, stunned or disarmed there is none.
+fn in_skill(a: &Actor) -> bool {
+    a.alive && !a.hidden && a.active
+}
+
 fn can_counter(a: &Actor) -> bool {
-    a.alive && !a.hidden && a.active && !a.flag(Flag::Stun) && !a.flag(Flag::Disarm)
+    in_skill(a) && !a.flag(Flag::Stun) && !a.flag(Flag::Disarm)
 }
 
 pub(super) fn configure(
@@ -83,8 +87,8 @@ fn install_jaksel(b: &mut Battle, owner: usize) {
     let h = b.hooks_mut();
     // The counter reads the interval after the ASPD buff is applied.
     h.on_dodge
-        .on_owned(owner, 0, false, |b, i, damage, cancelled| {
-            if b.hook_owner() != Some(i) || !cancelled || damage.kind != DamageType::Phys {
+        .on_owned(owner, 0, false, |b, i, _| {
+            if b.hook_owner() != Some(i) {
                 return;
             }
             let c = *b.actors()[i].unit_config::<Jack>().unwrap();
@@ -95,9 +99,9 @@ fn install_jaksel(b: &mut Battle, owner: usize) {
             }
         });
     h.on_dodge
-        .on_owned(owner, 0, false, |b, i, damage, cancelled| {
+        .on_owned(owner, 0, false, |b, i, _| {
             let (dt, frame) = (b.dt(), b.frame());
-            if b.hook_owner() != Some(i) || !cancelled || damage.kind != DamageType::Phys {
+            if b.hook_owner() != Some(i) {
                 return;
             }
             let c = *b.actors()[i].unit_config::<Jack>().unwrap();
@@ -120,25 +124,33 @@ fn install_jaksel(b: &mut Battle, owner: usize) {
                 return;
             };
             let scale = playback_scale(COUNTER_CLIP, None, None, a.interval(), a.slow_down());
-            let hit_at = now + f64::from(event_steps_from(frame, COUNTER_EVENT, 0., 1. / scale as f32)) * dt;
+            let mut hit_at = now + f64::from(event_steps_from(frame, COUNTER_EVENT, 0., 1. / scale as f32)) * dt;
             let deployment = a.deployment();
+            let clip_end = now + (COUNTER_CLIP * scale / dt).round() * dt;
             let counter = Counter {
                 ready: now + c.interval.max(0.) * a.interval(),
-                busy: now + (COUNTER_CLIP * scale / dt).round() * dt,
+                busy: clip_end,
             };
             b.actor_mut(i).content_mut().insert(counter);
-            b.every_owned_effect(i, dt, false, move |b| {
+            b.schedule_periodic(Cadence::delayed(dt), Some(i), move |b| {
                 let a = b.actor_mut(i);
-                if !can_counter(a) || a.deployment() != deployment {
+                if !in_skill(a) || a.deployment() != deployment {
                     a.content_mut().get_or_default::<Counter>().busy = 0.;
                     return false;
+                }
+                if a.flag(Flag::Stun) && b.time() + 1e-9 < hit_at {
+                    hit_at = clip_end;
                 }
                 if b.time() + 1e-9 < hit_at {
                     return true;
                 }
                 let amount = b.actors()[i].attack() * c.counter;
                 if b.actors()[j].alive {
-                    let mut event = DamageEvent::new(Some(i), DamageType::Phys, amount);
+                    let mut event = DamageEvent::classified(
+                        Some(i), DamageType::Phys, amount,
+                        DamagePath::Melee,
+                        AttackType::Normal,
+                    );
                     event.tags.push("jaksel:counter");
                     b.deal_damage(j, event);
                 }

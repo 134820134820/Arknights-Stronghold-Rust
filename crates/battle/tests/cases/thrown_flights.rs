@@ -4,6 +4,7 @@ use crate::attack_field::{board_spec, build_board, cast, defender, field, op, st
 use crate::summon_field::enemies;
 use serde_json::json;
 use simcore_engine::engine::Battle;
+use simcore_model::combat::Status;
 
 #[derive(Clone, Debug)]
 struct Hit {
@@ -38,7 +39,7 @@ fn watch(b: &mut Battle, i: usize) {
     });
     b.hooks_mut().on_damage_hit.on(-1000, false, |b, target, d| {
         let now = frame(b);
-        if d.source == Some(log(b).unit) {
+        if d.credit == Some(log(b).unit) {
             let hit = Hit { frame: now, target, skill: d.is_skill, tags: d.tags.clone() };
             b.content_mut().get_or_default::<Log>().hits.push(hit);
         }
@@ -49,7 +50,7 @@ fn watch(b: &mut Battle, i: usize) {
             b.content_mut().get_or_default::<Log>().main.push((now, target));
         }
     });
-    b.hooks_mut().on_heal.on(1000, false, |b, source, target, _, _| {
+    b.hooks_mut().on_heal.observe_all(1000, false, |b, source, target, _, _| {
         let now = frame(b);
         if source == Some(log(b).unit) {
             b.content_mut().get_or_default::<Log>().heals.push((now, target));
@@ -88,7 +89,7 @@ fn spell_to_hit(b: &mut Battle, n: usize) -> i64 {
 fn greyy_ball_flies_to_its_target() {
     for col in [7, 8] {
         let mut b = field(vec![op("chess_char_2_14_b", 1, 6)], col, 1);
-        let want = flight(&b, 0, enemies(&b)[0], 8.) - 1;
+        let want = flight(&b, 0, enemies(&b)[0], 8.);
         assert_eq!(spell_to_hit(&mut b, 50), want, "{col}");
     }
 }
@@ -98,9 +99,61 @@ fn greyy_ball_flies_to_its_target() {
 fn meteorite_bomb_flies_to_its_target() {
     for col in [7, 9] {
         let mut b = field(vec![op("chess_char_1_17_b", 1, 6)], col, 1);
-        let want = flight(&b, 0, enemies(&b)[0], 8.) - 1;
+        let want = flight(&b, 0, enemies(&b)[0], 8.);
         assert_eq!(spell_to_hit(&mut b, 60), want, "{col}");
     }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_stopped_meteorite_bomb_hits_only_its_target() {
+    for how in ["land", "stun", "fall"] {
+        let mut b = field(vec![op("chess_char_1_17_b", 1, 6)], 9, 2);
+        let ids = enemies(&b);
+        let (x, y) = b.actors()[ids[0]].position();
+        b.actor_mut(ids[1]).set_position((x, y + 1.));
+        watch(&mut b, 0);
+        cast(&mut b);
+        while log(&b).spells.is_empty() {
+            step(&mut b, 1);
+        }
+        match how {
+            "stun" => assert!(b.status(ids[0], 0, Status::Stun, 1.)),
+            "fall" => b.knock_out(0),
+            _ => {}
+        }
+        step(&mut b, 2);
+        let struck = |b: &Battle| log(b).hits.iter().filter(|h| h.skill).map(|h| h.target).collect::<Vec<_>>();
+        assert_eq!(struck(&b).len(), usize::from(how != "land"), "{how}");
+        step(&mut b, 25);
+        let hit = struck(&b);
+        let cut = ids.iter().filter(|&&j| b.actors()[j].buffs().iter().any(|f| f.key.starts_with("meteo:def"))).count();
+        if how == "land" {
+            assert_eq!((hit.len(), cut), (2, 2));
+        } else {
+            assert_eq!((hit.len(), cut), (1, 1), "{how}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn czernys_last_burst_strikes_whoever_stood_there_as_it_began() {
+    let mut b = field(vec![op("chess_char_3_01_a", 1, 6)], 7, 2);
+    let ids = enemies(&b);
+    let (near, far) = ((7., 9.), (12., 9.));
+    b.reposition_enemy(ids[1], far);
+    cast(&mut b);
+    let start = b.time();
+    while b.time() < start + 18.8 {
+        step(&mut b, 1);
+    }
+    b.reposition_enemy(ids[0], far);
+    b.reposition_enemy(ids[1], near);
+    let before = [0, 1].map(|k| b.actors()[ids[k]].hp());
+    step(&mut b, 12);
+    assert!(b.actors()[ids[0]].hp() < before[0]);
+    assert_eq!(b.actors()[ids[1]].hp(), before[1]);
 }
 
 #[test]
@@ -149,7 +202,7 @@ fn taraxa_splash_heals_fly_from_the_healed_unit() {
     }
     let main = log(&b).heals.iter().find(|h| h.1 == 1).unwrap_or_else(|| panic!("{:?} {:?}", log(&b), b.actors().iter().map(|a| (a.key().to_string(), a.position())).collect::<Vec<_>>())).0;
     let splash = log(&b).heals.iter().find(|h| h.1 == 2).unwrap().0;
-    assert_eq!(splash - main, flight(&b, 1, 2, 5.) - 1, "{:?}", log(&b).heals);
+    assert_eq!(splash - main, flight(&b, 1, 2, 5.), "{:?}", log(&b).heals);
 }
 
 #[test]
@@ -195,7 +248,7 @@ fn archet_pursuit_hits_015_apart_and_bounces_at_once() {
     let hits = tagged(&b, "archetPursuit");
     let on = |j| hits.iter().filter(|h| h.1 == j).map(|h| h.0).collect::<Vec<_>>();
     let (one, two) = (on(ids[0]), on(ids[1]));
-    assert_eq!(one[0] - log(&b).spells[0], flight(&b, 0, ids[0], 10.) - 1);
+    assert_eq!(one[0] - log(&b).spells[0], flight(&b, 0, ids[0], 10.));
     // the arrow may come back to the first target for its third
     assert_eq!(one[..5].iter().map(|f| f - one[0]).collect::<Vec<_>>(), [0, 5, 9, 14, 18]);
     assert_eq!(two[0] - one[0], flight(&b, ids[0], ids[1], 6.));

@@ -1,4 +1,4 @@
-//! Turn what is seen of the acting seat into the match's own data.
+//! Translate the acting seat's visible facts to the match's own data types.
 use crate::{field, pieces};
 use serde_json::{Value, json};
 use simcore_match::{
@@ -6,11 +6,35 @@ use simcore_match::{
     player_state::PlayerState,
 };
 
+/// A card without a reading of its own is as frozen as it last was, or else as the whole shop is.
+pub fn spell_out_freeze(shop: &mut Value, known: Option<&PlayerState>) {
+    let Some(frozen) = shop["frozen"].as_bool() else {
+        return;
+    };
+    let known = known.filter(|ps| ps.shop.frozen == frozen);
+    for (i, slot) in shop["slots"].as_array_mut().into_iter().flatten().enumerate() {
+        if slot.is_object() && slot["frozen"].is_null() {
+            let old = known.and_then(|ps| ps.shop.slots.get(i));
+            let old = old.filter(|old| old["id"] == slot["id"] && old["sold"] != true);
+            slot["frozen"] = old.map_or(json!(frozen), |old| old["frozen"].clone());
+        }
+    }
+}
+
+/// The page of a leader's rest shows the life of the whole team where other rounds show the seat's own.
+pub fn name_team_life(view: &mut Value) {
+    let life = view.pointer_mut("/self/lp").map(Value::take).unwrap_or_default();
+    if !life.is_null() {
+        view["teamLp"] = life;
+    }
+}
+
 pub fn read(
     game: &mut Match,
     seat: usize,
     me: &Value,
     prior: Option<&PlayerState>,
+    life: f64,
 ) -> Result<(), String> {
     let ps = &mut game.players[seat];
     let gd = &game.gd;
@@ -22,9 +46,13 @@ pub fn read(
         _ => return Err("observed deployField required for this round".into()),
     };
     ps.set_observed_field(side)?;
-    ps.lp = amount(me, "lp")?;
+    if boss {
+        game.state.team_lp = Some(life);
+    } else {
+        ps.lp = life;
+    }
     ps.funds = amount(me, "funds")?;
-    if ps.lp == 0. || me["alive"] == false || me["ready"] == true {
+    if life == 0. || me["alive"] == false || me["ready"] == true {
         return Err("seat not taking prep actions".into());
     }
     ps.band_id = field(me, "strategy")?;
@@ -47,7 +75,6 @@ pub fn read(
             ps.layers.insert(id, amount(bond, "layers")?);
         }
     }
-    // The view names the command even in a match joined midway.
     let command = &me["command"];
     if let Some(id) = command["effectId"].as_str() {
         if ps.command["currentEffectId"] != id {
@@ -128,6 +155,13 @@ pub fn read(
     if !visible.is_empty() || shop["offer"].is_null() || prior.is_none() {
         game.players[seat].shop.slots = visible;
     }
+    // The level tells which slots are for equipment.
+    let layout = game.gd.shop_slots(level);
+    let shop = &mut game.players[seat].shop;
+    let size = ["chess", "item"].iter().filter_map(|k| layout[k].as_u64()).sum::<u64>();
+    if !shop.extra.contains_key("layout") && shop.slots.len() as u64 == size {
+        shop.extra.insert("layout".into(), layout);
+    }
     pieces::read(game, seat, me, prior)?;
     if game.players[seat].command.is_null() && command.is_object() {
         game.sync_command(seat);
@@ -146,7 +180,7 @@ pub fn read(
             row["currentCost"] = command["currentCost"].clone();
         }
     }
-    // Reading a position fires no bond, grants no second reward and moves no summon.
+    // Read positions without applying deployment or reward effects.
     ps.bonds = compute_bonds(&game.gd, ps);
     Ok(())
 }
@@ -171,17 +205,23 @@ fn terrain(game: &mut Match, seat: usize, tiles: &[Value]) -> Result<(), String>
             overrides.insert(board::tile_key(loc), json!(kind));
         }
     }
+    // The panel leaves out the tiles that a chest takes, which are free again once it is gone.
+    let round = game.state.round;
+    remaining.retain(|&loc, _| !ps.deployment_blocked(round, loc));
     for loc in remaining.keys() {
         overrides.insert(board::tile_key(*loc), json!("none"));
     }
     game.players[seat].tile_overrides = Value::Object(overrides);
-    if game.deploy_map_for(&game.players[seat], None).len() != tiles.len() {
+    let ps = &game.players[seat];
+    let map = game.deploy_map_for(ps, None);
+    let usable = map.iter().filter(|(loc, _)| seen.contains(loc) || !ps.deployment_blocked(round, *loc));
+    if usable.count() != tiles.len() {
         return Err("unusable tile in deployMap".into());
     }
     Ok(())
 }
 
-fn amount(obj: &Value, key: &str) -> Result<f64, String> {
+pub fn amount(obj: &Value, key: &str) -> Result<f64, String> {
     obj[key]
         .as_f64()
         .filter(|v| *v >= 0.)
@@ -218,16 +258,15 @@ fn slots(game: &Match, seat: usize, page: &Value) -> Result<Vec<Value>, String> 
 }
 
 fn stand_ins(shown: &Value, observed: &mut Value) {
-    if let Some(slots) = shown["slots"].as_array() {
-        for (i, card) in slots.iter().enumerate() {
-            if let Some(name) = card["standIn"].as_str() {
-                observed["slots"][i]["standIn"] = json!(name);
-            }
+    let cards = shown["slots"].as_array().into_iter().flatten();
+    let slots = observed.get_mut("slots").and_then(Value::as_array_mut).into_iter().flatten();
+    for (card, slot) in cards.zip(slots) {
+        if let (Some(name), Some(slot)) = (card["standIn"].as_str(), slot.as_object_mut()) {
+            slot.insert("standIn".into(), json!(name));
         }
     }
 }
 
-/// Blank out every control the view does not show, and drop its action.
 pub fn visible_actions(frame: &mut Value, me: &Value, complete: bool) {
     let shown = &me["shop"];
     let observed = &mut frame["observation"]["self"];

@@ -19,7 +19,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 #[derive(Debug, Default)]
 struct Headshot {
     spent: bool,
-    paid: bool,
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -38,6 +37,7 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     lock_targets: Some(select),
     hit_out: Some(hit),
+    after_attack: Some(spend),
     dealt: Some(disarm),
     ..Hooks::EMPTY
 };
@@ -72,23 +72,30 @@ fn select(
 }
 
 fn hit(
-    battle: &mut Battle,
-    source: usize,
+    _: &mut Battle,
+    _: usize,
     _: usize,
     ability: &EnemyAbility,
     event: &mut DamageEvent,
 ) {
-    let Some(params) = ability.config::<Params>() else {
-        return;
-    };
+    if let Some(params) = ability.config::<Params>()
+        && headshot(event)
+    {
+        // Headshots scale the attack before defense or resistance applies.
+        event.amount *= params.scale;
+    }
+}
+
+fn headshot(event: &DamageEvent) -> bool {
+    event.is_attack() && event.path == DamagePath::Ranged
+}
+
+fn spend(battle: &mut Battle, source: usize, _: &EnemyAbility, _: &[(usize, u32)], _: AttackCast) {
     let actor = battle.actor_mut(source);
     let state = actor.content_mut().get_or_default::<Headshot>();
-    if state.spent || !event.is_attack {
+    if std::mem::replace(&mut state.spent, true) {
         return;
     }
-    state.spent = true;
-    // Headshots scale the attack before defense or resistance applies.
-    event.amount *= params.scale;
     if let Some(def) = actor.enemy_definition() {
         actor.set_enemy_attack_form(def.dmg_type, true);
         actor.switch_enemy_mode_before_attack(0);
@@ -100,17 +107,13 @@ fn disarm(
     source: usize,
     target: usize,
     ability: &EnemyAbility,
-    _: &DamageEvent,
+    event: &DamageEvent,
     _: f64,
 ) {
     let Some(params) = ability.config::<Params>() else {
         return;
     };
-    let state = battle
-        .actor_mut(source)
-        .content_mut()
-        .get_or_default::<Headshot>();
-    if std::mem::replace(&mut state.paid, true)
+    if !headshot(event)
         || params.duration <= 0.
         || !battle.actors()[target].is_alive()
     {

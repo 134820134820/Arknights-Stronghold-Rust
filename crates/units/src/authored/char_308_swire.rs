@@ -78,6 +78,7 @@ pub(super) fn configure(
     d: &Value,
     skill: &mut SkillContent,
 ) -> Result<(), String> {
+    unit.mode_auras = &[GUIDE];
     attack_bonus(skill, &d["skill"]["bb"]);
     unit.kit_config = Some(std::sync::Arc::new(Guide::read(d)));
     unit.install_owned_hooks = Some(install);
@@ -93,17 +94,13 @@ fn refresh(b: &mut Battle, i: usize) {
     let native_v3 = config.native_v3;
     let (grid, attack) = config.effect(holder.active);
     let tiles: Vec<_> = b.tiles_in_grid(i, grid).collect();
-    let wants = |b: &Battle, j: usize| {
+    let covered = b.aura_allies(i, GUIDE, on, |b, j| {
         let ally = &b.actors()[j];
-        on && ally.alive
-            && !ally.hidden
-            && !ally.is_device()
-            && (j == i || !ally.is_isolated())
-            && Guide::accepts_position(native_v3, j == i, ally.unit_content().and_then(|u| u.deployment_position))
+        Guide::accepts_position(native_v3, j == i, ally.unit_content().and_then(|u| u.deployment_position))
             && tiles.contains(&ally.tile())
-    };
+    });
     let allies: Vec<usize> = b.ally_indices().collect();
-    b.lease_strongest(allies, GUIDE, i, attack, wants, |_, _| json!({"atkPct": attack}));
+    b.lease_strongest(allies, GUIDE, i, attack, |_, j| covered.contains(&j), |_, _| json!({"atkPct": attack}));
 }
 
 fn install(b: &mut Battle, unit: usize) {

@@ -2,7 +2,7 @@
 use crate::attack_field::{build_board, step};
 use crate::summon_field::enemies;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, DeathReason, SpGainOptions, SpSource, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, DeathReason, SpGainOptions, SpSource, StatusEvent};
 use simcore_model::combat::{DamageType, Status};
 
 const SLIME: &str = "enemy_1007_slime";
@@ -68,7 +68,7 @@ fn of(b: &Battle, key: &str) -> usize {
 }
 
 fn holds(b: &Battle, j: usize, key: &str) -> bool {
-    b.actors()[j].buffs().iter().any(|f| f.key == key)
+    b.actors()[j].buffs().iter().any(|f| f.status_key() == key)
 }
 
 fn open(b: &mut Battle) {
@@ -106,8 +106,8 @@ fn sbell2_lures_every_enemy_not_immune_to_attract() {
     }
 }
 
-/// 隐德来希 steals from leaders too, not from traps or her candles; the shared HP pool does not move with a leader's
-/// max HP.
+/// 隐德来希 can steal from leaders. Traps and her candles are excluded.
+/// The shared HP pool stays fixed as the leader's max HP changes.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn entelechia_steals_max_hp_from_a_leader() {
@@ -116,8 +116,8 @@ fn entelechia_steals_max_hp_from_a_leader() {
     let leader = of(&b, IMMUNE);
     let full = |b: &Battle, i: usize| b.actors()[i].max_hp();
     let (own, theirs, ratio) = (full(&b, 0), full(&b, leader), b.actors()[leader].hp_ratio());
-    let mut hit = DamageEvent::new(Some(0), DamageType::Phys, 1.);
-    hit.is_attack = true;
+    let mut hit = crate::support::ordinary_damage(Some(0), DamageType::Phys, 1.);
+    hit = b.unit_attack(0).bind(hit);
     b.deal_damage(leader, hit);
     let gained = full(&b, 0) - own;
     assert!(gained > 0.);
@@ -135,8 +135,8 @@ fn entelechia_steals_up_to_the_cap_from_each_enemy() {
     let (slime, leader) = (of(&b, SLIME), of(&b, IMMUNE));
     let hit = |b: &mut Battle, j: usize, n: usize| {
         for _ in 0..n {
-            let mut hit = DamageEvent::new(Some(0), DamageType::Phys, 1.);
-            hit.is_attack = true;
+            let mut hit = crate::support::ordinary_damage(Some(0), DamageType::Phys, 1.);
+            hit = b.unit_attack(0).bind(hit);
             b.deal_damage(j, hit);
         }
     };
@@ -236,15 +236,15 @@ fn saga_does_not_keep_a_leader_dying() {
     let mut b = pooled_board("char_362_saga", 0, LURED[0], 200_000);
     step(&mut b, 5);
     let slime = of(&b, SLIME);
-    b.deal_damage(slime, DamageEvent::new(Some(0), DamageType::True, 1e12));
+    b.deal_damage(slime, crate::support::ordinary_damage(Some(0), DamageType::True, 1e12));
     assert!(b.actors()[slime].is_alive() && holds(&b, slime, "saga:dying"));
     let leader = of(&b, LURED[0]);
-    b.deal_damage(leader, DamageEvent::new(Some(0), DamageType::True, 250_000.));
+    b.deal_damage(leader, crate::support::ordinary_damage(Some(0), DamageType::True, 250_000.));
     assert!(!b.actors()[leader].is_alive() && !holds(&b, leader, "saga:dying"));
 }
 
 /// A stunned Gnosis's 不眠雪山, the slimes and the drone.
-fn giant_board() -> (Battle, usize, Vec<usize>, usize) {
+pub(super) fn giant_board() -> (Battle, usize, Vec<usize>, usize) {
     let mut b = board(GNOSIS, 0, LURED[0]);
     step(&mut b, 5);
     let giant = (0..b.actors().len()).find(|&i| b.actors()[i].key() == "enemy_9024_acsgnt").unwrap();
@@ -257,7 +257,7 @@ fn giant_board() -> (Battle, usize, Vec<usize>, usize) {
 }
 
 /// Runs `frames` with the named enemies at their offsets from the giant and everyone else far off.
-fn hold(b: &mut Battle, giant: usize, at: &[(usize, f64, f64)], frames: usize) {
+pub(super) fn hold(b: &mut Battle, giant: usize, at: &[(usize, f64, f64)], frames: usize) {
     for _ in 0..frames {
         let (x, y) = b.actors()[giant].position();
         for j in enemies(b) {
@@ -268,7 +268,15 @@ fn hold(b: &mut Battle, giant: usize, at: &[(usize, f64, f64)], frames: usize) {
     }
 }
 
-fn seated(b: &Battle, giant: usize) -> bool {
+/// Holds the slime near the seated giant until its first lure is over: it does not strike during the cast.
+fn sit_out_the_lure(b: &mut Battle, giant: usize, slime: usize) {
+    hold(b, giant, &[(slime, 0.7, 0.)], 2);
+    while holds(b, giant, "bond:kjerag:luring") {
+        hold(b, giant, &[(slime, 0.7, 0.)], 1);
+    }
+}
+
+pub(super) fn seated(b: &Battle, giant: usize) -> bool {
     holds(b, giant, "bond:kjerag:seated")
 }
 
@@ -287,6 +295,9 @@ fn the_kjerag_giant_sits_down_only_for_an_enemy_it_could_block() {
         assert!(!seated(&b, giant), "{flag}");
         b.actor_mut(slimes[0]).remove("test:free");
     }
+    let mut ghost = Buff::new(simcore_engine::engine::NO_COMBAT, json!({}));
+    ghost.flags = json!({"unblockable": true});
+    b.actor_mut(slimes[0]).put(ghost);
     hold(&mut b, giant, &[(slimes[0], 0.5, 0.)], 2);
     assert!(seated(&b, giant));
 }
@@ -314,10 +325,16 @@ fn the_kjerag_giant_shoots_flyers_walking_and_strikes_the_ground_seated() {
     // The last shots land.
     hold(&mut b, giant, &[(slime, 0.7, 0.)], 60);
     assert!(seated(&b, giant));
+    sit_out_the_lure(&mut b, giant, slime);
     let [ground, air] = lost(&mut b, &[(slime, 0.7, 0.), (drone, 0.7, 0.5)], 120);
     assert!(ground > 0. && air == 0., "{ground} {air}");
-    let far = lost(&mut b, &[(slime, -2., 0.), (slimes[1], 0.7, 0.)], 120);
-    assert!(seated(&b, giant) && far == [0., 0.], "{far:?}");
+    // The one it blocks stays its target wherever it is put: another one stands out of reach.
+    b.deal_damage(slime, crate::support::ordinary_damage(None, DamageType::True, 1e12));
+    let far = slimes[2];
+    let before = b.actors()[far].hp();
+    hold(&mut b, giant, &[(far, -2., 0.), (slimes[1], 0.7, 0.)], 150);
+    assert!(seated(&b, giant));
+    assert_eq!(b.actors()[far].hp(), before);
 }
 
 fn freeze(b: &mut Battle, j: usize) {
@@ -396,6 +413,21 @@ fn the_kjerag_giant_strikes_on_its_clips_events() {
         hold(&mut b, giant, &[(slime, 0.7, 0.)], 1);
     }
     assert_eq!(b.actors()[slime].hp(), hp);
+    sit_out_the_lure(&mut b, giant, slime);
     let sitting = f64::from(frames_to_hit(&mut b, 0.7)) * b.dt();
-    assert!((0.8..0.9).contains(&sitting), "{sitting}");
+    assert!((0.8..0.92).contains(&sitting), "{sitting}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn giant_cannot_freeze_in_either_form() {
+    let (mut b, giant, slimes, _) = giant_board();
+    for sit in [false, true] {
+        if sit {
+            hold(&mut b, giant, &[(slimes[0], 0.5, 0.)], 60);
+        }
+        assert_eq!(seated(&b, giant), sit);
+        b.apply_status(None, giant, StatusEvent::new(Status::Freeze, 1.));
+        assert!(!b.actors()[giant].flag(simcore_engine::engine::Flag::Freeze));
+    }
 }

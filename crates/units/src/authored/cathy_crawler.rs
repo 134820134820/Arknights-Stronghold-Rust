@@ -1,3 +1,4 @@
+use simcore_engine::engine::{Cadence, Schedule};
 use super::*;
 use simcore_engine::engine::{Actor, Battle};
 const DEVICE: &str = "token_10041_cathy_catsld";
@@ -7,7 +8,6 @@ pub(super) struct Overclock(pub Option<f64>);
 struct Crawler {
     maximum: f64,
     refill: f64,
-    overclock: f64,
     idle: f64,
     period: f64,
 }
@@ -16,13 +16,13 @@ struct Connection {
     patient: Option<usize>,
     /// The interval runs from here: the connection, then the patient's latest hit.
     since: f64,
-    refills: u32,
+    refills: Option<Schedule>,
     /// The next refill of S2's aura while it is on the patient.
-    boost: Option<f64>,
+    boost: Option<Schedule>,
 }
 
 pub(super) fn configure(
-    owner: &UnitContent,
+    _: &UnitContent,
     unit: &mut UnitContent,
     def: &Value,
 ) -> Result<bool, String> {
@@ -37,17 +37,10 @@ pub(super) fn configure(
         .find(|b| b["max_shield_ratio"].is_number())
         .ok_or("missing crawler shield talent")?;
     let refill = n(bb, "shield_ratio_each_trigger", 0.);
-    let overclock = owner
-        .kit_config
-        .as_ref()
-        .and_then(|v| v.downcast_ref::<Overclock>())
-        .and_then(|v| v.0)
-        .unwrap_or(refill);
     unit.install_owned_hooks = Some(install_owner);
     unit.kit_config = Some(std::sync::Arc::new(Crawler {
         maximum: n(bb, "max_shield_ratio", 0.),
         refill,
-        overclock,
         idle: n(bb, "interval", 0.),
         period: n(bb, "catsld_t_1[timer][interval].interval", 1.).max(simcore_engine::engine::CLIP_FRAME),
     }));
@@ -58,6 +51,17 @@ pub(super) fn configure(
 // Only a living deployed operator can be connected.
 fn valid(a: &Actor) -> bool {
     a.alive && !a.hidden && !a.device && !a.is_enemy() && !a.is_summon()
+}
+fn disconnect(b: &mut Battle, i: usize) {
+    let link = b.actor_mut(i).content_mut().get_or_default::<Connection>();
+    if let Some(j) = link.patient.take() {
+        b.actor_mut(j).remove(SHIELD);
+    }
+}
+fn overclocked(b: &Battle) -> Option<f64> {
+    b.actors().iter().find_map(|a| {
+        (a.alive && a.active).then(|| a.unit_config::<Overclock>()?.0)?
+    })
 }
 fn give(b: &mut Battle, i: usize, j: usize, ratio: f64) {
     let a = &b.actors()[i];
@@ -112,9 +116,9 @@ fn pick(b: &mut Battle, i: usize) {
         give(b, i, j, c.maximum);
     }
 }
-// Every hit on the patient restarts the 5 s wait, after which the refills come 1 s apart, the first of them a
-// full second later. While Catherine's S2 is on those refills do nothing and the skill refills instead: at once,
-// then every second, hit or not. The device reconnects immediately when the former patient is gone.
+// Each hit restarts the 5 s wait. Refills begin 1 s after the wait and repeat every second.
+// During Catherine's S2 only the skill refills, immediately and then every second regardless of hits.
+// The device reconnects as soon as its patient is gone.
 fn tick(b: &mut Battle, i: usize, c: Crawler) -> bool {
     if !b.actors()[i].alive {
         return false;
@@ -123,29 +127,26 @@ fn tick(b: &mut Battle, i: usize, c: Crawler) -> bool {
         .content()
         .get::<Connection>()
         .and_then(|p| p.patient)
-        .filter(|&j| valid(&b.actors()[j]))
+        .filter(|&j| {
+            let a = &b.actors()[j];
+            valid(a) && b.range_tiles_of(i).any(|tile| tile == a.tile())
+        })
     else {
+        disconnect(b, i);
         pick(b, i);
         return true;
     };
-    let overclock = b.actors()[i].summon_owner().is_some_and(|o| {
-        let a = &b.actors()[o];
-        a.alive && a.active && a.unit_config::<Overclock>().is_some()
-    });
+    let overclock = overclocked(b);
     let now = b.time();
     let hit = b.actors()[j].last_hit_time();
     let state = b.actor_mut(i).content_mut().get_or_default::<Connection>();
     if hit > state.since {
-        (state.since, state.refills) = (hit, 0);
+        (state.since, state.refills) = (hit, None);
     }
-    let due = state.since + c.idle + c.period * f64::from(state.refills + 1);
-    let refill = now >= due - 1e-9;
-    state.refills += u32::from(refill);
-    let ratio = if overclock {
-        let next = state.boost.unwrap_or(now);
-        let boost = now >= next - 1e-9;
-        state.boost = Some(if boost { next + c.period } else { next });
-        boost.then_some(c.overclock)
+    let refill = state.refills.get_or_insert_with(|| Cadence::delayed(c.period).starting(state.since + c.idle)).due(now);
+    let ratio = if let Some(raised) = overclock {
+        let clock = state.boost.get_or_insert_with(|| Cadence::immediate(c.period).starting(now));
+        clock.due(now).then_some(raised)
     } else {
         state.boost = None;
         refill.then_some(c.refill)
@@ -168,13 +169,10 @@ fn install_owner(b: &mut Battle, owner: usize) {
                 pick(b, i);
             }
         });
-    b.every_owned_effect(owner, dt, false, move |b| tick(b, owner, c));
+    b.schedule_periodic(Cadence::delayed(dt), Some(owner), move |b| tick(b, owner, c));
     b.hooks_mut().on_death.on_owned(owner, 0, false, |b, i| {
         if b.hook_owner() == Some(i) {
-            b.actor_mut(i)
-                .content_mut()
-                .get_or_default::<Connection>()
-                .patient = None;
+            disconnect(b, i);
         }
     });
 }

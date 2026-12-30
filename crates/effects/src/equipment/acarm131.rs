@@ -12,7 +12,7 @@ struct Supplement {
     cap: f64,
 }
 
-/// acarm131 keys the carrier's shared blackboard by equipment instance.
+/// Each copy keeps its own counter on the carrier.
 /// Keep the count across disposal and re-lending of the same copy.
 #[derive(Debug, Default)]
 struct CarrierCount(BTreeMap<(usize, Rc<str>), f64>);
@@ -56,7 +56,9 @@ pub(super) fn ensure_listener(b: &mut Battle) {
         return;
     }
     b.content_mut().insert(Listening);
-    b.hooks_mut().on_damage_output.on(0, false, output);
+    b.hooks_mut().on_damage_output.from_actor(|b, i| b.owner_effects(i).is_some_and(|(effects, local)| {
+            effects.seat_hooks::<Supplement>().iter().any(|item| item.carrier == local)
+        }), 0, false, output);
 }
 
 fn output(b: &mut Battle, _target: usize, hit: &mut DamageEvent, _amount: &mut f64) {

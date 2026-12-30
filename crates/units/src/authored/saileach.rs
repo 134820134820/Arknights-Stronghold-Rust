@@ -1,6 +1,7 @@
+use simcore_engine::engine::{Cadence, Schedule};
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, HealFilter, StatusEvent};
+use simcore_engine::engine::{Battle, Buff, HealFilter, StatusEvent};
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_model::{grid::Tile, unit_content::DeploymentPosition};
 
@@ -50,8 +51,8 @@ struct State {
     receiving: Option<usize>,
     elapsed: f64,
     paid: f64,
-    next_dp: f64,
-    next_regen: f64,
+    next_dp: Option<Schedule>,
+    next_regen: Option<Schedule>,
     regen: f64,
     cuts: Vec<(usize, f64)>,
     pending: bool,
@@ -63,6 +64,7 @@ pub(super) fn configure(
     d: &Value,
     skill: &mut SkillContent,
 ) -> Result<(), String> {
+    unit.mode_auras = &["sleach:flag"];
     let bb = &d["skill"]["bb"];
     let talent = &d["namedTalents"][0]["bb"];
     let trait_bb = &d["traitBb"];
@@ -155,11 +157,11 @@ pub(super) fn configure(
 fn area_contains(pos: Tile, tile: Tile) -> bool {
     (pos.0 - tile.0).abs() <= 1 && (pos.1 - tile.1).abs() <= 1
 }
-fn flag_foes(b: &Battle, i: usize, tile: Tile) -> Vec<usize> {
+fn flag_foes(b: &Battle, facing: &str, tile: Tile) -> Vec<usize> {
     b.enemies_on_tiles(
         EnemyTiles::Relative {
             origin: tile,
-            facing: b.actors()[i].direction(),
+            facing,
             grid: &AREA,
         },
         TileCoverage::Collider,
@@ -186,7 +188,15 @@ fn aura(b: &mut Battle, i: usize, ally: f64, enemy: f64) {
         );
     }
     if enemy != 0. {
-        let foes = if up { flag_foes(b, i, pos) } else { Vec::new() };
+        let foes = b.aura_members(
+            i,
+            "sleach:flag",
+            |b, j| {
+                let e = &b.actors()[j];
+                up && e.is_enemy() && e.alive && !e.hidden && e.body_tiles().any(|tile| area_contains(pos, tile))
+            },
+            |b, j| !b.actors()[j].is_target_free(),
+        );
         b.lease_on(&foes, &format!("sleach:flag:enemy:{}", i + 1), i, enemy, || json!({"aspd":enemy}));
     }
 }
@@ -195,7 +205,7 @@ fn aura(b: &mut Battle, i: usize, ally: f64, enemy: f64) {
 fn hold_banner(b: &mut Battle, i: usize, fragile: f64) {
     let a = &b.actors()[i];
     let tile = a.content().get::<State>().and_then(|s| s.flag).filter(|_| a.alive && a.active);
-    let foes = tile.map_or_else(Vec::new, |tile| flag_foes(b, i, tile));
+    let foes = tile.map_or_else(Vec::new, |tile| flag_foes(b, a.direction(), tile));
     let mut sluggish = StatusEvent::new(Status::Sluggish, 0.);
     sluggish.resist_applied = true;
     let all = 0..b.actors().len();
@@ -210,9 +220,8 @@ fn s2_effect(b: &mut Battle, i: usize, defense: f64, ratio: f64) {
     let Some(s) = b.actor_mut(i).content_mut().get_mut::<State>() else {
         return;
     };
-    if s.elapsed + 1e-9 >= s.next_regen {
+    if s.next_regen.as_mut().is_some_and(|clock| clock.due(s.elapsed)) {
         s.regen = attack * ratio;
-        s.next_regen += 1.;
     }
     let Some(tile) = s.flag else {
         return;
@@ -305,7 +314,7 @@ fn hold_front(b: &mut Battle, i: usize, amount: f64) {
     let key = format!("sleach:front:{}", i + 1);
     let ahead = b.ally_occupying_tile(a.front_tile()).filter(|&j| {
         let a = &b.actors()[j];
-        // it takes a free operator to receive it, not to keep it
+        // An operator must be free to receive the flag and may keep it while unable to act.
         on && a.is_operator() && (a.can_act() || a.buffs().iter().any(|f| f.key == key))
     });
     b.lease_on(ahead.as_slice(), &key, i, amount, || json!({"blockCnt":amount}));
@@ -448,20 +457,20 @@ pub(super) fn install(h: &mut Hooks) {
         } else {
             Some(skill_tile(b, i, &skill.id, &cfg.flag_range))
         };
-        let (interval, defense, regen, upfront, stun, damage) = (
+        let (interval, defense, regen, upfront, stun, scale) = (
             cfg.interval,
             cfg.defense,
             cfg.regen,
             cfg.upfront,
             cfg.stun,
-            a.attack() * cfg.strike,
+            cfg.strike,
         );
         let s = b.actor_mut(i).content_mut().get_or_default::<State>();
         s.flag = tile;
         s.paid = 0.;
         s.elapsed = 0.;
-        s.next_dp = interval;
-        s.next_regen = 0.;
+        s.next_dp = Some(Cadence::delayed(interval).starting(0.));
+        s.next_regen = Some(Cadence::immediate(1.).starting(0.));
         s.cast += 1;
         if skill.id == S2 {
             s2_effect(b, i, defense, regen);
@@ -472,14 +481,15 @@ pub(super) fn install(h: &mut Hooks) {
             if upfront > 0. {
                 b.add_dp(i, upfront);
             }
-            b.after_projectile("projectile_chr_sleach_s3", i, FLAG_FLIGHT, false, move |b| {
-                for target in flag_foes(b, i, tile) {
-                    let mut hit = DamageEvent::new(Some(i), DamageType::Phys, damage);
-                    hit.is_skill = true;
+            let facing = b.actors()[i].direction().to_owned();
+            let point = (f64::from(tile.1), f64::from(tile.0));
+            b.after_projectile("projectile_chr_sleach_s3_2", i, FLAG_FLIGHT, point, true, move |b, shot| {
+                for target in flag_foes(b, &facing, tile) {
+                    let mut hit = shot.damage(b, DamageType::Phys, scale, DamagePath::Melee, AttackType::Normal);
                     hit.tags = vec!["skill", "sleach:strike"];
                     b.deal_damage(target, hit);
                     if stun > 0. && b.actors()[target].alive {
-                        b.status(i, target, Status::Stun, stun);
+                        shot.status(b, target, Status::Stun, stun);
                     }
                 }
             });
@@ -502,10 +512,9 @@ pub(super) fn install(h: &mut Hooks) {
         let mut pay = 0.;
         if step > 0. && interval > 0. {
             for _ in 0..STEP_PER_TICK {
-                if s.elapsed + 1e-9 < s.next_dp || s.paid + step > total + 1e-9 {
+                if !s.next_dp.as_mut().is_some_and(|clock| clock.due(s.elapsed)) || s.paid + step > total + 1e-9 {
                     break;
                 }
-                s.next_dp += interval;
                 s.paid += step;
                 pay += step;
             }

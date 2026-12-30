@@ -17,20 +17,12 @@ pub(super) fn death(battle: &mut Battle, parent: usize, ability: &EnemyAbility, 
     }
 }
 
-// Each child follows the parent's route with its own random
-// offset of up to half a tile per axis and delay of up to 0.7 s.
+/// Each child follows the route from near the point of death after a delay of up to 0.7 s.
 pub(super) fn scatter(battle: &mut Battle, parent: usize, count: usize) {
     let (x, y) = battle.actors()[parent].position();
     for _ in 0..count {
-        let px = x + (battle.rng_draw() - 0.5);
-        let py = y + (battle.rng_draw() - 0.5);
-        let (px, py) = if battle.ground_at(px, py) {
-            (px, py)
-        } else {
-            (x, y)
-        };
         let delay = battle.rng_draw() * 0.7;
-        battle.schedule_wave(delay, Scatter(parent, px, py), true);
+        battle.schedule_wave(delay, Scatter(parent, x, y), true);
     }
 }
 
@@ -50,6 +42,7 @@ impl WaveTimer for Scatter {
             self.2,
             WaveChildSpawn {
                 counted: true,
+                offset: 0.5,
                 ..Default::default()
             },
         );

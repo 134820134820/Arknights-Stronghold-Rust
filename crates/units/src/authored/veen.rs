@@ -1,10 +1,11 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Battle, Buff, BuffTicker, Calculation, DamageEvent, Flag,
+    AttackCast, AttackType, Attr, Battle, Buff, DamageEvent, Flag, Landing, Payload,
 };
 use simcore_engine::math::hypot;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 
 pub(super) const SKILLS: &[&str] = &["skchr_veen_1", "skchr_veen_2", "skchr_veen_3"];
 const STACK: &str = "veen:s2stack";
@@ -25,6 +26,7 @@ struct Veen {
     stack_cap: usize,
     ammo_main: f64,
     bounce: f64,
+    delay: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -34,22 +36,12 @@ struct Bolt {
     marks: usize,
 }
 
-#[derive(Clone, Debug)]
-struct Volley {
-    pre: Vec<Bolt>,
-    main: Bolt,
-    post: Vec<Bolt>,
-    bounces: usize,
-    scale_at_release: f64,
-}
-
 #[derive(Default, Debug)]
 struct Energy {
     stored: usize,
     merged: usize,
     stacks: usize,
     ammo_cost: usize,
-    in_flight: HashMap<usize, VecDeque<Volley>>,
 }
 
 pub(super) fn configure(
@@ -95,6 +87,7 @@ pub(super) fn configure(
         stack_cap: n(b, "attack@veen_s_2_buff[stack].max_stack_cnt", 0.).max(0.) as usize,
         ammo_main: n(b, "attack@base_atk_scale", 1.),
         bounce: n(b, "attack@bounce_atk_scale", 1.),
+        delay: n(b, "attack@delay", 0.),
     }));
     Ok(())
 }
@@ -210,34 +203,45 @@ fn release(b: &mut Battle, i: usize, targets: &[usize], c: Veen) {
         }
         add_stacks(b, i, c, 1);
     }
-    let queue = &mut b.actor_mut(i).content_mut().get_or_default::<Energy>().in_flight;
     for (idx, &j) in targets.iter().enumerate() {
-        queue.entry(j).or_default().push_back(Volley {
-            pre: if idx == 0 {
-                std::mem::take(&mut pre)
-            } else {
-                vec![]
-            },
-            main,
-            post: if idx == 0 {
-                std::mem::take(&mut post)
-            } else {
-                vec![]
-            },
-            bounces: if idx == 0 { bounces } else { 0 },
-            scale_at_release,
+        let pre = std::mem::take(&mut pre);
+        let post = std::mem::take(&mut post);
+        let left = if idx == 0 { bounces } else { 0 };
+        b.on_shot_hit(i, j, move |b, landing| {
+            let Some(j) = landing.main_target() else { return };
+            for bolt in pre {
+                if !b.actors()[j].alive { return }
+                hit(b, landing, j, bolt, c);
+            }
+            if !b.actors()[j].alive { return }
+            hit(b, landing, j, main, c);
+            if left > 0 {
+                let chain = Chain {
+                    shot: landing.payload(),
+                    attack: landing.attack(),
+                    left,
+                    hits: HashMap::from([(j, 1)]),
+                    atk: main.atk * scale_at_release,
+                    delay: c.delay,
+                };
+                bounce(b, j, landing.point, chain, c);
+            }
+            for bolt in post {
+                if !b.actors()[j].alive { return }
+                hit(b, landing, j, bolt, c);
+            }
         });
     }
 }
 
 fn war_tick(b: &mut Battle, j: usize, buff: &Buff) {
-    let mut d = DamageEvent::from_tags(
-        buff.source,
-        DamageType::Arts,
-        buff.ticker.unwrap().data * buff.stacks as f64,
-        vec!["talent", "dot", "veenWar"],
+    let amount = buff.ticker.unwrap().data * buff.stacks as f64;
+    let mut d = DamageEvent::classified(
+        buff.source, DamageType::Arts, amount,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
     );
-    d.can_dodge = false;
+    d.tags = vec!["talent", "dot", "veenWar"];
     b.deal_damage(j, d);
 }
 
@@ -257,81 +261,90 @@ fn mark(b: &mut Battle, i: usize, j: usize, count: usize, c: Veen) {
     buff.left = c.war_time;
     buff.stacks = count.min(c.war_cap);
     buff.source = Some(i);
-    buff.ticker = Some(BuffTicker {
-        interval: 1.,
-        acc: 0.,
-        data: c.war_damage,
-        tick: war_tick,
-    });
+    buff.ticker = Some(Cadence::delayed(1.).ticker(c.war_damage, war_tick));
     a.put(buff);
 }
 
-fn hit(b: &mut Battle, i: usize, j: usize, bolt: Bolt, skill: bool, c: Veen) {
-    let a = &b.actors()[i];
-    let mut d = DamageEvent::new(
-        Some(i),
-        DamageType::Arts,
-        bolt.atk * bolt.scale * a.mul(Attr::AtkScaleMul),
-    );
-    d.is_attack = true;
-    d.is_skill = skill;
-    d.tags = vec!["veen"];
+fn hit(b: &mut Battle, landing: Landing, j: usize, bolt: Bolt, c: Veen) {
+    let scale = landing.source(b).map_or(1., |i| b.actors()[i].mul(Attr::AtkScaleMul));
+    let mut d = landing.attack().bind(landing.payload().hit(
+        b, DamageType::Arts, bolt.atk * bolt.scale * scale, DamagePath::Ranged, AttackType::Normal,
+    ));
+    d.is_skill = landing.is_skill();
+    d.tags.push("veen");
     b.deal_damage(j, d);
-    mark(b, i, j, bolt.marks, c);
+    if let Some(i) = landing.source(b) {
+        mark(b, i, j, bolt.marks, c);
+    }
 }
 
-fn bounce(
-    b: &mut Battle,
-    i: usize,
-    from: usize,
+#[derive(Clone, Debug)]
+struct Chain {
+    shot: Payload,
+    attack: AttackCast,
     left: usize,
+    hits: HashMap<usize, usize>,
     atk: f64,
-    c: Veen,
-    mut seen: HashSet<usize>,
-) {
-    if left == 0 {
+    delay: f64,
+}
+
+fn bounce(b: &mut Battle, from: usize, at: (f64, f64), mut chain: Chain, c: Veen) {
+    if chain.left == 0 {
         return;
     }
-    b.after_effect(0.5, false, move |b| {
-        let (x, y) = b.actors()[from].position();
-        let next = b
-            .foes_overlapping_circle((x, y), 1.7) // Check the trigger, then sort by centre.
-            .into_iter()
-            .filter(|&j| !b.actors()[j].flag(Flag::Sleep))
-            .map(|j| {
-                let a = &b.actors()[j];
-                let priority = if !seen.contains(&j) {
-                    0
-                } else if j != from {
-                    1
-                } else {
-                    2
-                };
-                (j, priority, hypot(a.x - x, a.y - y), a.deployment())
-            })
-            .min_by(|a, b| {
-                a.1.cmp(&b.1).then_with(|| {
-                    if (a.2 - b.2).abs() <= 1e-9 {
-                        a.3.cmp(&b.3)
-                    } else {
-                        a.2.total_cmp(&b.2)
-                    }
-                })
-            });
-        let Some((j, _, _, _)) = next else { return };
-        let mut d = DamageEvent::new(Some(i), DamageType::Arts, atk * c.bounce);
-        d.calculation = Calculation::Precomputed;
-        d.is_attack = true;
-        d.tags = vec!["veen", "veenBounce"];
-        b.deal_damage(j, d);
-        mark(b, i, j, 1, c);
-        seen.insert(j);
-        bounce(b, i, j, left - 1, atk, c, std::mem::take(&mut seen));
+    chain.left -= 1;
+    let mut near: Vec<_> = b
+        .foes_overlapping_circle(at, 1.7) // Check the trigger, then sort by centre.
+        .into_iter()
+        .filter(|&j| !b.actors()[j].flag(Flag::Sleep))
+        .map(|j| {
+            let a = &b.actors()[j];
+            let distance = hypot(a.x - at.0, a.y - at.1);
+            (j, chain.hits.get(&j).copied().unwrap_or(0), distance, a.deployment())
+        })
+        .collect();
+    if near.len() > 1 {
+        near.retain(|near| near.0 != from);
+    }
+    let next = near.into_iter().min_by(|a, b| {
+        a.1.cmp(&b.1).then_with(|| {
+            if (a.2 - b.2).abs() <= 1e-9 {
+                a.3.cmp(&b.3)
+            } else {
+                a.2.total_cmp(&b.2)
+            }
+        })
+    });
+    let Some((j, _, _, _)) = next else { return };
+    b.after_effect(chain.delay, false, move |b| {
+        chain.shot.fly_from(b, at, j, 6., true, move |b, target, x, y| {
+            let mut chain = chain.clone();
+            if let Some(j) = target {
+                let mut d = chain.attack.bind(chain.shot.value_hit(
+                    b, DamageType::Arts, chain.atk * c.bounce, DamagePath::NotApplicable, AttackType::Normal,
+                ));
+                d.tags = vec!["veen", "veenBounce"];
+                b.deal_damage(j, d);
+                if let Some(i) = chain.shot.source(b) {
+                    mark(b, i, j, 1, c);
+                }
+                *chain.hits.entry(j).or_default() += 1;
+            }
+            bounce(b, j, (x, y), chain, c);
+        });
     });
 }
 
 fn install_owned(b: &mut Battle, unit: usize) {
     let h = b.hooks_mut();
+    h.on_death.on_owned(unit, 0, false, |b, i| {
+        if b.hook_owner() == Some(i) {
+            let key = format!("veen:war:{}", i + 1);
+            for actor in b.actors_mut() {
+                actor.remove(&key);
+            }
+        }
+    });
     h.on_tick.on_owned(unit, 0, false, |b, _| {
         update_talents(b, b.hook_owner().unwrap())
     });
@@ -352,7 +365,7 @@ fn install_owned(b: &mut Battle, unit: usize) {
 pub(super) fn install(h: &mut Hooks) {
     // The talent buff goes on before the bond aura.
     h.on_battle_start.on(1, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             update_talents(b, i);
         }
     });
@@ -360,13 +373,6 @@ pub(super) fn install(h: &mut Hooks) {
         if b.actors()[i].unit_config::<Veen>().is_some() {
             b.actor_mut(i).content_mut().insert(Energy::default());
             update_talents(b, i);
-        }
-    });
-    h.on_enemy_death.on(0, false, |b, j, _| {
-        for i in b.ally_indices().collect::<Vec<_>>() {
-            if let Some(s) = b.actor_mut(i).content_mut().get_mut::<Energy>() {
-                s.in_flight.remove(&j);
-            }
         }
     });
     h.on_skill_open.on(0, false, |b, i, k| {
@@ -396,63 +402,6 @@ pub(super) fn install(h: &mut Hooks) {
         {
             *cost =
                 std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<Energy>().ammo_cost);
-        }
-    });
-    h.on_main_attack_hit.on(0, false, |b, i, j, impact| {
-        let a = b.actor_mut(i);
-        let Some(c) = a.unit_config::<Veen>().copied() else {
-            return;
-        };
-        if !b.actors()[j].is_enemy() {
-            return;
-        }
-        let a = b.actor_mut(i);
-        let volley = a
-            .content_mut()
-            .get_or_default::<Energy>()
-            .in_flight
-            .get_mut(&j)
-            .and_then(VecDeque::pop_front);
-        let atk = a.attack();
-        let Some(volley) = volley else {
-            hit(
-                b,
-                i,
-                j,
-                Bolt {
-                    atk,
-                    scale: 1.,
-                    marks: 1,
-                },
-                impact.is_skill(),
-                c,
-            );
-            return;
-        };
-        for bolt in volley.pre {
-            if !b.actors()[j].alive {
-                return;
-            }
-            hit(b, i, j, bolt, impact.is_skill(), c);
-        }
-        if !b.actors()[j].alive {
-            return;
-        }
-        hit(b, i, j, volley.main, impact.is_skill(), c);
-        bounce(
-            b,
-            i,
-            j,
-            volley.bounces,
-            volley.main.atk * volley.scale_at_release,
-            c,
-            HashSet::from([j]),
-        );
-        for bolt in volley.post {
-            if !b.actors()[j].alive {
-                return;
-            }
-            hit(b, i, j, bolt, impact.is_skill(), c);
         }
     });
 }

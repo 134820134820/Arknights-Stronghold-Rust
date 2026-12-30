@@ -35,6 +35,6 @@ pub(super) const HOOKS: Hooks = Hooks {
 
 fn before_tick(actor: &mut Actor, ability: &EnemyAbility) {
     if let Some(c) = ability.config::<Params>() {
-        refraction::update(actor, c.res);
+        refraction::update(actor, c.res, false);
     }
 }

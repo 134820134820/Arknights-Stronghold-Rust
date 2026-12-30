@@ -10,11 +10,12 @@ use crate::{
     final_assault::{SharedBossPool, boss_pair_salt, boss_pool_hp, hidden_eligible, pair_players},
     match_state::{Match, Phase},
     number,
-    waves::{boss_field_spawns, build_boss_wave},
+    waves::{build_boss_wave, with_bounties},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use simcore_model::rng::{Rng, derive};
+use simcore_model::wave_content::Frame;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -89,11 +90,19 @@ impl Match {
         };
     }
 
-    fn open_team_lp(&mut self) {
-        self.state.team_lp = Some(self.alive_players().map(|p| p.lp.max(0.)).sum());
-        for ps in self.players.iter_mut().filter(|p| p.alive) {
-            ps.lp_at_final = Some(ps.lp.max(0.));
-        }
+    /// Leader rounds start with the surviving seats’ combined life. Leaks and overtime reduce the shared pool, preserving each seat’s own life.
+    pub fn team_life(&self) -> f64 {
+        self.state
+            .team_lp
+            .unwrap_or_else(|| self.alive_players().map(|p| p.lp.max(0.)).sum())
+    }
+
+    /// The common life in the public view of a leader round, on the scale of a whole team: a lone seat that stands
+    /// for a share of a team fights on its part, so that this times `team_share` is what the seat has left.
+    pub(crate) fn team_life_in_view(&self) -> Option<f64> {
+        self.gd
+            .is_leader_round(self.state.round)
+            .then(|| self.team_life() / self.team_share.unwrap_or(1.))
     }
 
     pub fn boss_opts(&mut self, hidden: bool) -> Result<Vec<simcore::field::FieldInput>, String> {
@@ -137,7 +146,7 @@ impl Match {
                     )
                 })
                 .collect();
-            let mut spawns = boss_field_spawns(&self.gd, round, wave, &owners);
+            let mut spawns = with_bounties(&self.gd, round, wave, &owners);
             let mut players = Vec::new();
             for (j, &seat) in seats.iter().enumerate() {
                 let (side, col) = boss_seat(j);
@@ -158,7 +167,9 @@ impl Match {
             }
             let field_id = format!("b{}", i + 1);
             let seed = derive(self.state.seed, &format!("{field_id}:{round}"));
-            let mut flags = self.gd.fight_flags(round);
+            let mut flags = self
+                .gd
+                .fight_flags(round, Frame::of(true, self.gd.mode_id()));
             // Each player gains and uses their own layers
             // in ordinary and leader battles, and keeps them for the hidden round. Joint defence does not grant
             // new layers.
@@ -185,9 +196,7 @@ impl Match {
             Phase::FinalAssault
         };
         self.state.last_results.clear();
-        if !hidden || self.state.team_lp.is_none() {
-            self.open_team_lp();
-        }
+        self.state.team_lp = Some(self.team_life());
         let boss = if hidden {
             &self.state.hidden_boss_id
         } else {
@@ -202,40 +211,6 @@ impl Match {
         .max_hp;
         self.state.boss_pool = json!({"hp":hp,"maxHp":hp,"byPlayer":[]});
         self.boss_opts(hidden)
-    }
-
-    fn sync_team_lp(&mut self) {
-        let Some(total) = self.state.team_lp.map(|lp| lp.round().max(0.)) else {
-            return;
-        };
-        let mut rows: Vec<_> = self
-            .players
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                p.lp_at_final
-                    .filter(|_| p.alive)
-                    .map(|lp| (i, lp.max(0.), 0.))
-            })
-            .collect();
-        if rows.is_empty() {
-            return;
-        }
-        let base: f64 = rows.iter().map(|r| r.1).sum();
-        let equal = total / rows.len() as f64;
-        for (_, n, frac) in &mut rows {
-            let exact = if base > 0. { total * *n / base } else { equal };
-            *n = (exact + 1e-9).floor();
-            *frac = exact - *n;
-        }
-        let left = (total - rows.iter().map(|r| r.1).sum::<f64>()).max(0.) as usize;
-        rows.sort_by(|a, b| {
-            b.2.total_cmp(&a.2)
-                .then(self.players[a.0].seat.cmp(&self.players[b.0].seat))
-        });
-        for (i, (seat, lp, _)) in rows.into_iter().enumerate() {
-            self.players[seat].lp = lp + f64::from(i < left);
-        }
     }
 
     fn apply_boss_resolution(&mut self, resolution: &BossResolution) {
@@ -255,10 +230,8 @@ impl Match {
         let ps = &mut self.players[seat];
         add_battle_stats(ps, pp, perfect);
         settle_bounties(ps, battle_coins(pp), perfect);
-        self.apply_battle_layers(seat, pp);
-        self.emit_effect(
+        self.settle_battle_effects(
             seat,
-            "onBattleResult",
             json!({"result":pp,"lpLoss":0,"perfect":perfect,"boss":true}),
         );
     }
@@ -278,7 +251,6 @@ impl Match {
                 self.settle_boss_seat(seat, pp, perfect_boss(victory, pp));
             }
         }
-        self.sync_team_lp();
     }
 }
 

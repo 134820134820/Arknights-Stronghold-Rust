@@ -20,7 +20,7 @@ pub(super) fn configure(
     if skill.id == "skchr_frncat_1" {
         // A passive that replaces the attack: no skill start or end event is emitted.
         skill.kind = SkillKind::Instant;
-        skill.no_events = true;
+        skill.cast_event_only = true;
         skill.attack.enabled = true;
         let debuff = val("frncat_s_1[debuff].atk", 0.0);
         let duration = val("frncat_s_1[debuff].duration", 0.0);

@@ -36,7 +36,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             .get_or_default::<Snowball>();
         s.pending_hit = !s.thrown;
     }),
-    after_attack: Some(|battle, i, _, target| {
+    after_attack: Some(|battle, i, _, target, _| {
         if !target.is_empty() {
             let actor = battle.actor_mut(i);
             actor.content_mut().get_or_default::<Snowball>().thrown = true;
@@ -54,7 +54,7 @@ fn hit(
     ability: &EnemyAbility,
     event: &mut DamageEvent,
 ) {
-    if !event.is_attack {
+    if !event.is_attack() {
         return;
     }
     let Some(params) = ability.config::<Params>() else {
@@ -78,13 +78,6 @@ fn hit(
             .collect();
     for j in area {
         let amount = battle.actors()[source].attack() * scale;
-        helpers::enemy_hit(
-            battle,
-            Some(source),
-            j,
-            amount,
-            DamageType::Arts,
-            &["splash"],
-        );
+        helpers::ranged_splash(battle, source, j, amount, DamageType::Arts, "splash");
     }
 }

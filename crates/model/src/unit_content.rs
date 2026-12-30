@@ -46,6 +46,7 @@ pub struct AttackProfile {
     pub hit_all_blocked: bool,
     pub all_in_range: bool,
     pub skip_enemy_buff: Option<&'static str>,
+    pub take_enemy_buff: Option<&'static str>,
     pub ground_only: bool,
     pub range_tiles: bool,
     pub no_heal: bool,
@@ -79,8 +80,6 @@ pub struct AttackProfile {
     pub stored_energy_cap: usize,
     pub binding_attack: Option<BindingAttack>,
     pub reinforcement_scale: Option<f64>,
-    /// Healer trait: heals are multiplied by this beyond 2 tiles (Chebyshev) of the healer.
-    pub far_heal_scale: Option<f64>,
     /// How the default attack's heal reaches its target (heal_flight; None for a unit that does not heal).
     pub heal_flight: Option<crate::heal_flight::HealFlight>,
     /// Profession trait run by the profession listeners.
@@ -90,6 +89,12 @@ pub struct AttackProfile {
 #[derive(Clone, Copy, Debug)]
 pub enum TraitBehavior {
     Craftsman,
+    HeavyTarget { min_mass: f64, scale: f64 },
+    BlockedDamage { scale: f64 },
+    SwordSkillDamage { scale: f64 },
+    DistanceDamage { min: f64, max: f64, bonus: f64 },
+    Focus { own_mark: bool },
+    NearTarget { scale: f64 },
     /// Prefer a melee attack on a blocked enemy, or an own-tile target if ranged targeting fails.
     CloseMelee,
     Bearer,
@@ -204,7 +209,6 @@ pub enum SpType {
 pub enum FunnelAttack {
     #[default]
     Standard,
-    BodyHits(std::num::NonZeroUsize),
     /// The hits themselves carry the independently tracked ramp of each target.
     Released,
 }
@@ -214,6 +218,8 @@ pub struct SkillAttack {
     pub hit_status: Option<HitStatus>,
     pub can_hit_fly: Option<bool>,
     pub splash_hits_fly: bool,
+    /// The projectile can hit invisible targets.
+    pub splash_hits_invisible: bool,
     pub fortress_melee_splash: bool,
     pub chain: Option<Chain>,
     pub enabled: bool,
@@ -224,6 +230,8 @@ pub struct SkillAttack {
     pub heal_scale: Option<f64>,
     pub hits: Option<usize>,
     pub splash_radius: Option<f64>,
+    /// Always use launch ATK.
+    pub cached_atk: bool,
     pub no_attack: bool,
     pub damage: Option<DamageType>,
     pub projectile: Option<Projectile>,
@@ -282,8 +290,10 @@ pub struct SkillContent {
     /// The skill's ability takes the place of the owner's next attack.
     pub replacement: Option<crate::replacement_skill::Replacement>,
     pub begin_anim: f64,
-    /// How a cast holds the owner in the skill state. An Err names what the core does not model;
-    /// casting such a skill is a fault.
+    pub begin_anim_back: Option<f64>,
+    /// Apply `mods` at skill start, before the spell fires.
+    pub gains_at_start: bool,
+    /// How the cast holds its owner. Unsupported casts return an error.
     pub cast: Result<SkillCast, String>,
     pub trigger_allies: bool,
     pub ally_targets: Option<bool>,
@@ -306,16 +316,18 @@ pub struct SkillContent {
     pub ammo: usize,
     /// The skill ends with the last round.
     pub ends_with_last_round: bool,
-    /// The time of the attack clip's own finishing event, which ends the skill after
-    /// the last round before the clip does. Few clips have one.
+    /// Allow casting during stun or freeze. Silence still prevents casting.
+    pub usable_in_abnormal_state: bool,
+    /// End the skill on the final round’s attack-finished event.
     pub attack_finished_at: Option<f64>,
-    /// That event comes as the last round lands instead, wherever the clip is.
+    /// That event occurs when the last round lands, regardless of the clip position.
     pub ends_on_landing: bool,
     pub uses_cartridges: bool,
     pub manual: bool,
     pub activate_on_deploy: bool,
     pub no_heal: bool,
-    pub no_events: bool,
+    /// Emit only the successful cast event.
+    pub cast_event_only: bool,
     pub mods: Mods,
     pub attack: SkillAttack,
     /// Actions at the cast's start.
@@ -324,13 +336,6 @@ pub struct SkillContent {
     pub spell: Vec<SkillStart>,
     pub attack_allies_and_ignore_abnormal: bool,
     pub release_funnel: Option<ReleasedFunnel>,
-    pub periodic_damage_to_bound: Option<PeriodicDamage>,
-}
-
-#[derive(Clone, Debug)]
-pub struct PeriodicDamage {
-    pub interval: f64,
-    pub scale: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -348,12 +353,6 @@ impl ReleasedFunnel {
 #[derive(Clone, Debug)]
 pub enum SkillStart {
     Dp(f64),
-    RangeArts {
-        range: Range,
-        scale: f64,
-        hits: usize,
-        stun: f64,
-    },
     StatusInRange(HitStatus),
     StatusInGrid {
         status: HitStatus,
@@ -372,18 +371,43 @@ pub enum SkillStart {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum First {
+    Immediate,
+    AfterInterval,
+    After(f64),
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct SpiritSkill {
     pub interval: f64,
+    pub first: First,
+    pub speed: f64,
     pub count: usize,
     pub radius: f64,
     pub arts_scale: f64,
     pub neural_scale: f64,
 }
 
+/// The operators with a deck talent (`Talent::RosterPermanent`, `Talent::RosterValue`): it works from the hand too.
+pub const DECK_TALENTS: &[&str] = &[
+    "char_1023_ghost2",
+    "char_1038_whitw2",
+    "char_172_svrash",
+    "char_197_poca",
+    "char_2014_nian",
+    "char_218_cuttle",
+    "char_222_bpipe",
+    "char_249_mlyss",
+    "char_263_skadi",
+    "char_340_shwaz",
+    "char_4228_closur",
+];
+
 #[derive(Clone, Debug)]
 pub enum Talent {
     TimedAttackSpeed {
         interval: f64,
+        first: First,
         step: f64,
         cap: usize,
     },
@@ -391,14 +415,24 @@ pub enum Talent {
         key: String,
         mods: Mods,
     },
-    /// A deck talent: a permanent buff on every operator of the player's roster it covers, by character id and nation.
-    /// Pieces that join mid-fight give and take it too.
+    /// Cover matching members of the starting board and hand by character, nation and profession.
     RosterPermanent {
         key: String,
         mods: Mods,
-        covers: fn(&str, Option<&str>) -> bool,
+        covers: fn(&str, Option<&str>, &str) -> bool,
         sourced: bool,
+        /// How many pieces of the squad it must cover to work at all.
+        at_least: usize,
+        /// Stack copies from separate holders. Otherwise keep the greatest value.
+        adds: bool,
     },
+    RosterValue {
+        key: &'static str,
+        value: f64,
+        covers: fn(&str, Option<&str>, &str) -> bool,
+    },
+    /// Lowest permitted deployment cost. Use the largest applicable limit.
+    DeckCostFloor(f64),
     WhileDeployed {
         key: String,
         mods: Mods,
@@ -450,6 +484,7 @@ pub enum Talent {
         scale: f64,
     },
     DeathArts {
+        delay: f64,
         scale: f64,
         radius: f64,
         stun: f64,
@@ -467,7 +502,6 @@ pub enum Talent {
         cap: f64,
         every: bool,
     },
-    InitialDp(f64),
     AmmoAfterDeployment {
         after: f64,
         ammo: f64,
@@ -489,9 +523,6 @@ pub enum Talent {
     LowHpSkillHeal {
         ratio: f64,
         scale: f64,
-    },
-    BlockedTargetScale {
-        unblocked: f64,
     },
     AttackCritBuff {
         normal: f64,
@@ -517,7 +548,7 @@ impl Talent {
 
     pub fn protect_aura(&self, hp_ratio: f64) -> Option<(f64, Mods)> {
         match *self {
-            Self::ProtectAura { ratio, resistance } if hp_ratio > ratio => {
+            Self::ProtectAura { ratio, resistance } if hp_ratio >= ratio - 1e-9 => {
                 let multiplier = 1.0 - resistance;
                 Some((
                     resistance,
@@ -532,13 +563,13 @@ impl Talent {
     }
 
     pub fn nation_attack_multiplier(
-        scale: f64,
+        scale: impl FnOnce() -> f64,
         source_nation: &str,
         target_hp: f64,
         source_hp: f64,
     ) -> f64 {
-        if source_nation == "minos" && scale >= 1.0 && target_hp <= source_hp {
-            scale
+        if source_nation == "minos" && target_hp <= source_hp {
+            scale().max(1.)
         } else {
             1.0
         }
@@ -549,7 +580,6 @@ impl Talent {
         &self,
         amount: &mut f64,
         hp_ratio: f64,
-        blocked: bool,
         main: bool,
         front: bool,
         rng: &mut Rng,
@@ -579,7 +609,6 @@ impl Talent {
                 *amount *= scale;
                 return Some(stun);
             }
-            Self::BlockedTargetScale { unblocked } if !blocked => *amount *= unblocked,
             Self::LowHpTargetScale { ratio, scale } if hp_ratio < ratio => *amount *= scale,
             _ => {}
         }
@@ -667,7 +696,11 @@ pub struct SkillCast {
     pub allow_no_target: bool,
     /// SP recovers while the skill is in effect.
     pub sp_while_affecting: bool,
-    /// Whether the skill opens while its owner still plays its entrance; None where nothing records it.
+    /// Require a target when the opening animation ends.
+    pub recheck: bool,
+    /// Check for activation each tick.
+    pub on_tick: bool,
+    /// Allow casting during the entrance animation.
     pub during_born: Option<bool>,
 }
 
@@ -1001,6 +1034,8 @@ impl SkillCast {
                 recover_sp: state.recover_sp,
                 allow_no_target: state.allow_no_target,
                 sp_while_affecting: state.sp_while_affecting,
+                recheck: state.recheck,
+                on_tick: state.on_tick,
                 during_born: Some(state.during_born),
             }),
             Lookup::NoRecord(during_born) => Ok(Self::without_record(during_born)),
@@ -1022,6 +1057,8 @@ impl SkillCast {
             recover_sp: false,
             allow_no_target: true,
             sp_while_affecting: false,
+            recheck: false,
+            on_tick: false,
             during_born,
         }
     }
@@ -1033,6 +1070,10 @@ impl SkillCast {
 }
 
 impl SkillContent {
+    pub fn casts_on_tick(&self) -> bool {
+        !self.manual && self.replacement.is_none() && self.cast.as_ref().is_ok_and(|cast| cast.on_tick)
+    }
+
     pub fn timed_at_deployment(&mut self, duration: f64) {
         self.kind = SkillKind::Duration;
         self.activate_on_deploy = true;

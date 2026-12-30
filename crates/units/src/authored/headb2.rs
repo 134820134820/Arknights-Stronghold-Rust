@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use simcore_engine::{
-    engine::{AttackPath, AttackType, Battle, Buff, DamageEvent, Flag, StatusEvent, TileCoverage},
+    engine::{AttackType, Battle, Buff, DamageEvent, Flag, StatusEvent, TileCoverage},
     grid::Tile,
 };
 use std::{
@@ -139,6 +139,8 @@ struct Round {
     seq: u32,
     atk: f64,
     c: Headb2,
+    /// Use the number of targets selected by the triggering attack.
+    scale: f64,
     s3: bool,
     seen: Rc<RefCell<HashSet<Tile>>>,
 }
@@ -155,22 +157,19 @@ impl Round {
             }
             let cross = CROSS.map(|(r, c)| (p.0 + r, p.1 + c));
             let targets = b.enemies_on_tiles(&cross, TileCoverage::Occupied, false);
-            let scale = s.c.hamx(targets.len());
             for j in targets {
                 if !b.actors()[j].alive {
                     continue;
                 }
-                // The splash is applied outside any buff or skill: nobody's kill.
-                let mut d = DamageEvent::sourceless(
+                let mut d = DamageEvent::classified_sourceless(
                     DamageType::Phys,
-                    s.atk * s.c.high * (if s.s3 { s.c.bonus } else { 1. }) * scale,
+                    s.atk * s.c.high * (if s.s3 { s.c.bonus } else { 1. }) * s.scale,
                     Some(s.unit),
                     None,
+                    DamagePath::Ranged,
+                    AttackType::Splash,
                 );
-                d.attack_type = AttackType::Splash;
                 d.off_target = true;
-                d.path = Some(AttackPath::Ranged);
-                d.can_dodge = false;
                 d.tags = vec!["headb2Highland"];
                 b.deal_damage(j, d);
                 if b.actors()[j].alive && (s.s3 || s.c.slow > 0.) {
@@ -194,7 +193,7 @@ impl Round {
         });
     }
 }
-fn round(b: &mut Battle, i: usize, (x, y): (f64, f64), depth: usize, s3: bool) {
+fn round(b: &mut Battle, i: usize, (x, y): (f64, f64), depth: usize, s3: bool, scale: f64) {
     let a = &b.actors()[i];
     let Some(c) = a.unit_config::<Headb2>().copied() else {
         return;
@@ -207,6 +206,7 @@ fn round(b: &mut Battle, i: usize, (x, y): (f64, f64), depth: usize, s3: bool) {
         seq: a.deployment(),
         atk: a.attack(),
         c,
+        scale,
         s3,
         seen: Rc::default(),
     };
@@ -252,23 +252,27 @@ fn hammer(b: &mut Battle, i: usize, depth: usize, c: Headb2) {
         .into_iter()
         .filter(|&j| Some(j) != main && !b.actors()[j].is_flying())
         .collect();
-    let scale = c.hammer * c.hamx(usize::from(main.is_some()) + others.len());
+    let hamx = c.hamx(usize::from(main.is_some()) + others.len());
+    let scale = c.hammer * hamx;
     for j in main.into_iter().chain(others) {
         if !b.actors()[j].alive {
             continue;
         }
-        let mut d = DamageEvent::new(Some(i), DamageType::Phys, atk * scale);
+        let mut d = DamageEvent::classified(
+            Some(i), DamageType::Phys, atk * scale,
+            DamagePath::Melee,
+            if Some(j) == main { AttackType::Normal } else { AttackType::Splash },
+        );
         d.is_skill = true;
         d.tags = vec!["skill", "headb2Hammer"];
         if Some(j) != main {
             d.amount *= c.share;
             d.multiplier = c.splash;
-            d.attack_type = AttackType::Splash;
             d.off_target = true;
         }
         b.deal_damage(j, d);
     }
-    round(b, i, (x, y), depth, true);
+    round(b, i, (x, y), depth, true, hamx);
 }
 fn s3_strike(b: &mut Battle, i: usize, seq: u32, n: usize, done: &Cell<usize>, c: Headb2) {
     let a = &b.actors()[i];
@@ -352,13 +356,9 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_skill_tick.on(0, false, |b, i, k| {
-        let a = b.actor_mut(i);
-        if k.id == SKILLS[1] && a.time_left.is_finite() {
-            a.elapse_skill_time(a.dt());
-            if a.time_left <= 1e-9 {
-                b.end_skill(i);
-            }
+    h.on_skill_tick.when(|_, k| k.id == SKILLS[1], |b, i, _| {
+        if b.actor_mut(i).advance_skill_time() {
+            b.end_skill(i);
         }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {
@@ -378,8 +378,8 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_damage_hit.on(5, false, |b, j, d| {
-        let Some(i) = d.source.filter(|_| d.is_attack && d.normal_or_splash()) else {
+    h.on_damage_hit.from_kit::<Headb2>(5, false, |b, j, d| {
+        let Some(i) = d.source.filter(|_| d.is_attack() && d.normal_or_splash()) else {
             return;
         };
         let a = &b.actors()[i];
@@ -408,13 +408,21 @@ pub(super) fn install(h: &mut Hooks) {
             };
         d.amount *= scale;
     });
-    h.on_damage_hit.on(0, false, |b, _, d| {
-        if d.is_attack && d.attack_type == AttackType::Splash && !d.tags.contains(&"headb2Hammer") {
+    h.on_damage_hit.from_kit::<Headb2>(0, false, |b, _, d| {
+        if d.is_attack() && d.attack_type == AttackType::Splash && !d.tags.contains(&"headb2Hammer") {
             if let Some(c) = d.source.and_then(|i| b.actors()[i].unit_config::<Headb2>()) {
                 d.multiplier *= c.splash;
             }
         }
     });
-    h.on_attack_landed
-        .on(0, false, |b, i, p, _| round(b, i, p, 0, false));
+    h.on_live_attack_landed
+        .on(0, false, |b, i, p, _| {
+            let a = &b.actors()[i];
+            let scale = a
+                .content
+                .get::<HamxAttack>()
+                .filter(|v| v.attack == a.attack_count())
+                .map_or(1., |v| v.scale);
+            round(b, i, p, 0, false, scale);
+        });
 }

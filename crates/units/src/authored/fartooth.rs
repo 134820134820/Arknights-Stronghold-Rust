@@ -1,7 +1,6 @@
 use super::*;
 use simcore_engine::engine::{Attr, Battle, stage::COLS};
 use simcore_engine::engine::{SpGainOptions, SpSource};
-use simcore_model::math::hypot;
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_fartth_3", "skchr_fartth_2"];
 
@@ -13,11 +12,9 @@ struct Focus {
     delay: f64,
     far: f64,
     sp: f64,
-    scale: f64,
-    min: f64,
-    max: f64,
 }
 
+/// When she was deployed or last hurt.
 #[derive(Debug)]
 struct Hurt(f64);
 
@@ -53,9 +50,6 @@ pub(super) fn configure(
             1.
         },
         sp: n(tb, "sp", 0.),
-        scale: n(tb, "damage_scale", 0.),
-        min: n(tb, "min_dist", 1.),
-        max: n(tb, "max_dist", 4.5),
     }));
     Ok(())
 }
@@ -65,7 +59,7 @@ fn install_fartooth(b: &mut Battle, owner: usize) {
     let (atk, delay, second, sp) = (cfg.atk, cfg.delay, cfg.second, cfg.sp);
     let h = b.hooks_mut();
     h.on_damage_taken
-        .on_owned(owner, 0, false, |b, j, hit, amount| {
+        .to_unit(owner, 0, false, |b, j, hit, amount| {
             if b.hook_owner() == Some(j) && amount > 0. && !hit.tags.contains(&"hpLoss") {
                 let now = b.time();
                 b.actor_mut(j).content_mut().insert(Hurt(now));
@@ -73,20 +67,20 @@ fn install_fartooth(b: &mut Battle, owner: usize) {
         });
     h.on_deploy.on_owned(owner, 0, false, |b, i, _| {
         if b.hook_owner() == Some(i) {
-            b.actor_mut(i).content_mut().insert(Hurt(f64::NEG_INFINITY));
+            let now = b.time();
+            b.actor_mut(i).content_mut().insert(Hurt(now));
         }
     });
     b.hold_aura(owner, move |b| {
         let a = &b.actors()[owner];
-        let hurt = a.content().get::<Hurt>().map_or(f64::NEG_INFINITY, |h| h.0);
-        let on = a.alive && !a.hidden && b.time() - hurt >= delay - 1e-9;
+        let calm = a.content().get::<Hurt>().is_some_and(|h| b.time() - h.0 >= delay - 1e-9);
+        let on = a.alive && !a.hidden && calm;
         b.hold_stats(owner, "fartth:focus", on.then(|| [(Attr::AtkPct, atk)]));
     });
     let h = b.hooks_mut();
-    h.on_damage_hit.on_owned(owner, 0, false, |b, _, hit| {
-        let i = b.hook_owner().unwrap();
-        if hit.source == Some(i) && b.actors()[i].active && hit.kind == DamageType::Phys {
-            hit.can_dodge = false;
+    h.on_damage_hit.from_unit(owner, 0, false, |b, i, _, hit| {
+        if b.actors()[i].active && hit.kind == DamageType::Phys {
+            hit.ignore_dodge();
         }
     });
     if second {
@@ -118,11 +112,9 @@ fn install_fartooth(b: &mut Battle, owner: usize) {
     }
     if sp > 0. {
         h.on_damage_taken
-            .on_owned(owner, 0, false, |b, j, hit, amount| {
-                let i = b.hook_owner().unwrap();
-                if hit.source == Some(i)
-                    && amount > 0.
-                    && hit.is_attack
+            .from_unit(owner, 0, false, |b, i, j, hit, amount| {
+                if amount > 0.
+                    && hit.is_attack()
                     && !hit.off_target
                     && b.actors()[j].is_enemy()
                     && b.actors()[j].alive
@@ -133,16 +125,12 @@ fn install_fartooth(b: &mut Battle, owner: usize) {
                 }
             });
     }
-    h.on_damage_hit.on_owned(owner, 0, false, |b, j, hit| {
-        let i = b.hook_owner().unwrap();
-        if hit.source != Some(i) {
-            return;
-        }
+    h.on_damage_hit.from_unit(owner, 0, false, |b, i, j, hit| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Focus>() else {
             return;
         };
-        if !hit.is_attack {
+        if !hit.is_attack() {
             return;
         }
         let t = &b.actors()[j];
@@ -154,29 +142,22 @@ fn install_fartooth(b: &mut Battle, owner: usize) {
         {
             hit.multiplier *= c.far;
         }
-        if c.scale > 0. {
-            let d = hypot(t.x - a.x, t.y - a.y);
-            hit.multiplier *=
-                1. + c.scale * ((d - c.min) / (c.max - c.min).max(1e-6)).clamp(0., 1.);
-        }
     });
     if second {
-        h.on_skill_tick.on_owned(owner, 0, false, |b, i, _| {
-            if b.hook_owner() == Some(i) {
-                let mut tiles: Vec<_> = b
-                    .actors()
-                    .iter()
-                    .filter(|a| {
-                        a.is_enemy()
-                            && a.alive
-                            && !a.hidden
-                            && a.blocker().is_some_and(|j| b.actors()[j].alive)
-                    })
-                    .map(|a| (((a.y + 0.5).floor() as i32), ((a.x + 0.5).floor() as i32)))
-                    .collect();
-                tiles.sort_unstable();
-                b.set_extra_range(i, tiles);
-            }
+        h.on_skill_tick.for_unit(owner, |b, i, _| {
+            let mut tiles: Vec<_> = b
+                .actors()
+                .iter()
+                .filter(|a| {
+                    a.is_enemy()
+                        && a.alive
+                        && !a.hidden
+                        && a.blocker().is_some_and(|j| b.actors()[j].alive)
+                })
+                .map(|a| (((a.y + 0.5).floor() as i32), ((a.x + 0.5).floor() as i32)))
+                .collect();
+            tiles.sort_unstable();
+            b.set_extra_range(i, tiles);
         });
         h.on_skill_end.on_owned(owner, 0, false, |b, i, _| {
             if b.hook_owner() == Some(i) {

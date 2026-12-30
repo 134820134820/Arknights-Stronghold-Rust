@@ -13,7 +13,6 @@ struct Papyrs {
 #[derive(Debug, Default)]
 struct Lock {
     target: Option<usize>,
-    attack_hook: Option<Subscription>,
     cleanup_hook: Option<Subscription>,
 }
 
@@ -41,6 +40,10 @@ pub(super) fn configure(
         );
         skill.attack.heal_chain_extra_hops =
             Some(n(bb, "attack@chain.extra_value", 0.0).max(0.0) as usize);
+        unit.attack_condition = Some(|b, i, check| match check {
+            AttackCheck::Target(j) if b.actors()[i].active => locked_target(b, i) == Some(j),
+            _ => true,
+        });
     }
     unit.install_owned_hooks = Some(install_papyrs);
     unit.kit_config = Some(std::sync::Arc::new(Papyrs {
@@ -84,9 +87,6 @@ fn locked_target(b: &Battle, unit: usize) -> Option<usize> {
 
 fn release_lock(b: &mut Battle, i: usize) {
     if let Some(lock) = b.actor_mut(i).content_mut().get_mut::<Lock>() {
-        if let Some(hook) = lock.attack_hook.take() {
-            hook.remove();
-        }
         if let Some(hook) = lock.cleanup_hook.take() {
             hook.remove();
         }
@@ -113,7 +113,7 @@ fn install_papyrs(b: &mut Battle, unit: usize) {
         return;
     }
     h.on_heal
-        .on_owned(unit, -10, false, |b, source, j, amount, opts| {
+        .modifier(unit, -10, |b, source, j, amount, opts| {
             let i = b.hook_owner().unwrap();
             if source != Some(i) {
                 return;
@@ -150,32 +150,18 @@ pub(super) fn install(h: &mut Hooks) {
         }
         release_lock(b, i);
         let Some(target) = lock(b, i) else { return };
-        let h = b.hooks_mut();
-        let attack_hook = h
-            .on_before_attack
-            .on_owned(i, 10, false, |b, i, targets, _, _| {
-                if b.hook_owner() == Some(i)
-                    && b.actors()[i].active
-                    && let Some(j) = locked_target(b, i)
-                    && b.in_current_range(i, j)
-                {
-                    targets.clear();
-                    targets.push(j);
-                }
-            });
-        let cleanup_hook = h.on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {
+        let cleanup_hook = b.hooks_mut().on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {
             if b.hook_owner() == Some(i) {
                 release_lock(b, i);
             }
         });
         b.actor_mut(i).content_mut().insert(Lock {
             target: Some(target),
-            attack_hook: Some(attack_hook),
             cleanup_hook: Some(cleanup_hook),
         });
     });
-    h.on_skill_tick.on(0, false, |b, i, skill| {
-        if skill.id == SKILLS[1] && locked_target(b, i).is_none() {
+    h.on_skill_tick.when(|_, k| k.id == SKILLS[1], |b, i, _| {
+        if locked_target(b, i).is_none() {
             b.end_skill(i);
         }
     });

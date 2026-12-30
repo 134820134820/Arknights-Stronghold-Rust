@@ -1,8 +1,8 @@
-// Attack profiles and trait behaviour of the professions and their branches.
+use simcore_engine::engine::{Cadence, First};
 use super::{authored, n, num, status, string, yes};
 use serde_json::{Value, json};
 use simcore_engine::engine::{
-    AttackType, AuraClock, Battle, Buff, DamageEvent, DeathReason, HealOptions,
+    AttackType, Battle, Buff, DamageEvent, DeathReason, HealOptions,
     hooks::{Hooks, Watch},
 };
 use simcore_model::projectile_flight;
@@ -10,7 +10,6 @@ use simcore_model::unit_content::{
     Aftershocks, AttackProfile, Chain, DamageType, DollProfile, Funnel, Projectile, Status, Talent,
     TargetPriority, TraitBehavior,
 };
-use std::collections::BTreeMap;
 
 pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, String> {
     let (attack, damage, projectile, can_hit_fly) = match string(d, "profession", "WARRIOR") {
@@ -30,6 +29,7 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
         hit_all_blocked: false,
         all_in_range: false,
         skip_enemy_buff: None,
+        take_enemy_buff: None,
         ground_only: false,
         range_tiles: false,
         no_heal: false,
@@ -61,7 +61,6 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
         stored_energy_cap: 0,
         binding_attack: None,
         reinforcement_scale: None,
-        far_heal_scale: None,
         heal_flight: None,
         trait_behavior: None,
     };
@@ -71,6 +70,21 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
     let kit_handles_profession = mode == "full"
         && matches!(config, ProfessionConfig::Authored(profession) if profession == sub);
     let tb = &d["traitBb"];
+    if matches!(sub, "centurion" | "fearless" | "aoesniper" | "fortress") {
+        p.blocked_scale = n(tb, "atk_scale", 1.);
+    }
+    if matches!(sub, "longrange" | "siegesniper" | "blastcaster")
+        && (tb.get("min_dist").is_some() || tb.get("max_dist").is_some() || tb.get("damage_scale").is_some())
+    {
+        let id = string(d, "charId", "");
+        let min = super::need(tb, "min_dist", id)?;
+        let max = super::need(tb, "max_dist", id)?;
+        let bonus = super::need(tb, "damage_scale", id)?;
+        if max <= min {
+            return Err(format!("{id}: max_dist must exceed min_dist"));
+        }
+        p.trait_behavior = Some(TraitBehavior::DistanceDamage { min, max, bonus });
+    }
     let mut range_aoe = false;
     match sub {
         "dollkeeper" => {
@@ -85,8 +99,20 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
             p.priority = Some(TargetPriority::Fly);
             p.fly_scale = n(tb, "atk_scale", 1.0);
         }
+        "closerange" => {
+            if let Some(scale) = num(&tb["atk_scale"]) {
+                p.front_scale = Some(((0..=5).map(|col| [0, col]).collect(), scale));
+                p.trait_behavior = Some(TraitBehavior::Focus {
+                    own_mark: false,
+                });
+            }
+        }
         "longrange" => p.priority = Some(TargetPriority::LowDef),
-        "loopshooter" => {}
+        "loopshooter" => {
+            if let Some(scale) = num(&tb["atk_scale"]) {
+                p.trait_behavior = Some(TraitBehavior::NearTarget { scale });
+            }
+        }
         "bombarder" => {
             let times = n(tb, "attack@times", 2.);
             let ch = string(d, "charId", "");
@@ -101,7 +127,16 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
             p.ground_only = true;
             p.can_hit_fly = false;
         }
-        "siegesniper" => besieger(&mut p),
+        "siegesniper" => {
+            p.priority = Some(TargetPriority::Heaviest);
+            let talent = &d["namedTalents"][0]["bb"];
+            if d["moduleActive"] == true && let Some(scale) = num(&talent["atk_scale"]) {
+                p.trait_behavior = Some(TraitBehavior::HeavyTarget {
+                    min_mass: super::need(talent, "value", string(d, "charId", ""))?,
+                    scale,
+                });
+            }
+        }
         "fortress" => fortress(&mut p),
         "soulcaster" => soulcaster(&mut p, tb),
         "aoesniper" => {
@@ -110,10 +145,7 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
             p.projectile = Projectile::Bomb;
         }
         "splashcaster" => {
-            p.splash_radius = match config {
-                ProfessionConfig::SplashRadius(radius) => radius,
-                _ => 1.1,
-            };
+            p.splash_radius = 1.1;
         }
         "blastcaster" => range_aoe = true,
         "mystic" => p.stored_energy_cap = n(tb, "times", 3.0).max(0.0).ceil() as usize,
@@ -185,13 +217,23 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
                 ignore_buff_damage: false,
             });
         }
-        "centurion" | "crusher" | "pusher" => p.hit_all_blocked = true,
+        "centurion" | "crusher" | "pusher" => {
+            p.hit_all_blocked = true;
+            if sub == "crusher" && let Some(scale) = num(&tb["damage_scale"]) {
+                p.trait_behavior = Some(TraitBehavior::BlockedDamage { scale });
+            }
+        }
         "hammer" => {
             p.splash_radius = n(tb, "attack@ability_range_radius", 1.0);
             p.splash_scale = n(tb, "attack@atk_scale_2", 0.5);
             p.splash_others_only = true;
         }
-        "sword" | "swordmaster" => p.hits = 2,
+        "sword" | "swordmaster" => {
+            p.hits = 2;
+            if let Some(scale) = num(&tb["damage_scale"]) {
+                p.trait_behavior = Some(TraitBehavior::SwordSkillDamage { scale });
+            }
+        }
         "artsfghter" => p.damage = DamageType::Arts,
         "lord" => {
             p.can_hit_fly = true;
@@ -257,13 +299,11 @@ pub(super) fn attack_profile(d: &Value, mode: &str) -> Result<AttackProfile, Str
                 ratio: n(tb, "scale", 0.5),
             });
         }
-        "healer" => p.far_heal_scale = Some(n(tb, "heal_scale", 0.8)),
-        // These branches use the plain profession defaults.
         "watchman" | "supportiveranger" | "primguard" => {}
-        "" | "notchar1" | "artsprotector" | "closerange" | "primcaster" | "corecaster"
+        "" | "notchar1" | "artsprotector" | "primcaster" | "corecaster"
         | "physician" | "underminer" | "ritualist" | "summoner" | "protector" | "guardian"
         | "primprotector" | "blessing" | "duelist" | "fearless" | "fighter" | "pioneer"
-        | "counsellor" | "executor" => {}
+        | "counsellor" | "executor" | "healer" => {}
         sub => return Err(format!("unit profession behavior {sub}")),
     }
     if let Some(damage) = d["dmgType"].as_str() {
@@ -328,7 +368,7 @@ pub(super) fn add_initial_talents(d: &Value, talents: &mut Vec<Talent>) {
             mods: vec![
                 ("dodgePhys".into(), dodge),
                 ("dodgeArts".into(), dodge),
-                ("taunt".into(), -1.0),
+
             ],
         });
     }
@@ -416,21 +456,22 @@ fn reaper_schedule(b: &mut Battle, i: usize) {
             reaper_reset(b, i);
             return;
         }
-        let now = b.time();
+        let first_tick_start = b.time() - b.dt();
         let st = b.actor_mut(i).content_mut().get_or_default::<ReaperHeal>();
         let amount = st.queue.pop_front().unwrap_or(0.0);
-        // the next deadline is reserved before healing can trigger nested output callbacks
-        st.next_heal_at = now + 0.1;
+        // Reserve the next healing deadline before invoking callbacks.
+        st.next_heal_at = match st.queue.is_empty() {
+            true => f64::NEG_INFINITY,
+            false if st.next_heal_at.is_finite() => st.next_heal_at + 0.12,
+            false => first_tick_start + 0.12,
+        };
         b.heal_with_options(i, i, amount, SELF_THROUGH);
         reaper_schedule(b, i);
     });
 }
 
 /// Damage output of an operator onto an enemy: 武者 / 收割者 self heals.
-fn self_heal_output(b: &mut Battle, target: usize, hit: &mut DamageEvent, amount: &mut f64) {
-    let Some(i) = hit.source.filter(|&i| b.hook_owner() == Some(i)) else {
-        return;
-    };
+fn self_heal_output(b: &mut Battle, i: usize, target: usize, hit: &mut DamageEvent, amount: &mut f64) {
     if !(*amount > 0.0)
         || hit.kind == DamageType::Element
         || !b.actors()[target].is_enemy()
@@ -482,12 +523,6 @@ fn behavior(b: &Battle, i: usize) -> Option<TraitBehavior> {
     b.actors()[i].unit_content()?.profile.trait_behavior
 }
 
-// Besiegers choose the heaviest enemy by current weight.
-pub(super) fn besieger(profile: &mut AttackProfile) {
-    profile.priority = Some(TargetPriority::Heaviest);
-}
-
-// Long-range shells, and a separate attack on near targets.
 pub(super) fn fortress(profile: &mut AttackProfile) {
     profile.trait_behavior = Some(TraitBehavior::CloseMelee);
     profile.attack = "ranged".into();
@@ -512,7 +547,7 @@ pub(super) fn geek(trait_bb: &serde_json::Value) -> TraitBehavior {
 
 // Merchants pay DP every `interval` seconds.
 fn install_merchant(b: &mut Battle, i: usize, interval: f64, base_cost: f64) {
-    b.every_owned_effect(i, interval, false, move |b| {
+    b.schedule_periodic(Cadence::delayed(interval), Some(i), move |b| {
         if !b.actors()[i].is_alive() {
             return true;
         }
@@ -534,7 +569,7 @@ fn install_merchant(b: &mut Battle, i: usize, interval: f64, base_cost: f64) {
 }
 
 fn install_hp_drain(b: &mut Battle, i: usize, ratio: f64) {
-    b.every_owned_effect(i, 1., false, move |b| {
+    b.schedule_periodic(Cadence::delayed(1.), Some(i), move |b| {
         let a = &b.actors()[i];
         if a.is_alive() && !a.is_hidden() {
             b.pay_nonlethal_hp_cost(i, a.max_hp() * ratio);
@@ -608,13 +643,6 @@ pub(super) fn allies_in_grid(b: &Battle, by: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Each ally's bard regen from this bard's last trigger on it.
-#[derive(Debug, Default)]
-struct BardHeld(BTreeMap<usize, f64>);
-
-/// One frame of a bard's trait heal on the allies in `inside` (None while it is off). `first` s after an ally
-/// comes in, and every 1 s from then on, its HP recovery per second is set to the bard's ATK x ratio; it ends
-/// the frame the ally leaves. 魔王 and 浊心斯卡蒂 each count separately. Returns when it next has something to do if
 /// nothing `Watch::ANYONE` covers changes.
 pub(super) fn bard_aura(
     b: &mut Battle,
@@ -623,28 +651,15 @@ pub(super) fn bard_aura(
     ratio: f64,
     inside: Option<Vec<usize>>,
 ) -> f64 {
-    let pairs: Option<Vec<(usize, usize)>> = inside
-        .as_ref()
-        .map(|v| v.iter().map(|&j| (bard, j)).collect());
-    let now = b.time();
-    let state = b.revision();
-    let clock = |_| AuraClock { first, interval: 1. };
-    let (due, next) = b.sample_aura(bard, "trait:bard", now, pairs.as_deref(), clock, state);
     let key = format!("trait:bard:{}", bard + 1);
-    let mut held = std::mem::take(
-        &mut b
-            .actor_mut(bard)
-            .content_mut()
-            .get_or_default::<BardHeld>()
-            .0,
-    );
-    held.retain(|j, _| inside.as_ref().is_some_and(|v| v.contains(j)));
+    let clock = Cadence::new(1., First::After(first));
     let value = b.actors()[bard].s.atk * ratio;
-    for (_, j) in due {
+    let targets = inside.as_deref().unwrap_or_default();
+    let (held, next) = b.sample_aura(bard, "trait:bard", targets, clock, |b, j| {
         let mut v = value;
         b.notify_bard_regen(bard, j, &mut v);
-        held.insert(j, v.max(0.));
-    }
+        v.max(0.)
+    });
     for j in 0..b.actors().len() {
         let mine = b.actors()[j]
             .buffs()
@@ -665,10 +680,6 @@ pub(super) fn bard_aura(
             (None, None) => {}
         }
     }
-    b.actor_mut(bard)
-        .content_mut()
-        .get_or_default::<BardHeld>()
-        .0 = held;
     next
 }
 
@@ -682,17 +693,63 @@ pub(super) fn install_bard(
     b.hooks_mut().on_tick.when(i, 0, Watch::ANYONE, move |b, _| {
         let a = &b.actors()[i];
         let r = ratio(a);
-        let inside = (a.alive && !a.hidden).then(|| allies_in_grid(b, i));
+        let on = a.alive && !a.hidden;
+        let covered = b.aura_allies(i, "trait:bard", on, |b, j| b.in_current_range(i, j));
+        let inside = on.then_some(covered);
         bard_aura(b, i, first, r, inside)
     });
 }
 
 fn install_profession_hooks(b: &mut Battle, unit: usize) {
     match behavior(b, unit) {
+        Some(TraitBehavior::HeavyTarget { .. }) => {
+            b.hooks_mut().on_damage_calculate.from_unit(unit, 0, false, |b, i, j, hit| {
+                if let Some(TraitBehavior::HeavyTarget { min_mass, scale }) = behavior(b, i)
+                    && b.actors()[j].is_enemy()
+                    && b.actors()[j].mass() >= min_mass
+                {
+                    hit.amount *= scale;
+                }
+            });
+        }
+        Some(TraitBehavior::NearTarget { .. }) => {
+            b.hooks_mut().on_damage_calculate.from_unit(unit, 0, false, |b, i, j, hit| {
+                if let Some(TraitBehavior::NearTarget { scale }) = behavior(b, i)
+                    && b.actors()[j].body_tile_reach(b.actors()[i].tile()) <= 1
+                {
+                    hit.amount *= scale;
+                }
+            });
+        }
+        Some(TraitBehavior::Focus { .. }) => authored::hold_front(b, unit, |_| true),
+        Some(TraitBehavior::BlockedDamage { scale }) => {
+            b.hooks_mut().on_damage_output.from_unit(unit, 0, false, move |b, _, j, _, damage| {
+                if b.actors()[j].blocker().is_some() {
+                    *damage *= scale;
+                }
+            });
+        }
+        Some(TraitBehavior::DistanceDamage { min, max, bonus }) => {
+            b.hooks_mut().on_damage_output.from_unit(unit, 0, false, move |b, unit, j, _, damage| {
+                if b.actors()[j].is_enemy() {
+                    let (x, y) = b.actors()[unit].position();
+                    let (tx, ty) = b.actors()[j].position();
+                    let distance = simcore_model::math::hypot(tx - x, ty - y);
+                    *damage *= 1. + bonus * ((distance - min) / (max - min)).clamp(0., 1.);
+                }
+            });
+        }
+        Some(TraitBehavior::SwordSkillDamage { scale }) => {
+            b.hooks_mut().on_damage_output.from_unit(unit, 0, false, move |b, unit, _, hit, damage| {
+                if hit.is_skill || (hit.is_attack() && b.actors()[unit].active) {
+                    *damage *= scale;
+                }
+            });
+        }
         Some(TraitBehavior::Musha { .. }) => {
             b.hooks_mut()
                 .on_damage_output
-                .on_owned(unit, -10, false, self_heal_output);
+                .from_unit(unit, -10, false, self_heal_output);
         }
         Some(TraitBehavior::Reaper { .. }) => {
             b.hooks_mut().on_deploy.on_owned(unit, 0, false, |b, i, _| {
@@ -707,15 +764,12 @@ fn install_profession_hooks(b: &mut Battle, unit: usize) {
             });
             b.hooks_mut()
                 .on_damage_output
-                .on_owned(unit, -10, false, self_heal_output);
+                .from_unit(unit, -10, false, self_heal_output);
         }
         Some(TraitBehavior::Incantation { .. }) => {
             b.hooks_mut()
                 .on_damage_applied
-                .on_owned(unit, 0, false, |b, j, hit, amount, _| {
-                    let Some(i) = hit.source.filter(|&i| b.hook_owner() == Some(i)) else {
-                        return;
-                    };
+                .from_unit(unit, 0, false, |b, i, j, _, amount, _| {
                     let Some(TraitBehavior::Incantation { ratio }) = behavior(b, i) else {
                         return;
                     };
@@ -737,7 +791,7 @@ fn install_profession_hooks(b: &mut Battle, unit: usize) {
             b.hooks_mut()
                 .on_skill_open
                 .on_owned(unit, 0, false, |b, i, k| {
-                    if b.hook_owner() == Some(i) && !k.no_events {
+                    if b.hook_owner() == Some(i) && !k.cast_event_only {
                         phalanx(b, i);
                     }
                 });
@@ -768,7 +822,7 @@ fn install_profession_hooks(b: &mut Battle, unit: usize) {
             b.hooks_mut()
                 .on_skill_open
                 .on_owned(unit, 0, false, |b, i, k| {
-                    if b.hook_owner() == Some(i) && !k.no_events {
+                    if b.hook_owner() == Some(i) && !k.cast_event_only {
                         librator_block(b, i);
                     }
                 });
@@ -780,7 +834,7 @@ fn install_profession_hooks(b: &mut Battle, unit: usize) {
                         librator_block(b, i);
                     }
                 });
-            b.every_owned_effect(unit, 1.0, false, move |b| {
+            b.schedule_periodic(Cadence::delayed(1.0), Some(unit), move |b| {
                 if b.actors()[unit].alive && !b.actors()[unit].active {
                     let ramp = b.actor_mut(unit).content_mut().get_or_default::<Ramp>();
                     ramp.0 = max.min(ramp.0 + max / time);
@@ -810,31 +864,10 @@ fn install_profession_hooks(b: &mut Battle, unit: usize) {
                 });
         }
         Some(TraitBehavior::OwnedSummonBlockRange { .. }) => {
-            // The hit multiplier is installed before the extra-range update.
-            b.hooks_mut()
-                .on_damage_hit
-                .on_owned(unit, 0, false, |b, target, hit| {
-                    let Some(i) = hit.source.filter(|&i| b.hook_owner() == Some(i)) else {
-                        return;
-                    };
-                    let Some(TraitBehavior::OwnedSummonBlockRange { blocked_scale }) =
-                        behavior(b, i)
-                    else {
-                        return;
-                    };
-                    let enemy = &b.actors()[target];
-                    if enemy.is_enemy()
-                        && enemy
-                            .blocker()
-                            .is_some_and(|blocker| b.actors()[blocker].summon_owner() == Some(i))
-                    {
-                        hit.amount *= blocked_scale;
-                    }
-                });
             b.hooks_mut().on_tick.watch(unit, Watch::ANYONE, |b, _| {
                 let i = b.hook_owner().unwrap();
                 if b.actors()[i].is_alive() && !b.actors()[i].is_hidden() {
-                    b.set_extra_range(i, b.owned_summon_blocked_tiles(i));
+                    b.set_reached_targets(i, b.owned_summon_blocked(i));
                 }
             });
         }
@@ -899,8 +932,7 @@ fn refresh_attack_speed(b: &mut Battle) {
     const KEY: &str = "trait:attack_speed";
     let Some(unit) = b.hook_owner() else { return };
     let actor = &b.actors()[unit];
-    // The bonus needs at least two targets in range.
-    let wanted = actor.alive && b.attack_range_has(unit, 2);
+    let wanted = actor.alive && b.aura_has(unit, None, false, 2);
     let has = actor.buffs().iter().any(|buff| buff.key == KEY);
     if wanted && !has {
         if let Some(aspd) = actor.unit_content().and_then(|op| op.trait_attack_speed) {

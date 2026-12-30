@@ -34,8 +34,8 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 
 #[derive(Debug, Default)]
 struct Soda {
-    drain_clock: f64,
-    speed_clock: f64,
+    drain_clock: Beat,
+    speed_clock: Beat,
     cur: f64,
 }
 
@@ -48,15 +48,9 @@ fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
     let held = actor.flag(Flag::Stun) || actor.flag(Flag::Bind) || actor.flag(Flag::NoMove);
     let blocked = actor.blocker().is_some();
     let s = actor.content_mut().get_or_default::<Soda>();
-    s.drain_clock += dt;
-    s.speed_clock += dt;
-    let drain = s.drain_clock + 1e-9 >= DRAIN_INTERVAL;
-    if drain {
-        s.drain_clock -= DRAIN_INTERVAL;
-    }
-    let speed = s.speed_clock + 1e-9 >= p.interval;
+    let drain = s.drain_clock.advance(dt, Cadence::delayed(DRAIN_INTERVAL));
+    let speed = s.speed_clock.advance(dt, Cadence::delayed(p.interval));
     if speed {
-        s.speed_clock -= p.interval;
         if held || blocked {
             s.cur = 0.;
         } else if s.cur < p.max {
@@ -70,14 +64,17 @@ fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
         actor.put(buff);
     }
     if drain && p.drain > 0. {
-        let mut hit = DamageEvent::new(None, DamageType::True, p.drain);
+        let mut hit = DamageEvent::classified(
+            None, DamageType::True, p.drain,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
+        );
         hit.ignore_select = true;
         hit.can_dodge = false;
         hit.tags.push("nscolaDrain");
         // Each pulse deals 12 true damage without granting SP.
         // Fragility and damage reductions can still change the amount.
         hit.tags.push(simcore_engine::engine::DAMAGE_WITHOUT_MODIFY);
-        hit.attack_type = simcore_engine::engine::AttackType::Buff;
         hit.no_sp = true;
         battle.deal_damage(source, hit);
     }

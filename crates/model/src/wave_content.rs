@@ -1,4 +1,4 @@
-use crate::combat::{DamageType, StatusImmunity};
+use crate::combat::{DamageType, Projectile, StatusImmunity, Throw};
 use serde_json::Value;
 use std::{
     any::Any,
@@ -60,7 +60,7 @@ pub struct AttackTiming {
     pub event: Option<f64>,
     /// Later attack events in the clip. Fixed-interval shots can exceed this count.
     pub follow: [Option<f64>; 2],
-    /// Multi-hit attacks can wait a scaled duration between hits instead.
+    /// Multi-hit attacks can wait a scaled duration between hits.
     pub trigger_delta: Option<(f64, usize)>,
     /// Alternate character mode with the same clip timing and a multi-spell attack.
     pub mode_volley: Option<(usize, f64, usize)>,
@@ -86,6 +86,8 @@ pub struct AttackTiming {
     /// and three select again before the strike. Mode two
     /// reselects only when all original targets are dead.
     pub select: u8,
+    /// Whom an attack that selects at the strike takes then.
+    pub aim: Retarget,
     /// Timing for the strike segment of an attack
     /// with separate opening and ending segments.
     pub three: Option<ThreePart>,
@@ -97,6 +99,41 @@ pub struct AttackTiming {
     pub later: Option<(f64, f64)>,
     /// The attack is a group that casts one of several abilities. Its cooldown keeps a remainder below half a frame.
     pub group: bool,
+    /// Projectile ID for the attack, if present.
+    pub projectile: Option<Projectile>,
+    pub bound: bool,
+    /// Wait for the last projectile to finish.
+    pub shot_wait: ShotWait,
+    /// Complete the cast even if the last target disappears.
+    pub no_target: bool,
+    /// Use a melee attack while blocking.
+    pub close: bool,
+}
+
+/// Whether the cast waits for the projectile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShotWait {
+    #[default]
+    No,
+    /// Interrupting the cast removes the projectiles.
+    Clear,
+    /// Projectiles keep flying after an interruption.
+    Keep,
+}
+
+/// Target selection at release. The input target is the first target found at cast start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Retarget {
+    /// A new search of the attack's own selector.
+    #[default]
+    Search,
+    /// Reserve the last slot for the original target while it lives.
+    Keep,
+    /// The input target alone.
+    Input,
+    /// Those around the input target, even when it is dead.
+    Around,
+    Point,
 }
 
 /// The loop a channelled skill plays from its cast on, after an opening of `begin` seconds: every `t` seconds
@@ -153,7 +190,16 @@ impl Frame {
         single: 0.05,
     };
 
-    /// Frames of a wait: to the nearest, ties to even, at least one.
+    /// Leader battles outside the introductory mode use a longer frame.
+    pub fn of(leader_fight: bool, mode: &str) -> Self {
+        if leader_fight && mode != "mode_training_2" {
+            Self::LEADER
+        } else {
+            Self::FIELD
+        }
+    }
+
+    /// Round waits to the nearest frame, ties to even, with a minimum of one frame.
     pub fn wait(self, seconds: f32) -> u32 {
         self.round(seconds).max(1)
     }
@@ -193,7 +239,11 @@ impl FollowTiming {
 }
 
 impl AttackTiming {
-    /// The same ability playing another clip: (its first attack event, its seconds).
+    /// The same cast striking again at `event` of its clip.
+    pub const fn then_at(mut self, event: f64) -> Self {
+        self.follow[0] = Some(event);
+        self
+    }
     pub fn with_clip(self, (event, seconds): (f64, f64)) -> Self {
         Self { t: seconds, s: 1., event: Some(event), ..self }
     }
@@ -228,7 +278,7 @@ impl AttackTiming {
         }
         let slow = if self.slowed { slow } else { 1. };
         crate::clip::playback_scale(
-            self.t / self.s,
+            f64::from(self.t as f32 / self.s as f32),
             None,
             (self.max_scale >= 0.).then_some(self.max_scale),
             iv,
@@ -320,8 +370,7 @@ impl AttackTiming {
     }
     /// Fixed waits round each interval to whole frames; event waits share the original animation clock.
     pub fn follow_ticks(&self, frame: Frame, iv: f64, slow: f64) -> FollowTiming {
-        // Without a delay the hits come together.
-        if let Some((delta, count)) = self.trigger_delta.filter(|&(delta, _)| delta > 0.) {
+        if let Some((delta, count)) = self.trigger_delta {
             return FollowTiming::Interval {
                 gap: self.delta_ticks(frame, delta, iv, slow),
                 count,
@@ -331,11 +380,13 @@ impl AttackTiming {
             return FollowTiming::Single;
         }
         let ticks = self.strike_ticks(frame, iv, slow);
+        let mut last = 0;
         FollowTiming::Events(self.follow.map(|event| {
             event.map_or(0, |e| {
                 let mut next = *self;
                 next.event = Some(e);
-                next.strike_ticks(frame, iv, slow).saturating_sub(ticks)
+                last = next.strike_ticks(frame, iv, slow).saturating_sub(ticks).max(last + 1);
+                last
             })
         }))
     }
@@ -364,7 +415,7 @@ impl AttackTiming {
     /// frame. The event fires at the first
     /// step strictly past its strike time
     /// and the waiting attack sees it on
-    /// the next tick. A fixed delay instead
+    /// the next tick. A fixed delay
     /// rounds to the nearest frame, ties to
     /// even, and waits at least one frame.
     pub fn strike_ticks(&self, frame: Frame, iv: f64, slow: f64) -> u32 {
@@ -440,9 +491,17 @@ impl EnemyDef {
     pub fn shot_speed(&self, mode: usize, blocked: bool) -> Option<f64> {
         /// Fast enough to be on its target the next frame: a projectile attached to it.
         const ATTACHED: f64 = 1e6;
-        let (free, held) = *self.shots.get(mode).or(self.shots.first())?;
-        let speed = crate::projectile_flight::flight(if blocked { held } else { free }?).speed;
+        let speed = crate::projectile_flight::flight(self.shot(mode, blocked)?).speed;
         Some(if speed > 0. { speed } else { ATTACHED })
+    }
+    /// The projectile of that attack.
+    fn shot(&self, mode: usize, blocked: bool) -> Option<&'static str> {
+        let (free, held) = *self.shots.get(mode).or(self.shots.first())?;
+        if blocked { held } else { free }
+    }
+    /// It vanishes with the enemy.
+    pub fn shot_bound(&self, mode: usize, blocked: bool) -> bool {
+        self.shot(mode, blocked).is_some_and(crate::projectile_source::stops_with_source)
     }
     /// Return wind-up and recovery time for a normal attack at interval iv.
     /// Prefer explicit attack timing. Otherwise speed up the animation for faster
@@ -543,6 +602,8 @@ pub struct EnemyDef {
     pub mode_attacks: &'static [crate::enemy_attack::ModeAttacks],
     /// The modes whose free and blocked attacks each have a cooldown of their own, as bits.
     pub own_combat_modes: u8,
+    /// Bit mask of attack modes limited to ground targets while unblocked.
+    pub ground_only_modes: u8,
     /// What the attacks of every mode throw (enemy_attack.rs).
     pub shots: &'static [crate::enemy_attack::ModeShots],
     pub attack_moves: bool,
@@ -570,13 +631,35 @@ pub fn round_effects_exclude(key: &str) -> bool {
     ROUND_EFFECT_EXCLUDED.contains(&key)
 }
 
-/// The enemies of a season pack. Each is read once per set of overrides it is met under, before its spawn's modifiers.
-/// Each fight takes its own copy, since a definition is handed about by the hit and the threads of a batch must not
-/// share its counters.
+/// Each canonical enemy ID caches its most recent overrides and definition.
+/// Each fight gets a copy with independent counters.
 #[derive(Debug, Default)]
 pub struct EnemyTable {
     records: Value,
-    bases: RwLock<HashMap<String, Vec<(Value, Arc<EnemyDef>)>>>,
+    bases: RwLock<HashMap<String, (Value, Arc<EnemyDef>)>>,
+}
+
+#[test]
+fn enemy_cache_replaces_overrides_and_respects_canonical_keys() {
+    use serde_json::json;
+    let table = EnemyTable::new(json!({"base":{"hooks":[]},"alias":{"key":"base","hooks":[]}}));
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    for hp in (1..=256).chain([256, 1]) {
+        let overrides = json!({"base":{"stats":{"maxHp":hp}}});
+        let def = table.enemy("base", &overrides, &Value::Null, |_, _, _| {
+            READS.fetch_add(1, Relaxed);
+            None
+        }).unwrap();
+        assert_eq!(def.max_hp, hp as f64);
+    }
+    assert_eq!(READS.load(Relaxed), 257);
+    assert_eq!(table.bases.read().unwrap().len(), 1);
+    for hp in [91, 92, 91] {
+        let overrides = json!({"base":{"stats":{"maxHp":hp}}});
+        let def = table.enemy("alias", &overrides, &Value::Null, |_, _, _| None).unwrap();
+        assert_eq!(def.max_hp, hp as f64);
+    }
 }
 
 impl EnemyTable {
@@ -599,18 +682,19 @@ impl EnemyTable {
         mods: &Value,
         read_ability: AbilityReader,
     ) -> Result<EnemyDef, String> {
+        let canonical = self.records[key]["key"].as_str().unwrap_or(key);
         let over = &overrides[key];
-        let known = self.bases.read().unwrap().get(key).and_then(|bases| {
-            let known = bases.iter().find(|(o, _)| same_record(o, over));
-            known.map(|(_, base)| base.clone())
+        let known = self.bases.read().unwrap().get(key).and_then(|(record, base)| {
+            same_record(record, over).then(|| base.clone())
         });
         let base = match known {
             Some(base) => base,
             None => {
                 let def = enemy_definition(&self.records, overrides, key, true, read_ability)?;
                 let base = Arc::new(def);
-                let mut bases = self.bases.write().unwrap();
-                bases.entry(key.to_owned()).or_default().push((over.clone(), base.clone()));
+                if canonical == key {
+                    self.bases.write().unwrap().insert(key.to_owned(), (over.clone(), base.clone()));
+                }
                 base
             }
         };
@@ -827,6 +911,7 @@ fn enemy_definition(
         combat_timing: blocked,
         mode_attacks,
         own_combat_modes: crate::enemy_attack::own_combat_modes(canonical_key),
+        ground_only_modes: crate::enemy_attack::ground_only_modes(canonical_key),
         shots: crate::enemy_attack::shots(canonical_key),
         attack_moves: record["attackMoves"].as_bool().unwrap_or(false),
         born_delay: record["bornDelay"]
@@ -943,11 +1028,32 @@ pub fn attack_timing_record(v: &Value) -> Option<AttackTiming> {
         }),
         pick: std::array::from_fn(|i| v["pick"][i][0].as_f64().map(clip_time).zip(v["pick"][i][1].as_f64())),
         select: v["select"].as_u64().filter(|s| *s <= 3).unwrap_or(0) as u8,
+        aim: match v["aim"].as_u64() {
+            Some(1) => Retarget::Keep,
+            Some(2) => Retarget::Input,
+            Some(3) => Retarget::Around,
+            Some(4) => Retarget::Point,
+            _ => Retarget::Search,
+        },
         three: three_part(&v["three"]),
         reload: three_part(&v["reload"]),
         slowed: true,
         later: None,
         group: v["group"].as_u64() == Some(1),
+        projectile: match v.get("projectile") {
+            Some(Value::String(key)) => crate::projectile_flight::find(key)
+                .map(|f| Projectile::Thrown(Throw { speed: f.speed, wait: f.wait })),
+            Some(Value::Null) => Some(Projectile::None),
+            _ => None,
+        },
+        bound: v["projectile"].as_str().is_some_and(crate::projectile_source::stops_with_source),
+        shot_wait: match (v["waitShot"].is_null(), v["keepShot"].is_null()) {
+            (true, _) => ShotWait::No,
+            (false, true) => ShotWait::Clear,
+            (false, false) => ShotWait::Keep,
+        },
+        no_target: !v["noTarget"].is_null(),
+        close: !v["close"].is_null(),
     })
 }
 

@@ -111,7 +111,6 @@ ids!(Flag, FLAG_KEYS,
     Isolated => "isolated",
     Untargetable => "untargetable",
     Invulnerable => "invulnerable",
-    Undying => "undying",
     Unblockable => "unblockable",
     Fear => "fear",
     Attract => "attract",
@@ -126,7 +125,7 @@ ids!(Flag, FLAG_KEYS,
     // No sleep takes hold while the buff lasts.
     SleepImmune => "sleepImmune",
     DeployOverlap => "deployOverlap",
-    // Non-forced HP loss leaves an undying unit with at least 1 HP.
+    // Hold HP at one and run fatal-hit hooks.
     Undeadable => "undeadable",
     // The hit counter cancels each hit it counts (attack/health.rs apply_hp_decrease).
     HitCancel => "hitCancel",
@@ -148,6 +147,8 @@ pub(super) const fn flag_mask<const N: usize>(flags: [Flag; N]) -> u64 {
 #[repr(C)]
 pub(super) struct Attributes {
     pub flags: u64,
+    /// The later of ground binding and levitation determines movement.
+    pub bound_last: bool,
     /// The `key_bit` of every buff held: a clear bit means no buff of such a key.
     pub keys: u64,
     pub permanent_range: f64,
@@ -168,6 +169,7 @@ impl Default for Attributes {
         Self {
             values: NEUTRAL,
             flags: 0,
+            bound_last: false,
             keys: 0,
             permanent_range: 0.,
             slow_down: 1.,
@@ -197,10 +199,15 @@ pub(super) struct Compiled {
     ids: [Option<Attr>; 2],
     values: [f64; 2],
     pub flags: u64,
-    overflow: bool,
+    extra: Option<Box<ExtraStats>>,
     pub injury_mod: bool,
     pub legacy_shield: bool,
-    pub buff_damage: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExtraStats {
+    values: Vec<(Attr, f64)>,
+    buff_damage: f64,
 }
 
 impl Attr {
@@ -219,6 +226,24 @@ impl Attr {
 }
 
 impl Compiled {
+    pub fn stat(buff: &Buff, id: Attr) -> Option<f64> {
+        let c = &buff.compiled;
+        if !c.injury_mod {
+            return None;
+        }
+        if c.ids[0] == Some(id) {
+            Some(c.values[0])
+        } else if c.ids[1] == Some(id) {
+            Some(c.values[1])
+        } else {
+            c.extra.as_ref()?.values.iter().find(|(key, _)| *key == id).map(|&(_, x)| x)
+        }
+    }
+
+    pub fn buff_damage(&self) -> f64 {
+        self.extra.as_ref().map_or(0., |x| x.buff_damage)
+    }
+
     pub fn numeric<const N: usize>(stats: [(Attr, f64); N]) -> Self {
         const {
             assert!(N == 1 || N == 2);
@@ -235,7 +260,7 @@ impl Compiled {
 
     /// Whether these are exactly the modifiers held.
     pub fn is<const N: usize>(&self, stats: [(Attr, f64); N]) -> bool {
-        !self.overflow
+        self.extra.is_none()
             && (0..2).all(|k| match stats.get(k) {
                 Some(&(attr, x)) => self.ids[k] == Some(attr) && self.values[k] == x,
                 None => self.ids[k].is_none(),
@@ -266,7 +291,9 @@ impl Compiled {
                 let Some(id) = Attr::decode(key) else {
                     match key.as_str() {
                         "shield" => out.legacy_shield = true,
-                        "buffDamageMul" => out.buff_damage = true,
+                        "buffDamageMul" => {
+                            out.extra.get_or_insert_default().buff_damage = value.as_f64().unwrap_or(0.);
+                        }
                         k if fault.is_none() && !super::BUFF_LOCAL_MODS.contains(&k) => {
                             *fault = Some(format!("modifier {key}"));
                         }
@@ -281,7 +308,7 @@ impl Compiled {
                         out.values[count] = x;
                         count += 1;
                     } else {
-                        out.overflow = true;
+                        out.extra.get_or_insert_default().values.push((id, x));
                     }
                 }
             }
@@ -356,8 +383,8 @@ impl Attributes {
     /// in their original order, even when the first two slots agree.
     pub fn same_contribution(old: &Buff, new: &Buff) -> bool {
         let (a, b) = (&old.compiled, &new.compiled);
-        !a.overflow
-            && !b.overflow
+        a.extra.is_none()
+            && b.extra.is_none()
             && a.ids == b.ids
             && a.values.map(f64::to_bits) == b.values.map(f64::to_bits)
             && a.flags == b.flags
@@ -371,6 +398,7 @@ impl Attributes {
     }
 
     pub fn rebuild(&mut self, buffs: &[Buff]) {
+        let (before, bound_last) = (self.flags, self.bound_last);
         *self = Self::default();
         self.buff_count = u32::try_from(buffs.len()).unwrap_or(0);
         for buff in buffs {
@@ -383,21 +411,22 @@ impl Attributes {
             {
                 self.slow_down = self.slow_down.min(1. - slow);
             }
-            self.timed |=
-                buff.left.is_finite() || buff.ticker.is_some() || buff.enemy_bleed.is_some();
-            if c.overflow {
-                for (key, value) in buff.mods().as_object().unwrap() {
-                    if let (Some(id), Some(x)) = (Attr::decode(key), value.as_f64()) {
-                        self.apply(buff, id, x);
-                    }
+            self.timed |= buff.left.is_finite() || buff.ticker.is_some() || buff.enemy_bleed.is_some();
+            for (id, x) in c.ids.into_iter().zip(c.values) {
+                if let Some(id) = id {
+                    self.apply(buff, id, x);
                 }
-            } else {
-                for (id, x) in c.ids.into_iter().zip(c.values) {
-                    if let Some(id) = id {
-                        self.apply(buff, id, x);
-                    }
+            }
+            if let Some(extra) = &c.extra {
+                for &(id, x) in &extra.values {
+                    self.apply(buff, id, x);
                 }
             }
         }
+        let on = |flags: u64, flag: Flag| flags & 1 << flag as u8 != 0;
+        let (bound, lifted) = (Flag::Groundbind, Flag::Levitate);
+        self.bound_last = on(self.flags, bound)
+            && (!on(self.flags, lifted)
+                || if on(before, bound) == on(before, lifted) { bound_last } else { on(before, lifted) });
     }
 }

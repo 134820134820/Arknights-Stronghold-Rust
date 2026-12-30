@@ -29,7 +29,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 #[derive(Debug)]
 struct Reborn;
 #[derive(Debug, Default)]
-struct PilotClock(f64);
+struct PilotClock(Beat);
 fn pilot(e: &mut Actor, p: &Params) {
     // Running grants flat bonuses of 0.7 movement
     // speed, 30 resistance and 200 defense.
@@ -53,19 +53,11 @@ pub(super) const HOOKS: Hooks = Hooks {
         ..Default::default()
     }),
     prepare_strike: Some(|b, i, a, _, p| {
-        let ranged = b.actors()[i].blocker().is_none();
-        b.actor_mut(i).content_mut().insert(flking::Splash(ranged));
-        p.attack_scale = if ranged {
-            1.
-        } else {
-            a.config::<Params>().unwrap().rage
-        };
-    }),
-    hit_out: Some(|b, i, j, _, event| {
-        if event.is_attack {
-            flking::splash(b, i, j, 1., event.kind);
+        if b.actors()[i].blocker().is_some() {
+            p.attack_scale = a.config::<Params>().unwrap().rage;
         }
     }),
+    splash: Some(flking::splash),
     prevent_death: Some(|b, i, a| {
         let p = a.config::<Params>().unwrap();
         if b.actors()[i].content().get::<Reborn>().is_some() {
@@ -81,7 +73,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             if !b.actors()[i].alive {
                 return;
             }
-            let targets: Vec<_> = area_allies(b, i, x, y, 3.).collect();
+            let targets: Vec<_> = area_allies(b, i, x, y, 3.).filter(|&j| !b.actors()[j].is_flying()).collect();
             for j in targets {
                 helpers::hurt(
                     b,
@@ -89,6 +81,8 @@ pub(super) const HOOKS: Hooks = Hooks {
                     j,
                     b.actors()[i].attack() * scale,
                     DamageType::Phys,
+                    DamagePath::Melee,
+                    AttackType::Normal,
                 );
                 if stun > 0. && b.actors()[j].alive {
                     b.status(i, j, Status::Stun, stun);
@@ -121,14 +115,16 @@ pub(super) const HOOKS: Hooks = Hooks {
             .content_mut()
             .get_or_default::<PilotClock>()
             .0;
-        *elapsed += dt;
-        if *elapsed < 1. - 1e-9 {
+        if !elapsed.advance(dt, Cadence::delayed(1.)) {
             return;
         }
-        *elapsed -= 1.;
         let dmg = a.config::<Params>().unwrap().burn;
         if dmg > 0. {
-            let mut hit = DamageEvent::new(None, DamageType::True, dmg);
+            let mut hit = DamageEvent::classified(
+                None, DamageType::True, dmg,
+                DamagePath::NotApplicable,
+                AttackType::Buff,
+            );
             // The running form takes periodic damage.
             hit.tags = vec![
                 "enemyAbility",

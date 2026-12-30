@@ -76,8 +76,8 @@ fn hoolheyak_picks_again_after_each_interval() {
         step(&mut b, 66);
         cast(&mut b);
         watch(&mut b);
-        step(&mut b, 18);
-        assert_eq!(b.content().get::<Landings>().unwrap().0, [97]);
+        step(&mut b, 20);
+        assert_eq!(b.content().get::<Landings>().unwrap().0, [98]);
         b.lose_hp(first, 20_000_000., None, &[]);
         assert!(!b.actors()[first].alive);
         if replacement {
@@ -85,12 +85,11 @@ fn hoolheyak_picks_again_after_each_interval() {
         }
         step(&mut b, 20);
         let hits = &b.content().get::<Landings>().unwrap().0;
-        // Shot two has already left when shot one lands. Only the seven
-        // shots still to be fired may seek the new enemy.
+        // Shots two and three have already left. Only the six still to be fired may seek the new enemy.
         if replacement {
-            assert_eq!(hits, &[97, 101, 103, 105, 107, 109, 111, 113]);
+            assert_eq!(hits, &[98, 104, 106, 108, 110, 112, 114]);
         } else {
-            assert_eq!(hits, &[97]);
+            assert_eq!(hits, &[98]);
         }
     }
 }
@@ -315,7 +314,7 @@ fn overload_spreads_four_primary_hits() {
     open(&mut b);
     let start = b.time();
     b.hooks_mut().on_damage_landing.on(0, false, |b, j, d, _| {
-        if d.source == Some(0) && b.actors()[j].is_enemy() && d.is_attack && !d.off_target {
+        if d.source == Some(0) && b.actors()[j].is_enemy() && d.is_attack() && !d.off_target {
             let now = b.time();
             b.content_mut().get_or_default::<Impacts>().0.push(now);
         }
@@ -404,7 +403,7 @@ fn overload_reselects_a_live_target_between_shots() {
         }
         assert!(b.content().get::<Fired>().is_some());
         b.hooks_mut().on_damage_landing.on(0, false, |b, j, d, _| {
-            if d.source == Some(0) && b.actors()[j].is_enemy() && d.is_attack && !d.off_target {
+            if d.source == Some(0) && b.actors()[j].is_enemy() && d.is_attack() && !d.off_target {
                 b.content_mut().get_or_default::<Primary>().0.push(j);
             }
         });
@@ -412,12 +411,13 @@ fn overload_reselects_a_live_target_between_shots() {
             b.actor_mut(j).set_position((9., 5.));
             b.actor_mut(other).set_position((4., 9.));
         }
-        step(&mut b, 18);
+        step(&mut b, 21);
         let hits = &b.content().get::<Primary>().unwrap().0;
         let follow = if swap { other } else { j };
         assert_eq!(
             hits.iter().filter(|&&id| id == follow).count(),
-            if swap { 3 } else { 4 },
+            // Each shot draws among the enemies in range.
+            if swap { 2 } else { 4 },
             "{hits:?}"
         );
     }
@@ -529,4 +529,178 @@ fn tulip_s3_ends_when_a_slash_finds_nobody() {
     b.actor_mut(next).set_position((5., 9.));
     step(&mut b, 40);
     assert_eq!(struck(&b), [first, first]);
+}
+
+fn struck_after_the_first_moved(chess: &str, kill: bool, near: bool) -> Vec<usize> {
+    let mut b = setup(support::pack(), Some((chess, 0)), &["enemy_1007_slime"; 2], 4, |_| {});
+    step(&mut b, 14);
+    let ids: Vec<_> = (0..b.actors().len()).filter(|&j| b.actors()[j].is_enemy()).collect();
+    b.hooks_mut().on_damage_landing.on(0, false, |b, j, d, _| {
+        if d.source == Some(0) && d.is_attack() {
+            b.content_mut().get_or_default::<Landings>().0.push(j as u32);
+        }
+    });
+    for _ in 0..120 {
+        if b.actors()[0].attack_cooldown() > 0. {
+            break;
+        }
+        step(&mut b, 1);
+    }
+    assert!(b.actors()[0].attack_cooldown() > 0.);
+    let first = b.targets_filtered(0, false, false, false)[0];
+    let other = *ids.iter().find(|&&j| j != first).unwrap();
+    let (x, y) = b.actors()[first].position();
+    if kill {
+        b.lose_hp(first, 20_000_000., None, &[]);
+    } else {
+        b.actor_mut(first).set_position((x + 6., y));
+    }
+    b.actor_mut(other).set_position(if near { (x, y) } else { (3., 9.) });
+    let mut left = b.actors()[0].attack_cooldown();
+    for _ in 0..60 {
+        step(&mut b, 1);
+        if let Some(l) = b.content().get::<Landings>().filter(|l| !l.0.is_empty()) {
+            return l.0.iter().map(|&j| usize::from(j as usize != first)).collect();
+        }
+        // the attack is over once the next one has begun
+        let now = b.actors()[0].attack_cooldown();
+        if now <= 0. || now > left {
+            break;
+        }
+        left = now;
+    }
+    vec![]
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn an_input_target_attack_takes_no_substitute() {
+    assert_eq!(struck_after_the_first_moved("chess_char_4_03_a", false, true), [0]);
+    assert!(struck_after_the_first_moved("chess_char_4_03_a", true, true).is_empty());
+}
+
+/// A splash caster casts around the input target: those beside it are hit after its death.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_splash_goes_off_around_a_target_that_died() {
+    for chess in ["chess_char_2_07_a", "chess_char_6_17_a"] {
+        assert_eq!(struck_after_the_first_moved(chess, true, true), [1], "{chess}");
+    }
+    assert!(struck_after_the_first_moved("chess_char_2_07_a", true, false).is_empty());
+}
+
+/// Whom the shot a unit's skill has in the air hits when its target dies on the way: 0 that target, 1 the enemy
+/// half a tile behind it.
+fn struck_after_the_target_died_in_flight(id: &str, skill: usize) -> Vec<usize> {
+    let mut b = setup(support::pack(), Some((id, skill)), &["enemy_1007_slime"; 2], 4, |_| {});
+    step(&mut b, 14);
+    let (source, options) = (simcore_engine::engine::SpSource::Init, simcore_engine::engine::SpGainOptions::IGNORE_LOCK);
+    b.gain_skill_points(0, 200., source, options);
+    let full = b.actors()[0].skill_points();
+    b.hooks_mut().on_damage_landing.on(0, false, |b, j, d, _| {
+        if d.source == Some(0) {
+            b.content_mut().get_or_default::<Landings>().0.push(j as u32);
+        }
+    });
+    for _ in 0..240 {
+        let mut target = None;
+        b.edit_projectiles(|shot| {
+            target = target.or(shot.target.filter(|_| shot.source == Some(0)));
+            true
+        });
+        if let Some(first) = target.filter(|_| b.actors()[0].active || b.actors()[0].skill_points() < full) {
+            b.content_mut().get_or_default::<Landings>().0.clear();
+            let (x, y) = b.actors()[first].position();
+            let other = (0..b.actors().len()).find(|&j| b.actors()[j].is_enemy() && j != first).unwrap();
+            b.actor_mut(other).set_position((x + 0.5, y));
+            b.lose_hp(first, 20_000_000., None, &[]);
+            for _ in 0..60 {
+                step(&mut b, 1);
+                let mut flying = false;
+                b.edit_projectiles(|shot| {
+                    flying |= shot.source == Some(0);
+                    true
+                });
+                if !flying {
+                    break;
+                }
+            }
+            let seen = &b.content().get::<Landings>().unwrap().0;
+            return seen.iter().map(|&j| usize::from(j as usize != first)).collect();
+        }
+        step(&mut b, 1);
+    }
+    panic!("{id} never shot");
+}
+
+/// A projectile flies on to the last place of a target that died, and what its landing does there goes off.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_landing_goes_off_where_the_target_died() {
+    for (id, skill) in [
+        ("chess_char_5_18_a", 0),
+        ("chess_char_5_18_a", 1),
+        ("chess_char_3_16_a", 0),
+        ("char_1052_kalts2", 1),
+        ("chess_char_4_02_a", 1),
+    ] {
+        let seen = struck_after_the_target_died_in_flight(id, skill);
+        assert!(!seen.is_empty() && seen.iter().all(|&j| j == 1), "{id} {skill}: {seen:?}");
+    }
+    assert!(struck_after_the_target_died_in_flight("char_340_shwaz", 1).is_empty());
+}
+
+fn shot_damage(id: &str, skill: usize, end: &str) -> f64 {
+    let mut b = setup(support::pack(), Some((id, skill)), &["enemy_1007_slime"], 4, |_| {});
+    step(&mut b, 14);
+    if skill == 2 {
+        cast(&mut b);
+    }
+    b.actor_mut(0).put(simcore_engine::engine::Buff::new("test:atk", json!({"atkPct": 1})));
+    let j = enemy(&b);
+    let airborne = |b: &mut simcore_engine::engine::Battle| {
+        let mut n = 0;
+        b.edit_projectiles(|shot| {
+            n += usize::from(shot.source == Some(0));
+            true
+        });
+        n
+    };
+    for _ in 0..240 {
+        let before = airborne(&mut b);
+        step(&mut b, 1);
+        if before == 0 && airborne(&mut b) > 0 {
+            break;
+        }
+    }
+    assert!(airborne(&mut b) > 0);
+    let hp = b.actors()[j].hp();
+    match end {
+        "stays" => {}
+        "buff" => {
+            b.actor_mut(0).remove("test:atk");
+        }
+        _ => {
+            b.lose_hp(0, 20_000_000., None, &[]);
+        }
+    }
+    for _ in 0..60 {
+        step(&mut b, 1);
+        if b.actors()[j].hp() < hp {
+            break;
+        }
+    }
+    hp - b.actors()[j].hp()
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_shot_keeps_the_atk_of_an_operator_that_left() {
+    let full = shot_damage("chess_char_2_02_a", 0, "stays");
+    assert!(full > 0.);
+    assert_eq!(shot_damage("chess_char_2_02_a", 0, "leaves"), full);
+    assert!(shot_damage("chess_char_2_02_a", 0, "buff") < full);
+    let full = shot_damage("chess_char_6_02_a", 2, "stays");
+    assert!(full > 0.);
+    assert_eq!(shot_damage("chess_char_6_02_a", 2, "buff"), full);
 }

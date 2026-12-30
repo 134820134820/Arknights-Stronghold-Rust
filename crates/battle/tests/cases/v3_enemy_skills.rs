@@ -3,7 +3,7 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore::pack::Pack;
-use simcore_engine::engine::{Battle, Buff, DamageEvent};
+use simcore_engine::engine::{Battle, Buff};
 use simcore_model::combat::{DamageType, DeathReason, Status};
 
 /// A damage event from the enemy: time, target, and whether it was an ordinary attack.
@@ -54,9 +54,8 @@ enum Poke {
     Heal(f64),
     /// Stacks of palsy.
     Palsy(usize),
-    /// The slowdown buff (迟钝) for good, with the given negative multiplier.
     Slow(f64),
-    /// A status on the operator of the given index (not the enemy) for the given seconds.
+    /// Apply a status to the operator at the given index for the given duration.
     Ally(usize, Status, f64),
     /// Damage of the given type and amount, from no source.
     Strike(DamageType, f64),
@@ -95,7 +94,7 @@ fn run_traced(
                 let hit = Hit {
                     time: b.time(),
                     target,
-                    attack: d.is_attack,
+                    attack: d.is_attack(),
                 };
                 b.content_mut().get_or_default::<Hits>().0.push(hit);
             }
@@ -132,7 +131,7 @@ fn run_traced(
                     }
                     Poke::Hurt(share) => {
                         let amount = b.actors()[i].max_hp() * share;
-                        let mut hit = DamageEvent::new(None, DamageType::True, amount);
+                        let mut hit = crate::support::ordinary_damage(None, DamageType::True, amount);
                         hit.ignore_select = true;
                         b.deal_damage(i, hit);
                     }
@@ -153,7 +152,7 @@ fn run_traced(
                     }
                     Poke::Ally(..) => unimplemented!(),
                     Poke::Strike(kind, amount) => {
-                        let mut hit = DamageEvent::new(None, kind, amount);
+                        let mut hit = crate::support::ordinary_damage(None, kind, amount);
                         hit.ignore_select = true;
                         b.deal_damage(i, hit);
                     }
@@ -250,6 +249,72 @@ fn uareap_fires_three_missiles_within_its_range() {
     );
 }
 
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn uareap_missiles_do_not_favour_its_blocker() {
+    #[derive(Debug, Default)]
+    struct Missiles(Vec<usize>);
+    let mut b = m04(support::pack(), UAREAP, None, &[(10, 4), (11, 5)]);
+    for i in 0..2 {
+        let mut tank = Buff::new("test:tank", json!({"hpFlat": 1e9, "atkMul": 0, "blockCnt": 3 * (1 - i)}));
+        tank.persist = true;
+        b.actor_mut(i).put(tank);
+    }
+    b.hooks_mut().on_damage_taken.on(0, false, |b: &mut Battle, target, d, _| {
+        if d.is_skill && !b.actors()[target].is_enemy() {
+            b.content_mut().get_or_default::<Missiles>().0.push(target);
+        }
+    });
+    while b.time() < 1. {
+        support::step(&mut b).unwrap();
+    }
+    let i = b.actors().iter().position(|a| a.key() == UAREAP).unwrap();
+    b.actor_mut(i).set_position((4.4, 10.));
+    while b.time() < 12. {
+        support::step(&mut b).unwrap();
+    }
+    assert_eq!(b.actors()[i].blocker(), Some(0));
+    assert_eq!(b.content().get::<Missiles>().unwrap().0[..3], [1, 0, 1]);
+}
+
+/// The raw damage and time of the missiles of one siege unit walking past an operator, its attack doubled at `boost`.
+fn missile_damage(boost: f64) -> Vec<(f64, f64)> {
+    #[derive(Debug, Default)]
+    struct Missiles(Vec<(f64, f64)>);
+    let mut b = m04_lone(support::pack(), UAREAP, None);
+    let mut tank = Buff::new("test:tank", json!({"hpFlat": 1e9, "atkMul": 0}));
+    tank.persist = true;
+    b.actor_mut(0).put(tank);
+    b.hooks_mut().on_damage_hit.on(-1000, false, |b: &mut Battle, target, d| {
+        if target == 0 && d.is_skill {
+            let at = b.time();
+            b.content_mut().get_or_default::<Missiles>().0.push((at, d.amount));
+        }
+    });
+    let mut boosted = false;
+    while b.time() < 20. {
+        support::step(&mut b).unwrap();
+        if b.time() >= boost && !boosted {
+            boosted = true;
+            let i = b.actors().iter().position(|a| a.key() == UAREAP).unwrap();
+            let mut buff = Buff::new("test:boost", json!({"atkMul": 2}));
+            buff.persist = true;
+            b.actor_mut(i).put(buff);
+        }
+    }
+    std::mem::take(&mut b.content_mut().get_or_default::<Missiles>().0)
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn uareap_missiles_strike_with_the_attack_of_the_moment() {
+    let plain = missile_damage(f64::INFINITY);
+    let first = plain[0];
+    let boosted = missile_damage(first.0 - 0.3);
+    assert_eq!(boosted[0].0, first.0);
+    assert!((boosted[0].1 - 2. * first.1).abs() < 1e-6, "{plain:?} {boosted:?}");
+}
+
 const BDGUAD: &str = "enemy_1409_bdguad_2";
 
 // A stun interrupts an enemy's cast, and the 15 s cooldown restarts at the interrupt. Stunned 2.5 s into
@@ -307,7 +372,7 @@ fn vtsk_multi_combat_strikes_three_times_a_tenth_apart() {
 // multi-hit cast begun at 11.4 s under palsy is cut 2 s in, before its first strike at 3.033 s.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn palsy_takes_a_multi_combat_cast_two_seconds_in() {
+fn palsy_leaves_a_skill_cast_in_the_attacks_place_alone() {
     let pack = support::pack();
     let multi = |hits: &[Hit]| {
         hits.iter()
@@ -321,8 +386,9 @@ fn palsy_takes_a_multi_combat_cast_two_seconds_in() {
         plain.first().is_some_and(|&t| (t - 14.433).abs() < 0.05),
         "{hits:?}"
     );
-    let (hits, _, _) = run_traced(pack, VTSK, &[(9, 9)], 16., &[(10.5, Poke::Palsy(3))]);
-    assert!(multi(&hits).is_empty(), "{hits:?}");
+    let (hits, _, buffs) = run_traced(pack, VTSK, &[(9, 9)], 16., &[(10.5, Poke::Palsy(1))]);
+    assert_eq!(multi(&hits), plain);
+    assert!(!buffs.iter().any(|(_, k)| k == "-palsy"), "{buffs:?}");
 }
 
 const BOMBD: &str = "enemy_1040_bombd";
@@ -415,7 +481,7 @@ fn cnvsax_lasso_strikes_from_the_throw_until_the_cd_buff_ends() {
 // operator in range.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn cnvsax_throws_its_lasso_at_whoever_is_in_range_at_the_throw() {
+fn cnvsax_throws_its_lasso_at_the_target_it_began_with() {
     let pack = support::pack();
     let tiles = [(9, 8), (9, 7)];
     let strikes = |hits: &[Hit]| -> Vec<(f64, usize)> {
@@ -437,13 +503,8 @@ fn cnvsax_throws_its_lasso_at_whoever_is_in_range_at_the_throw() {
         }
     });
     let after = strikes(&hits);
-    assert!(!after.iter().any(|&(t, j)| j == 0 && t > fade), "{after:?}");
-    assert!(
-        after
-            .iter()
-            .any(|&(t, j)| j == 1 && (t - throw).abs() < 0.5),
-        "throw {throw}: {after:?}"
-    );
+    assert!(after.iter().all(|&(_, j)| j == 0), "{after:?}");
+    assert!(after.iter().any(|&(t, _)| (t - throw).abs() < 0.5), "throw {throw}: {after:?}");
 }
 
 // Hurt below its threshold while a basic attack winds up, the dsdivi splits at once and that attack never
@@ -556,7 +617,7 @@ fn ymgtop_spin_deals_one_attack_before_defense() {
                             assert!(
                                 (amount - expected).abs() < 1e-6,
                                 "atk={atk} def={def} basic={} dealt={amount}",
-                                d.is_attack
+                                d.is_attack()
                             );
                         }
                     });
@@ -762,7 +823,7 @@ fn walk_hits(
                 let hit = Hit {
                     time: b.time(),
                     target,
-                    attack: d.is_attack,
+                    attack: d.is_attack(),
                 };
                 b.content_mut().get_or_default::<Hits>().0.push(hit);
             }
@@ -785,7 +846,7 @@ fn walk_hits(
             match poke {
                 Poke::Hurt(share) => {
                     let mut hit =
-                        DamageEvent::new(None, DamageType::True, b.actors()[i].max_hp() * share);
+                        crate::support::ordinary_damage(None, DamageType::True, b.actors()[i].max_hp() * share);
                     hit.ignore_select = true;
                     b.deal_damage(i, hit);
                 }
@@ -1117,11 +1178,23 @@ fn a_charge_restarts_the_knights_attack_as_it_ends() {
     );
 }
 
-// The siege leader's 1.3 s attack clip shoots 0.3 s in and normally is never stretched. Under 迟钝 of 0.5
-// the interval doubles to 8 s and the clip may play up to 1 / 0.5 = 2 times slower (at most 2.5): the
-// shot leaves 0.6 s in. The slow comes at 0.2 s, after the first attack began at 0.1 s; the second begins
-// on the frame after 7.933 s, when the remaining cooldown, stretched by the lower attack speed, has run out.
-// Its grenade flies at 5 tiles a second and lands 4 frames on.
+// A stun ends the charge: it never strikes, and the main attack comes a whole interval after it, here well before the
+// 4 s the charge would have lasted are over.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_stunned_charge_neither_strikes_nor_holds_the_knights_attack() {
+    let pack = support::pack();
+    let (_, hits) = walk_hits(pack, DEKGHT, &[(9, 8)], 40., &[]);
+    let strike = hits.iter().find(|h| !h.attack).expect("no charge").time;
+    let begun = strike - (4. - 64. / 30. + 33. / 30.);
+    let (_, hits) = walk_hits(pack, DEKGHT, &[(9, 8)], 40., &[(begun + 1., Poke::Slow(1.)), (begun + 1., Poke::Status(Status::Stun, 0.5))]);
+    assert!(hits.iter().all(|h| h.attack || h.time > strike + 1.), "{hits:?}");
+    let next = hits.iter().find(|h| h.attack && h.time > begun + 1.).expect("no attack after").time;
+    // At twice the speed the interval is 2 s; the attack strikes 1.1 s in.
+    assert!((next - (begun + 1. + 2. + 1.1)).abs() < 0.2, "attack {} s after the stun: {hits:?}", next - begun - 1.);
+}
+
+// Its grenade flies at 5 tiles a second from the frame after and lands 5 frames on.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn slowdown_widens_the_attack_clips_cap() {
@@ -1134,7 +1207,7 @@ fn slowdown_widens_the_attack_clips_cap() {
         .expect("no second attack")
         .time;
     assert!(
-        (second - 7.967 - 0.6 - 0.133).abs() < 0.02,
+        (second - 7.967 - 0.6 - 0.167).abs() < 0.02,
         "the second shot at {second}: {hits:?}"
     );
 }
@@ -1149,7 +1222,7 @@ fn resistance_sheds_palsy_from_when_the_palsy_comes() {
     let pack = support::pack();
     let pokes = [
         (0.5, Poke::Status(Status::Resist, 30.)),
-        (3.5, Poke::Palsy(1)),
+        (3., Poke::Palsy(1)),
     ];
     let (_, _, buffs) = run_traced(pack, MPBARR, &[], 12., &pokes);
     let gone = buffs
@@ -1158,7 +1231,7 @@ fn resistance_sheds_palsy_from_when_the_palsy_comes() {
         .expect("the palsy stayed")
         .0;
     assert!(
-        (gone - 8.5).abs() < 0.05,
+        (gone - 8.).abs() < 0.05,
         "the palsy went at {gone}: {buffs:?}"
     );
 }
@@ -1264,7 +1337,7 @@ fn mlasrt_power_attack_is_its_own_cast_after_three_hits() {
     );
 }
 
-// Attack SP comes when the shot leaves, not when it lands, and no SP is gained while a skill casts. The
+// Ranged attacks gain SP at launch. SP gain pauses while a skill casts. The
 // power shot at an operator 8 tiles away flies 0.8 s and lands after the 2 s cast has ended, but it left
 // within the cast: it gains nothing, and three attacks still come between power shots.
 #[test]
@@ -1395,6 +1468,12 @@ fn actrpb_bounce_is_its_own_cast_and_strikes_its_first_target() {
         next.target != reach.target && (next.time - first - 1. / 6.).abs() < 0.05,
         "{hits:?}"
     );
+    // Each reach is two hits, the blow and the erosion.
+    let mut reached: Vec<usize> =
+        hits.iter().filter(|h| !h.attack && h.time > first - 1e-6 && h.time < first + 1.).map(|h| h.target).collect();
+    reached.dedup();
+    let (a, c) = (reach.target, next.target);
+    assert_eq!(reached, [a, c, a, c], "{hits:?}");
 }
 
 // actrpc's skill (2 SP) is cast in place of the third attack, its 6.966667 s clip squeezed into the 4.5 s
@@ -1513,7 +1592,7 @@ fn mpbarr_carts(pack: &Pack, retreat: f64, seconds: f64) -> (Vec<f64>, Vec<f64>)
     b.hooks_mut()
         .on_damage_taken
         .on(0, false, |b: &mut Battle, target, d, _| {
-            if d.is_attack && d.source.is_some_and(|s| b.actors()[s].key() == MPBARR) {
+            if d.is_attack() && d.source.is_some_and(|s| b.actors()[s].key() == MPBARR) {
                 let hit = Hit {
                     time: b.time(),
                     target,
@@ -1657,7 +1736,7 @@ fn a_combat_skill_waits_for_the_melee() {
     let pack = support::pack();
     for (key, buff, interval) in [
         ("enemy_1502_crowns", "ab:blink", 2.8),
-        ("enemy_2004_balloon", "ab:takeoff", 2.),
+        ("enemy_2004_balloon", "ab:takeoffTrigger", 2.),
     ] {
         let (hits, _, buffs) = run_traced(pack, key, &[(9, 9)], 20., &[]);
         let cast = buff_on(&buffs, buff).unwrap_or_else(|| panic!("{key} never cast: {buffs:?}"))
@@ -1720,7 +1799,7 @@ fn run_pair(
                 let hit = Hit {
                     time: b.time(),
                     target,
-                    attack: d.is_attack,
+                    attack: d.is_attack(),
                 };
                 b.content_mut().get_or_default::<Hits>().0.push(hit);
             }
@@ -1783,7 +1862,7 @@ fn run_pair(
                     b.status(0, target, status, span);
                 }
                 Poke::Hurt(share) => {
-                    let mut hit = DamageEvent::new(
+                    let mut hit = crate::support::ordinary_damage(
                         None,
                         DamageType::True,
                         b.actors()[target].max_hp() * share,
@@ -2022,9 +2101,13 @@ fn births(pack: &Pack, key: &'static str, seconds: f64, pokes: &[(f64, Poke)]) -
                 }
                 Poke::Hurt(share) => {
                     let mut hit =
-                        DamageEvent::new(None, DamageType::True, b.actors()[i].max_hp() * share);
+                        crate::support::ordinary_damage(None, DamageType::True, b.actors()[i].max_hp() * share);
                     hit.ignore_select = true;
                     b.deal_damage(i, hit);
+                }
+                Poke::Heal(share) => {
+                    let amount = b.actors()[i].max_hp() * share;
+                    b.heal(i, i, amount, false);
                 }
                 _ => unimplemented!(),
             }
@@ -2060,9 +2143,20 @@ const SHKRBT: &str = "enemy_2135_shkrbt";
 /// One `key` walking act3autochess_m04 from (9, 10) to (9, 2), past an operator on (10, 4); `max_hp`
 /// overrides its maximum HP.
 fn m04_lone(pack: &Pack, key: &'static str, max_hp: Option<f64>) -> Battle {
+    m04(pack, key, max_hp, &[(10, 4)])
+}
+
+/// `m04_lone` past operators on `tiles`, in deployment order.
+fn m04(pack: &Pack, key: &'static str, max_hp: Option<f64>, tiles: &[(i64, i64)]) -> Battle {
     let spec = &mut crate::base_spec();
-    spec["players"][0]["units"] = json!([{"uid": 1, "kind": "chess", "chessId": "chess_char_1_10_a", "row": 10,
-        "col": 4, "dir": "RIGHT", "items": []}]);
+    spec["players"][0]["units"] = tiles
+        .iter()
+        .enumerate()
+        .map(|(i, &(row, col))| {
+            json!({"uid": i + 1, "kind": "chess", "chessId": "chess_char_1_10_a", "row": row, "col": col,
+                "dir": "RIGHT", "items": []})
+        })
+        .collect();
     spec["stageId"] = json!("act3autochess_m04");
     spec["routes"] =
         json!([{"motion": "WALK", "start": [9, 10], "end": [9, 2], "checkpoints": []}]);
@@ -2093,7 +2187,7 @@ fn shkrbt_blinks_through_a_half_second_blink_state() {
                 let hit = Hit {
                     time: b.time(),
                     target,
-                    attack: d.is_attack,
+                    attack: d.is_attack(),
                 };
                 b.content_mut().get_or_default::<Hits>().0.push(hit);
             }
@@ -2101,9 +2195,10 @@ fn shkrbt_blinks_through_a_half_second_blink_state() {
     let mut tank = Buff::new("test:tank", json!({"hpFlat": 1e9, "atkMul": 0}));
     tank.persist = true;
     b.actor_mut(0).put(tank);
-    let op = b.actors()[0].position();
+    // Coming from the right, past an operator on (10, 4).
+    let landing = (5., 10.);
     let hurt = |b: &mut Battle, i: usize| {
-        let mut hit = DamageEvent::new(Some(0), DamageType::True, 1.);
+        let mut hit = crate::support::ordinary_damage(Some(0), DamageType::True, 1.);
         hit.ignore_select = true;
         b.deal_damage(i, hit);
     };
@@ -2137,7 +2232,7 @@ fn shkrbt_blinks_through_a_half_second_blink_state() {
         if t < 0.25 - 1e-6 {
             assert_eq!(pos, start, "{t}");
         } else if t > 0.3 + 1e-6 {
-            assert_eq!(pos, op, "{t}");
+            assert_eq!(pos, landing, "{t}");
         }
         // Invincible through the state.
         assert_eq!(lost == 0., t < 0.5 - 1e-6, "{t} {lost}");
@@ -2152,6 +2247,29 @@ fn shkrbt_blinks_through_a_half_second_blink_state() {
         first.is_some_and(|t| (t - 0.5 - 13. / 30.).abs() < 0.05),
         "{first:?} {hits:?}"
     );
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn shkrbt_beside_its_attacker_does_not_blink() {
+    let mut b = m04_lone(support::pack(), SHKRBT, None);
+    let mut tank = Buff::new("test:tank", json!({"hpFlat": 1e9, "atkMul": 0}));
+    tank.persist = true;
+    b.actor_mut(0).put(tank);
+    while b.time() < 1. {
+        support::step(&mut b).unwrap();
+    }
+    let i = b.actors().iter().position(|a| a.key() == SHKRBT).unwrap();
+    b.actor_mut(i).set_position((5., 10.));
+    let mut hit = crate::support::ordinary_damage(Some(0), DamageType::True, 1.);
+    hit.ignore_select = true;
+    b.deal_damage(i, hit);
+    let hp = b.actors()[i].hp();
+    support::step(&mut b).unwrap();
+    let hunter = &b.actors()[i];
+    assert!(!hunter.buffs().iter().any(|buff| buff.key == "enemy_shkrbt_cooldown"));
+    assert!(hp < hunter.max_hp());
+    assert_eq!(hunter.tile(), (10, 5));
 }
 
 const CROWNS: &str = "enemy_1502_crowns";
@@ -2191,8 +2309,10 @@ fn xdpeng_switch(pack: &Pack, stun: Option<(f64, f64)>) -> (f64, Option<f64>) {
         .find(|&i| b.actors()[i].key() == XDPENG_2 && b.actors()[i].is_alive())
         .unwrap();
     b.push_enemy(0, i, 3., simcore_engine::engine::PushDirection::Away, false);
-    let ends = b.actors()[i].unbalance_until();
-    assert!(ends > b.time(), "{ends}");
+    while b.actors()[i].is_unbalanced() {
+        support::step(&mut b).unwrap();
+    }
+    let ends = b.time();
     let mut stunned = false;
     while b.time() < ends + 4. {
         support::step(&mut b).unwrap();
@@ -2246,7 +2366,7 @@ fn xdpeng_2_switch_keeps_its_palsy_stacks_and_ignores_silence() {
         .find(|&i| b.actors()[i].key() == XDPENG_2 && b.actors()[i].is_alive())
         .unwrap();
     b.push_enemy(0, i, 3., simcore_engine::engine::PushDirection::Away, false);
-    let ends = b.actors()[i].unbalance_until();
+    let mut ends = b.time();
     b.apply_palsy(Some(0), i, 3);
     b.status(0, i, Status::Silence, 30.);
     let stacks = |b: &Battle| {
@@ -2261,6 +2381,9 @@ fn xdpeng_2_switch_keeps_its_palsy_stacks_and_ignores_silence() {
     let mut egg = None;
     while b.time() < ends + 4. && egg.is_none() {
         support::step(&mut b).unwrap();
+        if b.actors()[i].is_unbalanced() {
+            ends = b.time();
+        }
         if b.actors()[i]
             .buffs()
             .iter()
@@ -2297,7 +2420,7 @@ fn rkmbst_2_m0_has_no_shield_for_this_season() {
         .unwrap();
     let lost = |kind: DamageType, b: &mut Battle| {
         let before = b.actors()[i].hp();
-        let mut hit = DamageEvent::new(None, kind, 100.);
+        let mut hit = crate::support::ordinary_damage(None, kind, 100.);
         hit.ignore_select = true;
         hit.def_ignore_pct = 1.;
         hit.res_ignore_pct = 1.;
@@ -2416,7 +2539,7 @@ fn watch_overridden(
                 let hit = Hit {
                     time: b.time(),
                     target,
-                    attack: d.is_attack,
+                    attack: d.is_attack(),
                 };
                 b.content_mut().get_or_default::<Hits>().0.push(hit);
             }
@@ -2707,8 +2830,11 @@ fn skzjxd_shows_off_every_thirty_seconds_with_its_back_to_the_road() {
             json!({"moveSpeed": 0.1}),
             66.,
             |b, i| {
+                let (x, y) = b.actors()[i].position();
+                if b.time() < 0.25 {
+                    b.actor_mut(0).set_position((x + 1., y - 1.)); // a column behind it
+                }
                 if swap.is_some_and(|t| (b.time() - t).abs() < 0.5 / 30.) {
-                    let (x, y) = b.actors()[i].position();
                     b.actor_mut(0).set_position((x - 1., y - 1.));
                 }
                 trail.push((b.time(), b.actors()[i].position()));
@@ -2861,9 +2987,211 @@ fn ymgtop_switches_on_a_frame_its_attack_is_ready() {
         .filter(|h| h.attack && h.time < pulse)
         .map(|h| h.time)
         .fold(0., f64::max);
-    assert!((last - 9.6).abs() < 1e-6, "{hits:?}");
+    assert!((last - 287. / 30.).abs() < 1e-6, "{hits:?}");
     assert!(
         (pulse - 1. - (last - 0.567 + 1.5)).abs() < 0.02,
         "first pulse at {pulse}: {hits:?}"
     );
+}
+
+const CHGHMR: &str = "enemy_1406_chghmr";
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_hammers_heavy_strike_goes_on_under_silence_and_slows_with_it() {
+    let pack = support::pack();
+    let first = |pokes: &[(f64, Poke)]| run_traced(pack, CHGHMR, &[(9, 9)], 16., pokes).0[0].time;
+    let strike = first(&[]);
+    assert!((1.9..2.4).contains(&strike), "{strike}");
+    let begun = strike - 1.9;
+    assert_eq!(first(&[(begun + 1., Poke::Status(Status::Silence, 5.))]), strike);
+    let stunned = first(&[(begun + 1., Poke::Status(Status::Stun, 0.5))]);
+    assert!(stunned > strike + 1., "{stunned}");
+    let stun = (begun + 1., Poke::Status(Status::Stun, 9.));
+    let (plain, slowed) = (first(&[stun]), first(&[stun, (begun + 2., Poke::Slow(-0.4))]));
+    assert!((slowed - plain - (1.9 / 0.6 - 1.9)).abs() < 0.08, "{plain} {slowed}");
+}
+
+const WINTUN: &str = "enemy_10044_wintun";
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_barrel_carrier_sets_its_barrel_off_as_a_skill() {
+    let pack = support::pack();
+    let (hits, _, buffs) = run_traced(pack, WINTUN, &[(9, 9)], 20., &[]);
+    let at = |key: &str| buffs.iter().find(|(_, k)| k == key).map_or(f64::NAN, |&(t, _)| t);
+    let (attacks, skills) = attacks_and_skills(&hits);
+    assert_eq!(skills.len(), 1, "{hits:?}");
+    // The 44/30 s clip ends before the next attack begins.
+    assert!(attacks[0] - skills[0] > 44. / 30. - 0.7, "{hits:?}");
+    assert!((at("ab:barrelZone") - skills[0]).abs() < 0.05, "{buffs:?}");
+    assert!((at("-ab:barrelZone") - skills[0] - 10.).abs() < 0.08, "{buffs:?}");
+    let mut b = m04(pack, WINTUN, Some(1e7), &[(9, 8)]);
+    let of = |b: &Battle, i: usize, key: &str| b.actors()[i].buffs().iter().any(|v| v.key == key);
+    let mut i = None;
+    let (mut blocked, mut zone) = (f64::NAN, f64::NAN);
+    let mut tank = Buff::new("test:tank", json!({"hpFlat": 1e9}));
+    tank.persist = true;
+    b.actor_mut(0).put(tank);
+    while zone.is_nan() && b.time() < 15. {
+        support::step(&mut b).unwrap();
+        if i.is_none() {
+            i = b.actors().iter().position(|a| a.key() == WINTUN);
+            i.iter().for_each(|&i| { b.status(0, i, Status::Silence, 6.); });
+        }
+        let Some(i) = i else { continue };
+        if blocked.is_nan() && b.actors()[i].blocker().is_some() {
+            blocked = b.time();
+        }
+        if of(&b, i, "ab:barrelZone") {
+            zone = b.time();
+        }
+    }
+    assert!(blocked < 3. && zone > 6., "{blocked} {zone}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn xi_reborn_shoots_two_or_twice() {
+    let pack = support::pack();
+    let volley = |tiles: &[(i64, i64)]| {
+        let (hits, _, _) = run_traced(pack, XI, tiles, 25., &[(10., Poke::Hurt(1.))]);
+        let shots: Vec<_> = hits.into_iter().filter(|h| h.attack && h.time > 15.).collect();
+        let first = shots[0].time;
+        let mut hit: Vec<usize> = shots.iter().filter(|h| h.time < first + 1.).map(|h| h.target).collect();
+        hit.sort_unstable();
+        hit
+    };
+    assert_eq!(volley(&[(9, 10)]), [0, 0]);
+    assert_eq!(volley(&[(9, 10), (10, 10)]), [0, 1]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_blink_runs_past_a_checkpoint() {
+    let (mut b, i) = blink_route(json!([
+        {"type": "MOVE", "pos": [9, 9]}, {"type": "WAIT", "time": 3}, {"type": "MOVE", "pos": [9, 8]}
+    ]));
+    b.blink_enemy_forward(i, 1.25).unwrap();
+    let mut x = b.actors()[i].position().0;
+    assert!((x - 8.25).abs() < 1e-6, "{x}");
+    for _ in 0..5 {
+        support::step(&mut b).unwrap();
+        let now = b.actors()[i].position().0;
+        assert!(now < x, "{now} after {x}");
+        x = now;
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn blink_stopping_before_disappearance_keeps_the_original_cursor() {
+    let (b, i) = blink_route(json!([
+        {"type": "MOVE", "pos": [9, 9]}, {"type": "MOVE", "pos": [9, 8]},
+        {"type": "DISAPPEAR"}, {"type":"APPEAR", "pos":[9, 5]}
+    ]));
+    let (landing, cursor) = b.blink_forward_target(i, 2.).unwrap();
+    assert_eq!(landing, (8., 9.));
+    assert_eq!(cursor, b.blink_forward_target(i, 0.1).unwrap().1);
+}
+
+fn blink_route(checkpoints: Value) -> (Battle, usize) {
+    let spec = &mut crate::base_spec();
+    spec["players"][0]["units"] = json!([]);
+    spec["routes"] = json!([{"motion": "WALK", "start": [9, 10], "end": [9, 2],
+        "checkpoints": checkpoints}]);
+    spec["stageId"] = json!("act3autochess_m04");
+    spec["spawns"] = json!([{"time": 0, "enemyKey": CROWNS, "count": 1, "interval": 1, "routeIndex": 0}]);
+    let mut data = support::pack().resolve(spec).unwrap();
+    data["effect"] = support::pack().effects().clone();
+    let mut b = support::build(spec, &data).unwrap();
+    for _ in 0..3 {
+        support::step(&mut b).unwrap();
+    }
+    let i = b.actors().iter().position(|a| a.key() == CROWNS).unwrap();
+    b.actor_mut(i).set_position((9.5, 9.));
+    (b, i)
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn wdrrl_2_loses_a_first_blow_cut_short() {
+    let pack = support::pack();
+    let tiles = [(9, 10), (10, 10), (10, 11)];
+    let (hits, _) = run(pack, "enemy_1320_wdrrl_2", &tiles, 30.);
+    let first = hits.iter().find(|h| h.attack).expect("no attack").time;
+    let (hits, _) = run_stunned(pack, "enemy_1320_wdrrl_2", &tiles, 30., Some((first - 0.3, 0.5)));
+    assert!(hits.iter().any(|h| h.attack), "{hits:?}");
+    assert!(hits.iter().all(|h| h.attack && h.time > first), "{hits:?}");
+}
+
+// Flame waits out the full 4 s cast, then disarms for 3 s. The three sprays come at 0.6, 1.6 and 2.6 s.
+// A channel cut short is disarmed all the same, and the next one is whole.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn winbom_sprays_in_whole_channels() {
+    let pack = support::pack();
+    let gaps = |key: &'static str, stun: (f64, f64)| -> Vec<f64> {
+        let (hits, _) = run_stunned(pack, key, &[(9, 9)], 18., Some(stun));
+        let times = hits.iter().filter(|h| h.attack && h.time > stun.0).map(|h| h.time);
+        times.scan(stun.0, |last, t| Some(t - std::mem::replace(last, t))).collect()
+    };
+    let close = |found: &[f64], wanted: &[f64]| {
+        assert!(found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 0.11) && found.len() >= wanted.len(), "{found:?}");
+    };
+    // Stunned for longer than any pause, it plays the opening once free.
+    let free = gaps("enemy_1385_winbom", (2., 5.));
+    close(&free, &[5.6, 1., 1., 5., 1., 1.]);
+    close(&gaps("enemy_1385_winbom_2", (2., 5.)), &[5.6, 1., 1., 5., 1., 1.]);
+    // Stunned between the second spray and the third.
+    let second = 2. + free[0] + free[1];
+    let (hits, _, _) = run_traced(pack, "enemy_1385_winbom", &[(9, 9)], 22.,
+        &[(2., Poke::Status(Status::Stun, 5.)), (second + 0.5, Poke::Status(Status::Stun, 0.5))]);
+    let times: Vec<_> = hits.iter().map(|h| h.time).filter(|&t| t > second + 0.5).collect();
+    close(&[times[0] - second - 0.5, times[1] - times[0], times[2] - times[1]], &[3.6, 1., 1.]);
+    close(&[times[3] - times[2]], &[5.]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn dsdivi_splits_at_a_healing_below_half() {
+    let pokes = [(1., Poke::Status(Status::Stun, 1.)), (1.5, Poke::Hurt(0.7)), (3., Poke::Heal(0.05))];
+    let born = births(support::pack(), DSDIVI, 8., &pokes);
+    assert!(born.len() == 1 && (born[0] - 3. - 55. / 30.).abs() < 0.05, "{born:?}");
+}
+
+const STMGUN: &str = "enemy_1273_stmgun_2";
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_cannon_shell_that_finds_nobody_is_not_spent() {
+    let shells = |hits: &[Hit]| -> Vec<f64> { hits.iter().filter(|h| !h.attack).map(|h| h.time).collect() };
+    let pack = support::pack();
+    let plain = shells(&watch(pack, STMGUN, &[(9, 7)], json!({}), 22., |_, _| {}));
+    let gone = plain[3] - 0.45..plain[3] - 0.15;
+    let hits = watch(pack, STMGUN, &[(9, 7)], json!({}), 22., move |b, _| {
+        let away = gone.contains(&b.time());
+        let mut buff = Buff::new("test:away", Value::Null);
+        buff.flags = json!({"untargetable": true});
+        buff.persist = true;
+        b.actor_mut(0).remove("test:away");
+        if away {
+            b.actor_mut(0).put(buff);
+        }
+    });
+    let hits = shells(&hits);
+    assert_eq!((plain.len(), hits.len()), (10, 10), "{plain:?} {hits:?}");
+    assert!((hits[9] - plain[9] - 0.5).abs() < 0.05, "{plain:?} {hits:?}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_cannon_shell_takes_the_more_hated_of_the_unhurt() {
+    let hits = watch(support::pack(), STMGUN, &[(9, 7), (9, 8)], json!({}), 22., |b, _| {
+        for i in 0..2 {
+            b.actor_mut(i).set_full();
+        }
+    });
+    let shells: Vec<_> = hits.iter().filter(|h| !h.attack).map(|h| h.target).collect();
+    assert_eq!(shells, [1; 10]);
 }

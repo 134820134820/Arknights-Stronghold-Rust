@@ -2,7 +2,7 @@ use super::*;
 
 const POWER: &str = "ab:rockPower";
 const CHARGE: &str = "ab:rockCharge";
-/// Charge stacks up to 6 times.
+const OUTER: [&str; 2] = ["ab:rockShieldA", "ab:rockShieldB"];
 const MAX_STACKS: usize = 6;
 
 #[derive(Clone, Debug)]
@@ -41,13 +41,12 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 const REFRESH_CAST: Cast = Cast::Clip(40. / 30.);
 const REFRESH_AT: f64 = 22. / 30.;
 
+/// The cast of RefreshShield still running, by its serial.
 fn raise(actor: &mut Actor, params: &Params) {
-    let mut barrier = Buff::new(POWER, json!({"hpPct":params.hp, "aspd":params.aspd}));
-    barrier.persist = true;
-    barrier.set_absorption(params.amount);
-    barrier.injury.shield_types = Some(&[DamageType::Arts]);
-    barrier.injury.scripted_barrier = true;
-    actor.put(barrier);
+    for key in OUTER {
+        actor.put(helpers::arts_shield(key, Value::Null, params.amount));
+    }
+    actor.put(helpers::arts_shield(POWER, json!({"hpPct":params.hp, "aspd":params.aspd}), params.amount));
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -55,6 +54,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(params) = ability.config::<Params>() else {
             return;
         };
+        install_status_rejection(battle, i, 100, |actor, status| {
+            status == Status::Sleep || status == Status::Stun && stun_immune_cast(actor)
+        });
         if params.amount > 0. {
             raise(battle.actor_mut(i), params);
         }
@@ -76,7 +78,10 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         let actor = battle.actor_mut(i);
         let seconds = REFRESH_CAST.seconds(actor);
-        begin_skill(actor, "RefreshShield", cooldown, seconds);
+        begin_skill_cast(actor, "RefreshShield", cooldown, seconds, true);
+        let mut steady = Buff::new("ab:rockSteady", Value::Null);
+        steady.flags = json!({"noDisplace": true});
+        hold_during_cast(actor, "RefreshShield", steady);
         let at = REFRESH_CAST.at(actor, REFRESH_AT);
         on_skill_event(battle, i, "RefreshShield", at, move |battle| {
             let ability = battle.actors()[i].enemy_ability().cloned().unwrap();

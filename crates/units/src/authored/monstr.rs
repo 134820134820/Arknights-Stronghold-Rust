@@ -1,3 +1,5 @@
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Attr, Battle, Buff, HealOptions};
@@ -27,6 +29,7 @@ struct Prosthesis {
 struct Return {
     home: Option<((i32, i32), String)>,
     fatal: bool,
+    bleed: Beat,
 }
 fn state(b: &mut Battle, i: usize) -> &mut Return {
     b.actor_mut(i).content_mut().get_or_default::<Return>()
@@ -123,7 +126,7 @@ fn chain_from(
     main_done: bool,
     self_free: bool,
     c: Medic,
-) {
+) -> Vec<usize> {
     const HEAL: HealOptions = HealOptions {
         regen: false,
         self_heal: false,
@@ -156,6 +159,7 @@ fn chain_from(
         }
         from = next;
     }
+    seen
 }
 fn s2_can_attack(b: &mut Battle, i: usize) -> bool {
     if !b.actors()[i].active {
@@ -203,7 +207,7 @@ fn start_bleeding(b: &mut Battle, j: usize, c: Prosthesis) {
         if !b.actors()[j].alive || b.actors()[j].deployment() != seq {
             return;
         }
-        b.every_owned_effect(j, 0.1, true, move |b| {
+        b.schedule_periodic(Cadence::immediate(0.1), Some(j), move |b| {
             if !b.actors()[j].alive || b.actors()[j].deployment() != seq {
                 return false;
             }
@@ -220,6 +224,8 @@ fn move_out(b: &mut Battle, i: usize) {
         b.withdraw_token(j);
         if b.move_redeploy(i, tile, false) {
             state(b, i).home = Some(home);
+            state(b, i).bleed.reset();
+            b.switch_attack_mode(i, 4);
             return;
         }
     }
@@ -237,12 +243,17 @@ fn return_home(b: &mut Battle, i: usize) {
         b.face_direction(i, &dir);
         if !b.move_redeploy(i, p, true) {
             b.face_direction(i, &old);
+        } else if b.actors()[i].hp() > 0. {
+            let mut guard = Buff::new("monstr:s3-restore", Value::Null);
+            guard.flags = json!({"undeadable":true});
+            guard.left = 1.;
+            b.actor_mut(i).put(guard);
         }
     }
 }
 pub(super) fn install(h: &mut Hooks) {
     h.on_roster_setup.on(0, false, |b| {
-        for j in 0..b.operator_count() {
+        for j in b.initial_roster() {
             if b.actors()[j].unit_config::<Prosthesis>().is_none() {
                 continue;
             }
@@ -259,7 +270,7 @@ pub(super) fn install(h: &mut Hooks) {
         if let Some(c) = b.actors()[i].unit_config::<Medic>().copied() {
             if c.atk > 0. {
                 // The medic's talent sets up its prepared tokens at the owner's roster position.
-                for token in 0..b.operator_count() {
+                for token in b.initial_roster() {
                     if mine(b, i, token) {
                         b.hold_aura_on(token, Watch::ANYONE, move |b| atk_aura(b, token, c.atk));
                     }
@@ -267,19 +278,6 @@ pub(super) fn install(h: &mut Hooks) {
             }
             if c.mode == 2 {
                 b.set_attack_action(i, s2_can_attack);
-            } else if c.mode == 3 {
-                b.every_owned_effect(i, 0.1, false, move |b| {
-                    let a = &b.actors()[i];
-                    if a.alive
-                        && a.active
-                        && a.content
-                            .get::<Return>()
-                            .is_some_and(|s| s.home.is_some() && !s.fatal)
-                    {
-                        b.apply_skipped_loss(i, c.bleed * 0.1, Some(i), &["monstr:meltdownBleed"]);
-                    }
-                    true
-                });
             }
         }
     });
@@ -298,7 +296,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.withdraw_owned_devices(i);
         }
     });
-    h.on_heal.on(0, false, |b, i, j, amt, opts| {
+    h.on_heal.modifier(None, 0, |b, i, j, amt, opts| {
         let Some(i) = i else { return };
         let Some(c) = b.actors()[i].unit_config::<Medic>().copied() else {
             return;
@@ -313,7 +311,8 @@ pub(super) fn install(h: &mut Hooks) {
             } else {
                 1.
             };
-        for t in std::iter::once(j).chain((j != i && b.actors()[i].alive).then_some(i)) {
+        let shared = b.actors()[j].character_id() != Some("char_4179_monstr") && b.actors()[i].alive;
+        for t in std::iter::once(j).chain(shared.then_some(i)) {
             b.apply_strongest(
                 t,
                 // one for each source
@@ -336,7 +335,7 @@ pub(super) fn install(h: &mut Hooks) {
             *targets = vec![j];
         }
     });
-    h.on_attack.on(0, false, |b, i, ts, _, _| {
+    h.on_attack.on(0, false, |b, i, _, _, _| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Medic>().copied() else {
             return;
@@ -347,46 +346,31 @@ pub(super) fn install(h: &mut Hooks) {
         let atk = a.attack();
         let mul = a.mul(Attr::AtkScaleMul);
         let active = a.active;
-        if active && c.mode == 3 {
-            if a.content
+        if active
+            && c.mode == 3
+            && a.content
                 .get::<Return>()
                 .is_some_and(|s| s.home.is_some() && !s.fatal)
-            {
-                chain_from(b, i, i, atk * c.heal * mul, c.count, false, true, c);
-            }
+        {
+            chain_from(b, i, i, atk * c.heal * mul, c.count, false, true, c);
+        }
+    });
+    // Select and heal the chain when the projectile arrives.
+    h.on_attack_heal.on(0, false, |b, i, j, skill, amount, _| {
+        let Some(c) = b.actors()[i].unit_config::<Medic>().copied() else {
+            return;
+        };
+        let count = if skill && c.mode == 1 { c.s1_count } else { c.count };
+        let healed = chain_from(b, i, j, amount, count, true, false, c);
+        if !skill || c.mode != 2 {
             return;
         }
-        let s1 = active && c.mode == 1;
-        for &j in ts {
-            if b.actors()[j].is_enemy() {
-                continue;
-            }
-            chain_from(
-                b,
-                i,
-                j,
-                atk * if s1 { c.heal } else { 1. } * mul,
-                if s1 { c.s1_count } else { c.count },
-                true,
-                false,
-                c,
-            );
-            if active && c.mode == 2 && mine(b, i, j) {
-                b.after_effect(0.6, false, move |b| {
-                    if b.actors()[i].alive && b.actors()[j].alive {
-                        chain_from(
-                            b,
-                            i,
-                            j,
-                            b.actors()[i].attack() * b.actors()[i].mul(Attr::AtkScaleMul),
-                            c.count,
-                            false,
-                            false,
-                            c,
-                        );
-                    }
-                });
-            }
+        for j in healed.into_iter().filter(|&j| mine(b, i, j)).collect::<Vec<_>>() {
+            b.after_effect(0.6, false, move |b| {
+                if b.actors()[i].alive && b.actors()[j].alive {
+                    chain_from(b, i, j, b.actors()[i].attack(), c.count, false, false, c);
+                }
+            });
         }
     });
     h.on_before_skill_activate.on(0, false, |b, i, _, cancel| {
@@ -406,13 +390,19 @@ pub(super) fn install(h: &mut Hooks) {
             move_out(b, i);
         }
     });
-    h.on_skill_tick.on(0, false, |b, i, _| {
+    h.on_skill_tick.on_kit::<Medic>(|b, i, _| {
         if b.actors()[i]
             .content
             .get::<Return>()
             .is_some_and(|s| s.fatal)
         {
             b.end_skill(i);
+        } else if b.actors()[i].content.get::<Return>().is_some_and(|s| s.home.is_some()) {
+            let dt = b.dt();
+            if state(b, i).bleed.at_frame_start(dt, Cadence::immediate(0.1)) {
+                let c = b.actors()[i].unit_config::<Medic>().unwrap();
+                b.apply_skipped_loss(i, c.bleed * 0.1, Some(i), &["monstr:meltdownBleed"]);
+            }
         }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {
@@ -423,7 +413,7 @@ pub(super) fn install(h: &mut Hooks) {
             return_home(b, i);
         }
     });
-    h.on_fatal.on(10, false, |b, i, _, _, prevented| {
+    h.on_fatal.on(fatal_order::SKILL, false, |b, i, _, _, outcome| {
         if !b.actors()[i]
             .unit_config::<Medic>()
             .is_some_and(|c| c.mode == 3)
@@ -435,11 +425,11 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         if a.active && s.home.is_some() {
-            *prevented = true;
+            outcome.hold();
             if !s.fatal {
                 state(b, i).fatal = true;
                 let mut v = Buff::new(UNDEAD, Value::Null);
-                v.flags = json!({"untargetable":true,"noBlock":true});
+                v.flags = json!({"undeadable":true,"untargetable":true,"noBlock":true,"healFree":true});
                 b.actor_mut(i).put(v);
                 b.release_held(i);
             }

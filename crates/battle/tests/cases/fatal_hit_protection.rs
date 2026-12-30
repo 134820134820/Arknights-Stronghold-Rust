@@ -1,6 +1,6 @@
 use crate::damage_field::{field, start, step};
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 #[test]
@@ -12,7 +12,7 @@ fn sturdy_hammers_share_the_first_fatal_hit_window() {
         let mut spec = field(&["1_08"]);
         spec["players"][0]["units"][0]["items"] = json!(items);
         let (mut b, enemy) = start(&spec);
-        let lethal = || DamageEvent::new(Some(enemy), DamageType::True, 100000.);
+        let lethal = || crate::support::ordinary_damage(Some(enemy), DamageType::True, 100000.);
         b.deal_damage(0, lethal());
         assert!(b.actors()[0].alive, "{items:?} first hit");
         step(&mut b, 7 * 30);
@@ -36,7 +36,7 @@ fn overlapping_graves(first: usize) -> (Battle, usize) {
         assert!(b.activate_ready_skill(i, simcore_engine::engine::SkillActivation::StoredCharge));
         step(&mut b, 5);
     }
-    let lethal = || DamageEvent::new(Some(enemy), DamageType::True, 100000.);
+    let lethal = || crate::support::ordinary_damage(Some(enemy), DamageType::True, 100000.);
     b.deal_damage(2, lethal());
     assert!(b.actors()[2].alive);
     step(&mut b, 5 * 30);
@@ -51,7 +51,7 @@ fn overlapping_graves(first: usize) -> (Battle, usize) {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn overlapping_graves_cannot_chain_while_first_aura_remains() {
     let (mut b, enemy) = overlapping_graves(1);
-    b.deal_damage(2, DamageEvent::new(Some(enemy), DamageType::True, 100000.));
+    b.deal_damage(2, crate::support::ordinary_damage(Some(enemy), DamageType::True, 100000.));
     assert!(!b.actors()[2].alive);
 }
 
@@ -61,33 +61,29 @@ fn overlapping_graves_promote_the_waiting_aura_after_first_ends() {
     for first in [0, 1] {
         let (mut b, enemy) = overlapping_graves(first);
         b.end_skill(first);
-        b.deal_damage(2, DamageEvent::new(Some(enemy), DamageType::True, 100000.));
+        b.deal_damage(2, crate::support::ordinary_damage(Some(enemy), DamageType::True, 100000.));
         assert!(b.actors()[2].alive);
     }
 }
 
-/// The kinds of hammer held are counted twice a second, so one that falls between two counts shows at the next.
+/// The kinds are read once, as the ultimate hammer's buff starts, off the pieces on the battlefield.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn the_ultimate_hammer_loses_the_kinds_of_fallen_holders_at_the_next_count() {
+fn the_ultimate_hammer_keeps_what_it_took_from_holders_that_fall() {
     let items = ["chess_item_6_11_e_a", "chess_item_3_08_e_a", "chess_item_4_05_e_a"];
     let mut spec = field(&["1_08", "1_08", "1_08"]);
     for (i, item) in items.into_iter().enumerate() {
         spec["players"][0]["units"][i]["items"] = json!([item]);
     }
-    let (mut b, _) = start(&spec);
+    let (mut b, enemy) = start(&spec);
     step(&mut b, 31);
     let attack = |b: &Battle| b.actors()[0].attack();
-    let mut seen = vec![attack(&b)];
+    let armed = attack(&b);
     for holder in [1, 2] {
         b.retreat(holder, simcore_engine::engine::DeathReason::Killed, true, false);
-        step(&mut b, 4);
     }
-    for _ in 0..3 {
-        seen.push(attack(&b));
-        step(&mut b, 8);
-    }
-    let kind = (seen[0] - seen[3]) / 2.;
-    assert!(kind > 1., "{seen:?}");
-    assert!((seen[1] - seen[0]).abs() < 1e-6, "before the next count: {seen:?}");
+    step(&mut b, 31);
+    assert_eq!(attack(&b), armed);
+    b.deal_damage(0, crate::support::ordinary_damage(Some(enemy), DamageType::True, 100000.));
+    assert!(b.actors()[0].alive, "the sturdy hammer's window outlives its holder");
 }

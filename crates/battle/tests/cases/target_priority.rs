@@ -1,7 +1,7 @@
 use crate::attack_field::{cast, defender, field, op, step};
 use crate::summon_field::{enemies, hits, watch};
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageEvent, StatusEvent};
+use simcore_engine::engine::{Battle, StatusEvent};
 use simcore_engine::unit_content::DamageType;
 use simcore_model::combat::{Status, TargetPriority};
 
@@ -15,7 +15,7 @@ fn countered(b: &mut Battle, attacker: usize) -> Vec<usize> {
             b.content_mut().get_or_default::<Countered>().0.push(j);
         }
     });
-    b.deal_damage(0, DamageEvent::new(Some(attacker), DamageType::Phys, 500.));
+    b.deal_damage(0, crate::support::ordinary_damage(Some(attacker), DamageType::Phys, 500.));
     step(b, 30);
     std::mem::take(&mut b.content_mut().get_or_default::<Countered>().0)
 }
@@ -248,4 +248,73 @@ fn exit_estimate_follows_the_route_under_levitate_and_groundbind() {
         assert_eq!(b.actors()[id].is_flying(), !flying);
         assert_eq!(b.remaining(id), distance, "{status:?}");
     }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn neither_side_picks_an_invulnerable_unit() {
+    let shield = || {
+        let mut buff = simcore_engine::engine::Buff::new("test:inv", serde_json::Value::Null);
+        buff.persist = true;
+        buff.flags = json!({"invulnerable": true});
+        buff
+    };
+    let mut b = field(vec![op("chess_char_4_17_b", 0, 6)], 8, 2);
+    let ids = enemies(&b);
+    b.actor_mut(ids[0]).put(shield());
+    assert_eq!(b.targets_filtered(0, false, false, false), [ids[1]]);
+    assert!(b.enemy_can_target(ids[1], 0, true));
+    b.actor_mut(0).put(shield());
+    assert!(!b.enemy_can_target(ids[1], 0, true));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_nearest_enemy_is_the_one_whose_position_is_nearest() {
+    use simcore_engine::engine::RadiusOrder;
+    let keys = ["enemy_9013_acstmk", "enemy_1007_slime"];
+    let mut b = crate::spell_field::setup(crate::support::pack(), Some(("chess_char_4_17_b", 0)), &keys, 4, |_| {});
+    crate::spell_field::step(&mut b, 14);
+    let at = |b: &Battle, key: &str| b.actors().iter().position(|a| a.key() == key).unwrap();
+    let (large, small) = (at(&b, keys[0]), at(&b, keys[1]));
+    let (x, y) = b.actors()[0].position();
+    // the body of the large one covers the operator
+    b.actor_mut(large).set_position((x + 2., y));
+    b.actor_mut(small).set_position((x + 1., y));
+    let mut order = [large, small];
+    b.sort_enemy_targets(0, &mut order, Some(TargetPriority::Nearest));
+    assert_eq!(order, [small, large]);
+    assert_eq!(b.ordered_overlapping_foes((x, y), 1.5, &[], RadiusOrder::Nearest), [small, large]);
+    // within one step the earlier enemy comes first
+    let (early, late) = (large.min(small), large.max(small));
+    b.actor_mut(early).set_position((x + 1.02, y));
+    b.actor_mut(late).set_position((x + 1.01, y));
+    let mut order = [late, early];
+    b.sort_enemy_targets(0, &mut order, Some(TargetPriority::Nearest));
+    assert_eq!(order, [early, late]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn equally_near_projectile_targets_use_remaining_route_before_creation_order() {
+    use simcore_engine::engine::RadiusOrder;
+    let mut b = field(vec![defender(4)], 9, 2);
+    let ids = enemies(&b);
+    b.reposition_enemy(ids[0], (9., 9.));
+    b.reposition_enemy(ids[1], (7., 9.));
+    assert!(b.remaining(ids[1]) < b.remaining(ids[0]));
+    assert_eq!(
+        b.ordered_overlapping_foes((8., 9.), 1.5, &[], RadiusOrder::Nearest),
+        [ids[1], ids[0]]
+    );
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_summon_of_a_lower_taunt_comes_after_an_allied_enemy() {
+    let pile = Some("token_10027_ironmn_pile3");
+    let (b, _) = crate::health_field::setup_extra("chess_char_4_15_a", 2, None, "enemy_1007_slime", pile, false);
+    let pile = b.actors()[1].enemy_target_priority();
+    assert_eq!(pile.0, -2.);
+    assert!(pile < (0., (false, i64::MIN)));
 }

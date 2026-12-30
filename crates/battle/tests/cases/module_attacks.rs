@@ -1,7 +1,7 @@
 use crate::operator_field::{advance, cast, close, enemy, losses, scenario, setup};
 use crate::support;
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{AttackType, DamagePath, Battle, Buff, DamageEvent};
 use simcore_engine::unit_content::DamageType;
 
 #[test]
@@ -153,8 +153,8 @@ fn module_angel_penetration_stacks_per_hit_then_expires() {
     );
     let j = enemy(&b);
     let shoot = |b: &mut Battle, j| {
-        let mut hit = DamageEvent::new(Some(0), DamageType::Phys, 1000.);
-        hit.is_attack = true;
+        let mut hit = crate::support::ordinary_damage(Some(0), DamageType::Phys, 1000.);
+        hit = b.unit_attack(0).bind(hit);
         b.deal_damage(j, hit)
     };
     let amounts: Vec<_> = (0..28).map(|n| shoot(&mut b, j + n % 2)).collect();
@@ -203,7 +203,7 @@ fn module_mixer_full_stacks_floor_laterano_attack_speed() {
     let slowed = b.actors()[1].interval();
     assert!(slowed > 1.4);
     for n in 1..=3 {
-        b.deal_damage(j, DamageEvent::new(Some(0), DamageType::True, 1.));
+        b.deal_damage(j, crate::support::ordinary_damage(Some(0), DamageType::True, 1.));
         advance(&mut b, 5);
         eprintln!(
             "hit={n} interval={} stacks={:?}",
@@ -220,4 +220,211 @@ fn module_mixer_full_stacks_floor_laterano_attack_speed() {
     advance(&mut b, 310);
     assert!(!b.actors()[0].buffs().iter().any(|f| f.key == "rmixer:t1"));
     close(b.actors()[1].interval(), slowed);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn trait_blocked_scales_non_attack_before_defence_only_when_calculated() {
+    for (id, module, scale) in [
+        ("chess_char_1_03_b", "uniequip_002_ghost", 1.10),
+        ("char_4011_lessng", "uniequip_002_lessng", 1.15),
+        ("char_017_huang", "uniequip_002_huang", 1.10),
+        ("char_1026_gvial2", "uniequip_002_gvial2", 1.10),
+        ("char_4039_horn", "uniequip_002_horn", 1.10),
+        ("char_300_phenxi", "uniequip_003_phenxi", 1.10),
+        ("chess_char_4_17_b", "uniequip_002_cqbw", 1.10),
+    ] {
+        let mut b = scenario(id, 0, 1, Some(module), 20, |s| {
+            s["enemyOverrides"]["enemy_1007_slime"]["stats"]["def"] = json!(300);
+            s["players"][0]["units"].as_array_mut().unwrap().push(json!({
+                "uid":2, "kind":"chess", "chessId":"chess_char_4_02_a", "row":9, "col":7,
+                "dir":"RIGHT", "items":[], "skillIndex":0, "potential":1
+            }));
+        });
+        let j = enemy(&b);
+        assert_eq!(b.actors()[j].blocker(), Some(1), "{id}");
+        let hit = crate::support::ordinary_damage(Some(0), DamageType::Phys, 1000.);
+        close(b.deal_damage(j, hit), 1000. * scale - 300.);
+        let fixed = DamageEvent::from_value(
+            0, DamageType::Phys, 1000., DamagePath::NotApplicable, AttackType::Normal,
+        );
+        close(b.deal_damage(j, fixed), 1000. - 300.);
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn trait_reinforcement_scales_the_commanders_extra_hit() {
+    let mut b = setup("chess_char_3_14_b", 2, 1, Some("uniequip_003_vigil"), 20);
+    let j = enemy(&b);
+    while b.actors()[j].blocker().is_none() {
+        advance(&mut b, 1);
+        assert!(b.time() < 10.);
+    }
+    let wolf = b.actors()[j].blocker().unwrap();
+    assert_eq!(b.actors()[wolf].summon_owner(), Some(0));
+    for (source, expected) in [(wolf, 1000.), (0, 1650.)] {
+        let mut hit = crate::support::ordinary_damage(Some(source), DamageType::True, 1000.);
+        hit.off_target = true;
+        close(b.deal_damage(j, hit), expected);
+    }
+    close(b.deal_damage(j, DamageEvent::periodic(1000., Some(0), DamagePath::NotApplicable, AttackType::Buff)), 1000.);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn trait_bagpipe_checks_current_hp_for_non_attack_damage() {
+    let mut b = setup("char_222_bpipe", 0, 1, Some("uniequip_003_bpipe"), 20);
+    let j = enemy(&b);
+    for (ratio, expected) in [(0.41, 1000.), (0.40, 1150.)] {
+        let hp = b.actors()[j].max_hp() * ratio;
+        b.actor_mut(j).set_current_hp(hp);
+        close(b.deal_damage(j, crate::support::ordinary_damage(Some(0), DamageType::True, 1000.)), expected);
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn trait_loopshooter_checks_the_near_square_for_extra_damage() {
+    for (id, module) in [
+        ("chess_char_3_15_b", "uniequip_002_brigid"),
+        ("char_4138_narant", "uniequip_002_narant"),
+    ] {
+        let mut b = setup(id, 0, 1, Some(module), 20);
+        let j = enemy(&b);
+        for (x, expected) in [(7., 1100.), (8., 1000.)] {
+            b.reposition_enemy(j, (x, 10.));
+            close(b.deal_damage(j, crate::support::ordinary_damage(Some(0), DamageType::True, 1000.)), expected);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn fartooth_rolls_ignored_physical_dodge_during_skill() {
+    check_physical_dodge_protection(|| {
+        let mut b = crate::operator_field::field("chess_char_4_12_b", 1, 1);
+        cast(&mut b);
+        advance(&mut b, 2);
+        assert!(b.actors()[0].active);
+        b
+    });
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn focus_rolls_ignored_physical_dodge_on_marked_targets() {
+    for (id, module) in [
+        ("char_340_shwaz", "uniequip_003_shwaz"),
+        ("chess_char_5_23_b", "uniequip_002_bgsnow"),
+    ] {
+        check_physical_dodge_protection(|| setup(id, 0, 1, Some(module), 20));
+    }
+}
+
+fn check_physical_dodge_protection(build: impl Fn() -> Battle) {
+    let mut b = build();
+    let j = enemy(&b);
+    b.actor_mut(j).put(Buff::new("test:dodge", json!({"dodgePhys": 1., "dodgeArts": 1.})));
+    let mut control = build();
+    control.rng_draw();
+    assert!(b.deal_damage(j, crate::support::ordinary_damage(Some(0), DamageType::Phys, 1000.)) > 0.);
+    assert_eq!(b.rng_draw(), control.rng_draw(), "physical dodge must roll once");
+    assert_eq!(b.deal_damage(j, crate::support::ordinary_damage(Some(0), DamageType::Arts, 1000.)), 0.);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn trait_focus_scales_extra_damage_within_the_six_tile_line() {
+    for (id, module) in [
+        ("char_340_shwaz", "uniequip_003_shwaz"),
+        ("chess_char_5_23_b", "uniequip_002_bgsnow"),
+    ] {
+        for (col, expected) in [(8, 1050.), (9, 1000.)] {
+            let mut b = scenario(id, 0, 1, Some(module), 20, |s| {
+                s["players"][0]["units"][0]["col"] = json!(3);
+                s["routes"][0]["start"] = json!([9, col]);
+            });
+            let j = enemy(&b);
+            assert_eq!(b.actors()[j].tile(), (9, col));
+            close(b.deal_damage(j, crate::support::ordinary_damage(Some(0), DamageType::True, 1000.)), expected);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn trait_distance_scales_non_attack_output_after_defence() {
+    for (id, module, bonus) in [
+        ("char_197_poca", "uniequip_003_poca", 0.12),
+        ("chess_char_4_12_b", "uniequip_002_fartth", 0.15),
+    ] {
+        let mut b = scenario(id, 0, 1, Some(module), 20, |s| {
+            s["enemyOverrides"]["enemy_1007_slime"]["stats"]["def"] = json!(300);
+        });
+        let j = enemy(&b);
+        for (x, fraction) in [(7., 0.), (8.75, 0.5), (11., 1.)] {
+            b.reposition_enemy(j, (x, 9.));
+            let hit = crate::support::ordinary_damage(Some(0), DamageType::Phys, 1000.);
+            close(b.deal_damage(j, hit), 700. * (1. + bonus * fraction));
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn trait_sword_skill_bonus_excludes_unrelated_damage_during_a_skill() {
+    let mut b = setup("char_010_chen", 2, 1, Some("uniequip_002_chen"), 20);
+    let j = enemy(&b);
+    cast(&mut b);
+    advance(&mut b, 1);
+    assert!(b.actors()[0].active);
+    let mut hit = crate::support::ordinary_damage(Some(0), DamageType::True, 1000.);
+    close(b.deal_damage(j, hit.clone()), 1000.);
+    hit.is_skill = true;
+    close(b.deal_damage(j, hit.clone()), 1100.);
+    hit.is_skill = false;
+    hit = b.unit_attack(0).bind(hit);
+    close(b.deal_damage(j, hit.clone()), 1100.);
+    b.end_skill(0);
+    close(b.deal_damage(j, hit), 1000.);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn trait_heavy_target_scales_live_damage_even_when_output_is_skipped() {
+    for (id, module) in [
+        ("char_197_poca", "uniequip_002_poca"),
+        ("char_2012_typhon", "uniequip_002_typhon"),
+    ] {
+        let mut b = scenario(id, 0, 1, Some(module), 20, |s| {
+            s["enemyOverrides"]["enemy_1007_slime"]["stats"]["massLevel"] = json!(3);
+        });
+        let j = enemy(&b);
+        let hit = crate::support::ordinary_damage(Some(0), DamageType::Arts, 1000.);
+        close(b.deal_skipped_damage(j, hit.clone()), 1150.);
+        close(b.deal_damage(j, hit), 1150.);
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn trait_crusher_scales_output_after_defence_when_an_ally_blocks() {
+    for (id, module) in [
+        ("chess_char_4_21_b", "uniequip_003_hodrer"),
+        ("chess_char_5_10_b", "uniequip_003_ulpia"),
+    ] {
+        let mut b = scenario(id, 0, 1, Some(module), 20, |s| {
+            s["enemyOverrides"]["enemy_1007_slime"]["stats"]["def"] = json!(300);
+            s["players"][0]["units"].as_array_mut().unwrap().push(json!({
+                "uid":2, "kind":"chess", "chessId":"chess_char_4_02_a", "row":9, "col":7,
+                "dir":"RIGHT", "items":[], "skillIndex":0, "potential":1
+            }));
+        });
+        let j = enemy(&b);
+        assert_eq!(b.actors()[j].blocker(), Some(1), "{id}");
+        let hit = crate::support::ordinary_damage(Some(0), DamageType::Phys, 1000.);
+        close(b.deal_damage(j, hit.clone()), 770.);
+        close(b.deal_skipped_damage(j, hit), 700.);
+    }
 }

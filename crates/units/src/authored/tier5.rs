@@ -1,14 +1,7 @@
 // Shared helpers of the tier-5 kits.
 use serde_json::{Value, json};
-use simcore_engine::engine::{Actor, Battle, DamageEvent, Flag};
+use simcore_engine::engine::{Battle, DamageEvent, Flag};
 use simcore_model::unit_content::DamageType;
-
-pub(super) fn in_faction(actor: &Actor, bond: &str, nations: &[&str]) -> bool {
-    actor.natural_bonds().iter().any(|id| id == bond)
-        || actor
-            .nation()
-            .is_some_and(|nation| nations.contains(&nation))
-}
 
 /// Blackboard `base_attack_time` (seconds) → batPct of the chess's base attack time.
 pub(super) fn bat_pct(sec: f64, base_bat: f64) -> f64 {

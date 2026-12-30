@@ -72,7 +72,7 @@ fn front_occupied(b: &Battle, unit: usize, initial: bool) -> bool {
         "LEFT" => (row, col - 1),
         _ => (row, col + 1),
     };
-    b.deployment_members(initial)
+    b.pieces_at_deploy(initial)
         .any(|(i, a)| i != unit && if initial { a.home_tile() } else { a.tile() } == tile)
 }
 

@@ -1,7 +1,7 @@
 // Misery with S3, as a 补位 stand-in.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Pull};
 
 pub(super) const SKILLS: &[&str] = &["skchr_acspec_3"];
 
@@ -83,9 +83,7 @@ fn refresh(b: &mut Battle, i: usize) {
         && !b.actors().iter().any(|ally| {
             let (y, x) = ally.rest_tile();
             ally.alive
-                && !ally.is_enemy()
-                && !ally.device
-                && !ally.mobile_summon()
+                && ally.is_operator()
                 && (r - y).abs() + (col - x).abs() == 1
         });
     let want = [
@@ -114,7 +112,7 @@ fn space_burst(b: &mut Battle, i: usize) {
     let around = b.grid_targets_unsorted(i, &c.range, true);
     let (damage, force, sluggish) = (c.damage, c.force, c.sluggish);
     for &j in &around {
-        let mut hit = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].s.atk * damage);
+        let mut hit = space_hit(i, b.actors()[i].s.atk * damage);
         hit.is_skill = true;
         hit.tags = vec!["skill", "acspec:burst"];
         b.deal_damage(j, hit);
@@ -122,9 +120,8 @@ fn space_burst(b: &mut Battle, i: usize) {
     let pull_hook = b
         .hooks_mut()
         .on_damage_taken
-        .on_owned(i, 1000, false, |b, j, hit, _| {
-            let owner = b.hook_owner().unwrap();
-            if hit.source == Some(owner) && hit.tags.contains(&PULL_TAG) {
+        .from_unit(i, 1000, false, |b, owner, j, hit, _| {
+            if hit.tags.contains(&PULL_TAG) {
                 b.actor_mut(owner)
                     .content_mut()
                     .get_or_default::<LandedPulls>()
@@ -134,7 +131,7 @@ fn space_burst(b: &mut Battle, i: usize) {
         });
     for j in around {
         if b.actors()[j].alive && b.actors()[j].blocker.is_none() {
-            let mut hit = DamageEvent::new(Some(i), DamageType::Phys, 0.);
+            let mut hit = space_hit(i, 0.);
             hit.is_skill = true;
             hit.tags = vec!["skill", PULL_TAG];
             b.deal_damage(j, hit);
@@ -149,7 +146,8 @@ fn space_burst(b: &mut Battle, i: usize) {
         .unwrap_or_default();
     for j in pulls {
         if b.actors()[j].alive {
-            b.pull_to_front(i, j, force);
+            let front = b.front(i);
+            b.pull_enemy(i, j, Pull::draw(force, front, 0.5));
             if b.actors()[j].alive {
                 b.status(i, j, Status::Sluggish, sluggish);
             }
@@ -174,4 +172,23 @@ fn install_misery(b: &mut Battle, unit: usize) {
             space_burst(b, i);
         }
     });
+}
+
+fn space_hit(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::Phys,
+        amount,
+        DamagePath::Melee,
+        AttackType::Normal,
+    )
+}
+
+#[test]
+fn space_hit_classification() {
+    let hit = space_hit(1, 10.);
+    assert_eq!(
+        (hit.kind, hit.path, hit.attack_type),
+        (DamageType::Phys, DamagePath::Melee, AttackType::Normal),
+    );
 }

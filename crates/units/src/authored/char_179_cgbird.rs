@@ -1,7 +1,7 @@
-// 夜莺 and her 幻影.
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, BuffTicker, Flag, RedeployCost};
+use simcore_engine::engine::{Battle, Buff, RedeployCost};
 const PHANTOM: &str = "token_10003_cgbird_bird";
 const BARRIER: &str = "cgbird:barrier";
 const RES: &str = "cgbird:barrierRes";
@@ -29,6 +29,7 @@ pub(super) fn configure(
     d: &Value,
     s: &mut SkillContent,
 ) -> Result<(), String> {
+    u.mode_auras = &["talent:cgbird:res"];
     let t = &d["namedTalents"];
     let bb = &d["skill"]["bb"];
     let mode =
@@ -89,22 +90,14 @@ pub(super) fn configure(
 /// leaves, or when the aura goes (`on` is false: she is down, or the skill ended).
 /// Two of her each apply their own buff, and the two add up.
 fn aura(b: &mut Battle, i: usize, key: &'static str, on: bool, mods: Value) {
-    let keys = b.actors()[i].range_keys().to_vec();
+    let covered = b.aura_allies(i, key, on, |b, j| b.in_current_range(i, j));
     let allies: Vec<usize> = b.ally_indices().collect();
     b.lease_aura(
         allies,
         key,
         None,
         Some(i),
-        |b, j| {
-            let a = &b.actors()[j];
-            let (r, c) = a.tile();
-            on && a.alive
-                && !a.hidden
-                && !a.device
-                && (j == i || !a.flag(Flag::Isolated))
-                && keys.contains(&((r * 21 + c) as u16))
-        },
+        |_, j| covered.contains(&j),
         || {
             let mut v = Buff::new(key, mods.clone());
             v.source = Some(i);
@@ -154,15 +147,10 @@ fn install_nightingale(b: &mut Battle, owner: usize) {
                 }
                 if c.hp > 0. {
                     let mut v = Buff::new("cgbird:phantomDrain", Value::Null);
-                    v.ticker = Some(BuffTicker {
-                        interval: 1.,
-                        acc: 0.,
-                        data: c.hp,
-                        tick: |b, j, v| {
-                            let n = b.actors()[j].max_hp() * v.ticker.unwrap().data;
-                            b.apply_skipped_loss(j, n, None, &["cgbird:phantom"]);
-                        },
-                    });
+                    v.ticker = Some(Cadence::delayed(1.).ticker(c.hp, |b, j, v| {
+                        let n = b.actors()[j].max_hp() * v.ticker.unwrap().data;
+                        b.apply_skipped_loss(j, n, None, &["cgbird:phantom"]);
+                    }));
                     b.actor_mut(i).put(v);
                 }
             }
@@ -178,7 +166,7 @@ fn install_nightingale(b: &mut Battle, owner: usize) {
         });
     }
     if c.mode == 3 && (c.sanctuary > 0. || c.dodge > 0.) {
-        let mods = json!({"resMul":1.+c.sanctuary,"dodgeArts":c.dodge});
+        let mods = json!({"resPct":c.sanctuary,"dodgeArts":c.dodge});
         b.hooks_mut().on_tick.watch(owner, Watch::ALLIES, move |b, _| {
             let a = &b.actors()[i];
             let on = a.alive && !a.hidden && a.active;

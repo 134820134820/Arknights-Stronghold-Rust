@@ -2,7 +2,7 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore::{field::FieldInput, pack::Pack};
-use simcore_engine::engine::{Battle, DamageEvent, Flag, HealOptions, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Flag, HealOptions, SpGainOptions, SpSource};
 use simcore_model::combat::{DamageType, Status};
 
 const TOKEN: &str = "token_10073_morphs_ghost";
@@ -94,7 +94,7 @@ fn v3_morphs_resolves_all_skills_and_executes_both_forms() {
                         .any(|buff| buff.key == "nightmare")
                 );
                 let threshold = b.actors()[enemy].max_hp() * 0.4;
-                let mut hit = DamageEvent::new(Some(enemy), DamageType::True, threshold);
+                let mut hit = crate::support::ordinary_damage(Some(enemy), DamageType::True, threshold);
                 hit.ignore_sleep = true;
                 b.deal_damage(enemy, hit);
                 let before_burst = b.actors()[enemy].current_hp();
@@ -107,7 +107,7 @@ fn v3_morphs_resolves_all_skills_and_executes_both_forms() {
                 );
                 step(&mut b, 2);
                 assert!(b.actors()[enemy].current_hp() < before_burst);
-                // The wake burst skips only sleeping units. The neighbour is in its own 噩梦, not asleep, so it is hit.
+                // The wake burst skips sleeping units. The neighbour in 噩梦 is awake and takes the hit.
                 assert!(b.actors()[neighbor].current_hp() < neighbor_hp);
             }
             if skill == 2 {
@@ -123,7 +123,7 @@ fn v3_morphs_resolves_all_skills_and_executes_both_forms() {
                 b.actor_mut(low).set_current_hp(1000.);
                 let host_hp = b.actors()[0].current_hp();
                 let atk = 1000. + b.actors()[0].defense();
-                b.deal_damage(0, DamageEvent::new(Some(enemy), DamageType::Phys, atk));
+                b.deal_damage(0, crate::support::ordinary_damage(Some(enemy), DamageType::Phys, atk));
                 assert!((b.actors()[0].current_hp() - (host_hp - 100.)).abs() < 1e-6);
                 assert!((b.actors()[low].current_hp() - 100.).abs() < 1e-6);
                 assert!(b.move_redeploy(1, b.actors()[spawned[1]].tile(), false));
@@ -270,11 +270,7 @@ fn v3_morphs_carlton_is_heal_free() {
     assert_eq!(b.actors()[token].current_hp(), 100.);
 }
 
-#[test]
-#[ignore = "needs the season data: set SIMCORE_DATA"]
-fn v3_morphs_crash_picks_from_the_x1_diamond() {
-    // A crashing Carlton picks one random enemy in the "x-1" range (Manhattan distance 2 or less, own tile
-    // included).
+fn launch_crash() -> (Battle, usize, usize) {
     let pack = support::pack();
     let mut b = field(pack, "chess_char_5_diy1_a", 0);
     // All eight enemies are out after 1.5 s.
@@ -312,15 +308,23 @@ fn v3_morphs_crash_picks_from_the_x1_diamond() {
         let lethal = b.actors()[token].current_hp() * 10.;
         b.deal_damage(
             token,
-            DamageEvent::new(Some(inside), DamageType::True, lethal),
+            crate::support::ordinary_damage(Some(inside), DamageType::True, lethal),
         );
     }
-    let has_crash = |b: &Battle, j: usize| {
-        b.actors()[j]
-            .buffs()
-            .iter()
-            .any(|buff| buff.key == "morphs:hazard")
-    };
+    (b, inside, outside)
+}
+
+fn has_crash(b: &Battle, j: usize) -> bool {
+    b.actors()[j]
+        .buffs()
+        .iter()
+        .any(|buff| buff.key == "morphs:hazard")
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn v3_morphs_crash_picks_from_the_x1_diamond() {
+    let (mut b, inside, outside) = launch_crash();
     let mut hit = false;
     for _ in 0..40 {
         step(&mut b, 1);
@@ -405,15 +409,25 @@ fn v3_morphs_sourceless_damage_wakes_a_nightmare() {
     step(&mut b, 2);
     assert!(held(&b, enemy));
     let amount = b.actors()[enemy].max_hp() * 0.5;
-    b.deal_damage(enemy, DamageEvent::sourceless(DamageType::True, amount, None, None));
+    #[derive(Debug, Default)]
+    struct WakeHits(usize);
+    b.hooks_mut().on_damage_hit.on(0, false, |b, _, d| {
+        if d.source == Some(0) && d.kind == DamageType::Arts && d.is_skill && !d.is_attack() {
+            assert_eq!(d.attack_type, simcore_engine::engine::AttackType::Normal);
+            b.content_mut().get_or_default::<WakeHits>().0 += 1;
+        }
+    });
+    b.deal_damage(enemy, crate::support::sourceless_damage(DamageType::True, amount, None, None));
     assert!(!held(&b, enemy));
+    step(&mut b, 30);
+    assert!(b.content_mut().get_or_default::<WakeHits>().0 > 0);
 }
 
 // The nightmare lives on its victim: it counts the damage taken there, blocks sleep and keeps the ATK for
 // its wake-up burst. After 莫菲丝 falls it still refuses sleep and still wakes early with its burst.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn v3_morphs_nightmare_wakes_after_morphs_falls() {
+fn nightmare_wakes_without_a_burst_when_morphs_falls() {
     let pack = support::pack();
     let mut b = field(pack, "chess_char_5_diy1_a", 1);
     step(&mut b, 10);
@@ -457,12 +471,12 @@ fn v3_morphs_nightmare_wakes_after_morphs_falls() {
     b.actor_mut(neighbour).set_position((4.5, 10.));
     let before = b.actors()[neighbour].hp();
     let threshold = 0.4 * b.actors()[enemy].max_hp();
-    let mut hit = DamageEvent::new(Some(1), DamageType::True, threshold + 1.);
+    let mut hit = crate::support::ordinary_damage(Some(1), DamageType::True, threshold + 1.);
     hit.ignore_sleep = true;
     b.deal_damage(enemy, hit);
     assert!(!nightmare(&b), "the 噩梦 did not end at its threshold");
     step(&mut b, 2);
-    assert!(b.actors()[neighbour].hp() < before - 1e-6, "no wake burst");
+    assert_eq!(b.actors()[neighbour].hp(), before, "the wake burst has no source");
 }
 
 #[derive(Debug, Default)]
@@ -499,8 +513,39 @@ fn v3_morphs_s3_transfer_damage_has_no_source() {
     let low = spawned[0];
     b.actor_mut(low).set_current_hp(10.);
     let hit = 1000. + b.actors()[0].defense();
-    b.deal_damage(0, DamageEvent::new(Some(enemy), DamageType::Phys, hit));
+    b.deal_damage(0, crate::support::ordinary_damage(Some(enemy), DamageType::Phys, hit));
     assert!(!b.actors()[low].alive);
     let deaths = &b.content().get::<CarltonDeaths>().unwrap().0;
     assert_eq!(deaths.as_slice(), &[None]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn morphs_crash_stops_when_the_original_caster_leaves() {
+    let (mut b, inside, _) = launch_crash();
+    b.knock_out(0);
+    assert!(b.redeploy_home(0, simcore_engine::engine::RedeployCost::Free));
+    for _ in 0..40 {
+        step(&mut b, 1);
+        assert!(!has_crash(&b, inside));
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn morphs_delayed_crash_cannot_switch_casters() {
+    let (mut b, inside, _) = launch_crash();
+    for _ in 0..40 {
+        step(&mut b, 1);
+        if has_crash(&b, inside) {
+            break;
+        }
+    }
+    assert!(has_crash(&b, inside));
+    b.knock_out(0);
+    assert!(b.redeploy_home(0, simcore_engine::engine::RedeployCost::Free));
+    b.hooks_mut().on_damage_hit.on(-1000, false, |_, _, d| {
+        assert!(!d.tags.contains(&"morphs:hazard"), "{d:?}");
+    });
+    step(&mut b, 24);
 }

@@ -42,3 +42,27 @@ fn only_walking_enemies_destroy_the_chest_and_cancel_its_reward() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn chest_contact_uses_a_circle() {
+    let touched = |at: (f64, f64)| {
+        let spec = &mut crate::base_spec();
+        spec["players"][0]["commandMarks"] =
+            json!([{"id":17, "row":10, "col":8, "enemyId":"enemy_9038_achest", "coin":1}]);
+        spec["spawns"][0]["count"] = json!(1);
+        spec["spawns"][0]["enemyKey"] = json!("enemy_1007_slime");
+        let mut b = support::build(spec, &crate::resolve(spec)).unwrap();
+        let slime = loop {
+            support::step(&mut b).unwrap();
+            if let Some(i) = b.actors().iter().position(|a| a.key() == "enemy_1007_slime") {
+                break i;
+            }
+        };
+        let chest = b.actors().iter().position(|a| a.key() == "enemy_9038_achest").unwrap();
+        b.actor_mut(slime).set_position(at);
+        support::step(&mut b).unwrap();
+        !b.actors()[chest].is_alive()
+    };
+    assert_eq!([(8., 10.), (8.45, 10.), (8.48, 10.48)].map(touched), [true, true, false]);
+}

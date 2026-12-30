@@ -7,7 +7,7 @@ pub(super) fn read(a: AbilityInput<'_>) -> f64 {
 pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     tick: Some(|b, i, a| {
-        if displaced(b.actor_mut(i)).is_some() {
+        if recovered(b.actor_mut(i)) {
             b.apply_status(
                 None,
                 i,

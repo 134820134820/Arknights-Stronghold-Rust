@@ -2,7 +2,7 @@ use super::*;
 use simcore_engine::engine::Battle;
 const ENEMY_KILLED_IN_RANGE: &str = "act1autochess_gar_event_enemykilled_inrange";
 
-/// Traits whose text says 我方干员: kills by allied operators count, not only the carrier's.
+/// For traits that specify 我方干员, kills by any allied operator count.
 const ALLY_KILLS: &[&str] = &["garrison_66_a", "garrison_66_b"];
 
 #[derive(Debug, Clone, Copy)]
@@ -28,7 +28,7 @@ struct LayerTrigger {
 }
 pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     let Context {
-        p, player, id, i, ..
+        p, id, i, ..
     } = *ctx;
     let data = ctx.data;
     if id == "garrison_79_b" {
@@ -46,8 +46,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
             child: child_id.into(),
             params: child.clone(),
             every: n(&child["check_cnt"]).max(1.),
-            harmony: positive_tier(&player["bonds"]["maniShip"]) > 0,
-            cap_bonuses: list(&player["units"])
+            cap_bonuses: list(&ctx.player["units"])
                 .iter()
                 .map(|u| n(&u["commandLayerCapBonus"]))
                 .collect(),
@@ -90,7 +89,6 @@ struct SharedKillGrant {
     child: String,
     params: Value,
     every: f64,
-    harmony: bool,
     cap_bonuses: Vec<f64>,
 }
 
@@ -100,12 +98,10 @@ fn install_shared_kills(b: &mut Battle) {
         let start = roster.start;
         for grant in effects.seat_hooks::<SharedKillGrant>().to_vec() {
             let members: Vec<_> = b
-                .deployment_members(true)
+                .roster_pieces()
                 .filter(|(i, actor)| {
                     roster.contains(i)
-                        && actor.bonds.iter().any(|bond| {
-                            bond == "siracusaShip" || (grant.harmony && bond == "maniShip")
-                        })
+                        && actor.bonds.iter().any(|bond| bond == "siracusaShip")
                 })
                 .map(|(i, _)| i - start)
                 .collect();

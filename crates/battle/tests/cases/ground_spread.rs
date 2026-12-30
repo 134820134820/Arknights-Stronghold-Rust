@@ -1,7 +1,6 @@
 use crate::support;
 use crate::trait_field::{advance, build, cast, record_tag, spec, tagged, wait_enemies};
 use serde_json::{Value, json};
-use simcore_engine::engine::DamageEvent;
 use simcore_model::combat::DamageType;
 
 // The S3 spread damages the x-5 range around the attacker, ground enemies only: airborne enemies on
@@ -36,7 +35,7 @@ fn dminon_s3_spread_hits_ground_enemies_only() {
     advance(&mut b, 1.2);
     assert!(b.actors()[0].active);
     record_tag(&mut b, "dminon:spread");
-    b.deal_damage(0, DamageEvent::new(Some(walker), DamageType::Phys, 1.));
+    b.deal_damage(0, crate::support::ordinary_damage(Some(walker), DamageType::Phys, 1.));
     let hit: Vec<_> = tagged(&b).into_iter().map(|(j, _)| j).collect();
     assert!(hit.contains(&walker), "{hit:?}");
     assert!(!hit.contains(&flyer), "{hit:?}");

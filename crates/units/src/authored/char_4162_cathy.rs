@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff};
+use std::collections::BTreeSet;
 
 pub(super) const SKILLS: &[&str] = &["skchr_cathy_1", "skchr_cathy_2"];
 
@@ -9,6 +10,12 @@ struct Forge {
     attack: f64,
     defense: f64,
 }
+
+const FORGED: &str = "cathy:forge";
+
+/// Check each recipient once per shield grant.
+#[derive(Debug, Default)]
+struct Met(BTreeSet<(usize, u32)>);
 
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -44,30 +51,39 @@ pub(super) fn install(hooks: &mut Hooks) {
 fn install_forge(battle: &mut Battle, owner: usize) {
     withdraw_tokens_on_exit(battle, owner);
     // an ally carrying a shield of the skill is reinforced for as long as it lasts
-    let forge = battle.actors()[owner].unit_config::<Forge>().unwrap();
-    let (attack, defense) = (forge.attack, forge.defense);
     battle.hold_aura_on(owner, Watch::ANYONE, move |battle| {
         let host = &battle.actors()[owner];
         let (on, seat) = (host.is_alive(), host.field_seat());
-        let all = 0..battle.actors().len();
-        // two 凯瑟琳 forge an ally once
-        battle.lease_strongest(
-            all,
-            "cathy:forge",
-            owner,
-            attack,
-            |b, j| {
-                let ally = &b.actors()[j];
-                on && j != owner
-                    && ally.field_seat() == seat
+        let forge = host.unit_config::<Forge>().unwrap();
+        let mods = json!({"atkPct":forge.attack,"defPct":forge.defense});
+        let bearers: BTreeSet<_> = (0..battle.actors().len())
+            .filter(|&j| {
+                let ally = &battle.actors()[j];
+                on && ally.field_seat() == seat
                     && ally.is_alive()
                     && !ally.is_enemy()
                     && !ally.is_summon()
                     && !ally.is_device()
                     && ally.buffs().iter().any(|buff| buff.key == "cathy:shield")
-            },
-            |_, _| json!({"atkPct":attack,"defPct":defense}),
-        );
+            })
+            .map(|j| (j, battle.actors()[j].deployment()))
+            .collect();
+        let met = battle.actor_mut(owner).content_mut().get_or_default::<Met>();
+        let before = std::mem::replace(&mut met.0, bearers.clone());
+        for &(j, _) in before.difference(&bearers) {
+            let given = battle.actors()[j].buffs().iter().find(|b| b.key == FORGED && b.source == Some(owner));
+            if let Some(seq) = given.map(|b| b.seq) {
+                battle.actor_mut(j).remove_by_seq(seq);
+            }
+        }
+        for &(j, _) in bearers.difference(&before) {
+            let ally = &battle.actors()[j];
+            if ally.unit_config::<Forge>().is_none() && !ally.buffs().iter().any(|b| b.key == FORGED) {
+                let mut buff = Buff::new(FORGED, mods.clone());
+                buff.source = Some(owner);
+                battle.actor_mut(j).put(buff);
+            }
+        }
     });
 }
 

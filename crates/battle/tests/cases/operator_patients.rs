@@ -32,7 +32,7 @@ fn patient(
     assert!(b.actors()[1].deployment() < b.actors()[2].deployment());
     b.hooks_mut()
         .on_heal
-        .on(1000, false, |b, source, target, _, _| {
+        .observe_all(1000, false, |b, source, target, _, _| {
             if source == Some(0) && (1..=2).contains(&target) {
                 b.content_mut()
                     .get_or_default::<Healed>()

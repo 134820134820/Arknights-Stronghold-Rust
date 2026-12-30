@@ -18,10 +18,61 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 struct Facing {
     direction: f64,
     x: f64,
-    elapsed: f64,
+    press: Option<Press>,
 }
 
-// It faces its blocker, or the way it walks. A blocker in the same column keeps the previous facing.
+impl Facing {
+    fn press(actor: &Actor) -> Option<Press> {
+        actor.content().get::<Self>()?.press
+    }
+}
+
+const PULSE: f64 = 1.;
+
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    on: (usize, u32),
+    since: f64,
+    elapsed: Beat,
+}
+
+/// Only the first effect on a blocker advances its clock. The others wait their turn.
+fn press(battle: &mut Battle, source: usize, p: &Params) {
+    let now = battle.time();
+    let dt = battle.dt();
+    let on = battle.actors()[source]
+        .blocker()
+        .filter(|&j| battle.actors()[j].is_alive())
+        .map(|j| (j, battle.actors()[j].deployment()));
+    let hold = |battle: &mut Battle, press| {
+        battle.actor_mut(source).content_mut().get_mut::<Facing>().unwrap().press = press;
+    };
+    let held = Facing::press(&battle.actors()[source]);
+    let Some(on) = on else {
+        hold(battle, None);
+        return;
+    };
+    let Some(mut press) = held.filter(|press| press.on == on) else {
+        hold(battle, Some(Press { on, since: now, elapsed: Beat::default() }));
+        return;
+    };
+    let first = battle.actors().iter().enumerate().all(|(k, other)| {
+        k == source
+            || !other.is_alive()
+            || other.blocker() != Some(on.0)
+            || Facing::press(other).is_none_or(|q| q.on != on || (q.since, k) > (press.since, source))
+    });
+    if !first {
+        return;
+    }
+    let due = press.elapsed.advance(dt, Cadence::delayed(PULSE));
+    hold(battle, Some(press));
+    if due {
+        let amount = battle.actors()[source].attack() * p.neural;
+        elem(battle, source, on.0, amount, "neural");
+    }
+}
+
 fn face(actor: &mut Actor, blocker_x: Option<f64>) {
     let (x, _) = actor.position();
     let Some(state) = actor.content_mut().get_mut::<Facing>() else {
@@ -44,28 +95,16 @@ pub(super) const HOOKS: Hooks = Hooks {
         actor.content_mut().insert(Facing {
             direction: -1.,
             x,
-            elapsed: 0.,
+            press: None,
         });
     }),
     tick_hidden: true,
     // The neural pulse on the blocker, once per second, comes before the frame's facing update.
     tick: Some(|battle, source, ability| {
-        let dt = battle.dt();
         let Some(p) = ability.config::<Params>() else {
             return;
         };
-        let actor = battle.actor_mut(source);
-        let Some(state) = actor.content_mut().get_mut::<Facing>() else {
-            return;
-        };
-        state.elapsed += dt;
-        if state.elapsed >= 1. - 1e-9 {
-            state.elapsed -= 1.;
-            if let Some(target) = actor.blocker() {
-                let amount = actor.attack() * p.neural;
-                elem(battle, source, target, amount, "neural");
-            }
-        }
+        press(battle, source, p);
         let blocker_x = battle.actors()[source]
             .blocker()
             .map(|i| &battle.actors()[i])

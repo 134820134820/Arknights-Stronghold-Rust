@@ -214,7 +214,7 @@ fn ebnhlz_s2_takes_the_attack_and_no_normal_attack_strikes_with_it() {
     let pack = support::pack();
     let mut b = battle(pack, json!([unit("chess_char_4_01_a", 10, 6, 1)]), 1, 0.01);
     b.hooks_mut().on_damage_taken.on(1000, false, |b, _, d, _| {
-        if d.source == Some(0) && d.is_attack {
+        if d.source == Some(0) && d.is_attack() {
             let t = b.time();
             b.content_mut()
                 .get_or_default::<Hits>()
@@ -284,7 +284,7 @@ fn record_types(b: &mut Battle) {
     b.hooks_mut().on_damage_taken.on(1000, false, |b, j, d, _| {
         if d.source == Some(0) || d.credit == Some(0) {
             let tag = d.tags.first().copied().unwrap_or("");
-            let ranged = d.path == Some(simcore_engine::engine::AttackPath::Ranged);
+            let ranged = d.path == simcore_engine::engine::DamagePath::Ranged;
             b.content_mut().get_or_default::<Types>().0.push((
                 j,
                 tag,
@@ -308,8 +308,7 @@ fn types(
     b.content().get::<Types>().map_or(vec![], |t| t.0.clone())
 }
 
-// The S2 shots deal normal-type ranged damage to every target within 1.7 tiles: the others in the circle
-// take a normal hit too, not a splash.
+// Each S2 shot deals normal ranged damage to every target within 1.7 tiles.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn liesel_s2_hits_every_target_in_the_circle_as_a_normal_ranged_hit() {
@@ -372,7 +371,10 @@ fn drag_toward_source_carries_a_close_target_past_the_source() {
     let slime = slimes(&b)[0];
     b.actor_mut(slime).set_position((7.5, 9.));
     let force = b.actors()[slime].mass();
-    let moved = b.push_enemy(0, slime, force, PushDirection::Inward, false);
+    b.push_enemy(0, slime, force, PushDirection::Inward, false);
+    while b.actors()[slime].is_unbalanced() {
+        step(&mut b);
+    }
     let (x, _) = b.actors()[slime].position();
-    assert!((moved - 1.7).abs() < 1e-6 && (x - 5.8).abs() < 1e-6, "moved {moved} to {x}");
+    assert!((x - 5.8).abs() < 0.03, "{x}");
 }

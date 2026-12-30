@@ -1,5 +1,6 @@
 use super::common::TEMP_SIZE;
 use crate::{
+    array,
     board::{free_slot, parse_key},
     gamedata::GameData,
     match_state::MatchState,
@@ -7,6 +8,7 @@ use crate::{
     pool::SharedPool,
 };
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Area {
@@ -108,6 +110,18 @@ impl PlayerState {
             .get("sellPrice")
             .and_then(Value::as_f64)
             .map_or_else(|| gd.sell_price(&p.id), |n| n.trunc().max(0.))
+    }
+
+    pub fn restore_fixed_price(&self, gd: &GameData, p: &mut Piece) {
+        let garrisons = self.chess(gd, &p.id).map_or(&[][..], |rec| array(&rec["garrisonIds"]));
+        let fixed = garrisons.iter().filter_map(|id| gd.garrison(id.as_str()?)).find(|g| {
+            g["eventType"] == "SERVER_GAIN" && g["effectKey"] == "SERVER_SELF_SELL_PRICE_FIXED"
+        });
+        if let Some(price) = fixed.map(|g| &g["bb"]["price"]).filter(|price| price.is_number()) {
+            p.meta.insert("sellPrice".into(), price.clone());
+            p.meta.insert("sellBonus".into(), json!(0.));
+            p.meta.insert("sellFixed".into(), json!(true));
+        }
     }
 
     fn locations(&self) -> impl Iterator<Item = (Area, &Piece)> {
@@ -282,6 +296,49 @@ impl PlayerState {
         for slot in self.hand.iter_mut().chain(&mut self.temp) {
             if slot.as_ref().is_some_and(mine) {
                 *slot = None;
+            }
+        }
+    }
+
+    /// Map local piece IDs to the IDs in the observed inventory.
+    pub fn renumber(&mut self, names: &BTreeMap<u64, u64>) {
+        let name = |uid: u64| names.get(&uid).copied().unwrap_or(uid);
+        let mut present = BTreeSet::new();
+        for p in self
+            .board
+            .iter_mut()
+            .map(|(_, p)| p)
+            .chain(self.hand.iter_mut().chain(&mut self.temp).flatten())
+        {
+            p.uid = name(p.uid);
+            p.owner_uid = p.owner_uid.map(name);
+            present.insert(p.uid);
+            for item in p.items.iter_mut().flatten() {
+                item.uid = name(item.uid);
+                present.insert(item.uid);
+            }
+        }
+        for (uid, _) in &mut self.temp_due {
+            *uid = name(*uid);
+        }
+        for mark in &mut self.command_marks {
+            if let Some(uid) = mark["uid"].as_u64() {
+                mark["uid"] = json!(name(uid));
+            }
+        }
+        for (key, value) in std::mem::take(&mut self.counters) {
+            let owned = key.split_once(':').and_then(|(kind, uid)| {
+                let uid = uid.parse().ok().filter(|_| kind == "passbook")?;
+                Some((kind, name(uid)))
+            });
+            match owned {
+                Some((kind, uid)) if present.contains(&uid) => {
+                    self.counters.insert(format!("{kind}:{uid}"), value);
+                }
+                Some(_) => {}
+                None => {
+                    self.counters.insert(key, value);
+                }
             }
         }
     }

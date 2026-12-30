@@ -1,5 +1,5 @@
 use crate::health_field::{Notices, observe, setup, setup_extra, step, with_mon3tr};
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 fn notices(b: &Battle) -> usize {
@@ -15,7 +15,7 @@ fn activate(b: &mut Battle) {
 fn check_cost(b: &mut Battle, target: usize) {
     assert!(b.actors()[target].hp_ratio() < 0.999, "no HP cost");
     assert_eq!(notices(b), 0, "self cost dispatched a hit");
-    b.deal_damage(target, DamageEvent::new(Some(target), DamageType::True, 1.));
+    b.deal_damage(target, crate::support::ordinary_damage(Some(target), DamageType::True, 1.));
     assert_eq!(notices(b), 1, "normal damage still notifies");
 }
 
@@ -56,7 +56,9 @@ fn cost_huang_s3() {
     b.reposition_enemy(e, (3., 9.));
     activate(&mut b);
     step(&mut b, 70);
-    b.end_skill(0);
+    assert_eq!(b.actors()[0].hp_ratio(), 1.);
+    b.reposition_enemy(e, (7., 9.));
+    step(&mut b, 210);
     check_cost(&mut b, 0);
 }
 
@@ -287,8 +289,8 @@ fn cost_pile() {
     let hp = b.actors()[1].hp();
     assert!(hp > 0. && hp < b.actors()[1].max_hp());
     assert_eq!(notices(&b), 0);
-    // Unlike its own upkeep, ordinary damage is blocked by the platform's invulnerability.
-    b.deal_damage(1, DamageEvent::new(Some(0), DamageType::True, 10.));
+    // The platform's invulnerability blocks ordinary damage. Its upkeep still costs HP.
+    b.deal_damage(1, crate::support::ordinary_damage(Some(0), DamageType::True, 10.));
     assert_eq!(b.actors()[1].hp(), hp);
 }
 
@@ -311,7 +313,7 @@ fn cost_crab() {
     assert!(b.actors()[1].hp_ratio() < 0.999, "no HP cost");
     assert_eq!(notices(&b), 0);
     let hp = b.actors()[1].hp();
-    b.deal_damage(1, DamageEvent::new(Some(0), DamageType::True, 10.));
+    b.deal_damage(1, crate::support::ordinary_damage(Some(0), DamageType::True, 10.));
     assert!(b.actors()[1].hp() >= hp);
 }
 
@@ -328,4 +330,45 @@ fn cost_geek_trait() {
         assert_eq!(b.actors()[0].hp(), 1.);
         assert_eq!(notices(&b), 1);
     }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn monstr_bleed_starts_with_reborn_not_deployment() {
+    for offset in 0..3 {
+        let (mut b, _) = setup_extra(
+            "chess_char_5_20_a", 2, None, "enemy_1007_slime",
+            Some("token_10050_monstr_prosts"), false,
+        );
+        step(&mut b, 40 + offset);
+        activate(&mut b);
+        step(&mut b, 1);
+        assert!(b.actors()[0].hp_ratio() < 0.999, "offset {offset}");
+        let hp = b.actors()[0].hp();
+        step(&mut b, 2);
+        assert_eq!(b.actors()[0].hp(), hp);
+        step(&mut b, 1);
+        assert!(b.actors()[0].hp() < hp);
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn surtr_twilight_waits_six_active_frames() {
+    let (mut b, e) = setup("chess_char_6_13_a", 2, None, "enemy_1007_slime");
+    b.reposition_enemy(e, (3., 9.));
+    #[derive(Default, Debug)]
+    struct Ticks(usize);
+    b.hooks_mut().on_skill_tick.for_unit(0, |b, _, _| {
+        b.content_mut().get_or_default::<Ticks>().0 += 1;
+    });
+    activate(&mut b);
+    for _ in 0..100 {
+        if b.content_mut().get_or_default::<Ticks>().0 == 5 { break; }
+        step(&mut b, 1);
+    }
+    assert_eq!(b.content_mut().get_or_default::<Ticks>().0, 5);
+    let hp = b.actors()[0].hp();
+    step(&mut b, 1);
+    assert!(b.actors()[0].hp() < hp);
 }

@@ -1,8 +1,9 @@
+use simcore_engine::engine::Cadence;
 use crate::support;
 
 use serde_json::{Value, json};
 use simcore_engine::engine::{
-    Battle, Buff, DamageEvent, DeathReason, Flag, Frame, Registry, SkillActivation, SpGainOptions,
+    AttackType, Battle, Buff, DamageEvent, DamagePath, DeathReason, Flag, Frame, Registry, SkillActivation, SpGainOptions,
     SpSource, SummonPlacement,
 };
 use simcore_model::unit_content::{HealBarrier, Talent};
@@ -58,6 +59,134 @@ fn fixture_with_unit(overrides: Value) -> Value {
     crate::apply_unit(&mut spec, overrides);
     let data = crate::resolve(&spec);
     json!({"spec":spec, "data":data})
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn routed_damage_keeps_one_priority_order_across_nested_hits_and_removals() {
+    use std::cell::RefCell;
+    let f = fixture();
+    let mut b = support::build(&f["spec"], &f["data"]).unwrap();
+    b.advance_tick();
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let log = calls.clone();
+    let stage = &mut b.hooks_mut().on_damage_hit;
+    let removed = stage.to_unit(0, 51, false, |_, _, _| panic!("removed in the parent"));
+    stage.from_unit(0, 55, false, move |b, source, j, _| {
+        assert_eq!(source, 0);
+        assert_eq!(b.hook_owner(), Some(source));
+        log.borrow_mut().push(1);
+        removed.remove();
+        let inner = log.clone();
+        b.hooks_mut().on_damage_hit.to_unit(j, 53, true, move |_, _, _| inner.borrow_mut().push(3));
+        b.deal_damage(j, DamageEvent::classified_sourceless(DamageType::True, 1., Some(0), Some(0), DamagePath::NotApplicable, AttackType::Normal));
+        assert_eq!(b.hook_owner(), Some(0));
+        log.borrow_mut().push(5);
+    });
+    let log = calls.clone();
+    stage.on(55, false, move |b, _, _| {
+        assert_eq!(b.hook_owner(), None);
+        log.borrow_mut().push(2);
+    });
+    let log = calls.clone();
+    stage.to_unit(0, 52, false, move |_, _, _| log.borrow_mut().push(4));
+    b.deal_damage(0, DamageEvent::classified(Some(0), DamageType::True, 1., DamagePath::NotApplicable, AttackType::Normal));
+    assert_eq!(*calls.borrow(), [1, 2, 3, 4, 5, 2, 4]);
+    assert_eq!(b.hook_owner(), None);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn damage_membership_is_live_for_nested_hits_and_stable_for_the_current_hit() {
+    #[derive(Debug, Default)]
+    struct Link {
+        active: bool,
+        calls: Vec<Option<usize>>,
+    }
+    let f = fixture();
+    let mut b = support::build(&f["spec"], &f["data"]).unwrap();
+    b.audit(true);
+    b.advance_tick();
+    let stage = &mut b.hooks_mut().on_damage_hit;
+    stage.on(100, false, |b, j, hit| {
+        if hit.source.is_some() {
+            let link = b.content_mut().get_or_default::<Link>();
+            link.active = !link.active;
+            b.deal_damage(j, DamageEvent::classified(None, DamageType::True, 1., DamagePath::NotApplicable, AttackType::Normal));
+        }
+    });
+    stage.to_owned_targets(
+        0,
+        |b, owner, j| owner == j && b.content().get::<Link>().is_some_and(|l| l.active),
+        50,
+        false,
+        |b, _, hit| b.content_mut().get_or_default::<Link>().calls.push(hit.source),
+    );
+    for _ in 0..2 {
+        b.deal_damage(0, DamageEvent::classified(Some(0), DamageType::True, 1., DamagePath::NotApplicable, AttackType::Normal));
+    }
+    assert_eq!(b.content().get::<Link>().unwrap().calls, [None, Some(0)]);
+    assert_eq!(b.fault(), None);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn damaged_uses_the_listeners_present_when_the_relay_runs() {
+    let f = fixture();
+    let mut b = support::build(&f["spec"], &f["data"]).unwrap();
+    b.advance_tick();
+    b.hooks_mut().on_damaged = Default::default();
+    b.hooks_mut().on_damage_taken.to_unit(0, 1, true, |b, j, _, _| {
+        note(b, "taken");
+        b.hooks_mut().on_damaged.to_unit(j, 0, true, |b, _, _, _, _, _, _| note(b, "damaged"));
+    });
+    b.hooks_mut().on_damage_taken.to_unit(0, -1, true, |b, _, _, _| note(b, "after"));
+    b.deal_damage(0, DamageEvent::classified(Some(0), DamageType::True, 1., DamagePath::NotApplicable, AttackType::Normal));
+    assert_eq!(b.content().get::<Events>().unwrap().0, ["taken", "damaged", "after"]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn damage_routes_span_words_and_bind_late_summons() {
+    use std::cell::RefCell;
+    let f = fixture();
+    let mut b = support::build(&f["spec"], &f["data"]).unwrap();
+    b.advance_tick();
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    for k in 0..135 {
+        let log = calls.clone();
+        b.hooks_mut().on_damage_hit.from_owned_sources(
+            0,
+            |b, owner, i| b.actors()[i].summon_owner() == Some(owner),
+            2000,
+            false,
+            move |b, _, _| {
+                log.borrow_mut().push(k);
+                if k == 130 {
+                    b.stop_propagation();
+                }
+            },
+        );
+    }
+    b.deal_damage(0, DamageEvent::classified(Some(0), DamageType::True, 1., DamagePath::NotApplicable, AttackType::Normal));
+    assert!(calls.borrow().is_empty());
+    let mut def = simcore_units::from_data(&f["data"]["unit"]["units"][0][0], "full").unwrap();
+    def.id = "test:late".into();
+    def.skill = None;
+    def.profile.no_attack = true;
+    let token = b.spawn_token(
+        Rc::new(def),
+        json!("token_test"),
+        Some(0),
+        (10, 3),
+        SummonPlacement::Mobile { x: 3., y: 10. },
+    ).unwrap();
+    b.deal_damage(0, DamageEvent::classified(Some(token), DamageType::True, 1., DamagePath::NotApplicable, AttackType::Normal));
+    assert_eq!(*calls.borrow(), (0..=130).collect::<Vec<_>>());
+    b.hooks_mut().remove_owner(0);
+    calls.borrow_mut().clear();
+    b.deal_damage(0, DamageEvent::classified(Some(token), DamageType::True, 1., DamagePath::NotApplicable, AttackType::Normal));
+    assert!(calls.borrow().is_empty());
 }
 
 #[test]
@@ -231,7 +360,7 @@ fn permanent_exit_releases_owned_periodic_timers_at_tick_end() {
     let fixture = fixture();
     let mut b = support::build(&fixture["spec"], &fixture["data"]).unwrap();
     b.advance_tick();
-    b.every_owned_effect(0, DT, true, |b| {
+    b.schedule_periodic(Cadence::immediate(DT), Some(0), |b| {
         note(b, "pulse");
         true
     });
@@ -302,7 +431,7 @@ fn registered_content_runs_at_the_battle_boundaries() {
             h.on_effect_setup.on(0, true, |b| {
                 note(b, "setup");
                 let mut pulses = 0;
-                b.every_effect(2. / 30., true, move |b| {
+                b.schedule_periodic(Cadence::immediate(2. / 30.), None, move |b| {
                     note(b, "pulse");
                     pulses += 1;
                     pulses < 2
@@ -310,7 +439,7 @@ fn registered_content_runs_at_the_battle_boundaries() {
             });
             h.on_deploy.on(0, false, |b, i, initial| {
                 if initial {
-                    assert!(b.deployment_members(true).any(|(j, _)| j == i));
+                    assert!(b.roster_pieces().any(|(j, _)| j == i));
                 }
                 note(b, "deploy");
             });
@@ -318,7 +447,7 @@ fn registered_content_runs_at_the_battle_boundaries() {
                 assert!(b.actors()[0].alive);
                 note(b, "start");
             });
-            h.on_heal.on(0, false, |b, source, _, amount, opts| {
+            h.on_heal.observe_all(0, false, |b, source, _, amount, opts| {
                 if source.is_some_and(|i| b.actors()[i].is_summon() && b.actors()[i].active) {
                     return;
                 }
@@ -340,7 +469,10 @@ fn registered_content_runs_at_the_battle_boundaries() {
         },
         stage: simcore_stages::build,
         waves: simcore_engine::engine::WaveRegistry {
-            taken: enemy_taken,
+            schedule: |key, ability| simcore_engine::engine::WaveSchedule {
+                taken: Some(enemy_taken),
+                ..(simcore_enemies::REGISTRY.schedule)(key, ability)
+            },
             ..simcore_enemies::REGISTRY
         },
     };
@@ -358,7 +490,11 @@ fn registered_content_runs_at_the_battle_boundaries() {
         Some(&"pulse")
     );
     let target = b.actors().iter().position(|a| a.key() == enemy).unwrap();
-    b.damage_non_attack(target, 0, DamageType::True, 100.);
+    b.deal_skill_damage(
+        target, 0, DamageType::True, 100.,
+        simcore_engine::engine::DamagePath::NotApplicable,
+        simcore_engine::engine::AttackType::Normal,
+    );
     assert_eq!(b.heal(target, 0, 10., false), 0.);
     assert_eq!(b.heal(0, 0, 10., true), 10.);
     assert_eq!(b.heal(0, 0, 10., false), 20.);
@@ -398,8 +534,7 @@ fn registered_content_runs_at_the_battle_boundaries() {
     definition.skill.as_mut().unwrap().timed_at_deployment(0.5);
     // only a skill that opens on deployment opens by itself; this one does as its owner lands
     definition.skill.as_mut().unwrap().id = "skchr_ines_3".into();
-    // The test is about the battle boundaries, not the begin animation the copied skill brings:
-    // without it the deployment cast is made at once.
+    // Skip the opening animation so the deployment cast starts at the battle boundary.
     definition.skill.as_mut().unwrap().begin_anim = 0.;
     definition.skill.as_mut().unwrap().attack.self_heal_barrier = Some(HealBarrier {
         heal_ratio: 0.,
@@ -440,7 +575,11 @@ fn registered_content_runs_at_the_battle_boundaries() {
         b.content().get::<Events>().unwrap().0.last(),
         Some(&"deploy")
     );
-    b.damage_non_attack(0, target, DamageType::True, 1e8);
+    b.deal_skill_damage(
+        0, target, DamageType::True, 1e8,
+        simcore_engine::engine::DamagePath::NotApplicable,
+        simcore_engine::engine::AttackType::Normal,
+    );
     assert!(
         b.content()
             .get::<Events>()
@@ -452,13 +591,13 @@ fn registered_content_runs_at_the_battle_boundaries() {
     assert!(b.actors()[n].active);
     // The kit multiplier is priority 0; the overflow barrier sees its result
     // at -100. A later listener can change the heal but cannot refill the shield.
-    b.hooks_mut().on_heal.on(10, true, |_, _, _, amount, _| {
+    b.hooks_mut().on_heal.observe_all(10, true, |_, _, _, amount, _| {
         assert_eq!(*amount, 10.);
         *amount = 15.;
     });
     b.hooks_mut()
         .on_heal
-        .on(-101, true, |b, _, target, amount, _| {
+        .observe_all(-101, true, |b, _, target, amount, _| {
             assert_eq!(*amount, 30.);
             let dump = b.dump();
             let shield = dump["actors"][target]["buffs"]
@@ -489,9 +628,17 @@ fn registered_content_runs_at_the_battle_boundaries() {
         .iter()
         .position(|a| a.is_alive() && a.is_enemy())
         .unwrap();
-    b.damage_non_attack(foe, n, DamageType::True, 100.);
+    b.deal_skill_damage(
+        foe, n, DamageType::True, 100.,
+        simcore_engine::engine::DamagePath::NotApplicable,
+        simcore_engine::engine::AttackType::Normal,
+    );
     assert_eq!(b.heal(n, n, 10., false), 20.);
-    b.damage_non_attack(foe, 0, DamageType::True, 1e9);
+    b.deal_skill_damage(
+        foe, 0, DamageType::True, 1e9,
+        simcore_engine::engine::DamagePath::NotApplicable,
+        simcore_engine::engine::AttackType::Normal,
+    );
     assert!(!b.actors()[0].is_alive());
     assert!(
         b.spawn_token(
@@ -504,7 +651,11 @@ fn registered_content_runs_at_the_battle_boundaries() {
         .is_none(),
         "downed operator blocks deployment"
     );
-    b.damage_non_attack(foe, n, DamageType::True, 1e9);
+    b.deal_skill_damage(
+        foe, n, DamageType::True, 1e9,
+        simcore_engine::engine::DamagePath::NotApplicable,
+        simcore_engine::engine::AttackType::Normal,
+    );
     while b.result.is_none() && b.fault().is_none() {
         b.advance_tick();
     }
@@ -532,10 +683,10 @@ fn deployment_launch_and_lethal_events_preserve_actor_identity() {
     let enemy = spec["spawns"][0]["enemyKey"].as_str().unwrap();
     data["wave"][enemy]["maxHp"] = json!(1_000_000);
     let row = data["unit"]["units"][0][0].clone();
-    let mut reserve = spec["players"][0]["units"][0].clone();
-    reserve["uid"] = json!(99);
-    reserve["commandReserveFor"] = json!(1);
-    spec["players"][0]["commandReserves"] = json!([reserve]);
+    let mut waiting = spec["players"][0]["units"][0].clone();
+    waiting["uid"] = json!(99);
+    waiting["isInBattle"] = json!(false);
+    spec["players"][0]["units"].as_array_mut().unwrap().push(waiting);
     data["unit"]["units"][0]
         .as_array_mut()
         .unwrap()
@@ -554,12 +705,12 @@ fn deployment_launch_and_lethal_events_preserve_actor_identity() {
                 }
                 assert_eq!(i, 0);
                 assert_eq!(
-                    b.deployment_members(initial)
+                    b.pieces_at_deploy(initial)
                         .map(|(i, _)| i)
                         .collect::<Vec<_>>(),
                     [0, 1]
                 );
-                assert_eq!(b.deployment_members(false).count(), 1);
+                assert_eq!(b.active_pieces().count(), 1);
                 assert!(b.actors()[i].bonds.iter().any(|s| s == "testBond"));
                 assert!(b.actors()[i].profession().is_some());
             });
@@ -650,19 +801,12 @@ fn deployment_launch_and_lethal_events_preserve_actor_identity() {
     b.set_ally_target(ally_target, true);
     assert!(b.force_attack(id, None, false));
     assert_eq!(shot.targets[0].deployment, b.actors()[foe].deployment());
-    b.deploy_command_reserve(0, 1);
-    assert_eq!(
-        b.deployment_members(true)
-            .map(|(i, _)| i)
-            .collect::<Vec<_>>(),
-        [1]
-    );
 }
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn mutable_combat_events_follow_settlement_order() {
-    use simcore_engine::engine::{AttackType, Calculation, DamageEvent, StatusEvent};
+    use simcore_engine::engine::{AttackType, StatusEvent};
     use simcore_model::combat::Status;
 
     let f = fixture();
@@ -698,12 +842,11 @@ fn mutable_combat_events_follow_settlement_order() {
         }
     });
     let before = b.actors()[0].hp();
-    let mut d = DamageEvent::new(None, DamageType::True, 5.);
+    let mut d = crate::support::ordinary_damage(None, DamageType::True, 5.);
     d.credit = Some(0);
-    d.calculation = Calculation::Precomputed;
     d.tags.push("probe");
     b.deal_damage(0, d);
-    let mut d = DamageEvent::new(Some(0), DamageType::True, 1.);
+    let mut d = crate::support::ordinary_damage(Some(0), DamageType::True, 1.);
     d.attack_type = AttackType::Addition;
     d.tags.push("base");
     b.deal_damage(0, d);
@@ -757,18 +900,18 @@ fn mutable_combat_events_follow_settlement_order() {
             assert_eq!((src, credit, el), (Some(0), Some(0), "burn"));
             assert!(!b.actors()[target].flag(Flag::BurstLock));
             note(b, "burst");
-            let mut d = DamageEvent::new(src, DamageType::Element, 1000.);
+            let mut d = crate::support::ordinary_damage(src, DamageType::Element, 1000.);
             d.element = Some("burn");
             b.deal_damage(target, d);
         });
     b.hooks_mut()
         .on_fatal
-        .on(100, false, |b, t, _, _, prevented| {
+        .on(100, false, |b, t, _, _, outcome| {
             assert_eq!(b.actors()[t].hp(), 0.);
-            *prevented = true;
+            outcome.hold();
             note(b, "fatal");
         });
-    let mut d = DamageEvent::new(Some(0), DamageType::Element, 1000.);
+    let mut d = crate::support::ordinary_damage(Some(0), DamageType::Element, 1000.);
     d.element = Some("burn");
     b.deal_damage(0, d);
     let seen = &b.content().get::<Events>().unwrap().0;
@@ -777,14 +920,18 @@ fn mutable_combat_events_follow_settlement_order() {
         ["entered", "refreshed", "gauge", "burst", "burst damage"]
     );
     assert!(b.actors()[0].flag(Flag::BurstLock));
-    b.damage_non_attack(0, 0, DamageType::True, 1e8);
+    b.deal_skill_damage(
+        0, 0, DamageType::True, 1e8,
+        simcore_engine::engine::DamagePath::NotApplicable,
+        simcore_engine::engine::AttackType::Normal,
+    );
     assert_eq!(b.actors()[0].hp(), 1.);
     assert!(b.actors()[0].alive);
 }
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn second_seat_ration_and_command_reserve_use_its_own_roster() {
+fn second_seat_ration_and_hand_over_use_its_own_roster() {
     let f = fixture();
     let mut spec = f["spec"].clone();
     let mut data = f["data"].clone();
@@ -798,35 +945,49 @@ fn second_seat_ration_and_command_reserve_use_its_own_roster() {
     helper["seat"] = json!(1);
     helper["colOffset"] = json!(8);
     helper["units"][0]["items"] = json!(["chess_item_3_04_e_b"]);
-    let mut reserve = helper["units"][0].clone();
-    reserve["items"] = json!([]);
-    reserve["uid"] = json!(2);
-    reserve["commandReserveFor"] = helper["units"][0]["uid"].clone();
-    helper["commandReserves"] = json!([reserve]);
+    let mut held = helper["units"][0].clone();
+    held["items"] = json!([]);
+    held["uid"] = json!(2);
+    held["idx"] = json!(0);
+    held["bonds"] = json!([]);
+    helper["bench"] = json!([held]);
     helper["commandMarks"] = json!([{"uid":1,"tag":"test-reserve"}]);
     spec["players"].as_array_mut().unwrap().push(helper);
 
     let mut row = data["unit"]["units"][0][0].clone();
     row["definition"]["bonds"] = json!(["testBond"]);
-    data["unit"]["units"] = json!([[row.clone()], [row.clone(), row]]);
+    data["unit"]["units"] = json!([[row.clone()], [row.clone()]]);
+    data["unit"]["bench"] = json!([[], [row]]);
+    data["cells"] = json!(vec![87; 19 * 21]);
     let ration = &mut data["effect"]["equipment"]["chess_item_3_04_e_b"]["buffs"][0]["p"];
     ration["sp_each_person"] = json!(1);
     data["effect"]["effects"]["test-reserve"] = json!([{"bbKey":"act3autochess_band22_buff"}]);
 
     let mut battle = support::build(&spec, &data).unwrap();
     battle.advance_tick();
-    let [left, right, reserve] = &battle.actors()[..3] else {
+    let [left, right] = &battle.actors()[..2] else {
         unreachable!()
     };
-    assert!(left.alive && right.alive && !reserve.alive);
-    assert_eq!(right.skill_points() - left.skill_points(), 2.);
+    assert!(left.alive && right.alive);
+    assert_eq!(right.skill_points() - left.skill_points(), 1.);
 
     let foe = battle.actors().iter().position(|a| a.is_enemy()).unwrap();
-    battle.damage_non_attack(foe, 0, DamageType::True, 1.);
-    assert!(battle.actors()[0].alive && battle.actors()[1].alive && !battle.actors()[2].alive);
-    battle.damage_non_attack(foe, 1, DamageType::True, 1.);
-    assert!(battle.actors()[0].alive && !battle.actors()[1].alive && battle.actors()[2].alive);
-    assert_eq!(battle.actors()[2].field_seat(), Some(1));
+    battle.deal_skill_damage(
+        foe, 0, DamageType::True, 1.,
+        simcore_engine::engine::DamagePath::NotApplicable,
+        simcore_engine::engine::AttackType::Normal,
+    );
+    let arrived = |b: &simcore_engine::engine::Battle| b.actors().iter().position(|a| *a.uid() == json!(2));
+    assert!(battle.actors()[0].alive && battle.actors()[1].alive && arrived(&battle).is_none());
+    battle.deal_skill_damage(
+        foe, 1, DamageType::True, 1.,
+        simcore_engine::engine::DamagePath::NotApplicable,
+        simcore_engine::engine::AttackType::Normal,
+    );
+    assert!(battle.actors()[0].alive && !battle.actors()[1].alive);
+    let held = &battle.actors()[arrived(&battle).unwrap()];
+    assert!(held.alive);
+    assert_eq!(held.field_seat(), Some(1));
 }
 
 #[test]
@@ -917,7 +1078,7 @@ fn hit_counters_only_run_applied_actions_for_accepted_modifiers() {
         b.hooks_mut()
             .on_damage_applied
             .on(0, false, |b, _, _, _, _| note(b, "applied"));
-        let mut hit = DamageEvent::new(None, kind, 100.);
+        let mut hit = crate::support::ordinary_damage(None, kind, 100.);
         hit.can_dodge = false;
         hit.on_applied(|b, _, _| note(b, "callback"));
         assert_eq!(b.deal_damage(0, hit), loss);

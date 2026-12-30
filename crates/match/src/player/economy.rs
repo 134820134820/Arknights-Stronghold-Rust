@@ -199,8 +199,8 @@ impl Match {
             let owned: Vec<_> = stock.iter().collect();
             for i in 0..n_item {
                 slots.push(keep(old_chess + i, "item").unwrap_or_else(|| {
-                    self.pool
-                        .roll_item(&mut self.rng.shop, level, Some(&self.item_pool), &owned)
+                    self.item_pool
+                        .roll_shop_item(&mut self.rng.shop, level, &owned, None)
                         .map_or(Value::Null, |id| {
                             shop_slot("item", id, self.gd.item_price(id))
                         })
@@ -248,7 +248,7 @@ impl Match {
             .filter(|s| s["id"].as_str().is_some_and(has_bond))
             .count();
         let extra = diy_entries(ps, true);
-        for i in (0..n_chess).rev() {
+        for i in 0..n_chess {
             if found >= need {
                 break;
             }
@@ -348,6 +348,8 @@ impl Match {
         slot["sold"] = json!(true);
         ps.shop.slots[idx] = slot.clone();
         let id = slot["id"].as_str().unwrap();
+        let upgraded = self.take_purchase_upgrade(player, kind, id);
+        let id = upgraded.as_deref().unwrap_or(id);
         let uid = match kind {
             PieceKind::Chess => self.acquire_chess(player, id, true, "buy"),
             _ => self.acquire_item(
@@ -375,6 +377,28 @@ impl Match {
         Ok(())
     }
 
+    /// 升华 and 整备: the next operator or item bought is an elite or advanced one, so it completes no merge.
+    fn take_purchase_upgrade(&mut self, player: usize, kind: PieceKind, id: &str) -> Option<String> {
+        let key = match kind {
+            PieceKind::Chess => "effect:builtin_next_buy_elite",
+            _ => "effect:builtin_next_buy_golden_item",
+        };
+        let at = self.players[player].effects.iter().position(|r| r["key"] == key)?;
+        let upgraded = match kind {
+            PieceKind::Chess if self.gd.is_golden(id) => None,
+            PieceKind::Chess => self.gd.golden_id_of(id).map(|id| id.into_owned()),
+            _ => self.item_upgrade(id).filter(|id| self.can_gain_item(id)).map(str::to_owned),
+        }?;
+        let effects = &mut self.players[player].effects;
+        let left = number(&effects[at]["counter"]) - 1.;
+        if left > 0. {
+            effects[at]["counter"] = json!(left);
+        } else {
+            effects.remove(at);
+        }
+        Some(upgraded)
+    }
+
     pub fn refresh(&mut self, player: usize) -> MoveResult {
         self.gate(player)?;
         self.reward_page(player)?;
@@ -388,8 +412,8 @@ impl Match {
         }
         ps.shop.frozen = false;
         self.roll_shop(player, false);
-        self.apply_bond_refresh(player);
         self.after_refresh(player, free, price);
+        self.apply_bond_refresh(player);
         self.sync_command(player);
         Ok(())
     }
@@ -501,8 +525,8 @@ fn frozen_slots_survive_layout_growth_and_only_fresh_slots_draw() {
         json!({"kind":"item","id":"moved","frozen":true}),
     ];
     let mut expected = m.rng.shop;
-    // Two fresh chess slots, one item tier and one available item.
-    for _ in 0..4 {
+    // Two fresh chess slots and one item slot.
+    for _ in 0..3 {
         expected.draw();
     }
     m.roll_shop(0, true);

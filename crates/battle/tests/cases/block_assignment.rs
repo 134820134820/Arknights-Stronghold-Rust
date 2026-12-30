@@ -1,8 +1,8 @@
-use crate::attack_field::{cast, field, op, step};
+use crate::attack_field::{board_spec, build_board, cast, field, op, step};
 use crate::equipment_field::{setup, start};
 use crate::summon_field::enemies;
 use serde_json::json;
-use simcore_engine::engine::{Battle, EnemyRelocation};
+use simcore_engine::engine::{Battle, EnemyRelocation, Pull};
 use std::{cell::RefCell, rc::Rc};
 
 #[test]
@@ -88,7 +88,7 @@ fn the_nearest_of_several_arrivals_is_held_and_never_swapped() {
 fn an_enemy_too_large_for_the_free_slots_is_passed_over() {
     let mut b = field(vec![op("chess_char_1_05_a", 0, 4)], 9, 2);
     let ids = enemies(&b);
-    b.actor_mut(ids[0]).set_enemy_block_weight(2.);
+    b.set_enemy_block_weight(ids[0], 2.);
     b.reposition_enemy(ids[0], (4.1, 9.));
     b.reposition_enemy(ids[1], (4.6, 9.));
     step(&mut b, 3);
@@ -119,9 +119,13 @@ fn a_hooked_enemy_is_held_as_soon_as_the_pull_ends() {
         let mut b = field(vec![op("chess_char_1_05_a", 0, 4)], 6, 1);
         let enemy = enemies(&b)[0];
         step(&mut b, wait);
-        assert!(b.pull_to_front(0, enemy, 3.) > 0.);
-        assert_eq!(b.actors()[enemy].blocker(), None);
-        b.release_hook(0, enemy);
+        let front = b.front(0);
+        b.pull_enemy(0, enemy, Pull::hook(3., front));
+        step(&mut b, 1);
+        while b.actors()[enemy].is_unbalanced() {
+            assert_eq!(b.actors()[enemy].blocker(), None);
+            step(&mut b, 1);
+        }
         assert_eq!(b.actors()[enemy].blocker(), Some(0), "wait {wait}");
     }
 }
@@ -178,6 +182,35 @@ fn a_held_enemy_is_pushed_to_half_a_tile_within_a_fifth_of_a_second() {
     }
 }
 
+/// A leader fight's frame is 0.05 s of the fight, so the push takes four of them.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_push_lasts_as_many_frames_as_the_fight_counts_in_its_time() {
+    for (kind, frames) in [("normal", 6), ("boss", 4)] {
+        let mut spec = board_spec(vec![op("chess_char_1_05_a", 0, 5)], "enemy_1007_slime", 9, 1);
+        spec["kind"] = json!(kind);
+        if kind == "boss" {
+            spec["rect"] = json!({"r0":0,"r1":5,"c0":0,"c1":20});
+            spec["routes"][0]["start"] = json!([2, 9]);
+            spec["routes"][0]["end"] = json!([2, 2]);
+        }
+        let mut b = build_board(spec);
+        step(&mut b, 16);
+        let enemy = enemies(&b)[0];
+        // A leader's field has its own rows.
+        let (col, row) = b.actors()[0].position();
+        b.reposition_enemy(enemy, (col + 0.25, row));
+        b.search_blockees(0);
+        assert_eq!(b.actors()[enemy].blocker(), Some(0));
+        for frame in 1..=frames + 1 {
+            step(&mut b, 1);
+            let gap = b.actors()[enemy].position().0 - col;
+            let part = f64::from(frame.min(frames)) / f64::from(frames);
+            assert!((gap - 0.25 - 0.25 * part).abs() < 1e-6, "{kind}: {gap} on frame {frame}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn enemies_held_from_one_side_stand_apart() {
@@ -197,4 +230,123 @@ fn enemies_held_from_one_side_stand_apart() {
     assert!((first.0 - 4.5).abs() < 1e-6 && (first.1 - 9.).abs() < 1e-6);
     assert!((f64::hypot(second.0 - 4., second.1 - 9.) - 0.5).abs() < 1e-6);
     assert!(f64::hypot(second.0 - first.0, second.1 - first.1) > 0.15);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn an_earlier_blocker_acts_before_the_later_enemys_buff_expires() {
+    use simcore_engine::engine::Buff;
+    let mut b = field(vec![op("chess_char_1_05_a", 0, 4)], 9, 1);
+    let j = enemies(&b)[0];
+    let wait = frames_to_hold(&mut b, j);
+    let mut b = field(vec![op("chess_char_1_05_a", 0, 4)], 9, 1);
+    b.reposition_enemy(j, b.actors()[0].position());
+    let mut marker = Buff::new("test:block-order", json!({}));
+    marker.left = b.dt() * wait as f64;
+    marker.on_expire = Some(|b, j, _| {
+        assert_eq!(b.actors()[j].blocker(), Some(0));
+    });
+    b.actor_mut(j).put(marker);
+    step(&mut b, wait);
+    assert!(!b.actors()[j].buffs().iter().any(|f| f.key == "test:block-order"));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn forced_block_search_sees_a_move_before_the_next_publication() {
+    for audit in [false, true] {
+        let mut b = field(vec![op("chess_char_1_05_a", 0, 4)], 9, 1);
+        b.audit(audit);
+        let j = enemies(&b)[0];
+        b.actor_mut(j).set_position((4.6, 9.));
+        b.search_blockees(0);
+        assert_eq!(b.actors()[j].blocker(), Some(0));
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn flying_contact_can_reach_past_an_empty_neighbourhood() {
+    use crate::attack_field::{defender, scenario};
+    use simcore_engine::engine::Buff;
+    for audit in [false, true] {
+        let mut b = scenario(vec![defender(4)], "enemy_1005_yokai", 9, 1);
+        b.audit(audit);
+        let j = enemies(&b)[0];
+        b.reposition_enemy(j, (5.65, 9.));
+        step(&mut b, 1);
+        let mut wings = Buff::new("test:wings", json!({"blockRadiusScale": 1.}));
+        wings.flags = json!({"liftoff": true, "blockFly": true});
+        b.actor_mut(0).put(wings);
+        b.search_blockees(0);
+        assert_eq!(b.actors()[j].blocker(), Some(0));
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_forced_search_uses_the_blockers_new_tile_and_observes_disabled_block() {
+    use simcore_engine::engine::Buff;
+    for audit in [false, true] {
+        let mut b = field(vec![op("chess_char_1_05_a", 0, 4)], 9, 1);
+        b.audit(audit);
+        let j = enemies(&b)[0];
+        b.reposition_enemy(j, (7., 9.));
+        step(&mut b, 1);
+        let before = b.revision();
+        b.actor_mut(0).set_position((7., 9.));
+        assert!(!b.unmoved(Some(before), b.revision()));
+        let before = b.revision();
+        b.search_blockees(0);
+        assert_eq!(b.actors()[j].blocker(), Some(0));
+        assert!(!b.unmoved(Some(before), b.revision()));
+        let mut off = Buff::new("test:off", json!({}));
+        off.flags = json!({"noBlock": true});
+        b.actor_mut(0).put(off);
+        step(&mut b, 1);
+        assert_eq!(b.actors()[j].blocker(), None);
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn changing_the_flying_radius_releases_contacts_between_search_turns() {
+    use crate::attack_field::{defender, scenario};
+    use simcore_engine::engine::Buff;
+    let mut b = scenario(vec![defender(4)], "enemy_1005_yokai", 9, 1);
+    let j = enemies(&b)[0];
+    let mut wings = Buff::new("test:wings", json!({"blockRadiusScale": 1.}));
+    wings.flags = json!({"liftoff": true, "blockFly": true});
+    b.actor_mut(0).put(wings);
+    b.reposition_enemy(j, (4.5, 9.));
+    let mut turns = 0;
+    while b.actors()[j].blocker().is_none() && turns < 4 {
+        step(&mut b, 1);
+        turns += 1;
+    }
+    assert_eq!(b.actors()[j].blocker(), Some(0));
+    b.actor_mut(0).put(Buff::new("test:reach", json!({"blockRadiusScale": 0.5})));
+    step(&mut b, 1);
+    assert_eq!(b.actors()[j].blocker(), None);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_held_enemy_changing_flags_is_visible_before_the_next_capacity_check() {
+    use simcore_engine::engine::Buff;
+    let mut b = field(vec![op("chess_char_1_05_a", 0, 4)], 9, 1);
+    b.audit(false);
+    let j = enemies(&b)[0];
+    frames_to_hold(&mut b, j);
+    let before = b.revision();
+    let mut sleeping = Buff::new("test:sleep", json!({}));
+    sleeping.flags = json!({"sleep": true});
+    b.actor_mut(j).put(sleeping);
+    assert!(!b.unmoved(Some(before), b.revision()));
+    b.actor_mut(j).remove("test:sleep");
+    let capacity = b.actors()[0].block_capacity();
+    b.actor_mut(0).put(Buff::new("test:capacity", json!({"blockCnt": -capacity})));
+    assert_eq!(b.actors()[0].block_capacity(), 0.);
+    step(&mut b, 1);
+    assert_eq!(b.actors()[j].blocker(), None);
 }

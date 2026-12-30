@@ -59,6 +59,10 @@ impl DiyStock {
         taken
     }
 
+    pub fn refill(&mut self) {
+        self.entries.iter_mut().for_each(|(_, e)| e.left = e.cap);
+    }
+
     pub fn give(&mut self, id: &str, n: i32) -> i32 {
         let Some((_, e)) = self.entries.iter_mut().find(|(key, _)| key == id && n > 0) else {
             return 0;
@@ -118,53 +122,56 @@ fn is_diy_module(m: &Value) -> bool {
             .any(|p| m["typeName"].as_str().unwrap_or_default().starts_with(p))
 }
 
-fn check_diy_pick(gd: &GameData, base: &str, input: &Value) -> Option<(DiyPick, bool)> {
-    let slot = data(gd)["slots"].get(base)?;
-    let tier = slot["tier"].as_i64()?.to_string();
-    let id = input["charId"].as_str().filter(|s| is_id(s))?;
+fn check_diy_pick(gd: &GameData, base: &str, input: &Value) -> Result<(DiyPick, bool), String> {
+    let slot = &data(gd)["slots"][base];
+    let tier = slot["tier"].as_i64().ok_or("missing DIY tier")?.to_string();
+    let id = input["charId"].as_str().filter(|s| is_id(s))
+        .ok_or_else(|| format!("charId={}: expected an operator ID", input["charId"]))?;
     let proto = array(&data(gd)["prototypes"][&tier]).contains(&json!(id));
     if !proto && !array(&data(gd)["ownedPool"]).contains(&json!(id)) {
-        return None;
+        return Err(format!("charId={id}: expected an owned operator or tier {tier} prototype"));
     }
     let unit = &gd.raw()["backups"]["units"][id];
-    let normal = unit_form(unit, gd.chess(base)?)?;
-    let elite = unit_form(unit, gd.chess(slot["goldenId"].as_str()?)?)?;
+    let form = |key: &str| gd.chess(key).and_then(|rec| unit_form(unit, rec))
+        .ok_or_else(|| format!("missing DIY form {key}"));
+    let normal = form(base)?;
+    let elite = form(slot["goldenId"].as_str().ok_or("missing goldenId")?)?;
     let locked = &data(gd)["locked"][&tier][id];
-    let wanted = int(&input["skillIndex"]);
-    let wanted_mod = input["uniEquipId"].as_str();
-    let (skill, module) = if proto {
-        let skill = int(&locked["skillIndex"])?;
-        let module = locked["uniEquipId"].as_str();
-        if wanted.is_some_and(|n| n != skill) || wanted_mod.is_some_and(|m| Some(m) != module) {
-            return None;
-        }
-        (skill, module)
-    } else {
-        (wanted?, wanted_mod.filter(|m| *m != "none"))
+    let allowed = |&index: &i32| {
+        (0..=9).contains(&index)
+            && (!proto || int(&locked["skillIndex"]) == Some(index))
+            && [normal, elite].into_iter().all(|f| {
+                array(&f["skills"]).iter().any(|s| int(&s["index"]) == Some(index))
+            })
     };
-    if ![normal, elite].into_iter().all(|f| {
-        array(&f["skills"])
-            .iter()
-            .any(|s| int(&s["index"]) == Some(skill))
-    }) {
-        return None;
+    let skill = if proto && input["skillIndex"].is_null() {
+        int(&locked["skillIndex"])
+    } else {
+        int(&input["skillIndex"])
+    };
+    let skill = skill.filter(allowed).ok_or_else(|| {
+        let valid: Vec<_> = (0..=9).filter(allowed).collect();
+        format!("skillIndex={}: expected one of {valid:?}", input["skillIndex"])
+    })?;
+    let module = if proto && input["uniEquipId"].is_null() {
+        &locked["uniEquipId"]
+    } else {
+        &input["uniEquipId"]
+    };
+    let modules = || array(&elite["modules"]).iter().filter(|m| is_diy_module(m))
+        .filter_map(|m| m["uniEquipId"].as_str());
+    let none = module.is_null() || (!proto && module == "none");
+    if proto && module != &locked["uniEquipId"] {
+        return Err(format!("uniEquipId={module}: expected {}", locked["uniEquipId"]));
     }
-    if let Some(mid) = module {
-        let m = array(&elite["modules"])
-            .iter()
-            .find(|m| m["uniEquipId"] == mid)?;
-        if !is_diy_module(m) {
-            return None;
-        }
+    if !none && !module.as_str().is_some_and(|m| is_id(m) && modules().any(|id| id == m)) {
+        return Err(format!("uniEquipId={module}: expected null or one of {:?}", modules().collect::<Vec<_>>()));
     }
-    Some((
-        DiyPick {
-            char_id: id.into(),
-            skill_index: skill,
-            uni_equip_id: module.map(str::to_owned),
-        },
-        proto,
-    ))
+    Ok((DiyPick {
+        char_id: id.into(),
+        skill_index: skill,
+        uni_equip_id: module.as_str().filter(|_| !none).map(str::to_owned),
+    }, proto))
 }
 
 pub fn diy_record(gd: &GameData, id: &str, pick: &DiyPick, proto: bool) -> Option<Value> {
@@ -188,25 +195,21 @@ pub fn diy_record(gd: &GameData, id: &str, pick: &DiyPick, proto: bool) -> Optio
 
 impl PlayerState {
     pub fn set_diy(&mut self, gd: &GameData, picks: &Value) -> bool {
-        let Some(picks) = picks.as_object().filter(|p| p.len() <= 12) else {
-            return false;
-        };
-        if picks.iter().any(|(id, p)| {
-            !is_id(id)
-                || !p.is_object()
-                || p.as_object().is_some_and(|entry| {
-                    entry
-                        .keys()
-                        .any(|k| !matches!(k.as_str(), "charId" | "skillIndex" | "uniEquipId"))
-                })
-                || (!p.is_null()
-                    && (!p["charId"].as_str().is_some_and(is_id)
-                        || (!p["skillIndex"].is_null()
-                            && !int(&p["skillIndex"]).is_some_and(|n| (0..=9).contains(&n)))
-                        || (!p["uniEquipId"].is_null()
-                            && !p["uniEquipId"].as_str().is_some_and(is_id))))
-        }) {
-            return false;
+        self.try_set_diy(gd, picks).is_ok()
+    }
+
+    pub(crate) fn try_set_diy(&mut self, gd: &GameData, picks: &Value) -> Result<(), String> {
+        let picks = picks.as_object().filter(|p| p.len() <= 12)
+            .ok_or("expected a DIY roster with at most 12 entries")?;
+        for (id, p) in picks {
+            if !is_id(id) || data(gd)["slots"].get(id).is_none() {
+                return Err(format!("invalid DIY slot {id}"));
+            }
+            if !p.as_object().is_some_and(|entry| entry.keys()
+                .all(|k| matches!(k.as_str(), "charId" | "skillIndex" | "uniEquipId")))
+            {
+                return Err(format!("diy.{id}={p}: expected charId, skillIndex and uniEquipId"));
+            }
         }
         let mut kept = Map::new();
         let mut records = BTreeMap::new();
@@ -215,33 +218,22 @@ impl PlayerState {
             let Some(input) = picks.get(base) else {
                 continue;
             };
-            let Some((pick, proto)) = check_diy_pick(gd, base, input) else {
-                continue;
-            };
-            if chars.contains(&pick.char_id) {
-                continue;
+            let (pick, proto) = check_diy_pick(gd, base, input)
+                .map_err(|e| format!("diy.{base} ({}): {e}", input["charId"]))?;
+            if !chars.insert(pick.char_id.clone()) {
+                return Err(format!("duplicate DIY operator {} at {base}", pick.char_id));
             }
-            let Some(golden) = slot["goldenId"].as_str() else {
-                continue;
-            };
-            let Some(normal_rec) = diy_record(gd, base, &pick, proto) else {
-                continue;
-            };
-            let Some(golden_rec) = diy_record(gd, golden, &pick, proto) else {
-                continue;
-            };
-            chars.insert(pick.char_id.clone());
-            records.insert(base.clone(), normal_rec);
-            records.insert(golden.into(), golden_rec);
+            let golden = slot["goldenId"].as_str().ok_or_else(|| format!("missing goldenId for {base}"))?;
+            for key in [base.as_str(), golden] {
+                let row = diy_record(gd, key, &pick, proto)
+                    .ok_or_else(|| format!("missing DIY form {key} for {}", pick.char_id))?;
+                records.insert(key.to_owned(), row);
+            }
             kept.insert(base.clone(), json!(pick));
-        }
-        // An invalid slot, duplicate character or unsupported skill is an input error.
-        if kept.len() != picks.len() {
-            return false;
         }
         self.diy = kept.into();
         self.diy_records = records.into();
-        true
+        Ok(())
     }
 
     pub fn build_diy_stock(&self, gd: &GameData, off: &BTreeSet<&str>) -> (DiyStock, Vec<String>) {

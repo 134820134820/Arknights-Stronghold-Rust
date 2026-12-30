@@ -1,3 +1,4 @@
+use simcore_engine::engine::{Beat, Cadence, First};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, hooks::Hooks};
@@ -49,7 +50,7 @@ struct Judgment {
 struct State {
     full: bool,
     charged: bool,
-    next_pulse: f64,
+    next_pulse: Beat,
 }
 
 pub(super) fn configure(
@@ -159,8 +160,11 @@ fn thorns(battle: &mut Battle, unit: usize, _: &Buff, damage: &DamageEvent, _: f
         return;
     }
     let amount = victim.attack() * config.thorn_scale * victim.mul(Attr::AtkScaleMul);
-    let mut reflection = DamageEvent::new(Some(unit), DamageType::Arts, amount);
-    reflection.can_dodge = false;
+    let mut reflection = DamageEvent::classified(
+        Some(unit), DamageType::Arts, amount,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
+    );
     reflection.ignore_select = true;
     reflection.tags = vec!["talent", "counter", "judge:thorns"];
     battle.deal_damage(source, reflection);
@@ -173,7 +177,7 @@ fn protect(battle: &mut Battle, unit: usize) {
         battle.apply_strongest(
             unit,
             PROTECT,
-            actor.time_left.max(0.05),
+            actor.time_left().max(0.05),
             value,
             json!({"physTakenMul": 1. - value, "artsTakenMul": 1. - value}),
             Some(unit),
@@ -188,15 +192,9 @@ fn atonement(battle: &mut Battle, unit: usize) {
         .actor_mut(unit)
         .content_mut()
         .get_or_default::<State>();
-    state.next_pulse -= dt;
-    if state.next_pulse > 1e-9 || !battle.actors()[unit].is_alive() {
+    if !state.next_pulse.advance(dt, Cadence::new(S2_EVERY, First::After(S2_FIRST))) || !battle.actors()[unit].is_alive() {
         return;
     }
-    battle
-        .actor_mut(unit)
-        .content_mut()
-        .get_or_default::<State>()
-        .next_pulse += S2_EVERY;
     let actor = &battle.actors()[unit];
     let Some(c) = actor.unit_config::<Judgment>() else {
         return;
@@ -204,7 +202,11 @@ fn atonement(battle: &mut Battle, unit: usize) {
     let amount = actor.attack() * c.atonement * actor.mul(Attr::AtkScaleMul);
     for target in battle.grid_targets(unit, c.area.as_deref().unwrap_or(X4), true) {
         if battle.actors()[target].is_alive() {
-            let mut hit = DamageEvent::new(Some(unit), DamageType::Arts, amount);
+            let mut hit = DamageEvent::classified(
+                Some(unit), DamageType::Arts, amount,
+                DamagePath::NotApplicable,
+                AttackType::Normal,
+            );
             hit.is_skill = true;
             hit.tags = vec!["skill", "judge:atonement"];
             battle.deal_damage(target, hit);
@@ -257,7 +259,7 @@ fn install_thorns(battle: &mut Battle, unit: usize) {
 pub(super) fn install(hooks: &mut Hooks) {
     // The opening actors take the talent here, before their owned kit hooks are installed.
     hooks.on_roster_setup.on(0, false, |battle| {
-        for unit in 0..battle.operator_count() {
+        for unit in battle.initial_roster() {
             install_thorns(battle, unit);
         }
     });
@@ -279,7 +281,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         }
     });
     hooks.on_battle_start.on(0, false, |battle| {
-        for unit in 0..battle.operator_count() {
+        for unit in battle.initial_roster() {
             check_alone(battle, unit);
         }
     });
@@ -318,7 +320,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                 }
             }
             S2 => {
-                actor.content_mut().get_or_default::<State>().next_pulse = S2_FIRST;
+                actor.content_mut().get_or_default::<State>().next_pulse.reset();
                 protect(battle, unit);
             }
             S3 => {
@@ -334,7 +336,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         }
     });
     hooks
-        .on_main_attack_hit
+        .on_attack_buffs
         .on(0, false, |battle, unit, target, impact| {
             let actor = &battle.actors()[unit];
             let Some(c) = actor.unit_config::<Judgment>() else {
@@ -353,7 +355,11 @@ pub(super) fn install(hooks: &mut Hooks) {
             if battle.actors()[target].is_alive() {
                 let actor = &battle.actors()[unit];
                 let amount = actor.attack() * scale * actor.mul(Attr::AtkScaleMul);
-                let mut hit = DamageEvent::new(Some(unit), DamageType::Arts, amount);
+                let mut hit = DamageEvent::classified(
+                    Some(unit), DamageType::Arts, amount,
+                    DamagePath::NotApplicable,
+                    AttackType::Normal,
+                );
                 hit.is_skill = true;
                 hit.tags = vec!["skill", "judge:gavel"];
                 battle.deal_damage(target, hit);
@@ -380,8 +386,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             _ => {}
         }
     });
-    // Module UNY-X: less damage from enemies the holder blocks.
-    hooks.on_damage_hit.on(0, false, |battle, unit, damage| {
+    hooks.on_damage_hit.to_kit::<Judgment>(0, false, |battle, unit, damage| {
         if let Some(c) = battle.actors()[unit].unit_config::<Judgment>()
             && damage
                 .source

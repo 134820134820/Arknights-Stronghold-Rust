@@ -16,7 +16,7 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
         modifiers(n(&ctx.p["power_atk"]), 0., 0.),
         |i, _| ctx.elite[i],
     );
-    if ctx.tier >= 2 {
+    if ctx.elite.iter().filter(|&&elite| elite).count() as f64 >= n(&ctx.p["ex_char_cnt"]) {
         let ratio = number(&ctx.p["sp_ratio"]).unwrap_or(1.);
         for (owner, _) in ctx.elite.iter().enumerate().filter(|(_, elite)| **elite) {
             effects.add_seat_hook(SuntCost { owner, ratio });

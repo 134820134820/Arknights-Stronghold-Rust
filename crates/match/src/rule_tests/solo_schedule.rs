@@ -325,7 +325,16 @@ fn solo_20_leader_field_inserts_bounties_into_the_host_action() {
         let bounty = json!({"id":"bounty:1071","roundsLeft":2,"card":{"effectId":card["effectId"],"coin":card["coin"],
             "payout":"kill","rounds":2,"multiRound":true,"enemyKey":key,"count":card["count"]}});
         game.players[0].bounties.push(bounty.clone());
-        let want = crate::waves::with_bounties(&gd, round, &wave, &[bounty], "p", Some("L"));
+        let want = crate::waves::with_bounties(&gd, round, &wave, &[(std::slice::from_ref(&bounty), "p")]);
+        // The preview lists the bounty where it walks in, and is still recognised as this wave.
+        let view = crate::decision::after_action(&game, 0).unwrap();
+        let rows = crate::array(&view["nextEnemies"]);
+        assert_eq!(rows, crate::waves::preview_of(&want));
+        let at = rows.iter().position(|r| r["source"] == "bounty").unwrap();
+        assert!(rows[at + 1..].iter().any(|r| r["source"] == "wave" && r["enemyKey"] == host["key"]));
+        let known = crate::waves::announced_wave(&gd, round, view["boss"].as_str(), rows).unwrap();
+        assert_eq!(known.template_id, wave.template_id);
+        assert_eq!(known.spawns, wave.spawns);
         let mut flow = Flow::new(game).unwrap();
         flow.game.state.phase = Phase::Prep;
         flow.finish_prep().unwrap();
@@ -462,7 +471,73 @@ fn solo_20_leader_field_inserts_bounties_into_the_host_action() {
     }
 }
 
-/// Co-op ultimate (mode_multi_abyss): the effect each round adds. None of them gives the devices health.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+// Combine both seats before inserting extra enemies and spacing out the spawns.
+fn a_paired_leader_field_spreads_both_seats_bounties_with_the_host_action() {
+    let (raw, _, _) = season_data();
+    let gd = Modes::new(raw).get("mode_multi_abyss").unwrap();
+    let round = gd.boss_round();
+    let seats = (0..2)
+        .map(|i| serde_json::from_value(json!({"playerId": format!("p{i}"), "seat": i})).unwrap())
+        .collect();
+    let mut game = Match::new(gd.clone(), MatchOptions { seed: 7 }, seats).unwrap();
+    game.state.round = round;
+    game.state.stage_id = Some("act3autochess_m02".into());
+    game.plan_boss_waves();
+    assert_eq!(game.state.boss_waves[0]["players"].as_array().unwrap().len(), 2);
+    let wave: crate::waves::Wave =
+        serde_json::from_value(game.state.boss_waves[0]["wave"].clone()).unwrap();
+    let host = wave
+        .actions
+        .iter()
+        .find(|a| a["valid"] == true && a["slot"] == "N")
+        .unwrap();
+    let bounty = [json!({"id":"b","card":{"effectId":"x","coin":1,"payout":"kill",
+        "enemyKey":"enemy_1007_slime","count":1}})];
+    let spawns = crate::waves::with_bounties(&gd, round, &wave, &[(&bounty, "p0"), (&bounty, "p1")]);
+    let units = |tag: &str| -> Vec<(f64, String)> {
+        spawns
+            .iter()
+            .filter(|s| s["actionIndex"] == host["index"] && (s["tag"] == "bounty") == (tag == "bounty"))
+            .flat_map(|s| {
+                let (t, dt) = (s["time"].as_f64().unwrap(), s["interval"].as_f64().unwrap());
+                let owner = s["ownerPlayerId"].as_str().unwrap_or_default().to_owned();
+                (0..s["count"].as_u64().unwrap()).map(move |n| (t + n as f64 * dt, owner.clone()))
+            })
+            .collect()
+    };
+    let (own, extra) = (units("own"), units("bounty"));
+    assert_eq!(own.len() as u64, host["count"].as_u64().unwrap());
+    assert_eq!(extra.iter().map(|u| u.1.as_str()).collect::<Vec<_>>(), ["p0", "p1"]);
+    let mut times: Vec<_> = own.iter().chain(&extra).map(|u| u.0).collect();
+    times.sort_by(f64::total_cmp);
+    let start = host["time"].as_f64().unwrap();
+    let step = host["window"].as_f64().unwrap() / times.len() as f64;
+    for (n, t) in times.iter().enumerate() {
+        assert!((t - start - n as f64 * step).abs() < 1e-6, "{times:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_leader_and_its_parts_are_due_as_the_schedule_starts() {
+    let (raw, _, _) = season_data();
+    let gd = Modes::new(raw).get("mode_single_20").unwrap();
+    let mut rng = simcore_model::rng::Rng::new(1);
+    let mut seen = 0;
+    for boss in ["boss_9", "boss_10", "boss_16"] {
+        let round = gd.hidden_round().unwrap();
+        let wave = crate::waves::build_boss_wave(&gd, &mut rng, &json!({}), round, boss).unwrap();
+        for s in wave.spawns.iter().filter(|s| s["tag"] == "boss" || s["tag"] == "part") {
+            assert_eq!((s["time"].as_f64(), s["interval"].as_f64()), (Some(0.), Some(0.)), "{s}");
+            seen += 1;
+        }
+    }
+    assert!(seen >= 4);
+}
+
+/// Round effects for co-op ultimate. Devices receive no HP bonus.
 const ABYSS_SCHEDULE: [&str; 15] = [
     "47", "43", "48", "43", "40", "43", "41", "49", "44", "42", "47", "40", "50", "51", "44",
 ];

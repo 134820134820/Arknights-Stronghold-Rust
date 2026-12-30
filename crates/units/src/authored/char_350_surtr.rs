@@ -1,3 +1,4 @@
+use simcore_engine::engine::{Beat, Cadence};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -29,11 +30,10 @@ struct Twilight {
 
 #[derive(Debug, Default)]
 struct State {
-    ember: bool,
     solo: bool,
     refund: f64,
     twilight_elapsed: f64,
-    twilight_acc: f64,
+    twilight_acc: Beat,
 }
 
 pub(super) fn configure(
@@ -97,14 +97,8 @@ fn twilight_tick(b: &mut Battle, i: usize, twilight: Twilight) {
     }
     let state = b.actor_mut(i).content_mut().get_or_default::<State>();
     state.twilight_elapsed += dt;
-    state.twilight_acc += dt;
     let rate = twilight.peak * (state.twilight_elapsed / twilight.ramp).min(1.);
-    while b.actors()[i].is_alive() {
-        let state = b.actor_mut(i).content_mut().get_or_default::<State>();
-        if state.twilight_acc < twilight.interval {
-            break;
-        }
-        state.twilight_acc -= twilight.interval;
+    if state.twilight_acc.advance(dt, Cadence::delayed(twilight.interval)) && b.actors()[i].is_alive() {
         b.apply_skipped_loss(
             i,
             b.actors()[i].max_hp() * rate * twilight.interval,
@@ -121,10 +115,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let (aspd, fragile) = (c.module_aspd, c.module_fragile);
         if aspd != 0. {
-            b.hold_block_aura_on(i, Watch::ANYONE, move |b| {
-                let on = b.actors()[i].is_alive() && !b.actors()[i].is_blocking();
-                b.hold_stats(i, "surtr:module", on.then(|| [(Attr::Aspd, aspd)]));
-            });
+            b.block_stats(i, "surtr:module", move |holding| (!holding).then_some([(Attr::Aspd, aspd)]));
         }
         if fragile > 0. {
             b.hold_blockee_status(i, Status::ArtsFragile, fragile);
@@ -152,7 +143,7 @@ pub(super) fn install(h: &mut Hooks) {
             && a.skill_definition().is_some_and(|skill| skill.id == S1)
             && let Some(state) = a.content().get::<State>()
         {
-            b.gain_skill_points(i, state.refund, SpSource::Skill, SpGainOptions::default());
+            b.gain_skill_points(i, state.refund, SpSource::Skill, SpGainOptions::IGNORE_LOCK);
         }
     });
     h.on_skill_open.on(0, false, |b, i, skill| {
@@ -160,25 +151,11 @@ pub(super) fn install(h: &mut Hooks) {
         if skill.id != S3 || a.unit_config::<Surtr>().is_none() {
             return;
         }
-        let deployment = a.deployment();
         let state = b.actor_mut(i).content_mut().get_or_default::<State>();
         state.twilight_elapsed = 0.;
-        state.twilight_acc = 0.;
-        // Only the heal is delayed by 0.6 s; the rest of the skill starts at once.
-        b.after_effect(0.6, false, move |b| {
-            let a = &b.actors()[i];
-            if a.is_alive() && a.deployment() == deployment && a.active {
-                b.heal_with_options(
-                    i,
-                    i,
-                    a.max_hp(),
-                    HealOptions {
-                        ignore_heal_free: true,
-                        ..HealOptions::SELF
-                    },
-                );
-            }
-        });
+        state.twilight_acc.reset();
+        let hp = b.actors()[i].max_hp();
+        b.heal_with_options(i, i, hp, HealOptions { ignore_heal_free: true, ..HealOptions::SELF });
     });
     h.on_skill_tick.on_kit::<Surtr>(|b, i, skill| {
         if skill.id == S3
@@ -196,34 +173,29 @@ fn install_surtr(b: &mut Battle, owner: usize) {
         .solo_scale
         .is_some();
     let h = b.hooks_mut();
-    h.on_deploy.on_owned(owner, 0, false, |b, i, _| {
-        if b.hook_owner() == Some(i) {
-            b.actor_mut(i).content_mut().get_or_default::<State>().ember = false;
-        }
-    });
     h.on_fatal
-        .on_owned(owner, -60, false, |b, i, _, _, prevented| {
+        .on_owned(owner, fatal_order::HIGHER, false, |b, i, _, _, outcome| {
             let a = &b.actors()[i];
             let Some(c) = a.unit_config::<Surtr>() else {
                 return;
             };
-            if b.hook_owner() != Some(i) || *prevented {
+            if b.hook_owner() != Some(i) || !outcome.is_lethal() {
                 return;
             }
-            *prevented = true;
+            outcome.hold();
             let (wait, aspd, deployment) = (c.ember_wait, c.ember_aspd, a.deployment());
             let a = b.actor_mut(i);
-            let state = a.content_mut().get_or_default::<State>();
-            if std::mem::replace(&mut state.ember, true) {
-                return;
-            }
             let mods = if aspd != 0. {
                 json!({"aspd": aspd})
             } else {
                 Value::Null
             };
             let mut ember = Buff::new("surtr:ember", mods);
-            ember.flags = json!({"noHeal": true, "healFree": true});
+            ember.flags = if aspd == 0. {
+                json!({"undeadable": true, "noHeal": true, "healFree": true})
+            } else {
+                json!({"undeadable": true})
+            };
             a.put(ember);
             b.after_effect(wait, false, move |b| {
                 let a = &b.actors()[i];
@@ -246,13 +218,9 @@ fn install_surtr(b: &mut Battle, owner: usize) {
                     b.actor_mut(i).content_mut().get_or_default::<State>().solo = solo;
                 }
             });
-        h.on_damage_hit.on_owned(owner, 0, false, |b, _, hit| {
-            let i = b.hook_owner().unwrap();
-            if hit.source != Some(i) {
-                return;
-            }
+        h.on_damage_hit.from_unit(owner, 0, false, |b, i, _, hit| {
             let a = &b.actors()[i];
-            if hit.is_attack
+            if hit.is_attack()
                 && !hit.off_target
                 && a.active
                 && let Some(scale) = a.unit_config::<Surtr>().and_then(|c| c.solo_scale)

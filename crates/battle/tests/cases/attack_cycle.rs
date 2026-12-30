@@ -365,9 +365,9 @@ fn begin_attack_is_a_cast_with_the_wind_up() {
 // attack speed preserves the one-sixth already
 // completed and leaves 0.5 seconds. A
 // five-second reload keeps its own duration.
-// Restarting a full attack interval instead
-// leaves the cooldown responsive to the speed
-// change, reducing it from 1.2 to 0.6 seconds.
+// A full attack interval remains sensitive
+// to attack speed, so doubling the speed halves
+// the interval from 1.2 to 0.6 seconds.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_kit_cooldown_write_and_the_re_period() {
@@ -783,4 +783,23 @@ fn three_part_slower_interval_with_fix_moves_the_strike() {
         }
         assert_eq!(strike, Some(want), "fix {fix}");
     }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn an_interruptible_windup_releases_its_dead_target_before_the_strike() {
+    let mut timing = varkis();
+    timing["default"]["interrupt"] = json!(1);
+    let mut b = build(
+        json!([spawn("enemy_1001_bigbo", 0., 1)]),
+        Some(timing),
+        None,
+    );
+    until_cast(&mut b, |_| Some(OP), 30 * 30);
+    let target = row(&b, OP).1[0] as usize - 1;
+    b.kill_wave_actor(target, None);
+    support::step(&mut b).unwrap();
+    let (_, locked, attacks) = row(&b, OP);
+    assert!(locked.is_empty());
+    assert_eq!(attacks, 0);
 }

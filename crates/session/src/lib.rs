@@ -69,7 +69,8 @@ impl Session {
     }
 
     /// Start a co-op match of one seat that stands for the part `team_share` of a co-op team, above 0 and at most 1. The
-    /// layers that open the hidden round and the lives lost in a leader's overtime are scaled by it. The seat of a
+    /// shared life shown at the start of a leader round and checked for the hidden round is the seat’s pool divided by this share.
+    /// The layers that open the hidden round and the lives lost in a leader's overtime are scaled by it. The seat of a
     /// team of two or more meets both leaders of a two-leader level.
     pub fn reset_share(
         season: &Season,

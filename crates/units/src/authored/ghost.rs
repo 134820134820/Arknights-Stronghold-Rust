@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{Battle, hooks::Hooks};
+use simcore_engine::engine::hooks::Hooks;
 
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", "skchr_ghost_2"];
 
@@ -7,7 +7,6 @@ pub(super) const SKILLS: &[&str] = &["skcom_atk_up[3]", "skchr_ghost_2"];
 struct Specter {
     stun: Option<f64>,
     undying: bool,
-    blocked_scale: f64,
 }
 
 pub(super) fn configure(
@@ -17,12 +16,10 @@ pub(super) fn configure(
 ) -> Result<(), String> {
     let bb = &d["skill"]["bb"];
     attack_bonus(skill, bb);
-    unit.install_owned_hooks = Some(install_owned);
     unit.kit_config = Some(std::sync::Arc::new(Specter {
         stun: (skill.id == SKILLS[1]).then(|| n(bb, "stun", 0.)),
         // 肉斩骨断: she does not retreat when her HP drops to 0 during the skill.
         undying: skill.id == SKILLS[1] && d["otherBody"] != true,
-        blocked_scale: n(&d["traitBb"], "atk_scale", 1.),
     }));
     let talent = &d["namedTalents"][0]["bb"];
     let mods: Vec<_> = [
@@ -46,10 +43,10 @@ pub(super) fn configure(
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_fatal.on(10, false, |b, i, _, _, prevented| {
+    h.on_fatal.on(fatal_order::UNDEADABLE, false, |b, i, _, _, outcome| {
         let a = &b.actors()[i];
         if a.active && a.unit_config::<Specter>().is_some_and(|cfg| cfg.undying) {
-            *prevented = true;
+            outcome.hold();
         }
     });
     h.on_skill_end.on(0, false, |b, i, _| {
@@ -63,30 +60,4 @@ pub(super) fn install(h: &mut Hooks) {
             b.status(i, i, Status::Stun, stun);
         }
     });
-}
-
-fn install_owned(b: &mut Battle, owner: usize) {
-    if b.actors()[owner]
-        .unit_config::<Specter>()
-        .unwrap()
-        .blocked_scale
-        == 1.
-    {
-        return;
-    }
-    b.hooks_mut()
-        .on_damage_hit
-        .on_owned(owner, 0, false, |b, target, hit| {
-            let i = b.hook_owner().unwrap();
-            if hit.source == Some(i)
-                && hit.is_attack
-                && b.actors()[target].is_enemy()
-                && b.actors()[target].blocker.is_some()
-            {
-                hit.amount *= b.actors()[i]
-                    .unit_config::<Specter>()
-                    .unwrap()
-                    .blocked_scale;
-            }
-        });
 }

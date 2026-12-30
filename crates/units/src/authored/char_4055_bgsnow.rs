@@ -1,6 +1,6 @@
 // 鸿雪 and her typewriters.
 use super::*;
-use simcore_engine::engine::{Battle, DamageEvent, StatusEvent, hooks::Hooks};
+use simcore_engine::engine::{AttackType, Battle, DamageEvent, StatusEvent, hooks::Hooks};
 
 const S1: &str = "skchr_bgsnow_1";
 const S2: &str = "skchr_bgsnow_2";
@@ -14,7 +14,6 @@ struct Gun {
     scale: f64,
     prob: f64,
     front: f64,
-    arc: f64,
     respawn_mul: f64,
 }
 #[derive(Clone, Copy, Debug)]
@@ -71,11 +70,6 @@ fn configure_gun(
         scale,
         prob: n(bb, "prob", 0.),
         front: n(bb, "bgsnow_s_3[atk_up].atk_scale", scale),
-        arc: if token {
-            1.
-        } else {
-            n(&d["traitBb"], "atk_scale", 1.)
-        },
         respawn_mul: if skill == 2 {
             n(bb, "respawn_time", 1.)
         } else {
@@ -90,11 +84,7 @@ fn board_token(owner: &UnitContent, token: &mut UnitContent, d: &Value) -> Resul
     }
     let mut sk = skill_definition(&d["skill"])?;
     configure_gun(token, d, &mut sk, true)?;
-    if sk.id == "sktok_bgsnow_2" {
-        // This skill waits for the owner's second skill; the typewriter's other skills use the ordinary
-        // trigger.
-        sk.rule = SkillTrigger::Never;
-    }
+    sk.rule = SkillTrigger::Never;
     token.skill = Some(sk);
     let gun = token
         .kit_config
@@ -136,6 +126,9 @@ pub(super) fn configure(
     d: &Value,
     sk: &mut SkillContent,
 ) -> Result<(), String> {
+    if unit.profile.front_scale.is_some() {
+        unit.profile.trait_behavior = Some(simcore_model::unit_content::TraitBehavior::Focus { own_mark: true });
+    }
     unit.board_token = Some(board_token);
     unit.install_owned_hooks = Some(withdraw_tokens_on_exit);
     configure_gun(unit, d, sk, false)
@@ -147,10 +140,33 @@ fn gun(b: &Battle, i: usize) -> Option<Gun> {
             .map(|x| x.0)
     })
 }
+fn typewriters(b: &Battle, owner: usize) -> Vec<usize> {
+    b.ally_indices()
+        .filter(|&t| {
+            let a = &b.actors()[t];
+            a.alive && a.summon_owner() == Some(owner) && a.unit_config::<(Gun, Typewriter)>().is_some()
+        })
+        .collect()
+}
+
+/// Her skill asks each available typewriter to cast.
+fn call_typewriters(b: &mut Battle, owner: usize) {
+    for t in typewriters(b, owner) {
+        b.activate_ready_skill(t, simcore_engine::engine::SkillActivation::Remote);
+    }
+}
+
 pub(super) fn install(h: &mut Hooks) {
     h.on_deploy.on(0, false, |b, i, _| {
-        if let Some((_, t)) = b.actors()[i].unit_config::<(Gun, Typewriter)>() {
-            b.start_token_countdown(i,t.life);
+        let Some((_, t)) = b.actors()[i].unit_config::<(Gun, Typewriter)>() else { return };
+        b.start_token_countdown(i, t.life);
+        let Some(owner) = b.actors()[i].summon_owner() else { return };
+        if b.actors()[owner].active && gun(b, owner).is_some_and(|g| g.skill != 2) {
+            b.after_effect(0., false, move |b| {
+                if b.actors()[owner].active {
+                    call_typewriters(b, owner);
+                }
+            });
         }
     });
     h.on_death.on(-10, false, |b, i| {
@@ -161,15 +177,15 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_skill_open.on(0, false, |b, i, k| {
         if k.id == S2 {
             b.actor_mut(i).reset_attack_cooldown();
-            // Activating the owner's second skill asks each available typewriter to cast. The owner's opening
-            // actions come first.
-            for t in b.ally_indices().collect::<Vec<_>>() {
-                if b.actors()[t].alive
-                    && b.actors()[t].summon_owner() == Some(i)
-                    && b.actors()[t].unit_config::<(Gun, Typewriter)>().is_some()
-                {
-                    b.activate_ready_skill(t, simcore_engine::engine::SkillActivation::Remote);
-                }
+        }
+        if [S1, S2, S3].contains(&k.id.as_str()) {
+            call_typewriters(b, i);
+        }
+    });
+    h.on_before_skill_cleanup.on(0, false, |b, i| {
+        if b.actors()[i].unit_config::<Gun>().is_some_and(|g| g.skill == 3) {
+            for t in typewriters(b, i) {
+                b.end_skill(t);
             }
         }
     });
@@ -180,20 +196,19 @@ pub(super) fn install(h: &mut Hooks) {
                 if !b.actors()[j].alive {
                     break;
                 }
-                let mut d = DamageEvent::from_tags(
-                    Some(i),
-                    DamageType::Phys,
-                    b.actors()[i].s.atk * g.scale,
-                    vec!["skill", "dot", "bgsnow:precis"],
-                );
-
+                let mut d =
+                    DamageEvent::classified(
+                        Some(i), DamageType::Phys, b.actors()[i].s.atk * g.scale,
+                        DamagePath::Ranged,
+                        AttackType::Buff,
+                    );
+                d.tags = vec!["skill", "dot", "bgsnow:precis"];
                 d.is_skill = true;
-                d.can_dodge = false;
                 b.deal_damage(j, d);
             }
         }
     });
-    h.on_damage_hit.on(0, false, |b, j, d| {
+    h.on_damage_hit.from_actor(|b, i| gun(b, i).is_some(), 0, false, |b, j, d| {
         let Some(i) = d.source else { return };
         let Some(g) = gun(b, i) else { return };
         if !b.actors()[j].is_enemy() {
@@ -201,7 +216,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
         if g.skill == 1
             && b.actors()[i].active
-            && d.is_attack
+            && d.is_attack()
             && g.scale > 0.
             && g.scale != 1.
             && g.prob > 0.
@@ -213,33 +228,21 @@ pub(super) fn install(h: &mut Hooks) {
             && b.actors()[i].active
             && g.front != g.scale
             && g.scale > 0.
-            && d.is_attack
+            && d.is_attack()
             && b.inside_range(i, j, &[[0, 0], [0, 1], [0, 2], [0, 3]])
         {
             d.amount *= g.front / g.scale;
         }
-        if g.arc > 0.
-            && g.arc != 1.
-            && (d.is_attack || d.tags.contains(&"bgsnow:precis"))
-            && b.inside_range(
-                i,
-                j,
-                &std::array::from_fn::<_, 21, _>(|col| [0, col as i32]),
-            )
-        {
-            d.amount *= g.arc;
-            d.can_dodge = false;
-        }
     });
-    h.on_damaged.on(0, false, |b, source, j, kind, _, _, _| {
-        let Some(i) = source else { return };
+    h.on_damage_hit.from_kit::<(Gun, Typewriter)>(0, false, |b, j, d| {
+        let Some(i) = d.source else { return };
         let a = &b.actors()[i];
         let Some((_, t)) = a.unit_config::<(Gun, Typewriter)>() else {
             return;
         };
         if t.cut <= 0.
             || t.duration <= 0.
-            || kind == DamageType::Element
+            || d.kind == DamageType::Element
             || !b.actors()[j].is_enemy()
             || b.actors()[j].hp() <= 0.
         {

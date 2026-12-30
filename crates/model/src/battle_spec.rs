@@ -21,14 +21,14 @@ pub fn resolved_unit_bonds(definition: &Value) -> Option<&Vec<Value>> {
 }
 
 pub const TOP: &[&str] = &[
-    // The battle ignores v, battleId, fieldId, round and bossId. waveId matters only
-    // to final-encounter content. version is checked when the data is loaded.
     "v",
     "battleId",
     "fieldId",
     "round",
     "bossId",
+    // Selects route previews for spawn timing and the wave's boss branches.
     "waveId",
+    // The caller checks this against the loaded season.
     "version",
     "kind",
     "seed",
@@ -54,7 +54,7 @@ pub const FLAGS: &[&str] = &[
     "enemyScale",
 ];
 pub const PLAYER: &[&str] = &[
-    // seat does not affect the battle.
+    // Determines normal battle offsets and identifies participants and their map commands.
     "seat",
     "playerId",
     "side",
@@ -63,9 +63,9 @@ pub const PLAYER: &[&str] = &[
     "coords",
     "deploymentOrderSorted",
     "units",
+    "commandReserves",
     "commandEffectId",
     "commandMarks",
-    "commandReserves",
     "bondEffectOverrides",
     "bonds",
     "bandId",
@@ -92,7 +92,7 @@ pub const UNIT: &[&str] = &[
     "cultivate",
     "carryState",
     "ownerUid",
-    "commandReserveFor",
+    "isInBattle",
     "commandLayerCapBonus",
 ];
 pub const SPAWN: &[&str] = &[
@@ -167,7 +167,7 @@ pub const MARK: &[&str] = &[
 
 /// Nested records consumed by the boss and cross-field implementations.
 pub const BOSS: &[&str] = &["poolHp", "poolMax", "firstGroup"];
-const CARRY_STATE: &[&str] = &["down", "hpPct", "sp"];
+const CARRY_STATE: &[&str] = &["down", "hpPct", "sp", "respawnProgress"];
 
 /// One unit's state carried from one battle phase to the next.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -175,6 +175,8 @@ pub struct CarryState {
     pub down: bool,
     pub hp_pct: Option<f64>,
     pub sp: Option<f64>,
+    /// How much of the redeployment time a downed operator has waited, 0 to 1.
+    pub respawn_progress: Option<f64>,
 }
 
 impl CarryState {
@@ -208,6 +210,7 @@ impl CarryState {
             down: value["down"] == true,
             hp_pct: number("hpPct")?,
             sp: number("sp")?,
+            respawn_progress: number("respawnProgress")?,
         })
     }
 }
@@ -271,7 +274,8 @@ mod tests {
             Ok(CarryState {
                 down: true,
                 hp_pct: Some(0.002),
-                sp: Some(0.)
+                sp: Some(0.),
+                respawn_progress: None
             })
         );
         assert!(CarryState::parse(&json!({"hpPct": "0.5"})).is_err());

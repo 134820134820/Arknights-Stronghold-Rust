@@ -1,9 +1,15 @@
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::*;
-use simcore_engine::engine::{Attr, Battle, DamageEvent, Flag, PushDirection, StatusEvent};
+use simcore_engine::engine::{
+    Actor, AttackType, Attr, Battle, Buff, DamageEvent, Flag, HealOptions, PushDirection,
+    StatusEvent,
+};
 use simcore_model::{grid::Tile, math::hypot};
 use std::collections::BTreeMap;
 
 const ICE: &str = "token_10058_sbell2_icetgt";
+const DOT: &str = "sbell2:dot";
 const PLUS: [Tile; 5] = [(0, 0), (1, 0), (0, -1), (0, 1), (-1, 0)];
 pub(super) const SKILLS: &[&str] = &["skchr_sbell2_1", "skchr_sbell2_2", "skchr_sbell2_3"];
 
@@ -33,11 +39,22 @@ struct Config {
 #[derive(Default, Debug)]
 struct Snow {
     tiles: BTreeMap<Tile, i32>,
-    last: BTreeMap<usize, Tile>,
-    acc: f64,
-    dot_acc: f64,
+    /// When each tile was first covered.
+    since: BTreeMap<Tile, f64>,
+    acc: Beat,
+    skill_acc: Beat,
     spread: Option<i32>,
+    forward_left: i32,
+    forward_time: Beat,
+    propagated: Vec<Tile>,
     blessed: bool,
+}
+
+/// Only the first snow on a tile damages and slows an enemy and wears away under it.
+#[derive(Copy, Clone, Debug)]
+struct Underfoot {
+    tile: Tile,
+    by: Option<(usize, u32)>,
 }
 
 pub(super) fn configure(
@@ -134,54 +151,93 @@ fn add_snow(b: &mut Battle, i: usize, p: Tile, c: Config) -> bool {
     if !b.battlefield().ground_terrain(p) || ice(b, i).is_some_and(|j| b.actors()[j].tile() == p) {
         return false;
     }
+    let now = b.time();
     let field = snow(b, i);
     let cur = field.tiles.get(&p).copied().unwrap_or(0);
-    let spread = field.spread;
     if cur >= c.max {
-        let Some(left) = spread else { return false };
-        if freeze_tile(b, i, p) {
-            return true;
-        }
-        if left <= 0 {
-            return false;
-        }
-        let next = [(0, 1), (1, 0), (0, -1), (-1, 0)]
-            .map(|(r, col)| (p.0 + r, p.1 + col))
-            .into_iter()
-            .filter(|&q| b.battlefield().ground_terrain(q))
-            .map(|q| {
-                (
-                    q,
-                    b.actors()[i]
-                        .content()
-                        .get::<Snow>()
-                        .and_then(|s| s.tiles.get(&q))
-                        .copied()
-                        .unwrap_or(0),
-                )
-            })
-            .filter(|&(_, layers)| layers < c.max)
-            .min_by_key(|&(_, layers)| layers);
-        let Some((q, _)) = next else { return false };
-        snow(b, i).spread = Some(left - 1);
-        return add_snow(b, i, q, c);
+        return false;
     }
     field.tiles.insert(p, cur + 1);
-    if spread.is_some() && cur + 1 >= c.max {
-        freeze_tile(b, i, p);
+    if cur == 0 {
+        field.since.insert(p, now);
+        for j in 0..b.actors().len() {
+            let e = &b.actors()[j];
+            if e.is_enemy() && e.alive && !e.hidden && e.tile() == p {
+                step(b, j);
+                if treads(b, j).is_none() {
+                    enter(b, j, p);
+                }
+            }
+        }
     }
     true
 }
 
-// Talent 1: lays snow on every tile of her range.
+fn nearest_first((r, c): Tile, tiles: BTreeMap<Tile, i32>) -> Vec<(Tile, i32)> {
+    let mut tiles: Vec<_> = tiles.into_iter().collect();
+    tiles.sort_by_key(|&((y, x), _)| (y - r).abs() + (x - c).abs());
+    tiles
+}
+
+// Each pulse expands from a single snapshot. Only new tiles outside attack range consume slots.
+fn spread_outward(b: &mut Battle, i: usize, c: Config, range: &[Tile], limit: i32) {
+    let field = snow(b, i);
+    let mut left = limit - field.tiles.keys().filter(|p| !range.contains(p)).count() as i32;
+    let mut contributions = BTreeMap::<Tile, i32>::new();
+    for (&(r, col), &layers) in &field.tiles {
+        if layers >= c.max {
+            for &(dr, dc) in &PLUS[1..] {
+                *contributions.entry((r + dr, col + dc)).or_default() += 1;
+            }
+        }
+    }
+    for (p, count) in nearest_first(b.actors()[i].tile(), contributions) {
+        let new_outside = !range.contains(&p) && !snow(b, i).tiles.contains_key(&p);
+        if new_outside && left <= 0 {
+            continue;
+        }
+        for layer in 0..count {
+            if !add_snow(b, i, p, c) {
+                break;
+            }
+            if layer == 0 && new_outside {
+                left -= 1;
+            }
+        }
+    }
+}
+
 fn lay(b: &mut Battle, i: usize, c: Config) {
-    for p in b.range_tiles_of(i).collect::<Vec<_>>() {
+    let range = b.range_tiles_of(i).collect::<Vec<_>>();
+    if let Some(limit) = snow(b, i).spread {
+        spread_outward(b, i, c, &range, limit);
+        let full: Vec<_> = snow(b, i).tiles.iter()
+            .filter_map(|(&p, &n)| (n >= c.max).then_some(p))
+            .collect();
+        for p in full {
+            freeze_tile(b, i, p);
+        }
+    }
+    for p in range {
         add_snow(b, i, p, c);
     }
 }
 
-fn damage(b: &mut Battle, i: usize, j: usize, scale: f64, skill: bool, tags: &[&'static str]) {
-    let mut d = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].s.atk * scale);
+fn damage(
+    b: &mut Battle,
+    i: usize,
+    j: usize,
+    scale: f64,
+    attack_type: AttackType,
+    skill: bool,
+    tags: &[&'static str],
+    path: DamagePath,
+) {
+    let mut d = DamageEvent::classified(
+        Some(i), DamageType::Arts, b.actors()[i].s.atk * scale,
+        path,
+        attack_type,
+    );
     d.is_skill = skill;
     d.tags.extend_from_slice(tags);
     b.deal_damage(j, d);
@@ -189,96 +245,116 @@ fn damage(b: &mut Battle, i: usize, j: usize, scale: f64, skill: bool, tags: &[&
 
 /// Snow slows an enemy by its layers while she is up and it stands on it.
 fn hold_snow(b: &mut Battle, i: usize, c: Config) {
-    if c.slow == 0. {
+    if c.slow == 0. && c.dot <= 0. {
         return;
     }
-    let up = b.actors()[i].alive && !b.actors()[i].hidden;
-    let tiles = if up { snow(b, i).tiles.clone() } else { BTreeMap::new() };
     let all = 0..b.actors().len();
+    let layers = |b: &Battle, j: usize| {
+        let e = &b.actors()[j];
+        if !e.is_enemy() || !e.alive || e.hidden || !snowed(e) || treads(b, j) != Some(i) {
+            return None;
+        }
+        b.actors()[i].content().get::<Snow>()?.tiles.get(&e.tile()).copied()
+    };
+    if c.kind == 2 && c.dot > 0. {
+        b.lease_aura(all.clone(), DOT, Some(DOT), Some(i), |b, j| layers(b, j).is_some(), || {
+            let mut buff = Buff::new(DOT, Value::Null);
+            buff.source = Some(i);
+            buff.ticker = Some(Cadence::delayed(1.).ticker(c.dot, |b, j, buff| {
+                if let (Some(i), Some(clock)) = (buff.source, buff.ticker)
+                    && b.actors()[i].is_alive() && b.actors()[i].active
+                {
+                    damage(b, i, j, clock.data, AttackType::Buff, true, &["skill", "snow"], DamagePath::NotApplicable);
+                }
+            }));
+            buff
+        });
+    }
     b.lease_strongest_by(
         all,
         "sbell2:snow",
         i,
-        |b, j| {
-            let e = &b.actors()[j];
-            if !e.is_enemy() || !e.alive || e.hidden {
-                return None;
-            }
-            tiles.get(&e.tile()).map(|&layers| f64::from(layers))
-        },
+        |b, j| layers(b, j).map(f64::from),
         |_, _, layers| serde_json::json!({"moveMul": (1. + c.slow * layers).max(0.)}),
     );
 }
 
-// Talent 1, every tick.
+fn snowed(e: &Actor) -> bool {
+    !e.is_flying() && !e.flag(Flag::Untargetable) && !e.flag(Flag::Invulnerable) && !e.stealthed()
+}
+
+/// Whose snow enemy `j` treads.
+fn treads(b: &Battle, j: usize) -> Option<usize> {
+    let (i, deployment) = b.actors()[j].content().get::<Underfoot>()?.by?;
+    let a = &b.actors()[i];
+    (a.alive && !a.hidden && a.deployment() == deployment).then_some(i)
+}
+
+fn step(b: &mut Battle, j: usize) {
+    let to = b.actors()[j].tile();
+    let from = b.actors()[j].content().get::<Underfoot>().map(|u| u.tile);
+    if from == Some(to) {
+        return;
+    }
+    if let Some(q) = from
+        && let Some(i) = treads(b, j)
+        && snowed(&b.actors()[j])
+        && snow(b, i).tiles.remove(&q).is_some()
+        && snow(b, i).spread.is_some()
+    {
+        let cold = b.actors()[i].unit_config::<Config>().unwrap().skill_cold;
+        if cold > 0. {
+            b.apply_status(Some(i), j, StatusEvent::new(Status::Cold, cold));
+        }
+    }
+    b.actor_mut(j).remove(DOT);
+    enter(b, j, to);
+}
+
+fn enter(b: &mut Battle, j: usize, to: Tile) {
+    let covered = |(i, a): (usize, &Actor)| {
+        let field = a.content().get::<Snow>().filter(|s| s.tiles.contains_key(&to))?;
+        (a.alive && !a.hidden).then(|| (i, a.deployment(), field.since[&to]))
+    };
+    let first = b.actors().iter().enumerate().filter_map(covered).min_by(|x, y| x.2.total_cmp(&y.2));
+    let by = first.map(|(i, deployment, _)| (i, deployment));
+    b.actor_mut(j).content_mut().insert(Underfoot { tile: to, by });
+    let Some((i, _)) = by else { return };
+    let scale = b.actors()[i].unit_config::<Config>().unwrap().damage;
+    if scale > 0. && b.actors()[j].alive && snowed(&b.actors()[j]) {
+        damage(b, i, j, scale, AttackType::Normal, false, &["talent", "snow"], DamagePath::NotApplicable);
+    }
+}
+
 fn snow_tick(b: &mut Battle, i: usize, c: Config) {
     let dt = b.dt();
-    let interval = if b.actors()[i].active {
-        c.active_interval
-    } else {
-        c.interval
-    };
+    // The S3 override suspends the normal trigger without consuming its progress.
+    let skill = c.kind == 3 && b.actors()[i].active;
     let field = snow(b, i);
-    field.acc += dt;
-    if field.acc + 1e-9 >= interval {
-        field.acc = 0.;
+    if field.forward_left > 0 {
+        if field.forward_time.advance(dt, Cadence::delayed(0.25)) {
+            field.forward_left -= 1;
+            snow_forward(b, i, c);
+        }
+    }
+    let field = snow(b, i);
+    let (acc, interval) = if skill {
+        (&mut field.skill_acc, c.active_interval)
+    } else {
+        (&mut field.acc, c.interval)
+    };
+    if acc.advance(dt, Cadence::delayed(interval)) {
         lay(b, i, c);
     }
     if snow(b, i).tiles.is_empty() {
         return;
     }
-    let active = snow(b, i).spread.is_some();
     for j in 0.. {
         let Some(e) = b.actors().get(j) else { break };
         if !e.is_enemy() || !e.alive || e.hidden {
             continue;
         }
-        let p = e.tile();
-        let field = snow(b, i);
-        if field.last.get(&j) != Some(&p) {
-            let prev = field.last.insert(j, p);
-            let had = prev.is_some_and(|q| {
-                !b.actors()[j].is_flying() && snow(b, i).tiles.remove(&q).is_some()
-            });
-            if !b.actors()[j].is_flying() && snow(b, i).tiles.contains_key(&p) && c.damage > 0. {
-                damage(b, i, j, c.damage, false, &["talent", "snow"]);
-            }
-            if active
-                && had
-                && !snow(b, i).tiles.contains_key(&p)
-                && b.actors()[j].alive
-                && c.skill_cold > 0.
-            {
-                b.apply_status(Some(i), j, StatusEvent::new(Status::Cold, c.skill_cold));
-            }
-        }
-    }
-    let field = snow(b, i);
-    if !active || c.dot <= 0. {
-        field.dot_acc = 0.;
-        return;
-    }
-    field.dot_acc += dt;
-    if field.dot_acc + 1e-9 < 1. {
-        return;
-    }
-    field.dot_acc -= 1.;
-    let keys = field
-        .tiles
-        .keys()
-        .map(|(r, c)| (r * 21 + c) as u16)
-        .collect::<Vec<_>>();
-    for j in 0.. {
-        let Some(e) = b.actors().get(j) else { break };
-        let hit = if e.enemy_shape().is_some() {
-            b.body_in_keys(j, &keys)
-        } else {
-            let (r, col) = e.tile();
-            keys.contains(&((r * 21 + col) as u16))
-        };
-        if e.is_enemy() && e.alive && !e.hidden && !e.is_flying() && hit {
-            damage(b, i, j, c.dot, true, &["skill", "snow"]);
-        }
+        step(b, j);
     }
 }
 
@@ -312,32 +388,37 @@ fn lure_goal(b: &mut Battle, i: usize, j: usize) -> Option<Tile> {
 // the cast's start.
 fn frost_nova(b: &mut Battle, i: usize, c: Config) {
     for j in b.range_targets_in_index_order(i, false) {
-        damage(b, i, j, c.scale, true, &["skill"]);
-        if b.actors()[j].alive {
-            if c.skill_cold > 0. {
-                b.apply_status(Some(i), j, StatusEvent::new(Status::Cold, c.skill_cold));
-            }
-            if !b.actors()[j].is_flying() {
-                b.push_enemy(i, j, c.force, PushDirection::FixedFacing, false);
-            }
+        if c.skill_cold > 0. {
+            b.apply_status(Some(i), j, StatusEvent::new(Status::Cold, c.skill_cold));
         }
+        if !b.actors()[j].is_flying() {
+            b.push_enemy(i, j, c.force, PushDirection::FixedFacing, false);
+        }
+        damage(b, i, j, c.scale, AttackType::Normal, true, &["skill"], DamagePath::Melee);
     }
 }
 
 fn snow_forward(b: &mut Battle, i: usize, c: Config) {
-    let (fr, fc) = match b.actors()[i].dir.as_str() {
-        "UP" => (1, 0),
-        "DOWN" => (-1, 0),
-        "LEFT" => (0, -1),
-        _ => (0, 1),
-    };
-    let (r, col) = b.actors()[i].tile();
-    for d in 1..=c.forward {
-        let p = (r + d * fr, col + d * fc);
-        if !b.battlefield().inside(p) {
-            break;
+    let a = &b.actors()[i];
+    let (r, col) = a.tile();
+    let (fr, fc) = a.front_tile();
+    let range = b.range_tiles_of(i).collect::<Vec<_>>();
+    let field = snow(b, i);
+    let wave: Vec<_> = field.tiles.iter()
+        .filter(|(p, _)| range.contains(p) || field.propagated.contains(p))
+        .map(|(&(y, x), &n)| ((y + fr - r, x + fc - col), n))
+        .collect();
+    for (p, layers) in wave {
+        let cur = snow(b, i).tiles.get(&p).copied().unwrap_or(0);
+        for _ in cur..layers {
+            if !add_snow(b, i, p, c) {
+                break;
+            }
         }
-        add_snow(b, i, p, c);
+        let field = snow(b, i);
+        if field.tiles.contains_key(&p) && !field.propagated.contains(&p) {
+            field.propagated.push(p);
+        }
     }
 }
 
@@ -361,8 +442,7 @@ fn install_sbell(b: &mut Battle, unit: usize) {
         }
         let c = *b.actors()[i].unit_config::<Config>().unwrap();
         let s = snow(b, i);
-        s.tiles.clear();
-        s.acc = 0.;
+        *s = Snow::default();
         if c.first {
             lay(b, i, c);
         }
@@ -376,18 +456,12 @@ fn install_sbell(b: &mut Battle, unit: usize) {
         }
         hold_snow(b, i, c);
     });
-    h.on_deploy.on_owned(unit, 0, false, |b, i, _| {
-        if b.hook_owner() == Some(i) {
-            snow(b, i).blessed = false;
-        }
-    });
-    h.on_damage_taken.on_owned(unit, 0, false, |b, i, d, _| {
+    h.on_damage_landing.to_unit(unit, 0, false, |b, i, d, _| {
         if b.hook_owner() != Some(i) {
             return;
         }
         let c = *b.actors()[i].unit_config::<Config>().unwrap();
-        if d.kind != DamageType::Element && c.cold > 0. {
-            // An untargetable, invulnerable or invisible attacker is not chilled.
+        if c.cold > 0. {
             if let Some(j) = d.source.filter(|&j| {
                 let e = &b.actors()[j];
                 e.is_enemy()
@@ -401,18 +475,22 @@ fn install_sbell(b: &mut Battle, unit: usize) {
         }
     });
     h.on_fatal
-        .on_owned(unit, -50, false, |b, i, _, _, prevented| {
+        .on_owned(unit, fatal_order::TALENT, false, |b, i, _, _, outcome| {
             if b.hook_owner() != Some(i) {
                 return;
             }
             let c = *b.actors()[i].unit_config::<Config>().unwrap();
-            if *prevented || snow(b, i).blessed {
+            if !outcome.is_lethal() || snow(b, i).blessed {
                 return;
             }
-            *prevented = true;
+            outcome.hold();
             snow(b, i).blessed = true;
-            let hp = (b.actors()[i].max_hp() * c.revive).max(1.);
-            b.actor_mut(i).set_current_hp(hp);
+            b.actor_mut(i).set_current_hp(1.);
+            let hp = b.actors()[i].max_hp() * c.revive;
+            b.heal_with_options(i, i, hp, HealOptions {
+                ignore_heal_free: true,
+                ..HealOptions::SELF
+            });
             if c.self_freeze > 0. {
                 let mut e = StatusEvent::new(Status::Freeze, c.self_freeze);
                 e.force = true;
@@ -420,7 +498,7 @@ fn install_sbell(b: &mut Battle, unit: usize) {
             }
             if c.freeze > 0. {
                 for j in b.range_targets_in_index_order(i, false) {
-                    b.apply_status(Some(i), j, StatusEvent::new(Status::Freeze, c.freeze));
+                    b.apply_status(Some(i), j, StatusEvent::own(Status::Freeze, c.freeze));
                 }
             }
         });
@@ -428,9 +506,19 @@ fn install_sbell(b: &mut Battle, unit: usize) {
         if b.hook_owner() == Some(i) {
             let c = *b.actors()[i].unit_config::<Config>().unwrap();
             match c.kind {
-                1 => snow_forward(b, i, c),
-                2 => snow(b, i).spread = Some(c.spread), // S2 start
-                3 if c.lure > 0. => lure(b, i, c),
+                1 => {
+                    let field = snow(b, i);
+                    field.forward_left = c.forward;
+                    field.forward_time.reset();
+                    field.propagated.clear();
+                }
+                2 => snow(b, i).spread = Some(c.spread),
+                3 => {
+                    snow(b, i).skill_acc.reset();
+                    if c.lure > 0. {
+                        lure(b, i, c);
+                    }
+                }
                 _ => {}
             }
         }
@@ -443,6 +531,15 @@ fn install_sbell(b: &mut Battle, unit: usize) {
             }
         }
     });
+    if c.kind == 3 {
+        h.on_before_skill_cleanup.on_owned(unit, 0, false, |b, i| {
+            if b.hook_owner() == Some(i) {
+                for j in 0..b.actors().len() {
+                    b.end_status(j, Status::Attract, i);
+                }
+            }
+        });
+    }
     if c.kind == 2 {
         h.on_skill_end.on_owned(unit, 0, false, |b, i, _| {
             if b.hook_owner() == Some(i) {
@@ -461,5 +558,15 @@ fn install_sbell(b: &mut Battle, unit: usize) {
             let mul = 1. + c.module * n.min(c.module_cap);
             b.hold_stats(i, "sbell2:heart", (n > 0.).then(|| [(Attr::DmgDealtMul, mul)]));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn outer_slots_go_to_the_nearest_tiles_first() {
+        let tiles = [((5, 9), 1), ((8, 4), 1), ((9, 6), 2), ((9, 3), 1), ((10, 5), 1)];
+        let order: Vec<_> = super::nearest_first((9, 5), tiles.into()).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(order, [(9, 6), (10, 5), (8, 4), (9, 3), (5, 9)]);
     }
 }

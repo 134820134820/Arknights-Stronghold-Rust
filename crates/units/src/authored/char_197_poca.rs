@@ -1,8 +1,6 @@
-// 早露.
+use simcore_engine::engine::Cadence;
 use super::*;
-use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag};
-use simcore_model::math::hypot;
+use simcore_engine::engine::{Actor, Battle, DamageEvent, Flag, StatusEvent};
 
 const S1: &str = "skcom_atk_up[3]";
 const S2: &str = "skchr_poca_2";
@@ -10,7 +8,8 @@ const S3: &str = "skchr_poca_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const STUDENT: &str = "talent:poca:students";
 const DRIVE: &str = "talent:poca:studentSkills";
-/// 乌萨斯学生自治团, as `leto::is_student`.
+const DRIVE_STEP: &str = "poca:driveStep";
+const DRIVE_CAP: &str = "poca:driveCap";
 const STUDENTS: &[&str] = &[
     "char_196_sunbr",
     "char_115_headbr",
@@ -24,14 +23,8 @@ const STUDENTS: &[&str] = &[
 #[derive(Clone, Copy, Debug)]
 struct Poca {
     heavy_at: f64,
-    heavy_scale: f64,
     penetration: f64,
     extra: f64,
-    drive_step: f64,
-    drive_cap: f64,
-    distance_bonus: f64,
-    distance_min: f64,
-    distance_max: f64,
     interval: f64,
     links: usize,
     strikes: usize,
@@ -41,7 +34,6 @@ struct Poca {
 struct Avalanche {
     cast: u64,
     targets: Vec<usize>,
-    left: usize,
 }
 
 pub(super) fn configure(
@@ -53,7 +45,6 @@ pub(super) fn configure(
     let t0 = &d["namedTalents"][0]["bb"];
     let t1 = &d["namedTalents"][1]["bb"];
     let module = &d["moduleTalents"];
-    let trait_bb = &d["traitBb"];
     let interval = n(bb, "hit_interval", 1.).max(0.1);
     skill.kind = SkillKind::Duration;
     push_mod(&mut skill.mods, "atkPct", n(bb, "atk", 0.));
@@ -70,24 +61,22 @@ pub(super) fn configure(
         unit.talents.push(Talent::RosterPermanent {
             key: STUDENT.into(),
             mods: vec![("atkPct".into(), student_atk)],
-            covers: |id, _| STUDENTS.contains(&id),
+            covers: |id, _, _| STUDENTS.contains(&id),
             sourced: false,
+            at_least: 0,
+            adds: false,
         });
+    }
+    let step = n(module, "init_atk", 0.);
+    if step > 0. {
+        for (key, value) in [(DRIVE_STEP, step), (DRIVE_CAP, n(module, "max_atk", f64::INFINITY))] {
+            unit.talents.push(Talent::RosterValue { key, value, covers: |id, _, _| STUDENTS.contains(&id) });
+        }
     }
     unit.kit_config = Some(std::sync::Arc::new(Poca {
         heavy_at: n(t0, "value", 3.),
-        heavy_scale: if d["moduleActive"] == true {
-            n(t0, "atk_scale", 1.)
-        } else {
-            1.
-        },
         penetration: n(t0, "def_penetrate", 0.),
         extra: n(t0, "extra_atk_scale", 0.),
-        drive_step: n(module, "init_atk", 0.),
-        drive_cap: n(module, "max_atk", f64::INFINITY),
-        distance_bonus: n(trait_bb, "damage_scale", 0.),
-        distance_min: n(trait_bb, "min_dist", 1.),
-        distance_max: n(trait_bb, "max_dist", 4.5),
         interval,
         links: n(bb, "max_target", 3.).floor().max(1.) as usize,
         strikes: (n(bb, "hit_duration", skill.duration) / interval)
@@ -101,51 +90,16 @@ fn heavy(a: &Actor, c: Poca) -> bool {
     a.is_enemy() && a.mass() >= c.heavy_at
 }
 
-/// Count this player's student-group
-/// operators using a skill.
-fn team(b: &Battle, i: usize) -> Vec<usize> {
-    let seat = b.actors()[i].field_seat();
-    b.actors()
-        .iter()
-        .enumerate()
-        .filter(|(_, ally)| {
-            ally.is_operator()
-                && ally.field_seat() == seat
-                && ally
-                    .unit_content()
-                    .is_some_and(|unit| is_student(&unit.character_id))
-        })
-        .map(|(j, _)| j)
-        .collect()
-}
-
-fn drive(b: &mut Battle, i: usize, c: Poca) {
-    let team = team(b, i);
-    let busy = team
-        .iter()
-        .filter(|&&j| {
-            let a = &b.actors()[j];
-            a.is_alive()
-                && a.active
-                && a.skill_definition()
-                    .is_some_and(|s| s.kind != SkillKind::Passive)
-        })
-        .count();
-    let amount = (c.drive_step * busy as f64).min(c.drive_cap);
-    for j in team {
-        let a = b.actor_mut(j);
-        let held = a.buffs().iter().find(|buff| buff.key == DRIVE);
-        if amount <= 0. {
-            if held.is_some() {
-                a.remove(DRIVE);
-            }
-        } else if held.is_none_or(|buff| n(buff.mods(), "atkPct", 0.) != amount) {
-            let mut buff = Buff::new(DRIVE, json!({"atkPct":amount}));
-            buff.source = Some(i);
-            buff.persist = true;
-            a.put(buff);
-        }
-    }
+fn drive(b: &mut Battle, i: usize) {
+    let Some(step) = b.roster_value(i, DRIVE_STEP) else { return };
+    let Some(cap) = b.roster_value(i, DRIVE_CAP) else { return };
+    let busy = b.ally_indices().filter(|&j| {
+        let a = &b.actors()[j];
+        a.is_alive() && a.active && a.skill_definition().is_some_and(|s| s.kind != SkillKind::Passive)
+            && b.roster_value(j, DRIVE_STEP).is_some()
+    }).count();
+    let amount = (step * busy as f64).min(cap);
+    b.hold_stats(i, DRIVE, (amount > 0.).then_some([(simcore_engine::engine::Attr::AtkPct, amount)]));
 }
 
 fn link_broken(a: &Actor) -> bool {
@@ -153,93 +107,54 @@ fn link_broken(a: &Actor) -> bool {
 }
 
 fn unbind(b: &mut Battle, i: usize, j: usize) {
-    let a = b.actor_mut(j);
-    if let Some(seq) = a
-        .buffs()
-        .iter()
-        .find(|buff| buff.key == "bind" && buff.source == Some(i))
-        .map(|buff| buff.seq)
-    {
-        a.remove_by_seq(seq);
-    }
+    b.end_status(j, Status::Bind, i);
 }
 
-fn strike(b: &mut Battle, i: usize, cast: u64) -> bool {
+fn strike(b: &mut Battle, i: usize, j: usize, cast: u64) -> bool {
     let a = &b.actors()[i];
-    let Some(links) = a
-        .content()
-        .get::<Avalanche>()
-        .filter(|links| a.active && links.cast == cast && links.left > 0)
-    else {
+    if !a.active
+        || !a.is_alive()
+        || a.flag(Flag::Stun)
+        || a.flag(Flag::Silence)
+        || link_broken(&b.actors()[j])
+        || !a
+            .content()
+            .get::<Avalanche>()
+            .is_some_and(|s| s.cast == cast && s.targets.contains(&j))
+    {
         return false;
-    };
-    let targets: Vec<_> = links
-        .targets
-        .iter()
-        .copied()
-        .filter(|&j| !link_broken(&b.actors()[j]))
-        .collect();
-    if a.is_alive() && !a.is_hidden() && !a.flag(Flag::Stun) && !targets.is_empty() {
-        if let Some(links) = b.actor_mut(i).content_mut().get_mut::<Avalanche>() {
-            links.left -= 1;
-        }
-        b.force_attack(i, Some(&targets), false);
     }
+    b.force_attack(i, Some(&[j]), false);
     true
 }
 
 pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
-        let Some(c) = b.actors()[i].unit_config::<Poca>().copied() else {
-            return;
-        };
-        if c.drive_step > 0. {
-            b.hold_aura_on(i, Watch::ALLIES, move |b| drive(b, i, c));
-            b.hooks_mut()
-                .on_skill_start
-                .on_owned(i, 0, false, |b, caster, _| {
-                    if let Some(i) = b.hook_owner()
-                        && let Some(config) = b.actors()[i].unit_config::<Poca>().copied()
-                        && team(b, i).contains(&caster)
-                    {
-                        drive(b, i, config);
-                    }
-                });
+        if b.roster_value(i, DRIVE_STEP).is_some() {
+            recheck_on_deploy(b, i, DRIVE, 0.3, drive);
         }
     });
-    h.on_damage_hit.on(0, false, |b, j, hit| {
+    h.on_deploy.on(0, false, |b, i, _| drive(b, i));
+    h.on_skill_start.on(0, false, |b, i, _| drive(b, i));
+    h.on_skill_end.on(0, false, |b, i, _| drive(b, i));
+    h.on_damage_hit.from_kit::<Poca>(0, false, |b, j, hit| {
         let Some(i) = hit.source else { return };
         let Some(c) = b.actors()[i].unit_config::<Poca>().copied() else {
             return;
         };
         let target = &b.actors()[j];
-        if !target.is_enemy() {
-            return;
-        }
         if heavy(target, c) {
             hit.def_ignore_pct += c.penetration;
-            if hit.is_attack {
-                hit.amount *= c.heavy_scale;
-            }
-        }
-        if hit.is_attack && c.distance_bonus > 0. {
-            let source = &b.actors()[i];
-            let distance = hypot(target.x - source.x, target.y - source.y);
-            let scaled = (distance - c.distance_min) / (c.distance_max - c.distance_min).max(1e-6);
-            hit.multiplier *= 1. + c.distance_bonus * scaled.clamp(0., 1.);
         }
     });
-    h.on_damage_taken.on(0, false, |b, j, hit, _| {
-        let Some(i) = hit.source.filter(|_| hit.is_attack) else {
-            return;
-        };
+    h.on_attack_buffs.on(0, false, |b, i, j, _| {
         let Some(c) = b.actors()[i].unit_config::<Poca>().copied() else {
             return;
         };
         let target = &b.actors()[j];
-        if c.extra > 0. && target.is_alive() && target.hp() > 0. && heavy(target, c) {
+        if c.extra > 0. && heavy(target, c) {
             let mut extra =
-                DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack() * c.extra);
+                module_arrow(i, b.actors()[i].attack() * c.extra);
             extra.tags = vec!["talent", "poca:extra"];
             b.deal_damage(j, extra);
         }
@@ -255,7 +170,6 @@ pub(super) fn install(h: &mut Hooks) {
             b.current_range_targets(i, true, false, Some(TargetPriority::Heaviest), c.links);
         let state = b.actor_mut(i).content_mut().get_or_default::<Avalanche>();
         state.cast += 1;
-        state.left = c.strikes;
         state.targets = targets;
     });
     // S3 chooses its targets at the start of the cast; the binding and the strikes begin at the spell point.
@@ -271,20 +185,29 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let cast = state.cast;
         for j in state.targets.clone() {
-            if !link_broken(&b.actors()[j]) {
-                b.status(i, j, Status::Bind, skill.duration);
+            if link_broken(&b.actors()[j]) {
+                continue;
             }
+            let speed = simcore_model::projectile_flight::flight("projectile_chr_poca_s3").speed;
+            b.linked_projectile(i, j, speed, move |b, i, j, _| {
+                let a = &b.actors()[i];
+                if !a.active || a.cannot_use_abilities() || a.flag(Flag::Silence)
+                    || !a.content().get::<Avalanche>().is_some_and(|s| s.cast == cast)
+                {
+                    return;
+                }
+                b.apply_status(Some(i), j, StatusEvent::own(Status::Bind, a.time_left()));
+                if strike(b, i, j, cast) && c.strikes > 1 {
+                    let mut remaining = c.strikes - 1;
+                    b.schedule_periodic(Cadence::delayed(c.interval), Some(i), move |b| {
+                        remaining -= 1;
+                        strike(b, i, j, cast) && remaining > 0
+                    });
+                }
+            });
         }
-        b.after_effect(0., false, move |b| {
-            if strike(b, i, cast) {
-                b.every_owned_effect(i, c.interval, false, move |b| strike(b, i, cast));
-            }
-        });
     });
-    h.on_skill_tick.on(0, false, |b, i, skill| {
-        if skill.id != S3 {
-            return;
-        }
+    h.on_skill_tick.when(|_, k| k.id == S3, |b, i, _| {
         let a = &b.actors()[i];
         if a.flag(Flag::Stun) || a.flag(Flag::Silence) {
             b.end_skill(i);
@@ -317,4 +240,23 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
+}
+
+fn module_arrow(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::Phys,
+        amount,
+        DamagePath::Ranged,
+        AttackType::Normal,
+    )
+}
+
+#[test]
+fn module_arrow_classification() {
+    let hit = module_arrow(1, 10.);
+    assert_eq!(
+        (hit.kind, hit.path, hit.attack_type),
+        (DamageType::Phys, DamagePath::Ranged, AttackType::Normal),
+    );
 }

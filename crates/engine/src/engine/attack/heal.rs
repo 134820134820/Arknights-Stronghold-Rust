@@ -66,7 +66,16 @@ impl Battle {
         if !t.alive {
             return 0.0;
         }
-        let actual = x.min(t.s.hp - t.hp.get()).max(0.);
+        let mut delta = x;
+        self.on_hp_delta(j, &mut delta);
+        let actual = self.restore_hp(source, j, delta);
+        self.notify_heal_modifier(source, j, x, actual, options);
+        actual
+    }
+
+    fn restore_hp(&mut self, source: Option<usize>, j: usize, delta: f64) -> f64 {
+        let t = &mut self.actors[j];
+        let actual = delta.min(t.s.hp - t.hp.get()).max(0.);
         t.put_hp(t.s.hp.min(t.hp.get() + actual));
         if let Some(i) = source {
             self.actors[i].healed += actual;
@@ -74,9 +83,40 @@ impl Battle {
                 self.heal += actual;
             }
         }
-        self.notify_heal_modifier(source, j, x, actual, options);
         actual
     }
+
+    pub(in crate::engine) fn recover_hp(&mut self, i: usize, dt: f64) {
+        self.actors[i].regen_elapsed += dt;
+        loop {
+            let a = &mut self.actors[i];
+            let period = a.s.regen.recip();
+            let elapsed = a.regen_elapsed + TIMER_EPS;
+            if elapsed <= period {
+                break;
+            }
+            let observed = self.hooks.on_heal.observes(a) || self.hooks.on_hp_delta.observes(a);
+            let actual = if observed {
+                a.regen_elapsed -= period;
+                self.heal(i, i, 1., true)
+            } else {
+                let points = (elapsed / period).ceil() - 1.;
+                a.regen_elapsed -= points * period;
+                self.restore_hp(Some(i), i, points)
+            };
+            let a = &self.actors[i];
+            if self.field.players.len() > 1
+                && !a.is_enemy()
+                && let Some(slot) = a.field_owner
+            {
+                self.field.players[slot].settlement.heal += actual;
+            }
+            if !observed || !a.alive || a.s.regen <= 0. {
+                break;
+            }
+        }
+    }
+
     pub(in crate::engine) fn scale_skill_heal(
         &mut self,
         source: Option<usize>,
@@ -102,6 +142,7 @@ impl Battle {
         x: &mut f64,
         opts: HealOptions,
     ) {
+        let now = self.time();
         let t = &mut self.actors[j];
         if !opts.regen && t.alive && t.active && *x > 0.0 {
             if let Some(h) =
@@ -117,16 +158,12 @@ impl Battle {
                         old.set_absorption((old.absorption() + overflow).min(cap));
                     } else {
                         let mut buff = Buff::new(key, Value::Null);
-                        buff.injury.energy_shield = true;
+                        buff.injury.priority = -1000;
                         buff.set_absorption(overflow.min(cap));
                         if h.decay_per_second > 0. {
-                            // The barrier decays in buff order, after any earlier periodic hits.
-                            buff.ticker = Some(BuffTicker {
-                                interval: 0.,
-                                acc: 0.,
-                                data: h.decay_per_second,
-                                tick: Self::decay_heal_barrier,
-                            });
+                            let until_next = 1. - (now - t.deployed_at).rem_euclid(1.);
+                            buff.ticker = Some(Cadence::new(1., First::After(until_next))
+                                .ticker(h.decay_per_second, Self::decay_heal_barrier));
                         }
                         t.put(buff);
                     }
@@ -135,7 +172,6 @@ impl Battle {
         }
     }
     fn decay_heal_barrier(&mut self, i: usize, buff: &Buff) {
-        let dt = self.dt();
         let actor = &mut self.actors[i];
         if actor.active {
             return;
@@ -148,7 +184,7 @@ impl Battle {
         else {
             return;
         };
-        let next = held.absorption() - buff.ticker.map_or(0., |ticker| ticker.data) * dt;
+        let next = held.absorption() - buff.ticker.map_or(0., |ticker| ticker.data);
         if next > 1e-6 {
             held.set_absorption(next);
         } else {

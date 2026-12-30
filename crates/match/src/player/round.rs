@@ -9,6 +9,7 @@ use crate::{
     player_state::{PieceKind, PlayerState},
 };
 use serde_json::{Value, json};
+use simcore_model::unit_content::DECK_TALENTS;
 use std::collections::BTreeMap;
 
 impl Match {
@@ -37,7 +38,7 @@ impl Match {
         self.roll_shop(seat, true);
         // A frozen shop keeps its goods, so it is not a refresh.
         if !self.players[seat].shop.frozen {
-            crate::builtin_meta::roll_next_refresh_free(self, seat);
+            crate::builtin_meta::settle_mira_goods(self, seat);
         }
         let ps = &mut self.players[seat];
         ps.shop.frozen = false;
@@ -169,10 +170,38 @@ impl Match {
         }
         let extra = self.command_battle_input(seat, units);
         input.as_object_mut().unwrap().extend(extra);
-        if self.board_needs_bench(seat) || self.bonds_need_bench(&input) {
+        if self.board_needs_bench(seat)
+            || self.hand_has_deck_talent(seat)
+            || self.deck_has_shu(seat)
+            || self.bonds_need_bench(&input)
+            || self.marks_need_bench(&input)
+        {
             input["bench"] = json!(self.regulation_bench(seat));
         }
         input
+    }
+
+    /// A deck talent works from the hand too.
+    fn hand_has_deck_talent(&self, seat: usize) -> bool {
+        let ps = &self.players[seat];
+        ps.hand
+            .iter()
+            .flatten()
+            .filter(|p| p.kind == PieceKind::Chess)
+            .filter_map(|p| ps.chess(&self.gd, &p.id)?["charId"].as_str())
+            .any(|id| DECK_TALENTS.contains(&id))
+    }
+
+    /// Shu counts the Sui of the whole deck, from the board or from the hand.
+    fn deck_has_shu(&self, seat: usize) -> bool {
+        let ps = &self.players[seat];
+        ps.board
+            .iter()
+            .map(|(_, p)| p)
+            .chain(ps.hand.iter().flatten())
+            .filter(|p| p.kind == PieceKind::Chess)
+            .filter_map(|p| ps.chess(&self.gd, &p.id)?["charId"].as_str())
+            .any(|id| id == "char_2025_shu")
     }
 
     fn board_needs_bench(&self, seat: usize) -> bool {
@@ -192,6 +221,14 @@ impl Match {
                     )
                 )
             })
+    }
+
+    fn marks_need_bench(&self, input: &Value) -> bool {
+        array(&input["commandMarks"])
+            .iter()
+            .filter_map(|mark| self.gd.effect(mark["tag"].as_str()?))
+            .flat_map(|effect| array(&effect["buffs"]))
+            .any(|buff| buff["bbStr"]["key"] == "act3autochess_band22_buff")
     }
 
     /// A six-member Kazimierz or second-direction Egir effect replaces a fallen member with a hand piece.

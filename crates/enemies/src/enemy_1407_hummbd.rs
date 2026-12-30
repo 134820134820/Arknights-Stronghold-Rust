@@ -29,7 +29,7 @@ pub(super) const HOOKS: Hooks = Hooks {
                 || a.is_device()
                 || !a.is_alive()
                 || a.is_hidden()
-                || !a.body_near(x, y, p.radius)
+                || !a.centre_in_circle(x, y, p.radius)
             {
                 continue;
             }

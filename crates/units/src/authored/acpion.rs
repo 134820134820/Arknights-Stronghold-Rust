@@ -1,3 +1,4 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent};
@@ -105,7 +106,11 @@ fn slash(b: &mut Battle, i: usize, target: &mut Option<(usize, u32)>) -> bool {
     };
     let a = &b.actors()[i];
     let c = a.unit_config::<Tulip>().unwrap();
-    let mut hit = DamageEvent::new(Some(i), DamageType::Phys, a.s.atk * c.scale);
+    let mut hit = DamageEvent::classified(
+        Some(i), DamageType::Phys, a.s.atk * c.scale,
+        DamagePath::Melee,
+        AttackType::Normal,
+    );
     hit.is_skill = true;
     hit.def_ignore_pct = c.penetration;
     hit.tags = vec!["skill", "slash"];
@@ -224,7 +229,7 @@ fn install_tulip(b: &mut Battle, owner: usize) {
         if !slash(b, i, &mut target) || left == 0 {
             return;
         }
-        b.every_owned_effect(i, GAP, false, move |b| {
+        b.schedule_periodic(Cadence::delayed(GAP), Some(i), move |b| {
             let a = &b.actors()[i];
             if !a.alive || a.deployment() != deployment || a.cannot_use_abilities() {
                 return false;

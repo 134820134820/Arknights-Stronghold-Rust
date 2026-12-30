@@ -36,7 +36,7 @@ pub(super) fn death(battle: &mut Battle, parent: usize, ability: &EnemyAbility, 
     let Some(&Params { delay, .. }) = ability.config::<Params>() else {
         return;
     };
-    battle.replace_on_tile(parent, delay, 1, 0.1);
+    battle.replace_on_tile(parent, delay, 1, 0.1, false);
 }
 
 pub(super) const HOOKS: Hooks = Hooks {

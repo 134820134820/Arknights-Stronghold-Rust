@@ -1,4 +1,5 @@
 use super::*;
+use simcore_engine::engine::Landing;
 use serde_json::json;
 use simcore_engine::engine::{
     AttackType, Attr, Battle, Buff, DamageEvent, Flag, SkillActivation, SpGainOptions, SpSource,
@@ -110,6 +111,7 @@ pub(super) fn configure(
             s.attack.enabled = true;
             s.attack.can_hit_fly = Some(true);
             s.attack.splash_radius = Some(S3_SPLASH);
+            s.attack.cached_atk = true;
             s.attack.attack_scale = Some(n(bb, "attack@atk_scale_3", 1.));
             Mode::Dawn {
                 probability: n(bb, "attack@prob", 1.),
@@ -119,6 +121,8 @@ pub(super) fn configure(
         }
         _ => return Err("invalid Wiš'adel skill".into()),
     };
+    u.install_owned_hooks = Some(withdraw_tokens_on_exit);
+    u.on_landing = Some(land);
     u.kit_config = Some(std::sync::Arc::new(Kit {
         mode,
         main: n(t0, "attack@main_atk_scale", 1.),
@@ -144,47 +148,41 @@ fn has_hp(b: &Battle, unit: usize) -> bool {
     b.actors()[unit].alive && b.actors()[unit].hp() > 0.
 }
 
-fn mark_key(host: usize) -> String {
-    format!("wisdel:mark:{}", host + 1)
-}
+const MARK: &str = "wisdel:mark";
 
 fn camo_key(token: usize) -> String {
     format!("wisdel:camou:{}", token + 1)
 }
 
-fn marked(b: &Battle, target: usize, key: &str) -> bool {
-    b.actors()[target].buffs.iter().any(|v| v.key == key)
+fn marked(b: &Battle, target: usize) -> bool {
+    b.actors()[target].buff(MARK).is_some()
 }
 
 fn mark(b: &mut Battle, host: usize, target: usize) {
     if !live(b, host) || !b.actors()[target].is_enemy() || !b.actors()[target].alive {
         return;
     }
-    let key = mark_key(host);
-    if !marked(b, target, &key) {
-        let mut buff = Buff::new(&key, Value::Null);
+    if !marked(b, target) {
+        let mut buff = Buff::new(MARK, Value::Null);
         buff.source = Some(host);
         b.actor_mut(target).put(buff);
     }
 }
 
-fn blast(b: &mut Battle, host: usize, target: usize, kit: Kit) {
-    b.actor_mut(target).remove(&mark_key(host));
+fn blast(b: &mut Battle, shot: Landing, target: usize, kit: Kit) {
+    b.actor_mut(target).remove(MARK);
     let centre = b.actors()[target].position();
     // The shock hits enemies whose centre lies within the radius.
     let foes = b.centre_foes_in_radius(centre, kit.bomb_radius);
     for enemy in foes {
-        let a = &b.actors()[host];
-        let mut event = DamageEvent::new(
-            Some(host),
-            DamageType::Phys,
-            a.s.atk * kit.bomb_scale * a.mul(Attr::AtkScaleMul),
-        );
+        let scale = shot.source(b).map_or(1., |i| b.actors()[i].mul(Attr::AtkScaleMul));
+        let mut event = shot.damage(b, DamageType::Phys, kit.bomb_scale * scale, DamagePath::NotApplicable, AttackType::Normal);
+        event.is_skill = false;
         event.off_target = true;
         event.tags.push("wisdel:bomb");
         b.deal_damage(enemy, event);
         if kit.bomb_stun > 0. && has_hp(b, enemy) {
-            b.status(host, enemy, Status::Stun, kit.bomb_stun);
+            shot.status(b, enemy, Status::Stun, kit.bomb_stun);
         }
     }
 }
@@ -274,12 +272,11 @@ fn try_shadow_cast(b: &mut Battle, token: usize, host: usize) {
         TileCoverage::Collider,
         false,
     );
-    let key = mark_key(host);
     b.sort_enemy_targets(token, &mut targets, None);
     let Some(target) = targets
         .iter()
         .copied()
-        .find(|&i| !marked(b, i, &key))
+        .find(|&i| !marked(b, i))
         .or_else(|| targets.first().copied())
     else {
         return;
@@ -290,7 +287,7 @@ fn try_shadow_cast(b: &mut Battle, token: usize, host: usize) {
     b.activate_ready_skill(token, SkillActivation::Explicit);
 }
 
-fn shadow_hit(b: &mut Battle, token: usize, host: usize, kit: Shadow) {
+fn shadow_shot(b: &mut Battle, token: usize, host: usize, kit: Shadow) {
     let target = b
         .actor_mut(token)
         .content_mut()
@@ -298,21 +295,25 @@ fn shadow_hit(b: &mut Battle, token: usize, host: usize, kit: Shadow) {
         .0
         .take();
     if let Some(enemy) = target.filter(|&i| b.actors()[i].alive) {
-        let a = &b.actors()[token];
-        let mut hit = DamageEvent::new(
-            Some(token),
-            DamageType::Arts,
-            a.s.atk * a.mul(Attr::AtkScaleMul),
-        );
-        hit.is_skill = true;
-        hit.tags = vec!["skill", "wisdel:shadow"];
-        b.deal_damage(enemy, hit);
-        if has_hp(b, enemy) {
+        let speed = flight("projectile_chr_wisdel_token").speed;
+        let caster = b.deployed_ref(host);
+        b.linked_projectile(token, enemy, speed, move |b, token, enemy, _| {
+            let a = &b.actors()[token];
+            let mut hit = DamageEvent::classified(
+                Some(token),
+                DamageType::Arts,
+                a.s.atk * a.mul(Attr::AtkScaleMul),
+                DamagePath::Ranged,
+                AttackType::Normal,
+            );
+            hit.is_skill = true;
+            hit.tags = vec!["skill", "wisdel:shadow"];
             if kit.sluggish > 0. {
                 b.status(token, enemy, Status::Sluggish, kit.sluggish);
             }
-            mark(b, host, enemy);
-        }
+            if let Some(host) = caster.live(b) { mark(b, host, enemy); }
+            b.deal_damage(enemy, hit);
+        });
     }
 }
 
@@ -355,11 +356,9 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_death.on(0, false, |b, unit| {
         if cfg(b, unit).is_some() {
-            let key = mark_key(unit);
-            // Includes enemies fallen this tick.
             for i in 0..b.actors().len() {
-                if b.in_enemy_list(i) {
-                    b.actor_mut(i).remove(&key);
+                if b.in_enemy_list(i) && b.actors()[i].buff(MARK).is_some_and(|f| f.source == Some(unit)) {
+                    b.actor_mut(i).remove(MARK);
                 }
             }
         } else if b.actors()[unit].unit_config::<Shadow>().is_some()
@@ -374,14 +373,15 @@ pub(super) fn install(h: &mut Hooks) {
             Some(Mode::Overload { .. }) => {
                 b.actor_mut(unit).content_mut().insert(Overloaded(false))
             }
-            _ => {
-                if let Some(kit) = b.actors()[unit].unit_config::<Shadow>().copied()
-                    && let Some(host) = b.actors()[unit].summon_owner()
-                {
-                    shadow_hit(b, unit, host, kit);
-                }
-            }
+            _ => {}
         });
+    h.on_skill_spell.on(0, false, |b, unit, _| {
+        if let Some(kit) = b.actors()[unit].unit_config::<Shadow>().copied()
+            && let Some(host) = b.actors()[unit].summon_owner()
+        {
+            shadow_shot(b, unit, host, kit);
+        }
+    });
     h.on_skill_end.on(0, false, |b, unit, _| {
         if let Some(kit) = b.actors()[unit].unit_config::<Shadow>().copied()
             && b.actors()[unit].summon_owner().is_some()
@@ -392,7 +392,7 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_skill_tick.on_kit::<Kit>(|b, unit, skill| {
         if cfg(b, unit).is_some_and(|c| matches!(c.mode, Mode::Overload { .. }))
             && !overloaded(b, unit)
-            && b.actors()[unit].time_left <= skill.duration * 0.5 + 1e-9
+            && b.actors()[unit].time_left() <= skill.duration * 0.5 + 1e-9
         {
             b.switch_attack_mode(unit, 2);
             b.actor_mut(unit)
@@ -443,9 +443,8 @@ pub(super) fn install(h: &mut Hooks) {
                 targets.push(pool[(b.rng_draw() * pool.len() as f64).floor() as usize]);
             }
         });
-    // attack@main_atk_scale: the attack's main target only. Splash hits are marked off_target.
-    h.on_damage_hit.on(0, false, |b, _, hit| {
-        if hit.is_attack
+    h.on_damage_hit.from_kit::<Kit>(0, false, |b, _, hit| {
+        if hit.is_attack()
             && hit.attack_type == AttackType::Normal
             && !hit.off_target
             && let Some(c) = hit.source.and_then(|i| cfg(b, i))
@@ -453,7 +452,7 @@ pub(super) fn install(h: &mut Hooks) {
             hit.amount *= c.main;
         }
     });
-    h.on_main_attack_hit.on(0, false, |b, host, target, hit| {
+    h.on_attack_buffs.on(0, false, |b, host, target, hit| {
         if cfg(b, host).is_some() {
             mark(b, host, target);
             skill_stun(b, host, target, hit.is_skill());
@@ -462,54 +461,49 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_splash_attack_hit.on(0, false, |b, host, target, hit| {
         skill_stun(b, host, target, hit.is_skill());
     });
-    h.on_attack_landed.on(0, false, |b, host, point, hit| {
-        let Some(kit) = cfg(b, host) else { return };
-        let (extra, shock, radius, probability): (&[&str], _, _, _) = match (kit.mode, hit.is_skill()) {
-            // S1 throws two more shocks with the bolt. The stun comes on arrival only.
-            (Mode::Bind { shock, .. }, true) => (
-                &["projectile_chr_wisdel_s1_shock", "projectile_chr_wisdel_s1_shock2"],
-                shock,
-                S1_SPLASH,
-                kit.probability,
-            ),
-            (Mode::Dawn { probability, .. }, true) => {
-                (&[], kit.shock_scale, S3_SPLASH, probability)
-            }
-            _ => (&[], kit.shock_scale, SPLASH, kit.probability),
-        };
-        // Every bolt of hers carries its own shocks and lets them go together as it stops.
-        let own = std::iter::repeat_n("projectile_chr_wisdel_default", kit.shocks);
-        for projectile in own.chain(extra.iter().copied()) {
-            b.after_effect(flight(projectile).stay, false, move |b| {
-                let foes = b.foes_overlapping_circle(point, radius);
-                for target in foes {
-                    if b.actors()[target].is_flying() {
-                        continue;
-                    }
-                    let boost = if hit.main_target() == Some(target) {
-                        kit.main
-                    } else {
-                        1.
-                    };
-                    let a = &b.actors()[host];
-                    let amount =
-                        a.s.atk * hit.attack_scale() * shock * boost * a.mul(Attr::AtkScaleMul);
-                    let mut event = DamageEvent::new(Some(host), DamageType::Phys, amount);
-                    event.off_target = true;
-                    event.is_skill = hit.is_skill();
-                    event.tags = vec!["aftershock", "wisdel:shock"];
-                    b.deal_damage(target, event);
-                    if !has_hp(b, target) {
-                        continue;
-                    }
-                    if probability > 0.
-                        && marked(b, target, &mark_key(host))
-                        && (probability >= 1. || b.rng_draw() < probability)
-                    {
-                        blast(b, host, target, kit);
-                    }
-                }
-            });
+}
+
+fn land(b: &mut Battle, shot: Landing) {
+    let Some(kit) = shot.config::<Kit>(b).copied() else { return };
+    let (extra, shock, radius, probability): (&[&str], _, _, _) = match (kit.mode, shot.is_skill()) {
+        (Mode::Bind { shock, .. }, true) => (
+            &["projectile_chr_wisdel_s1_shock", "projectile_chr_wisdel_s1_shock2"],
+            shock,
+            S1_SPLASH,
+            kit.probability,
+        ),
+        (Mode::Dawn { probability, .. }, true) => {
+            (&[], kit.shock_scale, S3_SPLASH, probability)
         }
-    });
+        _ => (&[], kit.shock_scale, SPLASH, kit.probability),
+    };
+    let hits_air = shot.is_skill() && matches!(kit.mode, Mode::Dawn { .. });
+    let own = std::iter::repeat_n("projectile_chr_wisdel_default", kit.shocks);
+    for projectile in own.chain(extra.iter().copied()) {
+        b.after_effect(flight(projectile).stay, false, move |b| {
+            let foes = b.foes_overlapping_circle(shot.point, radius);
+            for target in foes {
+                if !hits_air && b.actors()[target].is_flying() {
+                    continue;
+                }
+                let boost = if shot.main_target() == Some(target) {
+                    kit.main
+                } else {
+                    1.
+                };
+                let mul = shot.source(b).map_or(1., |i| b.actors()[i].mul(Attr::AtkScaleMul));
+                let scale = shot.attack_scale() * shock * boost * mul;
+                let mut event = shot.damage(b, DamageType::Phys, scale, DamagePath::Ranged, AttackType::Normal);
+                event.off_target = true;
+                event.tags = vec!["aftershock", "wisdel:shock"];
+                if probability > 0.
+                    && marked(b, target)
+                    && (probability >= 1. || b.rng_draw() < probability)
+                {
+                    blast(b, shot, target, kit);
+                }
+                b.deal_damage(target, event);
+            }
+        });
+    }
 }

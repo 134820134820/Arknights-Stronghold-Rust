@@ -70,8 +70,8 @@ pub(super) fn land(
         &mut arrival,
     )?;
     let (live, local) = battle.owner_effects_mut(unit).expect("a landing character has a seat");
-    if arrival.hit_modifiers(0).weak_enemy_hit {
-        live.hit_modifiers_mut(local).weak_enemy_hit = true;
+    if arrival.hit_modifiers(0).weak_damage {
+        live.hit_modifiers_mut(local).weak_damage = true;
     }
     put_all(battle, unit, arrival.buffs.remove(0));
     if character.elite {

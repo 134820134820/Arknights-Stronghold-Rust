@@ -38,15 +38,18 @@ impl Battle {
             j,
             DamageType::True,
             amount,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
         )
     }
 
     pub fn zone_damage(&mut self, source: usize, target: usize, amount: f64) {
         // The enemy pollution zone hits airborne allies and cannot be dodged.
-        let mut event = DamageEvent::new(Some(source), DamageType::True, amount);
+        let mut event = pollution_tick(source, amount);
         event.is_skill = true;
         event.ignore_select = true;
         event.can_dodge = false;
+        event.no_sp = true;
         event.tags.extend(["enemyAbility", "pollution"]);
         self.deal_damage(target, event);
     }
@@ -57,17 +60,23 @@ impl Battle {
             target,
             DamageType::Arts,
             amount,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
         )
     }
 
-    pub fn damage_non_attack(
+    pub fn deal_skill_damage(
         &mut self,
         source: usize,
         target: usize,
         kind: DamageType,
         amount: f64,
+        path: DamagePath,
+        attack_type: AttackType,
     ) {
-        self.resolve_damage(DamageOrigin::Skill(source), target, kind, amount)
+        let mut hit = DamageEvent::classified(Some(source), kind, amount, path, attack_type);
+        hit.is_skill = true;
+        self.deal_damage(target, hit);
     }
 
     pub(super) fn resolve_damage(
@@ -76,23 +85,34 @@ impl Battle {
         j: usize,
         kind: DamageType,
         amount: f64,
+        path: DamagePath,
+        attack_type: AttackType,
     ) {
-        let mut dmg = DamageEvent::new(origin.source(), kind, amount);
+        let mut dmg = DamageEvent::classified(origin.source(), kind, amount, path, attack_type);
         dmg.attribute_to(origin.credit());
-        match origin {
-            DamageOrigin::Direct(_, path) => {
-                dmg.path = Some(path);
-                dmg.is_attack = true;
-            }
-            DamageOrigin::Additional(_) => dmg.attack_type = AttackType::Addition,
-            DamageOrigin::Skill(_) => dmg.is_skill = true,
-            DamageOrigin::Thorn(_) => dmg.can_dodge = false,
-            DamageOrigin::Terrain | DamageOrigin::Deepsea => dmg.attack_type = AttackType::Buff,
-            _ => {}
-        }
+        dmg.is_skill = matches!(origin, DamageOrigin::Skill(_));
         if origin == DamageOrigin::Terrain {
             dmg.tags.push("terrain");
         }
         self.resolve_event(origin, j, dmg);
     }
+}
+
+fn pollution_tick(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::True,
+        amount,
+        DamagePath::NotApplicable,
+        AttackType::Buff,
+    )
+}
+
+#[test]
+fn pollution_tick_classification() {
+    let hit = pollution_tick(1, 10.);
+    assert_eq!(
+        (hit.path, hit.attack_type),
+        (DamagePath::NotApplicable, AttackType::Buff),
+    );
 }

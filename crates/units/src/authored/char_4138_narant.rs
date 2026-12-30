@@ -1,9 +1,9 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, Battle, Buff, DamageCancellation, DamageEvent, EnemyShotTarget, Flag, ReturnProgress,
+    Actor, Battle, Buff, DamageEvent, EnemyShotTarget, Flag,
     ReturningAttack, SpGainOptions, SpSource,
-    hooks::{Hooks, Subscription},
+    hooks::Hooks,
 };
 use simcore_model::{grid::rotate_offset, math::hypot};
 use std::collections::BTreeMap;
@@ -25,7 +25,6 @@ struct Narantuya {
     miss: [f64; 2],
     calm_atk: f64,
     calm_interval: f64,
-    near_scale: f64,
     catch_interval: usize,
     catch_sp: f64,
     bounces: usize,
@@ -48,7 +47,7 @@ impl Default for Stash {
     fn default() -> Self {
         Self {
             loot: [0.; 2],
-            hurt_at: f64::NEG_INFINITY,
+            hurt_at: f64::INFINITY,
             caught: 0,
         }
     }
@@ -58,26 +57,7 @@ impl Default for Stash {
 struct Thieves(BTreeMap<usize, [f64; 2]>);
 
 #[derive(Debug)]
-struct LastMiss(u32, bool);
-#[derive(Debug)]
 struct MissInstalled;
-
-#[derive(Debug)]
-struct Passing {
-    id: u64,
-    source: usize,
-    path: ReturnProgress,
-    attack: Option<u32>,
-    deployment: u32,
-    victims: Vec<usize>,
-    tick: Option<Subscription>,
-}
-
-#[derive(Debug, Default)]
-struct Returns {
-    passes: Vec<Passing>,
-    next: u64,
-}
 
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -139,7 +119,6 @@ pub(super) fn configure(
         ],
         calm_atk: n(hidden, "atk", 0.),
         calm_interval: n(hidden, "interval", 0.),
-        near_scale: n(tb, "atk_scale", 1.),
         catch_interval: n(tb, "come_back_cnt", 0.).floor().max(0.) as usize,
         catch_sp: n(tb, "sp", 0.),
         bounces: n(bb, "attack@times", 3.).floor().max(1.) as usize,
@@ -166,40 +145,22 @@ fn near(a: &Actor, enemy: &Actor) -> bool {
     enemy.body_tile_reach(a.tile()) <= 1
 }
 
-fn miss_hit(b: &mut Battle, _: usize, hit: &mut DamageEvent) {
-    let Some(i) = hit.source else { return };
-    if hit.cancel || !hit.is_attack || !b.actors()[i].is_enemy() {
-        return;
-    }
-    let kind = match hit.kind {
-        DamageType::Phys => 0,
-        DamageType::Arts => 1,
-        _ => return,
-    };
-    let previous = hit.source_attack.and_then(|id| {
-        b.actors()[i]
-            .content()
-            .get::<LastMiss>()
-            .filter(|last| last.0 == id)
-            .map(|last| last.1)
-    });
-    let miss = previous.unwrap_or_else(|| {
-        let cut = b
-            .actors()
-            .iter()
-            .filter(|actor| up(actor) && near(actor, &b.actors()[i]))
-            .filter_map(|actor| actor.unit_config::<Narantuya>().map(|c| c.miss[kind]))
-            .fold(0., f64::max)
-            .min(1.);
-        let miss = cut > 0. && b.rng_draw() < cut;
-        if let Some(id) = hit.source_attack {
-            b.actor_mut(i).content_mut().insert(LastMiss(id, miss));
-        }
-        miss
-    });
-    if miss && hit.cancel_for(DamageCancellation::Miss) {
-        b.stop_propagation();
-    }
+fn trouble(b: &Battle, i: usize, kind: DamageType) -> f64 {
+    let losses = b.actors().iter().enumerate()
+        .filter(|&(owner, _)| b.in_aura(owner, "trouble", i))
+        .filter_map(|(_, actor)| actor.unit_config::<Narantuya>().map(|c| c.miss));
+    trouble_loss(losses, kind)
+}
+
+#[test]
+fn priority_selects_one_signed_pair() {
+    let losses = [[0.2, 0.2], [0.3, 0.3]];
+    assert_eq!(trouble_loss(losses.into_iter(), DamageType::Arts), 0.2);
+}
+
+fn trouble_loss(losses: impl Iterator<Item = [f64; 2]>, kind: DamageType) -> f64 {
+    losses.min_by(|a, b| (a[0] + a[1]).total_cmp(&(b[0] + b[1])))
+        .map_or(0., |m| m[usize::from(kind == DamageType::Arts)])
 }
 
 fn apply_loss(b: &mut Battle, j: usize) {
@@ -267,8 +228,7 @@ fn bounce(
     if let Some(on) = on {
         seen.push(on);
     }
-    if left > 0 && flight.home(b) {
-        // A bounce looks for its next target within 1.7 tiles.
+    if left > 0 {
         let (x, y) = point;
         let target = b
             .actors()
@@ -297,7 +257,7 @@ fn bounce(
     flight.come_back(b, point);
 }
 
-fn dash(b: &mut Battle, i: usize, flight: ReturningAttack, point: (f64, f64), ahead: f64) {
+fn dash(b: &mut Battle, i: usize, flight: ReturningAttack, point: (f64, f64), c: Narantuya) {
     let a = &b.actors()[i];
     let (sx, sy) = a.position();
     let (x, y) = point;
@@ -309,82 +269,20 @@ fn dash(b: &mut Battle, i: usize, flight: ReturningAttack, point: (f64, f64), ah
         let (row, col) = rotate_offset((0, 1), a.direction());
         (f64::from(col), f64::from(row))
     };
-    // The outward flight covers one tile per second.
-    let end = EnemyShotTarget::Point(x + dx * ahead, y + dy * ahead);
-    let deployment = a.deployment();
-    b.projectile_from(i, point, end, 1., true, move |b, _, x, y| {
-        if let Some(path) = flight.come_back(b, (x, y)) {
-            // Each return checks for hits on its own, from the moment it begins.
-            let returns = b.content_mut().get_or_default::<Returns>();
-            returns.next += 1;
-            let id = returns.next;
-            let tick = b
-                .hooks_mut()
-                .on_tick
-                .on_owned(i, 0, false, move |b, _| hit_passing(b, id));
-            b.content_mut()
-                .get_or_default::<Returns>()
-                .passes
-                .push(Passing {
-                    id,
-                    source: i,
-                    path,
-                    attack: flight.attack_id(),
-                    deployment,
-                    victims: Vec::new(),
-                    tick: Some(tick),
-                });
-        }
-    });
-}
-
-fn hit_passing(b: &mut Battle, id: u64) {
-    let passes = &mut b.content_mut().get_or_default::<Returns>().passes;
-    let Some(at) = passes.iter().position(|pass| pass.id == id) else {
-        return;
-    };
-    let mut pass = passes.remove(at);
-    let i = pass.source;
-    let keep = b.actors()[i]
-        .unit_config::<Narantuya>()
-        .copied()
-        .is_some_and(|c| {
-            let ((x, y), home) = pass.path.position();
-            let targets: Vec<_> = b
-                .actors()
-                .iter()
-                .enumerate()
-                .filter_map(|(j, a)| {
-                    (!pass.victims.contains(&j)
-                        && selectable(b, i, j)
-                        && a.overlaps_circle(x, y, c.pass_radius))
-                    .then_some(j)
-                })
-                .collect();
-            for j in targets {
-                if b.actors()[j].alive {
-                    pass.victims.push(j);
-                    let mut hit = DamageEvent::new(
-                        Some(i),
-                        DamageType::Phys,
-                        b.actors()[i].attack() * c.pass_scale,
-                    );
-                    hit.is_attack = true;
-                    hit.is_skill = true;
-                    hit.source_attack = pass.attack;
-                    hit.tags = vec!["skill", "narant:comeback"];
-                    b.deal_damage(j, hit);
-                }
-            }
-            !home && b.actors()[i].alive && b.actors()[i].deployment() == pass.deployment
+    let end = EnemyShotTarget::Point(x + dx * c.ahead, y + dy * c.ahead);
+    let bolt = flight.payload();
+    let attack = flight.attack();
+    bolt.fly_from(b, point, end, 1., true, move |b, _, x, y| {
+        flight.return_through(b, (x, y), c.pass_radius, move |b, j| {
+            let mut hit = attack.bind(bolt.hit(
+                b, DamageType::Phys, bolt.attack(b) * c.pass_scale,
+                DamagePath::Ranged, AttackType::Normal,
+            ));
+            hit.is_skill = true;
+            hit.tags = vec!["skill", "narant:comeback"];
+            b.deal_damage(j, hit);
         });
-    if keep {
-        let passes = &mut b.content_mut().get_or_default::<Returns>().passes;
-        let at = at.min(passes.len());
-        passes.insert(at, pass);
-    } else if let Some(tick) = pass.tick.take() {
-        tick.remove();
-    }
+    });
 }
 
 fn sync_calm(b: &mut Battle, i: usize, c: Narantuya) {
@@ -393,7 +291,7 @@ fn sync_calm(b: &mut Battle, i: usize, c: Narantuya) {
     let hurt = a
         .content()
         .get::<Stash>()
-        .map_or(f64::NEG_INFINITY, |s| s.hurt_at);
+        .map_or(f64::INFINITY, |s| s.hurt_at);
     let present = a.buffs().iter().any(|buff| buff.key == CALM);
     if c.calm_atk <= 0. || c.calm_interval <= 0. {
         return;
@@ -413,8 +311,19 @@ pub(super) fn install(h: &mut Hooks) {
         };
         if c.miss.iter().any(|&p| p > 0.) && b.content().get::<MissInstalled>().is_none() {
             b.content_mut().insert(MissInstalled);
-            b.hooks_mut().on_damage_hit.on(300, false, miss_hit); // miss rolls run early
+            b.lower_base_accuracy(trouble);
         }
+        b.hold_aura_on(i, Watch::ANYONE, move |b| {
+            b.aura_members(
+                i,
+                "trouble",
+                |b, j| {
+                    let (a, e) = (&b.actors()[i], &b.actors()[j]);
+                    up(a) && e.is_enemy() && up(e) && near(a, e)
+                },
+                |b, j| !b.actors()[j].is_target_free(),
+            );
+        });
         b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
             let Some(i) = b.hook_owner() else { return };
             let Some(c) = b.actors()[i].unit_config::<Narantuya>().copied() else {
@@ -424,7 +333,7 @@ pub(super) fn install(h: &mut Hooks) {
         });
     });
     h.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             if let Some(c) = b.actors()[i].unit_config::<Narantuya>().copied() {
                 sync_calm(b, i, c);
             }
@@ -434,27 +343,16 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = b.actors()[i].unit_config::<Narantuya>().copied() else {
             return;
         };
+        let now = b.time();
         let s = b.actor_mut(i).content_mut().get_or_default::<Stash>();
         s.loot = [0.; 2];
-        s.hurt_at = f64::NEG_INFINITY;
-        // This also runs at the opening deployment.
+        s.hurt_at = now;
         sync_calm(b, i, c);
     });
-    h.on_damage_hit.on(0, false, |b, j, hit| {
-        if let Some(i) = hit.source
-            && hit.is_attack
-            && b.actors()[j].is_enemy()
-            && near(&b.actors()[i], &b.actors()[j])
-            && let Some(c) = b.actors()[i].unit_config::<Narantuya>()
-        {
-            hit.amount *= c.near_scale;
-        }
-    });
-    h.on_damage_before_apply.on(0, false, |b, j, hit, _| {
-        let Some(i) = hit
-            .source
-            .filter(|_| hit.is_attack && b.actors()[j].is_enemy())
-        else {
+    h.on_damage_before_apply.from_kit::<Narantuya>(0, false, |b, j, hit, _| {
+        let Some(i) = hit.source.filter(|_| {
+            hit.kind != DamageType::Element && !hit.tags.contains(&"hpLoss") && b.actors()[j].is_enemy()
+        }) else {
             return;
         };
         if up(&b.actors()[i])
@@ -464,7 +362,7 @@ pub(super) fn install(h: &mut Hooks) {
             steal(b, i, j, c);
         }
     });
-    h.on_damage_taken.on(0, false, |b, j, hit, amount| {
+    h.on_damage_taken.to_kit::<Narantuya>(0, false, |b, j, hit, amount| {
         if amount > 0.
             && !hit.tags.contains(&"hpLoss")
             && b.actors()[j].unit_config::<Narantuya>().is_some()
@@ -491,7 +389,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_main_attack_hit.on(0, false, |b, i, target, impact| {
+    h.on_attack_buffs.on(0, false, |b, i, target, impact| {
         let actor = &b.actors()[i];
         if impact.is_skill()
             && actor.skill_definition().is_some_and(|k| k.id == S2)
@@ -511,7 +409,7 @@ pub(super) fn install(h: &mut Hooks) {
             };
             match a.skill_definition().map(|k| k.id.as_str()) {
                 Some(S1) => bounce(b, i, flight.clone(), target, point, Vec::new(), c.bounces),
-                Some(S2) => dash(b, i, flight.clone(), point, c.ahead),
+                Some(S2) if flight.home(b) => dash(b, i, flight.clone(), point, c),
                 _ => return,
             }
             *handled = true;
@@ -523,21 +421,14 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let s3 = flight.is_skill() && a.skill_definition().is_some_and(|k| k.id == S3);
         if c.catch_interval > 0 && c.catch_sp > 0. {
-            let count = if s3 {
-                a.skill_definition()
-                    .and_then(|k| k.attack.hits)
-                    .unwrap_or(1)
-            } else {
-                1
-            };
             let s = &mut b
                 .actor_mut(i)
                 .content_mut()
                 .get_or_default::<Stash>()
                 .caught;
-            let awards = (*s + count) / c.catch_interval;
-            *s = (*s + count) % c.catch_interval;
-            for _ in 0..awards {
+            *s += 1;
+            if *s >= c.catch_interval {
+                *s = 0;
                 b.gain_skill_points(i, c.catch_sp, SpSource::Module, SpGainOptions::default());
             }
         }
@@ -561,10 +452,12 @@ pub(super) fn install(h: &mut Hooks) {
                 .take(c.recall_targets)
                 .collect::<Vec<_>>()
             {
-                let mut hit = DamageEvent::new(
+                let mut hit = DamageEvent::classified(
                     Some(i),
                     DamageType::Phys,
                     b.actors()[i].attack() * c.recall_scale,
+                    DamagePath::Melee,
+                    AttackType::Normal,
                 );
                 hit.is_skill = true;
                 hit.tags = vec!["skill", "narant:blast"];

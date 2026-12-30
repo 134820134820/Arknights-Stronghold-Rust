@@ -1,25 +1,14 @@
-// 望's hand stones and the followers they leave beside them.
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::TileCoverage;
-use simcore_engine::engine::{AttackType, Attr, Battle, Buff, BuffTicker, DamageEvent};
+use simcore_engine::engine::{AttackType, Attr, Battle, Buff, DamageEvent, StatusEvent};
 use simcore_model::grid::Tile;
 use std::collections::BTreeMap;
 
 pub(super) const SKILLS: &[&str] = &["skchr_wang_1", "skchr_wang_2", "skchr_wang_3"];
 const STONE: &str = "token_10064_wang_stone1";
 const SIDES: [Tile; 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
-const X6: &[[i32; 2]] = &[
-    [2, 0],
-    [1, 0],
-    [0, -2],
-    [0, -1],
-    [0, 0],
-    [0, 1],
-    [0, 2],
-    [-1, 0],
-    [-2, 0],
-];
 const FULL: &str = "wang:stockFull";
 const SLOW: &str = "wang:slow";
 const DOT: &str = "wang:qushi";
@@ -50,18 +39,32 @@ struct Node {
     vertical: bool,
     stacks: usize,
     actor: Option<usize>,
+    built_at: u32,
+    armed_at: Option<u32>,
 }
 #[derive(Debug, Default)]
 struct Board {
     seq: u32,
-    /// Tick the last follower S3 has queued is cast at.
-    building_until: u32,
+    /// Ordinary and skill followers use separate construction queues.
+    building_until: [u32; 2],
     nodes: Vec<Node>,
 }
 #[derive(Debug, Default)]
-struct Slows(Vec<(f64, f64)>);
+struct Slows(Vec<Slowed>);
+#[derive(Debug)]
+struct Slowed {
+    source: usize,
+    value: f64,
+    until: f64,
+}
 #[derive(Debug, Default)]
-struct DotResist(BTreeMap<u64, (f64, f64)>);
+struct StoneDots(BTreeMap<u64, StoneDamage>);
+
+#[derive(Clone, Copy, Debug)]
+enum StoneDamage {
+    Token { scale: f64, penetration: f64 },
+    Derived { flat: f64, pct: f64 },
+}
 
 pub(super) fn configure(
     u: &mut UnitContent,
@@ -111,8 +114,8 @@ pub(super) fn configure(
             n(bb, "attack@duration", 0.)
         },
         slow: n(bb, "attack@move_speed", 0.),
-        line_reach: 3, // 连星 reach, in tiles
-        area: (skill == 2).then(|| X6.to_vec()),
+        line_reach: 3,
+        area: (skill == 2).then(|| X1.to_vec()),
         skill,
     }));
     u.board_token = Some(board_token);
@@ -161,22 +164,33 @@ fn foe_on(b: &Battle, p: Tile, ground: bool) -> bool {
     })
 }
 
-fn add_node(board: &mut Board, tile: Tile, actor: Option<usize>) {
+fn add_node(board: &mut Board, tile: Tile, actor: Option<usize>, built_at: u32) {
     board.seq += 1;
     board.nodes.push(Node {
         seq: board.seq,
         tile,
         actor,
+        built_at,
         ..Default::default()
     });
 }
 
 fn available(b: &Battle, board: &Board, tile: Tile) -> Option<u8> {
-    // A spent 棋子 waiting to come back does not hold its tile.
-    if b.occupied_or_down(tile) || board.nodes.iter().any(|n| n.tile == tile) {
+    if b.occupied_or_down(tile) || board.nodes.iter().any(|n| n.tile == tile)
+        || b.ally_indices().any(|j| b.actors()[j].content().get::<Board>()
+            .is_some_and(|other| other.nodes.iter().any(|n| n.tile == tile)))
+    {
         return None;
     }
     tile_class(b, tile)
+}
+
+// Reserve the tile now, but only a completed follower participates in a line.
+fn queue_follower(b: &Battle, board: &mut Board, tile: Tile, in_skill: bool) {
+    let until = &mut board.building_until[in_skill as usize];
+    *until = (*until).max(b.tick + BUILD_DELAY) + b.frame().wait(BUILD_CAST) + 1;
+    let built_at = *until;
+    add_node(board, tile, None, built_at);
 }
 
 fn drop_followers(
@@ -186,6 +200,7 @@ fn drop_followers(
     at: Tile,
     mut n: usize,
     cap: usize,
+    in_skill: bool,
 ) -> usize {
     let initial = n;
     let flip = if b.field_mirrored(owner) { -1 } else { 1 };
@@ -200,7 +215,7 @@ fn drop_followers(
             .min_by_key(|&(rank, _)| rank)
             .map(|(_, p)| p);
         let Some(p) = p else { break };
-        add_node(board, p, None);
+        queue_follower(b, board, p, in_skill);
         n -= 1;
     }
     initial - n
@@ -233,16 +248,12 @@ const EXTRA_FOLLOWERS: usize = 3;
 /// Every stone brings one free follower. In S3's range up to three more follow, a round each;
 /// the skill ends once the last of them is cast.
 fn deploy_followers(b: &mut Battle, owner: usize, tile: (i32, i32), cap: usize, in_skill: bool) {
-    let frame = b.frame();
     let rounds = if in_skill { b.actors()[owner].skill_rounds() } else { 0 };
     let count = 1 + EXTRA_FOLLOWERS.min(rounds);
     let now = b.tick;
     let (spent, until) = change(b, owner, |b, board| {
-        let placed = drop_followers(b, owner, board, tile, count, cap);
-        if rounds > 0 && placed > 0 {
-            board.building_until = board.building_until.max(now + BUILD_DELAY) + placed as u32 * (frame.wait(BUILD_CAST) + 1);
-        }
-        (placed.saturating_sub(1), board.building_until)
+        let placed = drop_followers(b, owner, board, tile, count, cap, in_skill);
+        (placed.saturating_sub(1), board.building_until[in_skill as usize])
     });
     if spent > 0 && let Some(k) = b.actors()[owner].skill_definition().cloned() {
         for _ in 0..spent {
@@ -262,7 +273,7 @@ fn discard_rounds(b: &mut Battle, owner: usize) {
     if !a.active || rounds == 0 || b.summon_stock(owner) >= 1. {
         return;
     }
-    if a.content().get::<Board>().is_some_and(|w| b.tick < w.building_until) {
+    if a.content().get::<Board>().is_some_and(|w| b.tick < w.building_until[1]) {
         return;
     }
     b.recharge_devices(owner, rounds as f64);
@@ -273,12 +284,12 @@ fn refresh_slow(b: &mut Battle, target: usize, buff: &Buff) {
     let now = b.time();
     let a = b.actor_mut(target);
     let vals = &mut a.content_mut().get_or_default::<Slows>().0;
-    vals.retain(|&(_, until)| until > now + 1e-9);
+    vals.retain(|s| s.until > now + 1e-9);
     if vals.is_empty() {
         a.remove(SLOW);
     } else {
         // Movement-speed percentages from the stones add together. The minimum resulting speed is 0.1.
-        let sum: f64 = vals.iter().map(|x| x.0).sum();
+        let sum: f64 = vals.iter().map(|s| s.value).sum();
         if buff.mods()["movePct"].as_f64() != Some(sum) {
             let mut changed = Buff::new(SLOW, json!({"movePct":sum}));
             changed.seq = buff.seq;
@@ -298,12 +309,7 @@ fn slow(b: &mut Battle, source: usize, target: usize, value: f64, duration: f64)
     if a.buffs().iter().all(|f| f.key != SLOW) {
         let mut f = Buff::new(SLOW, json!({"movePct":0.}));
         f.source = Some(source);
-        f.ticker = Some(BuffTicker {
-            interval: 0.,
-            acc: 0.,
-            data: 0.,
-            tick: refresh_slow,
-        });
+        f.ticker = Some(Cadence::each_frame().ticker(0., refresh_slow));
         a.put(f);
         // The applications belong to the buff: when it was lost (an enemy's rebirth clears its buffs), the new one
         // starts empty.
@@ -312,7 +318,7 @@ fn slow(b: &mut Battle, source: usize, target: usize, value: f64, duration: f64)
     a.content_mut()
         .get_or_default::<Slows>()
         .0
-        .push((value, until));
+        .push(Slowed { source, value, until });
     if let Some(f) = a.buffs().iter().find(|f| f.key == SLOW).cloned() {
         refresh_slow(b, target, &f);
     }
@@ -320,17 +326,31 @@ fn slow(b: &mut Battle, source: usize, target: usize, value: f64, duration: f64)
 
 fn dot_tick(b: &mut Battle, target: usize, buff: &Buff) {
     let Some(t) = buff.ticker else { return };
-    let Some(&(flat, pct)) = b.actors()[target]
+    let Some(&damage) = b.actors()[target]
         .content()
-        .get::<DotResist>()
+        .get::<StoneDots>()
         .and_then(|s| s.0.get(&buff.seq))
     else {
         return;
     };
-    let mut hit = DamageEvent::sourceless(DamageType::Arts, t.data, buff.source, buff.source);
-    hit.attack_type = AttackType::Buff;
+    let (amount, flat, pct) = match damage {
+        StoneDamage::Token { scale, penetration } => {
+            let Some(owner) = buff.source else { return };
+            let a = &b.actors()[owner];
+            (
+                a.attack() * scale * a.mul(Attr::DmgDealtMul) * a.mul(Attr::ArtsDealtMul),
+                penetration + a.add(Attr::ResIgnoreFlat),
+                a.add(Attr::ResIgnorePct),
+            )
+        }
+        StoneDamage::Derived { flat, pct } => (t.data, flat, pct),
+    };
+    let mut hit = DamageEvent::classified_sourceless(
+        DamageType::Arts, amount, buff.source, buff.source,
+        DamagePath::NotApplicable,
+        AttackType::Buff,
+    );
     hit.tags = vec!["skill", "dot", DOT];
-    hit.can_dodge = false;
     hit.is_skill = true;
     hit.res_ignore_flat = flat;
     hit.res_ignore_pct = pct;
@@ -340,9 +360,25 @@ fn dot_tick(b: &mut Battle, target: usize, buff: &Buff) {
 fn dot_expire(b: &mut Battle, target: usize, buff: &Buff) {
     b.actor_mut(target)
         .content_mut()
-        .get_or_default::<DotResist>()
+        .get_or_default::<StoneDots>()
         .0
         .remove(&buff.seq);
+}
+
+fn clear_marks(b: &mut Battle, owner: usize, target: usize) {
+    b.end_status(target, Status::Sluggish, owner);
+    let a = b.actor_mut(target);
+    let ours = |f: &&Buff| f.key == DOT && f.source == Some(owner);
+    for seq in a.buffs().iter().filter(ours).map(|f| f.seq).collect::<Vec<_>>() {
+        a.remove_by_seq(seq);
+        a.content_mut().get_or_default::<StoneDots>().0.remove(&seq);
+    }
+    if let Some(slows) = a.content_mut().get_mut::<Slows>() {
+        slows.0.retain(|s| s.source != owner);
+    }
+    if let Some(f) = a.buffs().iter().find(|f| f.key == SLOW).cloned() {
+        refresh_slow(b, target, &f);
+    }
 }
 
 fn fire(b: &mut Battle, owner: usize, n: Node, foes: Vec<usize>) {
@@ -362,26 +398,28 @@ fn fire(b: &mut Battle, owner: usize, n: Node, foes: Vec<usize>) {
             return;
         };
         let amount = amount * mul * a.mul(Attr::DmgDealtMul) * a.mul(Attr::ArtsDealtMul);
-        let pen = (pen + a.add(Attr::ResIgnoreFlat), a.add(Attr::ResIgnorePct));
-        b.status(owner, j, Status::Sluggish, dur);
+        let damage = if n.actor.is_some() {
+            StoneDamage::Token { scale: scale * mul, penetration: pen }
+        } else {
+            StoneDamage::Derived {
+                flat: pen + a.add(Attr::ResIgnoreFlat),
+                pct: a.add(Attr::ResIgnorePct),
+            }
+        };
+        b.apply_status(Some(owner), j, StatusEvent::own(Status::Sluggish, dur));
         if amount > 0. && dur > 0. {
             let mut f = Buff::new(DOT, Value::Null);
             f.source = Some(owner);
             f.left = dur;
-            f.independent_limit = Some(999); // each 火种 has its own timer
-            f.ticker = Some(BuffTicker {
-                interval: 1.,
-                acc: 0.,
-                data: amount,
-                tick: dot_tick,
-            });
+            f.independent_limit = Some(999);
+            f.ticker = Some((if n.actor.is_some() { Cadence::immediate(1.) } else { Cadence::delayed(1.) }).ticker(amount, dot_tick));
             f.on_expire = Some(dot_expire);
             let a = b.actor_mut(j);
             let seq = a.assign_buff_seq(&mut f);
             a.content_mut()
-                .get_or_default::<DotResist>()
+                .get_or_default::<StoneDots>()
                 .0
-                .insert(seq, pen);
+                .insert(seq, damage);
             a.put(f);
         }
         return;
@@ -397,7 +435,7 @@ fn fire(b: &mut Battle, owner: usize, n: Node, foes: Vec<usize>) {
                 line.push((r + k, c));
             }
         }
-        b.enemies_on_tiles(&line, TileCoverage::Occupied, true)
+        b.enemies_on_tiles(&line, TileCoverage::Collider, true)
     } else {
         foes
     };
@@ -405,7 +443,11 @@ fn fire(b: &mut Battle, owner: usize, n: Node, foes: Vec<usize>) {
         if !b.actors()[j].alive {
             continue;
         }
-        let mut hit = DamageEvent::new(Some(source), DamageType::Arts, amount);
+        let mut hit = DamageEvent::classified(
+            Some(source), DamageType::Arts, amount,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
+        );
         hit.is_skill = true;
         hit.multiplier = mul;
         hit.res_ignore_flat = pen;
@@ -417,21 +459,35 @@ fn fire(b: &mut Battle, owner: usize, n: Node, foes: Vec<usize>) {
     }
 }
 
-fn on_tick(b: &mut Battle, owner: usize) {
+fn link_stones(b: &mut Battle, owner: usize) {
     let Some(c) = b.actors()[owner].unit_config::<Wang>() else {
         return;
     };
     let stack_cap = c.stack_cap;
     let stack = c.stack_scale > 0. || c.penetration > 0.;
-    let pick = c.area.clone();
-    let nodes = change(b, owner, |b, w| {
+    let skill = c.skill;
+    change(b, owner, |b, w| {
+        if w.nodes.is_empty() {
+            return;
+        }
         for n in &mut w.nodes {
             if let Some(i) = n.actor {
                 n.tile = b.actors()[i].tile();
             }
         }
-        let positions: Vec<_> = w.nodes.iter().map(|n| n.tile).collect();
-        for n in &mut w.nodes {
+        let mut positions: Vec<_> = w.nodes.iter().filter(|n| n.built_at <= b.tick).map(|n| n.tile).collect();
+        for j in b.ally_indices() {
+            let other = &b.actors()[j];
+            if j != owner && other.alive && !other.hidden
+                && other.unit_config::<Wang>().is_some_and(|c| c.skill == skill)
+                && let Some(board) = other.content().get::<Board>()
+            {
+                positions.extend(board.nodes.iter().filter(|n| n.built_at <= b.tick).map(|n| {
+                    n.actor.map_or(n.tile, |k| b.actors()[k].tile())
+                }));
+            }
+        }
+        for n in w.nodes.iter_mut().filter(|n| n.built_at <= b.tick) {
             let (r, c) = n.tile;
             for (dr, dc) in [(0, 1), (1, 0)] {
                 let tile = |k: i32| (r + dr * k, c + dc * k);
@@ -441,6 +497,8 @@ fn on_tick(b: &mut Battle, owner: usize) {
                 if run < 2 {
                     continue;
                 }
+                let delay = if n.actor.is_some() { 10 } else { 12 };
+                n.armed_at.get_or_insert(b.tick + delay);
                 if dr == 0 {
                     n.horizontal = true;
                 } else {
@@ -451,10 +509,15 @@ fn on_tick(b: &mut Battle, owner: usize) {
                 }
             }
         }
-        w.nodes.clone()
     });
-    for n in nodes {
-        if !n.horizontal && !n.vertical {
+}
+
+fn on_tick(b: &mut Battle, owner: usize) {
+    let a = &b.actors()[owner];
+    let Some(board) = a.content().get::<Board>() else { return };
+    let pick = a.unit_config::<Wang>().unwrap().area.clone();
+    for n in board.nodes.clone() {
+        if n.armed_at.is_none_or(|at| b.tick < at) {
             continue;
         }
         let (r, c) = n.tile;
@@ -462,7 +525,10 @@ fn on_tick(b: &mut Battle, owner: usize) {
             || vec![n.tile],
             |g| g.iter().map(|[dr, dc]| (r + dr, c + dc)).collect(),
         );
-        let foes = b.enemies_on_tiles(&tiles, TileCoverage::Occupied, true);
+        let mut foes = b.enemies_on_tiles(&tiles, TileCoverage::Collider, true);
+        if pick.is_none() {
+            foes.retain(|&j| b.actors()[j].tile() == n.tile);
+        }
         if foes.is_empty() {
             continue;
         }
@@ -496,7 +562,7 @@ pub(super) fn install(h: &mut Hooks) {
             if let Some(s) = s.get_mut::<Slows>() {
                 s.0.clear();
             }
-            if let Some(s) = s.get_mut::<DotResist>() {
+            if let Some(s) = s.get_mut::<StoneDots>() {
                 s.0.clear();
             }
         }
@@ -516,7 +582,6 @@ pub(super) fn install(h: &mut Hooks) {
         let overflow = (b.summon_stock(i) as usize + stock).saturating_sub(cap);
         b.recharge_devices(i, stock as f64);
         change(b, i, |b, w| {
-            w.building_until = 0;
             let open =
                 follower_cap.saturating_sub(w.nodes.iter().filter(|n| n.actor.is_none()).count());
             let count = overflow.min(open);
@@ -538,8 +603,9 @@ pub(super) fn install(h: &mut Hooks) {
                 })
                 .collect();
             out.sort_unstable();
+            let built_at = b.tick + b.frame().wait(BUILD_CAST) + 1;
             for (_, p) in out.into_iter().take(count) {
-                add_node(w, p, None);
+                add_node(w, p, None, built_at);
             }
         });
     });
@@ -564,9 +630,9 @@ fn install_stone(b: &mut Battle, owner: usize) {
         let at = a.tile();
         change(b, i, |b, w| {
             w.nodes.retain(|n| n.actor.is_some() || n.tile != at);
-            add_node(w, at, Some(j));
+            add_node(w, at, Some(j), b.tick);
             if initial && b.actors()[i].alive {
-                drop_followers(b, i, w, at, 1, cap);
+                drop_followers(b, i, w, at, 1, cap, false);
             }
         });
         if !initial {
@@ -592,7 +658,6 @@ fn install_stone(b: &mut Battle, owner: usize) {
 fn install_owned(b: &mut Battle, owner: usize) {
     let c = b.actors()[owner].unit_config::<Wang>().unwrap();
     let passive = c.skill != 2;
-    b.set_device_stock(owner, c.cap as f64, c.initial as f64);
     b.actor_mut(owner).content_mut().insert(Board::default());
     let h = b.hooks_mut();
     h.on_deploy.on_owned(owner, 50, false, |b, j, _| {
@@ -600,9 +665,19 @@ fn install_owned(b: &mut Battle, owner: usize) {
             return;
         }
         let i = b.hook_owner().unwrap();
+        if i == j {
+            let c = b.actors()[i].unit_config::<Wang>().unwrap();
+            b.set_device_stock(i, c.cap as f64, c.initial as f64);
+        }
         let at = b.actors()[j].tile();
         if let Some(w) = b.actor_mut(i).content_mut().get_mut::<Board>() {
             w.nodes.retain(|n| n.actor.is_some() || n.tile != at);
+        }
+    });
+    h.on_tick.on_owned(owner, 1, false, |b, _| {
+        let i = b.hook_owner().unwrap();
+        if b.actors()[i].alive && !b.actors()[i].hidden {
+            link_stones(b, i);
         }
     });
     h.on_tick.on_owned(owner, 0, false, move |b, _| {
@@ -622,8 +697,14 @@ fn install_owned(b: &mut Battle, owner: usize) {
     }
     h.on_death.on_owned(owner, 0, false, |b, i| {
         if b.hook_owner() == Some(i) {
-            change(b, i, |_, w| w.nodes.retain(|n| n.actor.is_some()));
+            change(b, i, |_, w| {
+                w.nodes.retain(|n| n.actor.is_some());
+                w.building_until = [0; 2];
+            });
             b.withdraw_owned_devices(i);
+            for j in 0..b.actors().len() {
+                clear_marks(b, i, j);
+            }
         }
     });
 }

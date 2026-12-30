@@ -1,6 +1,6 @@
 // On entering a Leithanian speed tile, an allied
 // operator or summon gains flat attack speed.
-// An enemy instead gains a movement-speed multiplier.
+// An enemy gains a movement-speed multiplier.
 // The season's tiles grant 25 attack speed or multiply
 // movement speed by 1.5. Allied devices receive
 // neither bonus. Leaving the tile preserves the bonus.

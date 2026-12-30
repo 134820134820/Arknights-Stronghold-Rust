@@ -1,5 +1,9 @@
+use simcore_engine::engine::ModifierKey;
 use super::*;
-use simcore_engine::engine::{Battle, DamageEvent, hooks::Subscription};
+use simcore_engine::engine::{
+    Battle, Buff, DamageEvent,
+    hooks::{Fatal, Subscription, fatal_order},
+};
 use simcore_model::combat::{DamageType, Status};
 
 pub(super) fn apply(i: usize, tag: &str, key: &str, p: &Value, effects: &mut PlayerEffects) {
@@ -17,7 +21,6 @@ pub(super) fn apply(i: usize, tag: &str, key: &str, p: &Value, effects: &mut Pla
     if key == "silence_attachment" {
         let duration = n(&p["silence"]);
         if duration > 0. {
-            effects.add_seat_hook(Silence { unit: i, duration });
             effects.add_seat_hook(DamageRegistration(i, DamageProc::Silence(duration)));
         }
         return;
@@ -41,15 +44,7 @@ pub(super) fn apply(i: usize, tag: &str, key: &str, p: &Value, effects: &mut Pla
         effects.add_seat_hook(DamageRegistration(i, DamageProc::Hammer));
         let h = hammer(i, effects);
         h.ultimate += 1;
-        h.steam = Some(Steam {
-            burn: n(&p["damage_scale"]),
-            window: n(&p["undeadable_duration"]),
-            haste: n(&p["attack_speed"]),
-            prob: n(&p["prob"]),
-            duration: n(&p["disarmed_duration"]),
-            electric: electric_params(p),
-            atk: n(&p["atk_per_hammer"]),
-        });
+        h.steam = Some(Steam::read(p));
         return;
     }
     if let Some(kind) = HammerKind::read(key) {
@@ -69,6 +64,10 @@ pub(super) fn apply(i: usize, tag: &str, key: &str, p: &Value, effects: &mut Pla
         }
         return;
     }
+    if key == TEA {
+        effects.add_seat_hook(Tea { unit: i, speed: n(&p["sp_recovery_per_sec"]) });
+        return;
+    }
     let mods = stat_mods(p);
     if !mods.is_empty() {
         push(&mut effects.buffs[i], format!("{tag}:stat:{key}"), mods);
@@ -80,7 +79,6 @@ pub(super) fn stat_mods(p: &Value) -> Map<String, Value> {
     for (source, target) in [
         ("attack_speed", "aspd"),
         ("magic_resistance", "resFlat"),
-        ("sp_recovery_per_sec", "spRecoveryFlat"),
         ("magic_resist_penetrate", "resIgnorePct"),
         ("taunt_level", "taunt"),
     ] {
@@ -98,6 +96,39 @@ pub(super) fn stat_mods(p: &Value) -> Map<String, Value> {
     mods
 }
 
+pub(super) const TEA: &str = "act1autochess_equip_acarm050_global_buff";
+
+#[derive(Clone, Copy, Debug)]
+struct Tea {
+    unit: usize,
+    speed: f64,
+}
+
+fn refresh_tea(b: &mut Battle, unit: usize) {
+    let Some((effects, local)) = b.owner_effects(unit) else {
+        return;
+    };
+    let teas = effects.seat_hooks::<Tea>().iter().filter(|tea| tea.unit == local);
+    let best = teas.map(|tea| tea.speed).fold(0., f64::max);
+    let buff = (best > 0.).then(|| {
+        let mut buff = Buff::new("item:tea", json!({"spRecoveryFlat": best}));
+        buff.persist = true;
+        buff
+    });
+    b.hold_own_buff(unit, "item:tea", buff);
+}
+
+pub(super) fn start_teas(b: &mut Battle, landing: Landing) {
+    for (unit, _) in landing.items::<Tea>(b, |tea| tea.unit) {
+        refresh_tea(b, unit);
+    }
+}
+
+pub(super) fn lend_tea(b: &mut Battle, unit: usize, _: &str, _: &Value, scope: &shadow::ItemScope) {
+    refresh_tea(b, unit);
+    scope.on_dispose(move |b| refresh_tea(b, unit));
+}
+
 #[derive(Clone, Debug)]
 struct SideAspd {
     unit: usize,
@@ -105,45 +136,24 @@ struct SideAspd {
     speed: f64,
 }
 
-fn silence_from_summon(b: &mut Battle, target: usize, hit: &DamageEvent, _: f64) {
-    let Some(unit) = hit.source else { return };
-    let source = &b.actors()[unit];
-    let foe = &b.actors()[target];
-    if hit.kind == DamageType::Element
-        || source.is_enemy()
-        || !source.key().starts_with("enemy_")
-        || !foe.is_enemy()
-        || !foe.alive
-    {
-        return;
-    }
-    // The first active carrier grants silence once per damage instance.
-    let carrier = b
-        .player_effect_rosters()
-        .flat_map(|(effects, roster)| {
-            effects.seat_hooks::<Silence>().iter().copied()
-                .map(move |item| (roster.start + item.unit, item))
-        })
-        .find(|(carrier, _)| *carrier != unit && b.actors()[*carrier].alive);
-    if let Some((_, item)) = carrier {
-        b.status(unit, target, Status::Silence, item.duration);
-    }
-}
-
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_roster_setup.on(0, false, |battle| name_hammers(battle, Landing::Opening));
-    hooks.on_fatal.on(-99, false, hold_undying);
-    hooks.on_fatal.on(-100, false, start_undying);
+    hooks.on_roster_setup.on(0, false, |battle| {
+        name_hammers(battle, Landing::Opening);
+        start_teas(battle, Landing::Opening);
+    });
+    hooks.on_fatal.on(fatal_order::EQUIPMENT, false, start_undying);
+    hooks.on_global_buffs_renewed.on(0, false, |b, unit| {
+        let seat = b.field_slot(unit);
+        if let Some((_, local)) = b.owner_effects(unit) {
+            hammer(local, b.field_effects_mut(seat)).spent = None;
+        }
+    });
     hooks.on_effect_setup.on(0, true, |battle| {
         start_damage(battle, Landing::Opening);
         if may_have_item::<Pegasus>(battle) {
-            battle.hooks_mut().on_damage_taken.on(0, false, pegasus);
-        }
-        if may_have_item::<Silence>(battle) {
-            battle
-                .hooks_mut()
-                .on_damage_taken
-                .on(0, false, silence_from_summon);
+            battle.hooks_mut().on_damage_output.from_actor(|b, i| b.owner_effects(i).is_some_and(|(effects, local)| {
+            effects.seat_hooks::<Pegasus>().iter().any(|item| item.unit == local)
+        }), 0, false, pegasus);
         }
         start_timers(battle, Landing::Opening);
     });
@@ -181,6 +191,7 @@ pub(super) fn start_timers(battle: &mut Battle, landing: Landing) {
         .into_iter()
         .filter(|(_, h)| h.ultimate > 0)
     {
+        inherit_hammers(battle, unit);
         battle.hold_aura(unit, move |b| refresh_hammer(b, unit));
     }
     for (unit, side) in landing.items::<SideAspd>(battle, |side| side.unit) {
@@ -192,13 +203,14 @@ pub(super) fn start_timers(battle: &mut Battle, landing: Landing) {
 struct HammerDamage([Subscription; 4]);
 
 pub(super) fn register_silence(b: &mut Battle, unit: usize, duration: f64) -> Subscription {
-    b.hooks_mut().on_attack.on_owned(unit, 0, false, move |b, source, targets, _, _| {
-        if source == unit {
-            for &target in targets {
-                if b.actors()[target].is_enemy() && b.actors()[target].alive {
-                    b.status(unit, target, Status::Silence, duration);
-                }
-            }
+    b.hooks_mut().on_damage_output.from_unit(unit, 0, false, move |b, unit, target, hit, amount| {
+        if hit.kind != DamageType::Element
+            && !hit.tags.contains(&"hpLoss")
+            && *amount > 0.
+            && b.actors()[target].is_enemy()
+            && b.has_hp(target)
+        {
+            b.status(unit, target, Status::Silence, duration);
         }
     })
 }
@@ -212,25 +224,14 @@ pub(super) fn register_hammer_damage(b: &mut Battle, unit: usize) {
         return;
     }
     // All hammer copies share the listeners installed on the first acquisition.
-    let [burn, electrify] = [burn as fn(&mut Battle, usize, &DamageEvent, f64), electrify].map(|callback| {
+    let [burn, electrify, tremble] = [burn as fn(&mut Battle, usize, usize, &DamageEvent, f64), electrify, tremble].map(|callback| {
         b.hooks_mut()
-            .on_damage_taken
-            .on_owned(unit, 0, false, move |b, target, event, amount| {
-                if event.source == Some(unit) {
-                    callback(b, target, event, amount);
-                }
+            .on_damage_output
+            .from_unit(unit, 0, false, move |b, source, target, event, amount| {
+                callback(b, source, target, event, *amount);
             })
     });
-    let penetration = b.hooks_mut().on_damage_hit.on_owned(unit, 0, false, move |b, target, hit| {
-        if hit.source == Some(unit) {
-            pierce(b, target, hit);
-        }
-    });
-    let tremble = b.hooks_mut().on_attack.on_owned(unit, 0, false, move |b, source, targets, skill, deployments| {
-        if source == unit {
-            tremble(b, source, targets, skill, deployments);
-        }
-    });
+    let penetration = b.hooks_mut().on_damage_calculate.from_unit(unit, 0, false, pierce);
     b.actor_mut(unit).content_mut().insert(Some(HammerDamage([burn, electrify, penetration, tremble])));
 }
 
@@ -254,7 +255,7 @@ pub(super) fn lend_side(
 
 impl SideAspd {
     fn start(self, battle: &mut Battle, scope: &shadow::ItemScope) {
-        let effect = self;
+        let effect = Self { key: format!("{}@{}", self.key, self.unit), ..self };
         scope.hold(battle, effect.unit, move |battle, scope| {
             let actor = &battle.actors()[effect.unit];
             let seat = actor.field_seat();
@@ -265,7 +266,7 @@ impl SideAspd {
                 [(r - 1, c), (r + 1, c)]
             };
             let beside: Vec<_> = battle
-                .deployment_members(false)
+                .active_pieces()
                 .filter(|(_, ally)| {
                     actor.alive && ally.field_seat() == seat && tiles.contains(&ally.tile())
                 })
@@ -291,6 +292,19 @@ struct Steam {
     electric: Electric,
     atk: f64,
 }
+impl Steam {
+    fn read(p: &Value) -> Self {
+        Self {
+            burn: n(&p["damage_scale"]),
+            window: n(&p["undeadable_duration"]),
+            haste: n(&p["attack_speed"]),
+            prob: n(&p["prob"]),
+            duration: n(&p["disarmed_duration"]),
+            electric: electric_params(p),
+            atk: n(&p["atk_per_hammer"]),
+        }
+    }
+}
 #[derive(Debug, Default, Clone, Copy)]
 struct Electric {
     prob: f64,
@@ -303,11 +317,6 @@ fn electric_params(p: &Value) -> Electric {
         def: n(&p["def_penetrate"]),
         res: n(&p["magic_resist_penetrate"]),
     }
-}
-#[derive(Default, Debug)]
-struct FieldHammers {
-    at: Option<f64>,
-    present: [bool; 5],
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum HammerKind {
@@ -358,11 +367,15 @@ struct Hammer {
     electric: Electric,
     ultimate: usize,
     steam: Option<Steam>,
+    /// The kinds on the battlefield when an ultimate hammer started.
+    seen: [bool; 5],
+    /// Those of them another piece carries, which the ultimate hammer takes on.
+    inherited: [bool; 5],
     current_stats: (f64, f64),
     initialized: [bool; 5],
     lent: [usize; 5],
-    // The lock survives for its deployment only.
-    lock: Option<(u32, f64)>,
+    /// The deployment whose fatal hit has been answered.
+    spent: Option<u32>,
 }
 
 impl Hammer {
@@ -392,9 +405,7 @@ pub(super) fn lend_hammer(
     p: &Value,
     scope: &shadow::ItemScope,
 ) {
-    let ground = b.actors()[unit].unit_content().is_some_and(|op| {
-        op.deployment_position == Some(simcore_model::unit_content::DeploymentPosition::Melee)
-    });
+    let ground = is_ground(b, unit);
     let Some((_, local)) = b.owner_effects(unit) else {
         return;
     };
@@ -409,19 +420,64 @@ pub(super) fn lend_hammer(
         let h = hammer(local, b.field_effects_mut(seat));
         h.lent[kind as usize] -= 1;
         *kind.count(h) -= 1;
-        if h.ultimate + h.burn_count + h.undying + h.haste_count + h.tremble + h.palsy == 0
-            && let Some(HammerDamage(listeners)) = b
-                .actor_mut(unit)
-                .content_mut()
-                .get_mut::<Option<HammerDamage>>()
-                .and_then(Option::take)
-        {
-            for listener in listeners {
-                listener.remove();
-            }
-        }
         // An already-started undying window belongs to the deployment, even after its lender expires.
-        refresh_hammer(b, unit);
+        let h = *h;
+        hammer_returned(b, unit, h);
+    });
+}
+
+fn is_ground(b: &Battle, unit: usize) -> bool {
+    b.actors()[unit].unit_content().is_some_and(|op| {
+        op.deployment_position == Some(simcore_model::unit_content::DeploymentPosition::Melee)
+    })
+}
+
+fn hammer_returned(b: &mut Battle, unit: usize, h: Hammer) {
+    if h.ultimate + h.burn_count + h.undying + h.haste_count + h.tremble + h.palsy == 0
+        && let Some(HammerDamage(listeners)) = b
+            .actor_mut(unit)
+            .content_mut()
+            .get_mut::<Option<HammerDamage>>()
+            .and_then(Option::take)
+    {
+        for listener in listeners {
+            listener.remove();
+        }
+    }
+    refresh_hammer(b, unit);
+}
+
+pub(super) fn lend_ultimate(
+    b: &mut Battle,
+    unit: usize,
+    _: &str,
+    p: &Value,
+    scope: &shadow::ItemScope,
+) {
+    let ground = is_ground(b, unit);
+    let Some((_, local)) = b.owner_effects(unit) else {
+        return;
+    };
+    let seat = b.field_slot(unit);
+    let h = hammer(local, b.field_effects_mut(seat));
+    h.ground = ground;
+    h.ultimate += 1;
+    if h.ultimate == 1 {
+        h.steam = Some(Steam::read(p));
+        inherit_hammers(b, unit);
+    }
+    register_hammer_damage(b, unit);
+    refresh_hammer(b, unit);
+    scope.hold(b, unit, move |b, _| refresh_hammer(b, unit));
+    scope.on_dispose(move |b| {
+        let h = hammer(local, b.field_effects_mut(seat));
+        h.ultimate -= 1;
+        if h.ultimate == 0 {
+            h.steam = None;
+            (h.seen, h.inherited) = ([false; 5], [false; 5]);
+        }
+        let h = *h;
+        hammer_returned(b, unit, h);
     });
 }
 
@@ -448,67 +504,57 @@ pub(super) fn mark_ground(i: usize, effects: &mut PlayerEffects) {
     hammer(i, effects).ground = true;
 }
 
-fn field_hammers(b: &mut Battle, seat: usize) -> [bool; 5] {
-    let now = b.time();
-    if let Some(c) = b.field_effects(seat).seat_state.get::<FieldHammers>()
-        && c.at.is_some_and(|at| now - at < 0.5 - 1e-9)
-    {
-        return c.present;
-    }
-    let mut present = [false; 5];
-    let (effects, roster) = b.player_effect_rosters().nth(seat).unwrap();
+fn inherit_hammers(b: &mut Battle, unit: usize) {
+    let Some((effects, local)) = b.owner_effects(unit) else {
+        return;
+    };
+    let (mut seen, mut inherited) = ([false; 5], [false; 5]);
     for h in hammers(effects) {
-        let unit = &b.actors()[roster.start + h.unit];
-        if !unit.is_alive() {
-            continue;
-        }
-        for (p, count) in
-            present
-                .iter_mut()
-                .zip([h.burn_count, h.undying, h.haste_count, h.tremble, h.palsy])
-        {
-            *p |= count > 0;
+        let held = [h.burn_count, h.undying, h.haste_count, h.tremble, h.palsy];
+        for (kind, (held, lent)) in held.into_iter().zip(h.lent).enumerate() {
+            seen[kind] |= held > lent;
+            inherited[kind] |= held > lent && h.unit != local;
         }
     }
-    b.field_effects_mut(seat).seat_state.insert(FieldHammers {
-        at: Some(now),
-        present,
-    });
-    present
+    let seat = b.field_slot(unit);
+    let h = hammer(local, b.field_effects_mut(seat));
+    (h.seen, h.inherited) = (seen, inherited);
 }
+
 fn effective(b: &mut Battle, i: usize) -> Option<Hammer> {
     let (effects, local) = b.owner_effects(i)?;
     let mut h = *hammers(effects).iter().find(|h| h.unit == local)?;
     if let Some(s) = h.steam {
-        let [burn, undying, haste, tremble, palsy] = field_hammers(b, b.field_slot(i));
-        if burn && h.burn_count == 0 {
-            h.burn_count = 1;
-            if !h.initialized[HammerKind::Burn as usize] {
+        let new = h.initialized.map(|known| !known);
+        let [burn, undying, haste, tremble, palsy] = h.inherited;
+        if burn {
+            h.burn_count += 1;
+            if new[HammerKind::Burn as usize] {
                 h.burn = s.burn;
             }
         }
-        if undying && h.undying == 0 {
-            h.undying = 1;
-            if !h.initialized[HammerKind::Undying as usize] {
+        if undying {
+            h.undying += 1;
+            if new[HammerKind::Undying as usize] {
                 h.window = s.window;
             }
         }
-        if haste && h.haste_count == 0 {
-            h.haste_count = 1;
-            if !h.initialized[HammerKind::Haste as usize] {
+        if haste {
+            h.haste_count += 1;
+            if new[HammerKind::Haste as usize] {
                 h.haste = s.haste;
             }
         }
-        if tremble && h.tremble == 0 {
-            h.tremble = 1;
-            if !h.initialized[HammerKind::Tremble as usize] {
+        if tremble {
+            h.tremble += 1;
+            if new[HammerKind::Tremble as usize] {
                 h.prob = s.prob;
                 h.duration = s.duration;
             }
         }
-        if palsy && h.palsy == 0 {
-            h.palsy = 1;
-            if !h.initialized[HammerKind::Palsy as usize] {
+        if palsy {
+            h.palsy += 1;
+            if new[HammerKind::Palsy as usize] {
                 h.electric = s.electric;
             }
         }
@@ -527,10 +573,7 @@ fn refresh_hammer(b: &mut Battle, i: usize) {
         return;
     };
     let atk = if let Some(steam) = h.steam.filter(|_| b.actors()[i].alive) {
-        let count = field_hammers(b, b.field_slot(i))
-            .into_iter()
-            .filter(|v| *v)
-            .count();
+        let count = h.seen.into_iter().filter(|v| *v).count();
         ultimate_atk(steam.atk, count, h.ultimate)
     } else {
         0.
@@ -555,13 +598,10 @@ fn refresh_hammer(b: &mut Battle, i: usize) {
         b.actor_mut(i).put(buff);
     }
 }
-fn electrify(b: &mut Battle, j: usize, d: &DamageEvent, amount: f64) {
-    let Some(i) = d.source else {
-        return;
-    };
-    if amount <= 0.
+fn electrify(b: &mut Battle, i: usize, j: usize, d: &DamageEvent, amount: f64) {
+    if d.modifier_key == Some(ModifierKey::ChristineFeast)
+        || amount <= 0.
         || d.kind == DamageType::Element
-        || d.tags.contains(&"item")
         || d.tags.contains(&"hpLoss")
         || !b.actors()[j].is_enemy()
         || !b.actors()[j].alive
@@ -571,18 +611,14 @@ fn electrify(b: &mut Battle, j: usize, d: &DamageEvent, amount: f64) {
     let Some(h) = effective(b, i) else {
         return;
     };
-    let p = (h.electric.prob * h.palsy as f64).min(1.);
-    if p > 0. && (p >= 1. || b.rng_draw() < p) {
-        b.apply_palsy(Some(i), j, 1);
+    for _ in 0..h.palsy {
+        if h.electric.prob > 0. && b.actors()[j].alive && b.rng_draw() < h.electric.prob {
+            b.apply_palsy(Some(i), j, 1);
+        }
     }
 }
-fn pierce(b: &mut Battle, j: usize, d: &mut DamageEvent) {
-    let Some(i) = d.source else {
-        return;
-    };
+fn pierce(b: &mut Battle, i: usize, j: usize, d: &mut DamageEvent) {
     if d.kind == DamageType::Element
-        || d.tags.contains(&"item")
-        || d.calculation != simcore_engine::engine::Calculation::Base
         || !b.actors()[j].buffs.iter().any(|v| v.key == "palsy")
     {
         return;
@@ -590,79 +626,55 @@ fn pierce(b: &mut Battle, j: usize, d: &mut DamageEvent) {
     let Some(h) = effective(b, i).filter(|h| h.palsy > 0) else {
         return;
     };
-    if h.electric.def != 0. {
-        d.def_ignore_pct = (d.def_ignore_pct + h.electric.def).min(1.);
-    }
-    if h.electric.res != 0. {
-        d.res_ignore_pct = (d.res_ignore_pct + h.electric.res).min(1.);
-    }
+    let count = h.palsy as f64;
+    d.def_ignore_pct = (d.def_ignore_pct + h.electric.def * count).min(1.);
+    d.res_ignore_pct = (d.res_ignore_pct + h.electric.res * count).min(1.);
 }
 
-fn tremble(
-    battle: &mut Battle,
-    unit: usize,
-    targets: &[usize],
-    _: bool,
-    _: Option<&[(usize, u32)]>,
-) {
+fn tremble(battle: &mut Battle, unit: usize, target: usize, damage: &DamageEvent, amount: f64) {
+    if damage.kind == DamageType::Element
+        || damage.tags.contains(&"hpLoss")
+        || amount <= 0.
+        || !battle.actors()[target].is_enemy()
+        || !battle.has_hp(target)
+    {
+        return;
+    }
     let Some(hammer) = effective(battle, unit).filter(|h| h.ground && h.tremble > 0) else {
         return;
     };
-    let prob = (hammer.prob * hammer.tremble as f64).min(1.0);
-    let duration = hammer.duration;
-    for &target in targets {
-        let actor = &battle.actors()[target];
-        if actor.is_enemy()
-            && actor.alive
-            && prob > 0.0
-            && (prob >= 1.0 || battle.rng_draw() < prob)
-        {
-            battle.status(unit, target, Status::Tremble, duration);
+    for _ in 0..hammer.tremble {
+        if hammer.prob > 0. && battle.rng_draw() < hammer.prob {
+            battle.status(unit, target, Status::Tremble, hammer.duration);
         }
     }
 }
 
-fn hold_undying(battle: &mut Battle, unit: usize, _: &DamageEvent, _: f64, prevented: &mut bool) {
-    let deployment = battle.actors()[unit].deployment();
-    let now = battle.time();
-    let Some((effects, local)) = battle.owner_effects(unit) else {
-        return;
-    };
-    if hammers(effects).iter().any(|h| {
-        h.unit == local
-            && h.lock
-                .is_some_and(|(seq, until)| seq == deployment && now < until)
-    }) {
-        *prevented = true;
-    }
-}
-
-fn start_undying(battle: &mut Battle, unit: usize, _: &DamageEvent, _: f64, prevented: &mut bool) {
-    if *prevented {
+fn start_undying(battle: &mut Battle, unit: usize, _: &DamageEvent, _: f64, outcome: &mut Fatal) {
+    if *outcome == Fatal::Averted {
         return;
     }
     let deployment = battle.actors()[unit].deployment();
-    let now = battle.time();
     let Some(grant) = effective(battle, unit).filter(|h| h.undying > 0) else {
         return;
     };
     let seat = battle.field_slot(unit);
     let h = hammer(grant.unit, battle.field_effects_mut(seat));
-    if h.lock.is_some_and(|(seq, _)| seq == deployment) {
+    if h.spent == Some(deployment) {
         return;
     }
-    // Several copies all answer the same fatal hit, and their identical
-    // survival windows run concurrently, so one lock stands for all.
-    h.lock = Some((deployment, now + grant.window));
-    *prevented = true;
+    h.spent = Some(deployment);
+    let mut window = Buff::new("item:hammer:undeadable", Value::Null);
+    window.left = grant.window;
+    window.flags = json!({"undeadable":true});
+    battle.actor_mut(unit).put(window);
+    outcome.hold();
 }
 
-fn burn(battle: &mut Battle, target: usize, damage: &DamageEvent, amount: f64) {
-    let Some(unit) = damage.source else { return };
+fn burn(battle: &mut Battle, unit: usize, target: usize, damage: &DamageEvent, amount: f64) {
     let actor = &battle.actors()[target];
     if damage.kind != DamageType::Arts
         || amount <= 0.0
-        || damage.tags.contains(&"item")
         || !actor.is_enemy()
         || actor.current_hp() <= 0.0
     {
@@ -671,14 +683,8 @@ fn burn(battle: &mut Battle, target: usize, damage: &DamageEvent, amount: f64) {
     let Some(hammer) = effective(battle, unit).filter(|h| h.burn_count > 0) else {
         return;
     };
-    let mut event = DamageEvent::new(
-        Some(unit),
-        DamageType::Element,
-        amount * hammer.burn * hammer.burn_count as f64,
-    );
-    event.element = Some("burn");
-    event.tags = vec!["item", "item:hammer_burn"];
-    battle.deal_damage(target, event);
+    let amount = amount * hammer.burn * hammer.burn_count as f64;
+    battle.deal_damage(target, ItemHit::Burn.event(unit, amount));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -687,15 +693,12 @@ struct Pegasus {
     scale: f64,
 }
 
-fn pegasus(b: &mut Battle, target: usize, hit: &DamageEvent, amount: f64) {
+fn pegasus(b: &mut Battle, target: usize, hit: &mut DamageEvent, amount: &mut f64) {
     let Some(unit) = hit.source else { return };
     if hit.kind == DamageType::Element
-        || hit.tags.contains(&"item")
-        // Extra damage (bond riders, module riders) does not trigger it.
         || hit.attack_type == simcore_engine::engine::AttackType::Addition
         || hit.tags.contains(&"hpLoss")
-        || amount <= 0.
-        || !b.actors()[target].is_enemy()
+        || *amount <= 0.
         || !b.actors()[target].alive
     {
         return;
@@ -708,20 +711,9 @@ fn pegasus(b: &mut Battle, target: usize, hit: &DamageEvent, amount: f64) {
         if b.actors()[target].current_hp() > 0. {
             // The attack the hit was dealt with, its attack scale included.
             let amount = hit.amount * item.scale;
-            let mut event = DamageEvent::sourceless(DamageType::True, amount, None, Some(unit));
-            // This item deals additional true damage. Arcane, Kazimierz, Iberia and
-            // Yan effects that exclude additional damage do not trigger from it.
-            event.attack_type = simcore_engine::engine::AttackType::Addition;
-            event.tags.extend(["item", "item:pegasus", "addition"]);
-            b.deal_damage(target, event);
+            b.deal_damage(target, ItemHit::Pegasus.event(unit, amount));
         }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Silence {
-    unit: usize,
-    duration: f64,
 }
 
 #[cfg(test)]
@@ -736,4 +728,14 @@ mod tests {
         assert!((ultimate_atk(0.2, 5, 1) - 1.2).abs() < 1e-12);
         assert_eq!(ultimate_atk(0.2, 3, 0), 0.);
     }
+}
+
+#[test]
+fn hammer_burn_classification() {
+    use simcore_engine::engine::{AttackType, DamagePath};
+    let hit = ItemHit::Burn.event(1, 10.);
+    assert_eq!(
+        (hit.path, hit.attack_type),
+        (DamagePath::NotApplicable, AttackType::None),
+    );
 }

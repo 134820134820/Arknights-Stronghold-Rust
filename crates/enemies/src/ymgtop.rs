@@ -31,7 +31,7 @@ const END_CLIP: f64 = 0.5;
 #[derive(Debug, Default)]
 struct Spin {
     until: f64,
-    elapsed: f64,
+    elapsed: Beat,
     suppress: bool,
     m1: bool,
 }
@@ -64,7 +64,7 @@ fn switch_mode(b: &mut Battle, i: usize, p: &Params) -> Option<f64> {
     begin_skill(e, "SwitchModeTrigger", p.cd, 0.);
     let spin = e.content_mut().get_or_default::<Spin>();
     spin.until = now + p.duration;
-    spin.elapsed = 0.;
+    spin.elapsed.reset();
     spin.m1 = true;
     spin.suppress = true;
     e.switch_enemy_mode(1);
@@ -91,19 +91,14 @@ pub(super) const HOOKS: Hooks = Hooks {
         // normal mode.
         let spinning = e.content().get::<Spin>().is_some_and(|s| s.until > now);
         tick_mode_skill(e, "SwitchModeTrigger", p.initial, !spinning, true);
-        let pulse = !e.flag(Flag::Silence);
         let can_hit = !(e.flag(Flag::Stun) || e.flag(Flag::Sleep) || e.flag(Flag::Disarm));
         let spin = e.content_mut().get_or_default::<Spin>();
         let mut count = 0;
         // the spin begun this frame, in the attack turn, has its first interval still to run
         let begun_now = spin.m1 && (spin.until - p.duration - now).abs() < 1e-9;
-        if pulse && !begun_now {
+        if !begun_now {
             if p.interval > 0. {
-                spin.elapsed += dt;
-                while spin.elapsed >= p.interval - 1e-9 && count < 4 {
-                    count += 1;
-                    spin.elapsed -= p.interval;
-                }
+                count = spin.elapsed.advance_many(dt, Cadence::delayed(p.interval), 4);
             } else {
                 count = 1;
             }
@@ -119,20 +114,21 @@ pub(super) const HOOKS: Hooks = Hooks {
                 .collect();
             for _ in 0..count {
                 for &j in &area {
-                    let mut hit = DamageEvent::new(
+                    let mut hit = DamageEvent::classified(
                         Some(i),
                         DamageType::Phys,
                         b.actors()[i].attack() * p.scale,
+                        DamagePath::Melee,
+                        AttackType::Normal,
                     );
                     hit.is_skill = true;
-                    hit.can_dodge = false;
                     hit.tags.push("enemyAbility");
                     b.deal_damage(j, hit);
                 }
             }
         }
         let e = b.actor_mut(i);
-        let moved = displaced(e).is_some();
+        let moved = recovered(e);
         let spin = e.content_mut().get_or_default::<Spin>();
         spin.suppress = spin.until > now;
         if moved && spin.suppress {

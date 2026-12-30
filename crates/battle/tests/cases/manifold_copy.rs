@@ -196,10 +196,7 @@ fn manifold_ranks_its_summoner_like_other_operator_cards() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn manifold_ignores_undeployed_cards() {
     let mut spec = manifold_spec();
-    let player = &mut spec["players"][0];
-    let mut reserve = player["units"].as_array_mut().unwrap().remove(2);
-    reserve["commandReserveFor"] = json!(4);
-    player["commandReserves"] = json!([reserve]);
+    spec["players"][0]["units"][2]["isInBattle"] = json!(false);
     let mut b = build_board(spec);
     step(&mut b, 50);
     assert_eq!(b.actors()[1].max_hp(), 2589.);

@@ -3,6 +3,12 @@ use serde_json::{Value, json};
 use simcore_engine::engine::{Battle, SkillActivation, SpGainOptions, SpSource};
 use simcore_model::combat::DamageType;
 
+pub(crate) fn probe_sp_unlock(b: &mut Battle) {
+    b.actor_mut(0).put(simcore_engine::engine::Buff::new(
+        "test:sp-probe", json!({"spRecoveryFinal": 29.}),
+    ));
+}
+
 /// `unit` on (9,3) facing right; `enemies` spawn at 0.1 s on row 9 and barely move.
 pub(crate) fn setup(
     pack: &simcore::pack::Pack,

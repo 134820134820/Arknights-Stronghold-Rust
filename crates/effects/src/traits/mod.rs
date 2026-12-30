@@ -152,6 +152,10 @@ fn install_instances<'a>(
     let mut by_key: Vec<(&str, Vec<Context<'a>>)> = Vec::new();
     let mut layer_readers = Vec::new();
     for (i, input, unit) in units {
+        let bonus = n(&input["commandLayerCapBonus"]);
+        if bonus != 0. {
+            effects.seat_state.get_or_default::<layer_grant::CapChanges>().0.insert(i, (bonus, 0.));
+        }
         let trait_ids = list(&unit["traits"]);
         for trait_id in trait_ids {
             let id = s(trait_id);

@@ -40,10 +40,6 @@ pub(super) fn configure(
             mods,
         });
     }
-    let scale = n(&d["traitBb"], "atk_scale", 0.);
-    if scale > 0. {
-        u.profile.blocked_scale = scale;
-    }
     u.install_owned_hooks = Some(install_sharp);
     u.kit_config = Some(std::sync::Arc::new(Sharp {
         delay: n(t1, "interval", 30.),
@@ -98,9 +94,9 @@ fn install_sharp(b: &mut Battle, i: usize) {
         let handle = b
             .hooks_mut()
             .on_fatal
-            .on_owned(i, 10, false, |b, i, _, _, prevented| {
+            .on_owned(i, fatal_order::UNDEADABLE, false, |b, i, _, _, outcome| {
                 if b.hook_owner() == Some(i) && b.actors()[i].active {
-                    *prevented = true;
+                    outcome.hold();
                 }
             });
         b.actor_mut(i)

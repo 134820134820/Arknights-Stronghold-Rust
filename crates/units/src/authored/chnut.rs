@@ -13,6 +13,8 @@ struct Chestnut {
 struct Treatment {
     direct: bool,
     previous: Option<usize>,
+    /// The skill's last attack went to the patient of the one before.
+    again: bool,
 }
 pub(super) fn configure(
     u: &mut UnitContent,
@@ -62,6 +64,9 @@ fn patient(b: &Battle, i: usize) -> Option<usize> {
     list.into_iter()
         .min_by(|&j, &k| b.heal_order(HealFilter::ElementThenHpRatio, j, k))
 }
+fn ground_scale(b: &Battle, j: usize, c: Chestnut) -> f64 {
+    if b.battlefield().terrain_low(b.actors()[j].tile()) { c.ground } else { 1. }
+}
 pub(super) fn install(h: &mut Hooks) {
     h.on_skill_open.on(0, false, |b, i, _| {
         let Some(c) = b.actors()[i].unit_config::<Chestnut>().copied() else {
@@ -78,6 +83,19 @@ pub(super) fn install(h: &mut Hooks) {
             b.set_spell_targets(i, patient);
         }
     });
+    h.on_before_attack.on(0, false, |b, i, targets, _, _| {
+        let a = &b.actors()[i];
+        let Some(c) = a.unit_config::<Chestnut>() else {
+            return;
+        };
+        let active = c.second && a.active;
+        let Some(&j) = targets.first() else { return };
+        if active {
+            let m = b.actor_mut(i).content_mut().get_or_default::<Treatment>();
+            m.again = m.previous == Some(j);
+            m.previous = Some(j);
+        }
+    });
     h.on_skill_spell.on(0, false, |b, i, _| {
         let Some(c) = b.actors()[i].unit_config::<Chestnut>().copied() else {
             return;
@@ -87,11 +105,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
         if let Some(j) = b.spell_targets(i).first().copied().filter(|&j| b.actors()[j].alive) {
             let atk = b.actors()[i].attack();
-            let ground = if b.actors()[j].is_flying() {
-                1.
-            } else {
-                c.ground
-            };
+            let ground = ground_scale(b, j, c);
             b.actor_mut(i).content_mut().get_or_default::<Treatment>().direct = true;
             b.heal(i, j, atk, false);
             // Scale the trait's elemental recovery after calculating
@@ -100,7 +114,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.actor_mut(i).content_mut().get_or_default::<Treatment>().direct = false;
         }
     });
-    h.on_heal.on(0, false, |b, i, j, amt, opts| {
+    h.on_heal.modifier(None, 0, |b, i, j, amt, opts| {
         let Some(i) = i else { return };
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Chestnut>().copied() else {
@@ -110,28 +124,14 @@ pub(super) fn install(h: &mut Hooks) {
         if opts.regen || mem.is_some_and(|m| m.direct) {
             return;
         }
-        let active = c.second && a.active;
-        let mult = if active && mem.and_then(|m| m.previous) == Some(j) {
-            c.repeat
-        } else {
-            1.
-        };
+        let skill = b.heal_shot_is_skill() == Some(true);
+        let mult = if skill && mem.is_some_and(|m| m.again) { c.repeat } else { 1. };
         *amt *= mult;
         let base = a.attack() * c.ratio;
-        let ground = if b.actors()[j].is_flying() {
-            1.
-        } else {
-            c.ground
-        };
+        let ground = ground_scale(b, j, c);
         let extra = base * ground * mult - base;
         if extra > 0. {
             b.heal_element(j, extra, None);
-        }
-        if active {
-            b.actor_mut(i)
-                .content_mut()
-                .get_or_default::<Treatment>()
-                .previous = Some(j);
         }
     });
 }

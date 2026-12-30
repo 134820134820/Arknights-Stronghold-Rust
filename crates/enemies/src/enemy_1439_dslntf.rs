@@ -1,4 +1,4 @@
-use super::helpers::{area_allies, elem};
+use super::helpers::{circle_aura, elem};
 use super::*;
 
 #[derive(Clone, Debug)]
@@ -22,7 +22,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 #[derive(Debug, Default)]
 struct Nucleus {
     active: bool,
-    elapsed: f64,
 }
 
 #[derive(Debug)]
@@ -55,32 +54,15 @@ pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     // Each target takes at most one aura pulse per interval, however many nuclei are in range.
     tick: Some(|battle, source, ability| {
-        let dt = battle.dt();
         let Some(p) = ability.config::<Params>() else {
             return;
         };
-        let actor = battle.actor_mut(source);
-        let state = actor.content_mut().get_or_default::<Nucleus>();
-        if p.interval > 0. {
-            state.elapsed += dt;
-            if state.elapsed < p.interval - 1e-9 {
-                return;
-            }
-            // Catch up on at most four intervals per tick.
-            for _ in 0..4 {
-                if state.elapsed < p.interval - 1e-9 {
-                    break;
-                }
-                state.elapsed -= p.interval;
-            }
-        }
-        if !state.active {
-            return;
-        }
-        let (x, y) = actor.position();
+        let actor = &battle.actors()[source];
+        let on = !actor.is_hidden() && actor.content().get::<Nucleus>().is_some_and(|n| n.active);
+        let inside = circle_aura(battle, source, "nucleus", on, p.radius);
         let now = battle.time();
-        let targets: Vec<_> = area_allies(battle, source, x, y, p.radius).collect();
-        for target in targets {
+        let clock = Cadence::new(p.interval, First::After(1.));
+        for target in battle.pulse_targets(source, "nucleus", now, &inside, clock) {
             let actor = battle.actor_mut(target);
             if actor
                 .content()

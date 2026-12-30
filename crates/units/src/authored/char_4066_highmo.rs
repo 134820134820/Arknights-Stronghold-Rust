@@ -14,6 +14,8 @@ struct ReapWindow {
     end: f64,
     accepted: usize,
     limit: usize,
+    next: f64,
+    queued: usize,
 }
 
 impl Default for ReapWindow {
@@ -22,6 +24,8 @@ impl Default for ReapWindow {
             end: f64::NEG_INFINITY,
             accepted: 0,
             limit: 0,
+            next: f64::NEG_INFINITY,
+            queued: 0,
         }
     }
 }
@@ -63,23 +67,44 @@ pub(super) fn configure(
     Ok(())
 }
 
+fn restore(b: &mut Battle, i: usize) {
+    let now = b.time();
+    let window = b.actor_mut(i).content_mut().get_or_default::<ReapWindow>();
+    window.queued += 1;
+    if window.queued == 1 {
+        let wait = (window.next - now).max(0.);
+        b.after_effect(wait, false, move |b| give(b, i));
+    }
+}
+
+fn give(b: &mut Battle, i: usize) {
+    let amount = b.actors()[i].unit_config::<Highmo>().unwrap().element_heal;
+    let now = b.time();
+    let alive = b.actors()[i].alive;
+    let window = b.actor_mut(i).content_mut().get_or_default::<ReapWindow>();
+    window.queued = if alive { window.queued - 1 } else { 0 };
+    window.next = now + 0.12;
+    let more = window.queued > 0;
+    if alive {
+        b.heal_element(i, amount, None);
+    }
+    if more {
+        b.after_effect(0.12, false, move |b| give(b, i));
+    }
+}
+
 fn install_highmo(b: &mut Battle, i: usize) {
     let config = b.actors()[i].unit_config::<Highmo>().copied().unwrap();
     if config.element_heal > 0.0 {
         b.hooks_mut()
             .on_damage_output
-            .on_owned(i, 0, false, |b, j, d, amount| {
-                let Some(i) = b.hook_owner() else { return };
-                let Some(config) = b.actors()[i].unit_config::<Highmo>().copied() else {
-                    return;
-                };
+            .from_unit(i, 0, false, |b, i, j, d, amount| {
                 let actor = &b.actors()[i];
-                if d.source != Some(i)
-                    || !actor.alive
+                if !actor.alive
                     || actor.hidden
                     || !b.actors()[j].is_enemy()
                     || *amount <= 0.0
-                    || !d.is_attack
+                    || !d.is_attack()
                     || d.tags.contains(&"hpLoss")
                     || d.kind == DamageType::Element
                 {
@@ -92,16 +117,11 @@ fn install_highmo(b: &mut Battle, i: usize) {
                     if limit == 0 {
                         return;
                     }
-                    // Hits within 0.05 s count as one attack toward the healing limit.
-                    *window = ReapWindow {
-                        end: now + 0.05,
-                        accepted: 0,
-                        limit,
-                    };
+                    (window.end, window.accepted, window.limit) = (now + 0.05, 0, limit);
                 }
                 if window.accepted < window.limit {
                     window.accepted += 1;
-                    b.heal_element(i, config.element_heal, None);
+                    restore(b, i);
                 }
             });
     }

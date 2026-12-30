@@ -1,6 +1,7 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, DeathReason, Flag, HealOptions};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, DeathReason, Flag, HealOptions, StatusEvent};
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_model::grid::Tile;
 use std::collections::VecDeque;
@@ -48,6 +49,7 @@ enum NecrasSkill {
         limit: usize,
         hp: f64,
         stats: Value,
+        reach: i32,
     },
 }
 
@@ -64,6 +66,8 @@ struct State {
     epoch: u64,
     links: Vec<Link>,
     dragon_upgrades: usize,
+    /// Tiles the special skeleton's skill reaches further forward.
+    reach: i32,
 }
 
 #[derive(Debug)]
@@ -112,8 +116,9 @@ pub(super) fn configure(
                 stats: json!({
                     "hpPct":n(bb,"attack@max_hp",0.), "atkPct":n(bb,"attack@atk",0.),
                     "defPct":n(bb,"attack@def",0.), "resFlat":n(bb,"attack@magic_resistance",0.),
-                    "blockCnt":n(bb,"attack@block_cnt",1.), "rangeExtend":n(bb,"attack@ability_range_forward_extend",1.),
+                    "blockCnt":n(bb,"attack@block_cnt",1.),
                 }),
+                reach: n(bb, "attack@ability_range_forward_extend", 1.) as i32,
             }
         }
         _ => return Err(format!("unsupported Necrass skill {}", s.id)),
@@ -201,7 +206,11 @@ fn own_grid(b: &Battle, i: usize) -> &[[i32; 2]] {
 }
 
 fn strike(b: &mut Battle, i: usize, e: usize, scale: f64, tags: &[&'static str], sleep: bool) {
-    let mut dmg = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack() * scale);
+    let mut dmg = DamageEvent::classified(
+        Some(i), DamageType::Arts, b.actors()[i].attack() * scale,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
+    );
     dmg.is_skill = true;
     dmg.ignore_sleep = sleep;
     dmg.tags.extend_from_slice(tags);
@@ -288,6 +297,7 @@ fn make_skeleton(b: &mut Battle, i: usize, tile: Tile) -> bool {
         a.put(buff);
         a.remove(NORMAL);
         a.set_full();
+        b.switch_attack_mode(j, 1);
     }
     s1_strike(b, i, j);
     true
@@ -331,7 +341,7 @@ fn queue(b: &mut Battle, i: usize, count: usize, hint: Option<Tile>) {
         return;
     }
     state.pending = true;
-    b.every_owned_effect(i, QUEUE_EVERY, false, move |b| {
+    b.schedule_periodic(Cadence::delayed(QUEUE_EVERY), Some(i), move |b| {
         let alive = up(b, i);
         let state = b.actor_mut(i).content_mut().get_or_default::<State>();
         if !alive {
@@ -353,18 +363,23 @@ fn upgrade_dragon(b: &mut Battle, i: usize) {
     };
     let Some(Necras {
         skill: NecrasSkill::Crown {
-            limit, hp, stats, ..
+            limit,
+            hp,
+            stats,
+            reach,
+            ..
         },
         ..
     }) = b.actors()[i].unit_config::<Necras>()
     else {
         return;
     };
-    let (limit, ratio, stats) = (*limit, *hp, stats.clone());
+    let (limit, ratio, stats, reach) = (*limit, *hp, stats.clone(), *reach);
     let state = b.actor_mut(j).content_mut().get_or_default::<State>();
     state.dragon_upgrades = (state.dragon_upgrades + 1).min(limit);
     let count = state.dragon_upgrades as f64;
-    let third = (state.dragon_upgrades / 3) as f64;
+    let third = state.dragon_upgrades / 3;
+    state.reach = reach * third as i32;
     let mut mods = json!({
         "hpPct": n(&stats,"hpPct",0.) * count,
         "atkPct": n(&stats,"atkPct",0.) * count,
@@ -374,9 +389,8 @@ fn upgrade_dragon(b: &mut Battle, i: usize) {
     if res != 0. {
         mods["resFlat"] = json!(res * count);
     }
-    if third > 0. {
-        mods["blockCnt"] = json!(n(&stats, "blockCnt", 0.) * third);
-        mods["rangeExtend"] = json!(n(&stats, "rangeExtend", 0.) * third);
+    if third > 0 {
+        mods["blockCnt"] = json!(n(&stats, "blockCnt", 0.) * third as f64);
     }
     let mut buff = Buff::new("necras:dragonUp", mods);
     buff.persist = true;
@@ -405,7 +419,7 @@ fn crown_strike(b: &mut Battle, i: usize, epoch: u64, left: usize, scale: f64) {
     let finish = (1.6 * speed_scale / dt).round().max(f64::from(ticks)) * dt;
     let start = b.time();
     let mut landed = false;
-    b.every_owned_effect(i, dt, false, move |b| {
+    b.schedule_periodic(Cadence::delayed(dt), Some(i), move |b| {
         if !active_cast(b, i, epoch) {
             return false;
         }
@@ -415,7 +429,7 @@ fn crown_strike(b: &mut Battle, i: usize, epoch: u64, left: usize, scale: f64) {
         let interrupted = b.actors()[i].flag(Flag::Stun);
         if !interrupted && !landed && elapsed >= hit_time {
             landed = true;
-            for e in b.unsorted_range_targets(i) {
+            for e in b.grid_targets_unsorted(i, own_grid(b, i), false) {
                 strike(b, i, e, scale, &["skill", "necras:s3"], false);
             }
         }
@@ -497,10 +511,10 @@ fn start_links(
         })
         .collect();
     for l in &links {
-        b.status(i, l.target, Status::Sleep, duration);
+        b.apply_status(Some(i), l.target, StatusEvent::own(Status::Sleep, duration));
     }
     b.actor_mut(i).content_mut().get_or_default::<State>().links = links;
-    b.every_owned_effect(i, interval, false, move |b| {
+    b.schedule_periodic(Cadence::immediate(interval), Some(i), move |b| {
         if !active_cast(b, i, epoch) {
             return false;
         }
@@ -521,8 +535,7 @@ fn start_links(
         }
         true
     });
-    // Links are checked on their own 0.05 s timer, after the damage has been registered.
-    b.every_owned_effect(i, 0.05, false, move |b| {
+    b.schedule_periodic(Cadence::delayed(0.05), Some(i), move |b| {
         if !active_cast(b, i, epoch) {
             return false;
         }
@@ -539,7 +552,7 @@ fn start_links(
         for (slot, target) in broken_links {
             b.actor_mut(i).content_mut().get_or_default::<State>().links[slot].done = true;
             if b.actors()[target].alive {
-                b.actor_mut(target).remove("sleep");
+                b.end_status(target, Status::Sleep, i);
             }
         }
         let a = &b.actors()[i];
@@ -565,7 +578,10 @@ fn dragon_pulse(b: &mut Battle, j: usize, epoch: u64) -> bool {
     };
     let scale = token.scale;
     let a = &b.actors()[j];
-    let keys = b.anchored_range_keys(j, a.tile(), a.direction(), &token.grid);
+    let mut grid = token.grid.clone();
+    let reach = a.content().get::<State>().map_or(0, |s| s.reach);
+    simcore_model::grid::forward_extension(&token.grid, reach, |r, c| grid.push([r, c]));
+    let keys = b.anchored_range_keys(j, a.tile(), a.direction(), &grid);
     for e in b.enemies_on_tiles(EnemyTiles::RangeKeys(&keys), TileCoverage::Collider, false) {
         strike(b, j, e, scale, &["summon", "skill"], false);
     }
@@ -642,7 +658,9 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_damage_hit.on(0, false, |b, e, hit| {
+    h.on_damage_hit.from_actor(
+        |b, i| b.actors()[i].unit_config::<Skeleton>().is_some() || b.actors()[i].unit_config::<Necras>().is_some(),
+        0, false, |b, e, hit| {
         let Some(j) = hit.source else { return };
         let owner = if b.actors()[j].unit_config::<Skeleton>().is_some() {
             b.actors()[j].summon_owner().unwrap_or(j)
@@ -664,7 +682,7 @@ pub(super) fn install(h: &mut Hooks) {
             state.epoch += 1;
             let epoch = state.epoch;
             dragon_pulse(b, i, epoch);
-            b.every_owned_effect(i, 1., false, move |b| dragon_pulse(b, i, epoch));
+            b.schedule_periodic(Cadence::delayed(1.), Some(i), move |b| dragon_pulse(b, i, epoch));
             return;
         }
         if b.actors()[i].unit_config::<Necras>().is_none() {
@@ -743,7 +761,7 @@ pub(super) fn install(h: &mut Hooks) {
             std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<State>().links);
         for l in links {
             if !l.done && b.actors()[l.target].alive {
-                b.actor_mut(l.target).remove("sleep");
+                b.end_status(l.target, Status::Sleep, i);
             }
         }
     });

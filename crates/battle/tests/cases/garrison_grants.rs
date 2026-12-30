@@ -5,7 +5,7 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore::pack::Pack;
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 const SHARK: &str = "chess_char_1_03_a"; // 幽灵鲨
@@ -92,7 +92,7 @@ fn two_elite_lappland_give_every_siracusa_member_two_kill_copies() {
             assert!(b.time() < 10.);
         };
         let before = layers(b, "siracusaShip");
-        let mut hit = DamageEvent::new(Some(0), DamageType::True, 1e6);
+        let mut hit = crate::support::ordinary_damage(Some(0), DamageType::True, 1e6);
         hit.no_sp = true;
         b.deal_damage(slime, hit);
         assert!(!b.actors()[slime].alive);
@@ -223,7 +223,7 @@ fn mlynar_timed_garrison_samples_layers_once_per_deployment() {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn sp_timing_only_earlier_deployments_count_for_zima() {
     // Hellagur grants eight layers on deployment. Carried temporary layers
-    // contribute just like permanent layers, unlike Leto's later opening grant.
+    // count like permanent layers. Leto grants hers after this check.
     for (general_first, carried, expected) in [(false, 0, 1.), (true, 0, 1.2), (true, 8, 1.2)] {
         let mut spec = setup("chess_char_5_02_b", &[]);
         spec["players"][0]["units"][0]["skillIndex"] = json!(2);

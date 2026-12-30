@@ -21,13 +21,19 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
         rage: json!({"atkPct":input.talent_or("triggerrage.atk",0.),"aspd":input.talent_or("triggerrage.attack_speed",0.),"movePct":input.talent_or("triggerrage.move_speed",0.)}),
     }
 }
-// ChargeAttack aims at the blocker's tile and fails if the knight is stunned at resolution.
+fn ground_splash(b: &Battle, source: usize, target: usize) -> Vec<usize> {
+    area_allies_in_cross(b, source, b.actors()[target].tile())
+        .filter(|&j| j != target && !b.actors()[j].is_flying())
+        .collect()
+}
+
+// The charge locks the blocker at cast time. An interruption starts the cooldown and delays the next attack by one interval.
 fn cast_charge(battle: &mut Battle, source: usize, skill: &Value) -> Option<f64> {
     let target = battle.actors()[source].blocker()?;
     if !battle.actors()[target].is_alive() {
         return None;
     }
-    let center = battle.actors()[target].tile();
+    let deployment = battle.actors()[target].deployment();
     let bb = &skill["bb"];
     let duration = num(bb, "duration", 0.);
     let scale = num(bb, "dekght[aoe].atk_scale", num(bb, "atk_scale", 1.));
@@ -36,17 +42,16 @@ fn cast_charge(battle: &mut Battle, source: usize, skill: &Value) -> Option<f64>
     begin_skill(actor, "ChargeAttack", num(skill, "cooldown", 0.), Cast::Specified(duration).seconds(actor));
     // The main attack's cooldown restarts when the charge ends.
     reset_main_attack_at_cast_end(actor, "ChargeAttack", true);
-    let mut buff = Buff::new("ab:charging", Value::Null);
-    buff.flags = json!({"disarm": true});
-    buff.left = duration;
-    actor.put(buff);
-    // The charge ends with a 2.133 s closing animation that strikes 1.1 s in: 4 - 2.133 + 1.1 = 2.967 s
-    // into the cast.
     on_skill_event(battle, source, "ChargeAttack", duration - 64. / 30. + 33. / 30., move |b| {
-        let targets: Vec<_> = area_allies_in_cross(b, source, center).collect();
-        for target in targets {
+        let t = &b.actors()[target];
+        if !t.is_alive() || t.is_hidden() || t.deployment() != deployment {
+            return;
+        }
+        let splash = ground_splash(b, source, target);
+        for j in std::iter::once(target).chain(splash) {
             let amount = b.actors()[source].attack() * scale;
-            hurt(b, Some(source), target, amount, DamageType::Phys);
+            let ty = if j == target { AttackType::Normal } else { AttackType::Splash };
+            hurt(b, Some(source), j, amount, DamageType::Phys, DamagePath::Melee, ty);
         }
     });
     Some(0.)
@@ -59,8 +64,8 @@ fn skill_key(p: &Params) -> &'static str {
 
 pub(super) const HOOKS: Hooks = Hooks {
     companion_death: Some(|b, i, j, a, _reason| {
-        if i != j
-            && b.actors()[j].key().contains("enemy_1513_dekght")
+        let other = if a.config::<Params>().unwrap().charge { "enemy_1513_dekght_2" } else { "enemy_1513_dekght" };
+        if b.actors()[j].key() == other
             && !b.actors()[i]
                 .buffs()
                 .iter()
@@ -80,7 +85,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         if let Some(&target) = targets.first()
             && ability.config::<Params>().is_some_and(|p| p.charge)
         {
-            for i in area_allies_in_cross(battle, source, battle.actors()[target].tile()) {
+            for i in ground_splash(battle, source, target) {
                 if !targets.contains(&i) {
                     targets.push(i);
                 }
@@ -137,11 +142,12 @@ pub(super) const HOOKS: Hooks = Hooks {
                             return;
                         }
                         let area: Vec<_> = area_allies_in_cross(b, i, t.tile()).filter(|&j| j != target).collect();
-                        for j in std::iter::once(target).chain(area) {
-                            if b.actors()[j].is_alive() {
-                                hurt(b, Some(i), j, b.actors()[i].attack() * scale, DamageType::Arts);
-                            }
+                        for j in area {
+                            let amount = b.actors()[i].attack() * scale;
+                            hurt(b, Some(i), j, amount, DamageType::Arts, DamagePath::Ranged, AttackType::Splash);
                         }
+                        let amount = b.actors()[i].attack() * scale;
+                        hurt(b, Some(i), target, amount, DamageType::Arts, DamagePath::Ranged, AttackType::Normal);
                     });
                 });
             }

@@ -2,7 +2,7 @@
 use crate::equipment_field;
 use crate::operator_field::{advance, cast, close, enemy, scenario};
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, DeathReason};
+use simcore_engine::engine::{Battle, Buff, DeathReason};
 use simcore_model::combat::DamageType;
 
 #[derive(Default, Debug)]
@@ -57,8 +57,8 @@ fn sourceless_operator_damage_ignores_its_owners_damage_bonus() {
         });
         setup(&mut b);
         let e = enemy(&b);
-        let mut hit = DamageEvent::new(Some(0), DamageType::True, 1.);
-        hit.is_attack = true;
+        let mut hit = crate::support::ordinary_damage(Some(0), DamageType::True, 1.);
+        hit = b.unit_attack(0).bind(hit);
         b.deal_damage(e, hit);
         advance(&mut b, 40);
         b
@@ -87,7 +87,7 @@ fn sourceless_operator_damage_ignores_its_owners_damage_bonus() {
 }
 
 fn apoptosis(b: &mut Battle, e: usize) {
-    let mut gauge = DamageEvent::new(Some(0), DamageType::Element, 5000.);
+    let mut gauge = crate::support::ordinary_damage(Some(0), DamageType::Element, 5000.);
     gauge.element = Some("apoptosis");
     b.deal_damage(e, gauge);
     assert!(b.actors()[e].buffs().iter().any(|f| f.key == "apoptosisBurst"));
@@ -124,6 +124,7 @@ fn the_slash_silverash_stores_on_a_waiting_operator_has_no_source() {
         advance(&mut b, 60);
         setup(&mut b);
         assert!(b.redeploy_operator(1, None, None));
+        advance(&mut b, 31);
         b
     }))]);
 }
@@ -146,7 +147,7 @@ fn the_pegasus_radiance_rider_scales_with_the_hit_it_follows() {
     record(&mut b);
     let (e, atk) = (enemy(&b), b.actors()[0].attack());
     for scale in [1., 2.5] {
-        b.deal_damage(e, DamageEvent::new(Some(0), DamageType::Arts, atk * scale));
+        b.deal_damage(e, crate::support::ordinary_damage(Some(0), DamageType::Arts, atk * scale));
     }
     let riders: Vec<_> = b.content().get::<Hits>().unwrap().0.iter().filter(|(tags, _)| tags.contains(&"item:pegasus")).map(|h| h.1).collect();
     assert_eq!(riders.len(), 2);

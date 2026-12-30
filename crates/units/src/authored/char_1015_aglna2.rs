@@ -1,4 +1,5 @@
-// The operator's kit, her glide and her marker summon.
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, DeathReason, Flag, MASS_LOSS, Grant};
@@ -11,8 +12,8 @@ const CHANT: &str = "aglna2:chant";
 const MOVE: &str = "aglna2:move";
 const EXTRA: &str = "aglna2:extra";
 const CLIP: &str = "aglna2:clip";
-/// S1 and S3 open with a take-off that takes the place of an attack: a 1.0 s clip, not scaled by
-/// attack speed. When it ends she switches to the attack mode, whose attack is ready at once.
+/// S1 and S3 start on an attack with a take-off lasting 1.0 s at any attack speed.
+/// When take-off ends, she switches to the new mode and can attack immediately.
 /// Every skill ends in a landing clip of 1.0 s, which hands over to the fresh default attack.
 const CLIP_TIME: f64 = 1.0;
 // A default grid and seconds between movement checks.
@@ -129,6 +130,48 @@ pub(super) fn configure(
     Ok(())
 }
 
+// Interpolate Hermite keys by the fraction of the flight segment covered.
+type Key = (f64, f64, f64);
+const GLIDE: [Key; 3] = [
+    (0.00830819, 0.94944108, 1.26054871),
+    (0.48180133, 1.13161087, -0.09028328),
+    (1.00183105, 1.09109497, 0.),
+];
+const FORWARD: [Key; 4] = [
+    (0.00370343, 0.81612498, -0.01539858),
+    (0.41535062, 0.86922359, 0.40218917),
+    (0.81355572, 1.06428373, -0.11287307),
+    (1., 1., 0.),
+];
+const BACK: [Key; 4] = [
+    (0.00480523, 1.00188482, 0.01090292),
+    (0.34714383, 1.01979733, 0.10169620),
+    (0.76185894, 1.06388700, -0.11287307),
+    (1., 1., 0.),
+];
+const REDIRECT: [Key; 4] = [
+    (0.00185681, 0.80461919, 0.07702418),
+    (0.35901517, 0.92348385, 0.40218917),
+    (0.81355572, 1.06428373, -0.11287307),
+    (1., 1., 0.),
+];
+
+/// Base speed and speed curve of the three legs of the third skill's flight.
+type Leg = (f64, [Key; 4]);
+const PRIMARY: Leg = (1.8, FORWARD);
+const FALLBACK: Leg = (1.8, BACK);
+const ALTERNATE: Leg = (2.5, REDIRECT);
+
+fn speed_scale(keys: &[Key], progress: f64) -> f64 {
+    let k = keys[1..].partition_point(|key| key.0 < progress).min(keys.len() - 2);
+    let (x, v, slope) = keys[k];
+    let (end, w, next_slope) = keys[k + 1];
+    let width = end - x;
+    let t = ((progress - x) / width).clamp(0., 1.);
+    v + (w - v) * t * t * (3. - 2. * t)
+        + width * t * (1. - t) * (slope * (1. - t) - next_slope * t)
+}
+
 fn glide(b: &mut Battle, unit: usize, levitate: f64, groundbind: f64) {
     let dt = b.dt();
     // The sweep advances at 6 tiles per second for 4 tiles, with a 3 × 1.3 head.
@@ -137,10 +180,9 @@ fn glide(b: &mut Battle, unit: usize, levitate: f64, groundbind: f64) {
     let (fr, fc) = a.front_tile();
     let (dx, dy) = (f64::from(fc - c), f64::from(fr - r));
     let (x, y) = a.position();
-    let start = b.time();
+    let mut lead = 0.;
     let mut hit = BTreeSet::new();
     let mut sweep = move |b: &mut Battle| {
-        let lead = ((b.time() - start) * 6.).min(4.);
         for target in 0..b.actors().len() {
             let e = &b.actors()[target];
             if !e.is_enemy()
@@ -156,7 +198,7 @@ fn glide(b: &mut Battle, unit: usize, levitate: f64, groundbind: f64) {
             let (ex, ey) = (e.x - x, e.y - y);
             let along = ex * dx + ey * dy;
             let side = (ex * dy - ey * dx).abs();
-            if side <= 1.5 + 1e-9 && along >= -0.65 - 1e-9 && along <= lead + 0.65 + 1e-9 {
+            if side <= 1.5 + 1e-9 && (along - lead).abs() <= 0.65 + 1e-9 {
                 hit.insert(target);
                 let (status, duration) = if e.is_flying() {
                     (Status::Groundbind, groundbind)
@@ -166,10 +208,14 @@ fn glide(b: &mut Battle, unit: usize, levitate: f64, groundbind: f64) {
                 b.status(unit, target, status, duration);
             }
         }
-        lead < 4.
+        if lead >= 4. {
+            return false;
+        }
+        lead = (lead + dt * 4.8 * speed_scale(&GLIDE, lead / 4.)).min(4.);
+        true
     };
     if sweep(b) {
-        b.every_effect(dt, false, sweep);
+        b.schedule_periodic(Cadence::delayed(dt), None, sweep);
     }
 }
 
@@ -218,8 +264,11 @@ fn extra_damage(b: &mut Battle, target: usize, hit: &DamageEvent) {
     let scale = if e.mass() <= c.light { c.hi } else { c.lo };
     if scale > 0. {
         // This hit deals additional Arts damage.
-        let mut rider = DamageEvent::new(Some(unit), DamageType::Arts, a.attack() * scale);
-        rider.attack_type = AttackType::Addition;
+        let mut rider = DamageEvent::classified(
+            Some(unit), DamageType::Arts, a.attack() * scale,
+            DamagePath::Ranged,
+            AttackType::Addition,
+        );
         rider.tags.extend(["talent", EXTRA, "addition"]);
         b.deal_damage(target, rider);
     }
@@ -230,12 +279,8 @@ fn extra_damage(b: &mut Battle, target: usize, hit: &DamageEvent) {
 fn tick_weightless(b: &mut Battle, unit: usize) {
     let a = &b.actors()[unit];
     let key = format!("aglna2:weightless:{}", unit + 1);
-    let in_range = if a.alive && !a.hidden && a.flag(Flag::Liftoff) {
-        b.range_targets_in_index_order(unit, false)
-    } else {
-        Vec::new()
-    };
-    // Includes enemies knocked out this tick: they keep the 失重 they held.
+    let on = a.alive && !a.hidden && a.flag(Flag::Liftoff);
+    let in_range = b.aura_foes(unit, "aglna2:weightless", on, |_| true);
     let enemies: Vec<usize> = (0..b.actors().len())
         .filter(|&j| b.in_enemy_list(j))
         .collect();
@@ -300,7 +345,7 @@ fn original_keys(b: &Battle, unit: usize) -> Vec<u16> {
     b.anchored_range_keys(unit, *tile, facing, &c.range)
 }
 
-fn move_target(b: &Battle, unit: usize) -> Option<(i32, i32)> {
+fn move_target(b: &Battle, unit: usize, current: Option<(i32, i32)>) -> Option<(i32, i32)> {
     let a = &b.actors()[unit];
     let flight = a.content().get::<Flight>()?;
     let mut targets = b.enemies_on_tiles(
@@ -309,7 +354,7 @@ fn move_target(b: &Battle, unit: usize) -> Option<(i32, i32)> {
         true,
     );
     b.sort_enemy_targets(unit, &mut targets, None);
-    targets.into_iter().find_map(|j| {
+    let mut valid = targets.into_iter().filter_map(|j| {
         let e = &b.actors()[j];
         let tile = e.tile();
         (e.is_flying()
@@ -328,7 +373,9 @@ fn move_target(b: &Battle, unit: usize) -> Option<(i32, i32)> {
                 None => b.occupied_or_down(tile),
             })
         .then_some(tile)
-    })
+    });
+    let first = valid.next()?;
+    current.filter(|&p| valid.any(|q| q == p)).or(Some(first))
 }
 
 fn drop_marker(b: &mut Battle, unit: usize) {
@@ -400,46 +447,73 @@ fn check_flight(b: &mut Battle, unit: usize) {
         || !a.active
         || flight.moving
         || a.is_blocking()
+        || a.content().get::<Clip>().is_some_and(|clip| clip.0)
+        || a.flag(Flag::Disarm)
         || a.flag(Flag::Stun)
+        || a.flag(Flag::Sleep)
+        || a.flag(Flag::Freeze)
+        || (0.15..=0.85).contains(&(a.attack_cooldown() / a.attack_period()))
     {
         return;
     }
-    let Some((r, c)) = move_target(b, unit) else {
+    let Some(mut target) = move_target(b, unit, None) else {
         return;
     };
-    let (ar, ac) = a.tile();
-    // She moves at 2 tiles per second.
-    let span = simcore_engine::math::hypot(f64::from(r - ar), f64::from(c - ac)) / 2.;
+    let home = a.tile();
     let activation = flight.activation;
-    b.actor_mut(unit)
-        .content_mut()
-        .get_or_default::<Flight>()
-        .moving = true;
+    let (mut x, mut y) = a.position();
+    let distance = |x: f64, y: f64, (r, c): (i32, i32)| {
+        simcore_engine::math::hypot(f64::from(c) - x, f64::from(r) - y)
+    };
+    let mut length = distance(x, y, target);
+    let mut motion = PRIMARY;
+    let mut refresh = Beat::default();
+    b.actor_mut(unit).content_mut().get_or_default::<Flight>().moving = true;
     b.release(unit);
     let mut f = Buff::new(MOVE, Value::Null);
-    f.left = span + 1.;
     f.flags = json!({"disarm":true,"invulnerable":true,"noHeal":true,"noBlock":true});
     b.actor_mut(unit).put(f);
-    b.after_effect(span, false, move |b| {
-        b.actor_mut(unit).remove(MOVE);
+    // The tile list is checked in flight and on arrival. A new destination flies
+    // the alternate leg until the next check, then resumes the primary one; with
+    // no destination left she flies the fallback leg home. Each leg starts here.
+    b.schedule_periodic(Cadence::delayed(b.dt()), Some(unit), move |b| {
         let a = &b.actors()[unit];
-        if !a.alive
-            || a.hidden
-            || !a.active
-            || !a
-                .content()
-                .get::<Flight>()
-                .is_some_and(|f| f.activation == activation)
+        if !a.alive || a.hidden || !a.active
+            || !a.content().get::<Flight>().is_some_and(|f| f.moving && f.activation == activation)
         {
-            return;
+            return false;
         }
-        b.actor_mut(unit)
-            .content_mut()
-            .get_or_default::<Flight>()
-            .moving = false;
-        if let Some(tile) = move_target(b, unit) {
-            move_to(b, unit, tile);
+        let left = distance(x, y, target);
+        let progress = 1. - left / length.max(1e-9);
+        let step = b.dt() * motion.0 * speed_scale(&motion.1, progress);
+        let reached = left <= step + 1e-9;
+        let part = if reached { 1. } else { step / left };
+        x += (f64::from(target.1) - x) * part;
+        y += (f64::from(target.0) - y) * part;
+        if !reached && !refresh.advance(b.dt(), Cadence::delayed(MOVE_CHECK)) {
+            return true;
         }
+        refresh.reset();
+        let next = move_target(b, unit, Some(target)).unwrap_or(home);
+        if next != target || (!reached && next != home && motion != PRIMARY) {
+            motion = match next {
+                _ if next == target => PRIMARY,
+                _ if next == home => FALLBACK,
+                _ => ALTERNATE,
+            };
+            target = next;
+            length = distance(x, y, next);
+            return true;
+        }
+        if !reached {
+            return true;
+        }
+        b.actor_mut(unit).remove(MOVE);
+        b.actor_mut(unit).content_mut().get_or_default::<Flight>().moving = false;
+        if target != home {
+            move_to(b, unit, target);
+        }
+        false
     });
 }
 
@@ -485,18 +559,6 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = b.actors()[unit].unit_config::<Angelina>().cloned() else {
             return;
         };
-        // The default attack and all three skills are ranged, with homing projectiles at 10 tiles/s.
-        b.hooks_mut().on_before_attack.on_owned(
-            unit,
-            0,
-            false,
-            |b, i, _, _, profile| {
-                if b.hook_owner() == Some(i) {
-                    profile.ranged = true;
-                    profile.projectile = Projectile::Orb;
-                }
-            },
-        );
         if c.mode == 2 {
             b.set_dynamic_skill_grid(unit, anchored_grid);
         }
@@ -504,7 +566,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.hold_aura_on(unit, Watch::ANYONE, move |b| dance(b, unit, c.dance_atk, c.dance_heal));
         }
         if c.mode == 2 {
-            b.every_owned_effect(unit, MOVE_CHECK, false, move |b| {
+            b.schedule_periodic(Cadence::delayed(MOVE_CHECK), Some(unit), move |b| {
                 check_flight(b, unit);
                 true
             });
@@ -512,10 +574,8 @@ pub(super) fn install(h: &mut Hooks) {
         b.hooks_mut().on_tick.on_owned(unit, 0, false, |b, _| {
             let dt = b.dt();
             let Some(unit) = b.hook_owner() else { return };
-            tick_weightless(b, unit);
             play_clip(b, unit);
-            // The chant starts before the skill opens; the engine has already reserved this window through
-            // begin_left.
+            // The chant lasts through the remaining opening delay.
             let a = &b.actors()[unit];
             if a.skill_begin_left() > 0.
                 && a.alive
@@ -526,7 +586,8 @@ pub(super) fn install(h: &mut Hooks) {
                 let (levitate, groundbind) = (c.levitate, c.groundbind);
                 let mut f = Buff::new(CHANT, Value::Null);
                 f.left = a.skill_begin_left() + dt;
-                f.flags = json!({"disarm":true,"invulnerable":true});
+                f.flags = json!({"disarm":true,"invulnerable":true,"liftoff":true,"blockFly":true,"noBlock":true});
+                b.release(unit);
                 b.actor_mut(unit).put(f);
                 // Take off (10 frames), then emit the sweep during the chant.
                 b.after_effect(10. * simcore_engine::engine::CLIP_FRAME, false, move |b| {
@@ -536,6 +597,7 @@ pub(super) fn install(h: &mut Hooks) {
                     }
                 });
             }
+            tick_weightless(b, unit);
             if let Some(c) = b.actors()[unit]
                 .unit_config::<Angelina>()
                 .filter(|c| c.mode == 2)
@@ -545,11 +607,9 @@ pub(super) fn install(h: &mut Hooks) {
             }
         });
     });
-    h.on_damage_taken
-        .on(0, false, |b, target, hit, _| extra_damage(b, target, hit));
-    h.on_dodge
-        .on(0, false, |b, target, hit, _| extra_damage(b, target, hit));
-    h.on_damage_hit.on(0, false, |b, target, hit| {
+    h.on_damage_output
+        .from_kit::<Angelina>(1000, false, |b, target, hit, _| extra_damage(b, target, hit));
+    h.on_damage_hit.to_kit::<Angelina>(0, false, |b, target, hit| {
         let a = &b.actors()[target];
         if let Some(c) = a
             .unit_config::<Angelina>()
@@ -593,6 +653,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
         b.sort_enemy_targets(unit, &mut list, priority);
+        list.sort_by_key(|&j| b.actors()[j].blocker() != Some(unit));
         let mut ground = 0;
         list.retain(|&j| {
             b.actors()[j].is_flying() || {
@@ -610,6 +671,8 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = a.unit_config::<Angelina>().cloned() else {
             return;
         };
+        b.switch_attack_mode(unit, c.mode + 1);
+        let a = &b.actors()[unit];
         let key = format!("skill:{}", unit + 1);
         let mut f = a
             .buffs()
@@ -633,7 +696,11 @@ pub(super) fn install(h: &mut Hooks) {
             flight.activation += 1;
         }
     });
-    // Skill end: before the skill's mods and range are removed.
+    h.on_skill_end.on(0, false, |b, unit, _| {
+        if b.actors()[unit].unit_config::<Angelina>().is_some() {
+            b.switch_attack_mode(unit, 0);
+        }
+    });
     h.on_before_skill_cleanup.on(0, false, |b, unit| {
         let a = &b.actors()[unit];
         let Some(c) = a.unit_config::<Angelina>() else {

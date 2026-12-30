@@ -76,10 +76,7 @@ fn install_sharp(b: &mut Battle, i: usize) {
     if scale > 0. {
         b.hooks_mut()
             .on_damage_taken
-            .on_owned(i, 0, false, |b, j, hit, _| {
-                let Some(i) = b.hook_owner().filter(|&i| hit.source == Some(i)) else {
-                    return;
-                };
+            .from_unit(i, 0, false, |b, i, j, hit, _| {
                 let u = &b.actors()[i];
                 let Some(c) = u.unit_config::<Sharp>() else {
                     return;

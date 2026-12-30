@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{AttackType, Calculation, DamageEvent, hooks::Hooks};
+use simcore_engine::engine::{AttackType, DamageEvent, hooks::Hooks};
 
 #[derive(Debug)]
 struct ArtsRider(f64);
@@ -38,7 +38,7 @@ pub(super) fn configure(
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_damage_calculate.on(0, false, |b, target, d| {
+    hooks.on_damage_calculate.from_kit::<ArtsRider>(0, false, |b, target, d| {
         if d.tags.contains(&"lord:rider") {
             return;
         }
@@ -51,9 +51,11 @@ pub(super) fn install(hooks: &mut Hooks) {
         };
         let t = &b.actors()[target];
         if t.is_enemy() && t.alive && t.hp() > 0. {
-            let mut child = DamageEvent::new(Some(source), DamageType::Arts, a.s.atk * scale);
-            child.attack_type = AttackType::Addition;
-            child.calculation = Calculation::Precomputed;
+            let mut child = DamageEvent::from_value(
+                source, DamageType::Arts, a.s.atk * scale,
+                DamagePath::NotApplicable,
+                AttackType::Addition,
+            );
             child.tags = vec!["module", "addition", "lord:rider"];
             b.deal_damage(target, child);
         }

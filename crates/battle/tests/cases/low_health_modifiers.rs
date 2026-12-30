@@ -1,5 +1,5 @@
 use crate::health_field::{held, setup, silent_to, step};
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 fn module_speed(id: &str, module: Option<&str>, key: &str) {
@@ -47,7 +47,7 @@ fn physical_cut(id: &str, module: Option<&str>) {
     let hit = |b: &mut Battle| {
         let raw = b.actors()[0].defense() + 200.;
         let hp = b.actors()[0].hp();
-        b.deal_damage(0, DamageEvent::new(Some(e), DamageType::Phys, raw));
+        b.deal_damage(0, crate::support::ordinary_damage(Some(e), DamageType::Phys, raw));
         hp - b.actors()[0].hp()
     };
     let full = hit(&mut b);
@@ -57,6 +57,10 @@ fn physical_cut(id: &str, module: Option<&str>) {
     step(&mut b, 2);
     let half = hit(&mut b);
     assert!((half - full).abs() < 1e-6, "{id} half {half} full {full}");
+    if id.starts_with("char_") {
+        let next = hit(&mut b);
+        assert!((next - half).abs() < 1e-6, "{id} changed between hits");
+    }
     step(&mut b, 2);
     let low = hit(&mut b);
     assert!(

@@ -215,7 +215,7 @@ fn explode(b: &mut Battle, o: usize, s: &Shell, c: Guard) {
         if !b.actors()[j].alive {
             continue;
         }
-        let mut hit = DamageEvent::new(Some(o), DamageType::Phys, s.atk * c.scale);
+        let mut hit = bomb_hit(o, s.atk * c.scale);
         hit.is_skill = true;
         hit.tags = vec!["skill", "jesca2:bomb"];
         b.deal_damage(j, hit);
@@ -333,7 +333,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     // The shield's permanent buff is in place before the initial battle snapshot.
     h.on_roster_setup.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             if let Some(c) = b.actors()[i].unit_config::<Shield>() {
                 let mut v = Buff::new("jesca2:shield:abnormal", json!({"taunt":c.taunt}));
                 v.flags = json!({"noHeal":true});
@@ -412,11 +412,8 @@ pub(super) fn install(h: &mut Hooks) {
             field(b, o).bomb = false;
         }
     });
-    h.on_damage_taken.on(0, false, |b, j, d, _| {
-        if d.tags.contains(&"hpLoss")
-            || d.kind == DamageType::Element
-            || b.actors()[j].unit_config::<Shield>().is_none()
-        {
+    h.on_damage_landing.to_kit::<Shield>(0, false, |b, j, _, _| {
+        if b.actors()[j].unit_config::<Shield>().is_none() {
             return;
         }
         let Some((o, &c)) = summon_owner_config::<Guard>(b, j) else {
@@ -435,9 +432,28 @@ pub(super) fn install(h: &mut Hooks) {
             t.cut = c.cap.min(t.cut + c.cut.abs());
         }
     });
-    h.on_dodge.on(0, false, |b, j, d, _| {
+    h.on_dodge.on(0, false, |b, j, d| {
         if let Some(o) = d.source.filter(|_| d.tags.contains(&"jesca2:bomb")) {
             field(b, o).dodged.insert(j);
         }
     });
+}
+
+fn bomb_hit(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::Phys,
+        amount,
+        DamagePath::Ranged,
+        AttackType::Normal,
+    )
+}
+
+#[test]
+fn bomb_hit_classification() {
+    let hit = bomb_hit(1, 10.);
+    assert_eq!(
+        (hit.kind, hit.path, hit.attack_type),
+        (DamageType::Phys, DamagePath::Ranged, AttackType::Normal),
+    );
 }

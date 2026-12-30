@@ -1,4 +1,5 @@
 use super::*;
+use simcore_engine::engine::NoTarget;
 
 pub(super) use super::stealth::read;
 
@@ -7,12 +8,13 @@ pub(super) use super::stealth::read;
 const LOOK: f64 = 0.3;
 
 #[derive(Debug, Default)]
-struct SinceLook(f64);
+struct SinceLook(Beat);
 
 pub(super) const HOOKS: Hooks = Hooks {
     attack_profile: Some(|_, _| EnemyAttackProfile {
         block_free: true,
         no_air_targets: true,
+        no_target: NoTarget::PlayOut,
         ..Default::default()
     }),
     lock_targets: Some(|battle, i, _, targets| {
@@ -33,11 +35,9 @@ pub(super) const HOOKS: Hooks = Hooks {
         let dt = battle.dt();
         let actor = battle.actor_mut(i);
         let since = &mut actor.content_mut().get_or_default::<SinceLook>().0;
-        *since += dt;
-        if *since < LOOK - 1e-9 {
+        if !since.advance(dt, Cadence::delayed(LOOK)) {
             return;
         }
-        *since -= LOOK;
         let mode = usize::from(!actor.stealthed());
         actor.switch_enemy_mode(mode);
     }),

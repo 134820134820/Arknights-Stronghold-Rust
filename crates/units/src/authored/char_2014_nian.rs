@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DamageEvent, Flag, SpGainOptions, SpSource,
+    Battle, Buff, DamageEvent, SpGainOptions, SpSource,
 };
 
 const S1: &str = "skchr_nian_1";
@@ -20,7 +20,6 @@ const SEAL: &str = "nian:copperSeal";
 
 #[derive(Debug)]
 struct Nian {
-    armor: f64,
     shield: i32,
     break_mods: Value,
     break_cap: usize,
@@ -70,9 +69,11 @@ pub(super) fn configure(
         // operators other than 重装 gain no HP from it.
         u.talents.push(Talent::RosterPermanent {
             key: ARMOR.into(),
-            covers: |_, _| true,
+            covers: |_, _, profession| profession == "TANK",
             sourced: false,
-            mods: Vec::new(),
+            at_least: 0,
+            adds: false,
+            mods: vec![("hpPct".into(), armor)],
         });
     }
     s.kind = SkillKind::Duration;
@@ -99,7 +100,6 @@ pub(super) fn configure(
         _ => return Err(format!("unknown Nian skill {}", s.id)),
     }
     u.kit_config = Some(std::sync::Arc::new(Nian {
-        armor,
         shield: n(t1, "times", 0.) as i32,
         break_mods: nonzero(&[("atkPct", n(t1, "atk", 0.)), ("defPct", n(t1, "def", 0.))]),
         break_cap: (n(t1, "max_stack_cnt", 1.) as usize).max(1),
@@ -186,6 +186,7 @@ fn refresh_fort(b: &mut Battle, i: usize) {
     if last_count == count {
         return;
     }
+    let count = if last_count < count { last_count + 1 } else { last_count - 1 };
     let n = count as f64;
     let mods = nonzero(&[
         ("hpPct", c.fort_hp * n),
@@ -245,8 +246,11 @@ fn copper_seal(b: &mut Battle, i: usize, _: &Buff, d: &DamageEvent, _: f64, _: b
     }
     let (amount, silence) = (a.attack() * c.counter, c.silence);
     if amount > 0. {
-        let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
-        hit.can_dodge = false;
+        let mut hit = DamageEvent::classified(
+            Some(i), DamageType::Arts, amount,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
+        );
         hit.is_skill = true;
         hit.ignore_select = true;
         hit.tags = vec!["skill", "counter"];
@@ -261,77 +265,29 @@ fn iron_guard(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
     let c = a.unit_config::<Nian>().unwrap();
     let on = a.alive && a.active && a.skill_definition().is_some_and(|s| s.id == S3);
-    let mut allies = Vec::new();
-    if on {
-        allies = b.side_units_in_grid(i, Some(&c.guard_grid), Some(false), 0, true);
-        allies.retain(|&j| {
-            let a = &b.actors()[j];
-            i != j && a.is_operator() && !a.flag(Flag::Isolated)
-        });
-    }
+    let area = if on { b.side_units_in_grid(i, Some(&c.guard_grid), Some(false), 0, true) } else { Vec::new() };
     let mods = c.guard_mods.clone();
     let strength = n(&mods, "defPct", 0.);
     let resist = c.guard_resist;
+    let allies =
+        b.aura_allies(i, GUARD, on, |b, j| i != j && b.actors()[j].is_operator() && area.contains(&j));
     b.lease_on(&allies, GUARD, i, strength, || mods.clone());
     if resist > 0. {
         b.lease_status_on(&allies, Status::Resist, i, resist);
     }
 }
 
-// Fill the ARMOR slots the roster placeholder put on every operator of a seat: Tanks get the
-// value of the last Nian that wrote it, the others lose the empty slot.
-fn fill_armor(b: &mut Battle, armor: &[(Option<usize>, f64)]) {
-    for ally in b.actors_mut() {
-        let Some((_, hp)) = armor
-            .iter()
-            .rev()
-            .find(|(seat, _)| *seat == ally.field_seat())
-        else {
-            continue;
-        };
-        let Some(seq) = ally.buffs().iter().find(|f| f.key == ARMOR).map(|f| f.seq) else {
-            continue;
-        };
-        if is_tank(ally) {
-            let mut buff = Buff::new(ARMOR, json!({"hpPct":hp}));
-            buff.seq = seq;
-            buff.persist = true;
-            ally.put(buff);
-        } else {
-            ally.remove_by_seq(seq);
-        }
-    }
-}
-
 pub(super) fn install(h: &mut Hooks) {
-    h.on_roster_setup.on(0, false, |b| {
-        let armor = b
-            .actors()
-            .iter()
-            .filter_map(|a| {
-                let c = a.unit_config::<Nian>()?;
-                (c.armor > 0.).then_some((a.field_seat(), c.armor))
-            })
-            .collect::<Vec<_>>();
-        fill_armor(b, &armor);
-    });
-    // Apply the talent when an operator enters
-    // mid-battle as a bench summon or hand replacement,
-    // as well as during initial roster setup.
     h.install_unit.on(0, false, |b, i| {
-        let a = &b.actors()[i];
-        let Some(c) = a.unit_config::<Nian>() else {
+        if b.actors()[i].unit_config::<Nian>().is_none() {
             return;
-        };
-        if i >= b.operator_count() && c.armor > 0. {
-            let armor = [(a.field_seat(), c.armor)];
-            fill_armor(b, &armor);
         }
-        // Her block count and the bonus from the number of 重装 are updated every tick.
+        if b.actors()[i].unit_config::<Nian>().unwrap().fort_cap > 0 {
+            recheck_on_deploy(b, i, FORT, 0.2, refresh_fort);
+        }
         b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
             if let Some(i) = b.hook_owner() {
                 refresh_block(b, i);
-                refresh_fort(b, i);
             }
         });
     });
@@ -352,7 +308,7 @@ pub(super) fn install(h: &mut Hooks) {
         refresh_block(b, i);
     });
     h.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             refresh_block(b, i);
         }
     });
@@ -377,17 +333,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         match s.id.as_str() {
             S2 => b.actor_mut(i).remove(SEAL),
-            S3 => {
-                for a in b.actors_mut() {
-                    if let Some(f) = a
-                        .buffs()
-                        .iter()
-                        .find(|f| f.key == GUARD && f.source == Some(i))
-                    {
-                        a.remove_by_seq(f.seq);
-                    }
-                }
-            }
+            S3 => iron_guard(b, i),
             _ => {}
         }
     });

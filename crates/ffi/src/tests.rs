@@ -35,7 +35,7 @@ fn borrowed_response_matches_owned_and_resets_length() {
 
 #[test]
 fn rejects_bad_inputs_without_corrupting_the_handle() {
-    assert_eq!(simcore_abi_version(), 5);
+    assert_eq!(simcore_abi_version(), 6);
     let h = simcore_create();
     for bad in [
         &b"{"[..],

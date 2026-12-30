@@ -1,3 +1,4 @@
+use simcore_engine::engine::{Cadence, First};
 use super::*;
 use simcore_engine::engine::{Battle, DamageEvent, HealFilter, hooks::Hooks, Grant};
 
@@ -34,8 +35,9 @@ struct Pressure {
     hp_loss: f64,
 }
 
+/// Whether the target being hit has at least her share of life left.
 #[derive(Debug)]
-struct HeavyTargets(Vec<usize>);
+struct Heavy(bool);
 
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -73,8 +75,10 @@ pub(super) fn configure(
         unit.talents.push(Talent::RosterPermanent {
             key: "ghost2:abyss".into(),
             mods: vec![("hpPct".into(), team_hp)],
-            covers: |id, _| super::char_263_skadi::ABYSSAL.contains(&id),
+            covers: |id, _, _| super::char_263_skadi::ABYSSAL.contains(&id),
             sourced: false,
+            at_least: 0,
+            adds: false,
         });
     }
     unit.kit_config = Some(std::sync::Arc::new(Doll {
@@ -117,6 +121,7 @@ pub(super) fn install(h: &mut Hooks) {
         let target = b.ally_indices()
             .filter(|&j| {
                 j != i
+                    && b.actors()[j].is_operator()
                     && b.actors()[j].alive
                     && !b.actors()[j].hidden
                     && b.inside_range(i, j, AROUND)
@@ -141,14 +146,14 @@ pub(super) fn install(h: &mut Hooks) {
         if !hit.is_skill() || !b.actors()[target].is_enemy() {
             return;
         }
-        let heavy = a
-            .content()
-            .get::<HeavyTargets>()
-            .is_some_and(|s| s.0.contains(&target));
-        if heavy {
+        if a.content().get::<Heavy>().is_some_and(|heavy| heavy.0) {
             if b.actors()[target].alive {
                 let mut damage =
-                    DamageEvent::new(Some(i), DamageType::Phys, a.attack() * c.damage_scale);
+                    DamageEvent::classified(
+                        Some(i), DamageType::Phys, a.attack() * c.damage_scale,
+                        DamagePath::Melee,
+                        AttackType::Normal,
+                    );
                 damage.is_skill = true;
                 damage.tags = vec!["skill", "ghost2Weight"];
                 b.deal_damage(target, damage);
@@ -163,37 +168,43 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         let (slow, scale, hp, atk) = (c.slow, c.damage, c.module_hp, c.module_atk);
-        if slow != 0. {
-            // one for each source
+        if slow != 0. || scale > 0. {
             let key = format!("ghost2:embrace:{}", i + 1);
-            b.hold_aura_on(i, Watch::ANYONE, move |b| {
-                let mut foes = Vec::new();
-                if fighting(b, i) {
-                    foes = b.side_units_in_grid(i, Some(AROUND), Some(true), 0, false);
-                    foes.retain(|&j| !b.actors()[j].is_flying());
+            b.hold_timed_aura(i, Watch::ANYONE, move |b, _| {
+                let area = if fighting(b, i) {
+                    b.side_units_in_grid(i, Some(AROUND), Some(true), 0, false)
+                } else {
+                    Vec::new()
+                };
+                let foes = b.aura_members(
+                    i,
+                    "ghost2:embrace",
+                    |_, j| area.contains(&j),
+                    |b, j| !b.actors()[j].is_target_free() && !b.actors()[j].is_flying(),
+                );
+                if slow != 0. {
+                    b.lease_on(&foes, &key, i, Grant::unranked(slow), || {
+                        serde_json::json!({"moveMul":(1.+slow).max(0.)})
+                    });
                 }
-                b.lease_on(&foes, &key, i, Grant::unranked(slow), || {
-                    serde_json::json!({"moveMul":(1.+slow).max(0.)})
-                });
-            });
-        }
-        b.every_owned_effect(i, 1., false, move |b| {
-            if scale > 0. && fighting(b, i) {
-                for j in b.side_units_in_grid(i, Some(AROUND), Some(true), 0, false) {
-                    if b.actors()[j].is_flying() {
+                let clock = Cadence::new(1., First::After(0.9));
+                for j in b.pulse_targets(i, "ghost2:stand", b.time(), &foes, clock) {
+                    if scale <= 0. || !b.actors()[j].alive || b.actors()[j].is_flying() {
                         continue;
                     }
-                    let mut event = simcore_engine::engine::DamageEvent::new(
+                    let mut event = simcore_engine::engine::DamageEvent::classified(
                         Some(i),
                         DamageType::Arts,
                         b.actors()[i].attack() * scale,
+                        DamagePath::NotApplicable,
+                        AttackType::Buff,
                     );
                     event.tags.extend(["talent", "embrace"]);
                     b.deal_damage(j, event);
                 }
-            }
-            true
-        });
+                b.next_pulse(i, "ghost2:stand")
+            });
+        }
         for (name, stat, amount) in [
             ("ghost2:moduleY", "hpPct", hp),
             ("ghost2:module", "atkPct", atk),
@@ -214,26 +225,20 @@ fn install_specter(b: &mut Battle, owner: usize) {
     let h = b.hooks_mut();
     if rage {
         h.on_fatal
-            .on_owned(owner, 10, false, |b, i, _, _, prevented| {
+            .on_owned(owner, fatal_order::UNDEADABLE, false, |b, i, _, _, outcome| {
                 if b.hook_owner() == Some(i) && b.actors()[i].active {
-                    *prevented = true;
+                    outcome.hold();
                 }
             });
     }
     if pressure {
-        // HP ratios are taken after target selection and before any hit lands.
-        h.on_before_attack
-            .on_owned(owner, -100, false, |b, i, targets, is_skill, _| {
-                if !is_skill || b.hook_owner() != Some(i) {
-                    return;
-                }
-                let ratio = b.actor_mut(i).effective_hp_ratio();
-                let heavy = targets
-                    .iter()
-                    .copied()
-                    .filter(|&j| b.actor_mut(j).effective_hp_ratio() >= ratio - 1e-9)
-                    .collect();
-                b.actor_mut(i).content_mut().insert(HeavyTargets(heavy));
-            });
+        h.on_damage_hit.from_unit(owner, 0, false, |b, i, j, hit| {
+            if !hit.is_attack() || !hit.is_skill || !b.actors()[j].is_enemy() {
+                return;
+            }
+            let ratio = b.actor_mut(i).effective_hp_ratio();
+            let heavy = b.actor_mut(j).effective_hp_ratio() >= ratio - 1e-9;
+            b.actor_mut(i).content_mut().insert(Heavy(heavy));
+        });
     }
 }

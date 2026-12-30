@@ -1,3 +1,4 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, Flag};
@@ -7,11 +8,11 @@ pub(super) const SKILLS: &[&str] = &["skchr_demkni_1", "skchr_demkni_2", "skchr_
 
 const CALCIFY: &str = "saria:calcify";
 const SUIT: &str = "saria:suit";
+const CALCIFY_INTERVAL: f64 = 1.;
 
 #[derive(Debug)]
 struct Saria {
     grid: Range,
-    heal_scale: f64,
     medicine: Option<f64>,
     move_mul: f64,
     arts_taken: f64,
@@ -27,7 +28,6 @@ struct Saria {
 #[derive(Debug, Default)]
 struct SariaState {
     deployed_at: f64,
-    heal_elapsed: f64,
     last_medicine: Option<f64>,
 }
 
@@ -63,9 +63,15 @@ pub(super) fn configure(
         skill.range = Some(area.clone());
         skill.attack.enabled = false;
     }
+    if skill.id == SKILLS[2] {
+        skill.attack.enabled = true;
+        skill.attack.damage = Some(DamageType::Heal);
+        skill.attack.projectile = Some(Projectile::None);
+        skill.attack.heal_scale = Some(n(bb, "attack@heal_scale", 0.0));
+        skill.max_targets = Some(usize::MAX);
+    }
     unit.kit_config = Some(std::sync::Arc::new(Saria {
         grid: area,
-        heal_scale: n(bb, "attack@heal_scale", 0.0),
         medicine,
         move_mul: (1.0 + n(bb, "demkni_s_3.move_speed", 0.0)).max(0.0),
         arts_taken: n(bb, "demkni_s_3.damage_scale", 1.0),
@@ -84,6 +90,7 @@ pub(super) fn configure(
             mods: vec![("dmgTakenMul".into(), 1.0 - resistance)],
         });
     }
+    unit.init_actor_state = Some(|state| state.insert(SariaState::default()));
     unit.install_owned_hooks = Some(install_saria);
     Ok(())
 }
@@ -115,15 +122,16 @@ fn calcify_aura(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
     let cfg = a.unit_config::<Saria>().unwrap();
     let on = a.alive && !a.hidden && a.active && a.skill_definition().is_some_and(|k| k.id == SKILLS[2]);
-    let inside = if on { b.side_units_in_grid(i, Some(&cfg.grid), Some(true), 0, false) } else { Vec::new() };
+    let area = if on { b.side_units_in_grid(i, Some(&cfg.grid), Some(true), 0, false) } else { Vec::new() };
     let mods = json!({"artsTakenMul":cfg.arts_taken,"moveMul":cfg.move_mul});
+    let inside = b.aura_members(i, CALCIFY, |_, j| area.contains(&j), |b, j| !b.actors()[j].is_target_free());
     let enemies: Vec<usize> = (0..b.actors().len()).filter(|&j| b.actors()[j].is_enemy()).collect();
     b.lease_aura(
         enemies,
         CALCIFY,
         None,
         Some(i),
-        |b, j| inside.contains(&j) && !b.actors()[j].is_target_free(),
+        |_, j| inside.contains(&j),
         || {
             let mut buff = Buff::new(CALCIFY, mods.clone());
             buff.source = Some(i);
@@ -132,31 +140,9 @@ fn calcify_aura(b: &mut Battle, i: usize) {
     );
 }
 
-fn calcify(b: &mut Battle, i: usize) {
-    let dt = b.dt();
-    let state = b.actor_mut(i).content_mut().get_or_default::<SariaState>();
-    state.heal_elapsed += dt;
-    let heal = state.heal_elapsed >= 1.0 - 1e-9;
-    if heal {
-        b.actor_mut(i)
-            .content_mut()
-            .get_or_default::<SariaState>()
-            .heal_elapsed -= 1.0;
-        let cfg = b.actors()[i].unit_config::<Saria>().unwrap();
-        let amount = b.actors()[i].s.atk * cfg.heal_scale;
-        if amount > 0.0 {
-            for j in b.side_units_in_grid(i, Some(&cfg.grid), Some(false), 0, false) {
-                if b.needs_ally_heal(i, j) {
-                    b.heal(i, j, amount, false);
-                }
-            }
-        }
-    }
-}
-
 fn install_saria(b: &mut Battle, i: usize) {
     b.hooks_mut().on_tick.watch(i, Watch::ANYONE, |b, _| calcify_aura(b, b.hook_owner().unwrap()));
-    b.every_owned_effect(i, 1.0, false, move |b| {
+    b.schedule_periodic(Cadence::delayed(1.0), Some(i), move |b| {
         charge_suit(b, i);
         true
     });
@@ -170,7 +156,7 @@ fn install_saria(b: &mut Battle, i: usize) {
     if sp > 0.0 {
         hooks
             .on_heal
-            .on_owned(i, -10, false, |b, source, j, amount, opts| {
+            .modifier(i, -10, |b, source, j, amount, opts| {
                 let i = b.hook_owner().unwrap();
                 if source == Some(i) && !opts.regen && *amount > 0.0 {
                     let sp = b.actors()[i].unit_config::<Saria>().unwrap().heal_sp;
@@ -208,7 +194,7 @@ fn install_saria(b: &mut Battle, i: usize) {
     if low_hp {
         hooks
             .on_heal
-            .on_owned(i, 0, false, |b, source, j, amount, opts| {
+            .modifier(i, 0, |b, source, j, amount, opts| {
                 let i = b.hook_owner().unwrap();
                 let cfg = b.actors()[i].unit_config::<Saria>().unwrap();
                 if source == Some(i) && !opts.regen && b.actors()[j].hp_below(cfg.module_threshold)
@@ -275,15 +261,10 @@ fn install_saria_skills(b: &mut Battle, i: usize) {
                 .deployed_at = time;
         }
     });
-    hooks.on_skill_open.on_owned(i, 0, false, |b, i, skill| {
-        if skill.id == "skchr_demkni_3" && b.hook_owner() == Some(i) {
-            let state = b.actor_mut(i).content_mut().get_or_default::<SariaState>();
-            state.heal_elapsed = 0.0;
-        }
-    });
-    hooks.on_skill_tick.on_owned(i, 0, false, |b, i, skill| {
-        if skill.id == "skchr_demkni_3" && b.hook_owner() == Some(i) {
-            calcify(b, i);
+    hooks.on_ability_start.on_owned(i, 0, false, |b, i| {
+        let a = &b.actors()[i];
+        if b.hook_owner() == Some(i) && a.active && a.skill_definition().is_some_and(|k| k.id == SKILLS[2]) {
+            b.actor_mut(i).set_attack_timing(CALCIFY_INTERVAL, None);
         }
     });
 }

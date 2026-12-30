@@ -15,13 +15,13 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
-// Both partner auras use an unscaled 1-tile
-// circle against the partner trigger, separate from the field on operators.
+const PARTNER_RADIUS: f64 = 1.4;
+
+/// Whether the partner aura of `actor` reaches (x, y).
 pub(super) fn in_partner_range(actor: &Actor, x: f64, y: f64) -> bool {
-    actor.is_alive() && !actor.is_hidden() && actor.overlaps_circle(x, y, 1.0)
+    actor.is_alive() && !actor.is_hidden() && actor.overlaps_circle(x, y, PARTNER_RADIUS)
 }
 
-/// The operators in its circle gain ASPD while a shadow blade stands by it.
 fn spawn(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
     let Some(&Params { radius, aspd, .. }) = ability.config::<Params>() else {
         return;
@@ -43,7 +43,7 @@ fn spawn(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
             aspd,
             |b, j| {
                 let a = &b.actors()[j];
-                up && a.is_ally_aura_target() && a.overlaps_circle(x, y, radius)
+                up && a.is_default_ally() && a.is_alive() && !a.is_hidden() && a.overlaps_circle(x, y, radius)
             },
             |_, _| json!({"aspd":aspd}),
         );
@@ -58,6 +58,6 @@ pub(super) const HOOKS: Hooks = Hooks {
 
 fn before_tick(actor: &mut Actor, ability: &EnemyAbility) {
     if let Some(c) = ability.config::<Params>() {
-        refraction::update(actor, c.res);
+        refraction::update(actor, c.res, false);
     }
 }

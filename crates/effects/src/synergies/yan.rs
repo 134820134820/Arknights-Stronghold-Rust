@@ -1,3 +1,5 @@
+use simcore_engine::engine::Cadence;
+use simcore_engine::engine::{AttackType, DamagePath};
 use super::*;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, SummonPlacement};
 use simcore_engine::unit_content::UnitRow;
@@ -174,37 +176,41 @@ fn collect_yan_stats(b: &mut Battle, seat: usize, start: usize) {
         }
     }
     if hp > 0. {
-        spawn_yanyou(b, seat, &cfg, atk * cfg.share, hp * cfg.share);
+        let (atk, hp) = (atk * cfg.share, hp * cfg.share);
+        spawn_yanyou(b, seat, &cfg, atk, hp);
+        if cfg.count > 1 {
+            b.after_effect(0.5, false, move |b| spawn_yanyou(b, seat, &cfg, atk, hp));
+        }
     }
 }
 
 fn spawn_yanyou(b: &mut Battle, seat: usize, cfg: &Summon, atk: f64, hp: f64) {
-    let mut taken = Vec::new();
-    for _ in 0..cfg.count {
-        let Some(p) = b.air_tile(seat, &taken) else {
-            break;
-        };
-        taken.push(p);
-        let Some(i) = b.spawn_defined_token(None, &cfg.def, p, SummonPlacement::Tile, |unit, _| {
-            unit.stats.atk += atk;
-            unit.stats.max_hp += hp;
-        }) else {
-            continue;
-        };
-        let mut mods = Map::new();
-        if cfg.atk_mul >= 0. && cfg.atk_mul != 1. {
-            mods.insert("atkMul".into(), json!(cfg.atk_mul));
-        }
-        if cfg.taken != 1. {
-            mods.insert("dmgTakenMul".into(), json!(cfg.taken));
-        }
-        if !mods.is_empty() {
-            let mut buff = Buff::new("bond:yanyou", Value::Object(mods));
-            buff.persist = true;
-            b.actor_mut(i).put(buff);
-        }
-        b.actor_mut(i).set_full();
+    let Some(start) = b.boss_branch_route("dragon").and_then(|route| {
+        let axis = |k: usize| route["start"][k].as_i64();
+        Some((axis(0)? as i32, axis(1)? as i32))
+    }) else {
+        return;
+    };
+    let at = SummonPlacement::Mobile { x: start.1.into(), y: start.0.into() };
+    let Some(i) = b.spawn_defined_token_for_seat(seat, &cfg.def, start, at, |unit, _| {
+        unit.stats.atk += atk;
+        unit.stats.max_hp += hp;
+    }) else {
+        return;
+    };
+    let mut mods = Map::new();
+    if cfg.atk_mul >= 0. && cfg.atk_mul != 1. {
+        mods.insert("atkMul".into(), json!(cfg.atk_mul));
     }
+    if cfg.taken != 1. {
+        mods.insert("dmgTakenMul".into(), json!(cfg.taken));
+    }
+    if !mods.is_empty() {
+        let mut buff = Buff::new("bond:yanyou", Value::Object(mods));
+        buff.persist = true;
+        b.actor_mut(i).put(buff);
+    }
+    b.actor_mut(i).set_full();
 }
 pub(super) fn install_hooks(hooks: &mut Hooks) {
     hooks.on_battle_start.on(0, true, |b| b.at_auto_chess_mode_change(|battle| {
@@ -266,14 +272,22 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
             battle
                 .hooks_mut()
                 .on_damage_taken
-                .on(0, false, apply_element_rider);
+                .from_actor(|b, i| b.owner_effects(i).is_some_and(|(effects, local)| {
+            effects.seat_state.get::<Yan>().is_some_and(|cfg| cfg.members.contains(&local))
+        }), 0, false, apply_element_rider);
         }
     });
 }
 
-pub(super) fn install_timer(battle: &mut Battle, seat: usize) {
-    if battle.field_effects(seat).seat_state.get::<Yan>().is_some_and(|yan| yan.recovery.is_some()) {
-        battle.every_effect(0.5, false, move |battle| update_burst_recovery(battle, seat));
+pub(super) fn install_timer(battle: &mut Battle) {
+    let recovery = battle
+        .player_effect_rosters()
+        .find_map(|(effects, _)| effects.seat_state.get::<Yan>()?.recovery);
+    if let Some(scale) = recovery {
+        battle.schedule_periodic(Cadence::delayed(battle.dt()), None, move |battle| {
+            hasten_burst_recovery(battle, &scale);
+            true
+        });
     }
 }
 
@@ -307,39 +321,50 @@ fn apply_element_rider(battle: &mut Battle, target: usize, damage: &DamageEvent,
     }
     let roll = (battle.rng_draw() * ELEMENTS.len() as f64).floor() as usize;
     let amount = value * battle.actors()[source].attack();
-    let mut rider = DamageEvent::new(Some(source), DamageType::Element, amount);
+    let mut rider = yan_buildup(source, amount);
     rider.element = Some(ELEMENTS[roll]);
     rider.tags.push(TAG);
     battle.deal_damage(target, rider);
 }
 
-fn update_burst_recovery(battle: &mut Battle, seat: usize) -> bool {
-    let effects = battle.field_effects(seat);
-    let Some(scale) = effects
-        .seat_state
-        .get::<Yan>()
-        .and_then(|yan| yan.recovery.as_ref())
-    else {
-        return false;
-    };
-    let rate = scale.value(layers(effects));
-    if rate > 0. {
-        for actor in battle
-            .actors_mut()
-            .iter_mut()
-            .filter(|a| a.is_enemy() && a.alive && a.flag(Flag::BurstLock))
-        {
-            let active: Vec<_> = actor
-                .buffs()
-                .iter()
-                .filter(|buff| buff.flags["burstLock"] == true && buff.left.is_finite())
-                .cloned()
-                .collect();
-            for mut buff in active {
-                buff.left -= 0.5 * rate; // Shortens the burst's remaining duration.
-                actor.put(buff);
-            }
+fn hasten_burst_recovery(battle: &mut Battle, scale: &LayerScale) {
+    let spent = battle.dt() * scale.value(area_layers(battle, BOND));
+    if spent <= 0. {
+        return;
+    }
+    for actor in battle
+        .actors_mut()
+        .iter_mut()
+        .filter(|a| a.is_enemy() && a.alive && a.flag(Flag::BurstLock))
+    {
+        let active: Vec<_> = actor
+            .buffs()
+            .iter()
+            .filter(|buff| buff.flags["burstLock"] == true && buff.left.is_finite())
+            .cloned()
+            .collect();
+        for mut buff in active {
+            buff.left -= spent;
+            actor.put(buff);
         }
     }
-    true
+}
+
+fn yan_buildup(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::Element,
+        amount,
+        DamagePath::NotApplicable,
+        AttackType::None,
+    )
+}
+
+#[test]
+fn yan_buildup_classification() {
+    let hit = yan_buildup(1, 10.);
+    assert_eq!(
+        (hit.path, hit.attack_type),
+        (DamagePath::NotApplicable, AttackType::None),
+    );
 }

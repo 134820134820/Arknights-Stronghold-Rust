@@ -16,6 +16,30 @@ type Handler = fn(usize, &str, &str, &Value, &mut PlayerEffects);
 
 include!(concat!(env!("OUT_DIR"), "/equipment.rs"));
 
+enum ItemHit { Bone, Kinetic, Pegasus, Burn }
+
+impl ItemHit {
+    fn event(self, unit: usize, amount: f64) -> simcore_engine::engine::DamageEvent {
+        use simcore_engine::engine::{AttackType::{self, Addition, Splash}, DamageEvent, DamagePath::NotApplicable};
+        use simcore_model::combat::DamageType;
+        let (kind, ty, key) = match self {
+            Self::Bone => (DamageType::Arts, Addition, "item:bone"),
+            Self::Kinetic => (DamageType::Phys, Splash, "item:kine"),
+            Self::Pegasus => (DamageType::True, Addition, "item:pegasus"),
+            Self::Burn => (DamageType::Element, AttackType::None, "item:hammer_burn"),
+        };
+        let mut hit = if matches!(self, Self::Pegasus) {
+            DamageEvent::classified_sourceless(kind, amount, None, Some(unit), NotApplicable, ty)
+        } else {
+            DamageEvent::classified(Some(unit), kind, amount, NotApplicable, ty)
+        };
+        hit.off_target = ty == Splash;
+        if kind == DamageType::Element { hit.element = Some("burn"); }
+        hit.tags = if ty == Addition { vec!["item", key, "addition"] } else { vec!["item", key] };
+        hit
+    }
+}
+
 type Behavior = fn(usize, Option<&Value>, &mut PlayerEffects);
 
 #[derive(Clone, Copy, Debug)]
@@ -114,11 +138,14 @@ pub(super) fn land(
     let landing = Landing::Unit(unit);
     acarm137::start_costs(battle, landing);
     attributes::name_hammers(battle, landing);
+    attributes::start_teas(battle, landing);
     chess_item_1_05_e_a::start(battle, landing);
     attributes::start_damage(battle, landing);
     attributes::start_timers(battle, landing);
     acarm137::start_timers(battle, landing);
     acarm147::start(battle, landing);
+    acarm134::start(battle, landing);
+    chess_item_6_05_e_a::start(battle, landing);
     chess_item_2_10_e_a::start(battle, landing);
     chess_item_5_08_e_a::start(battle, landing);
     chess_item_6_09_e_a::start(battle, landing);

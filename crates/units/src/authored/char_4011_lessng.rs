@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Buff, DamageEvent, Flag, SkillActivation, hooks::Hooks};
+use simcore_engine::engine::{Buff, DamageEvent, hooks::Hooks};
 
 const S1: &str = "skchr_lessng_1";
 const S2: &str = "skchr_lessng_2";
@@ -19,7 +19,6 @@ struct Lessing {
     duel_atk: f64,
     pain_atk: f64,
     pain_duration: f64,
-    block_scale: f64,
     oath_block_scale: f64,
     oath_hp: f64,
     oath_self_damage: f64,
@@ -56,6 +55,7 @@ pub(super) fn configure(
             // S2 uses its own attack mode only while the duel buff lasts, even though the passive stays active.
             unit.skill_attack_mode = Some(|a| a.buffs().iter().any(|buff| buff.key == DUEL));
         }
+        S3 => skill.usable_in_abnormal_state = true,
         _ => {}
     }
     let rebirth = (!tb["hp_ratio"].is_null()
@@ -71,7 +71,6 @@ pub(super) fn configure(
         duel_atk: n(bb, "atk", 0.),
         pain_atk: n(&talent[1]["bb"], "atk", 0.),
         pain_duration: n(&talent[1]["bb"], "add_atk_duration", 15.),
-        block_scale: n(tb, "atk_scale", 1.),
         oath_block_scale: n(bb, "lessng_s3[atk_scale].atk_scale", 1.),
         oath_hp: n(bb, "max_hp", 0.),
         oath_self_damage: n(bb, "magical_value", 0.),
@@ -89,15 +88,18 @@ pub(super) fn install(h: &mut Hooks) {
         if skill.id == S2 && skill.duration > 0. {
             let mut buff = Buff::new(DUEL, json!({"atkPct": c.duel_atk}));
             buff.left = skill.duration;
+            buff.on_expire = Some(|b, i, _| b.switch_attack_mode(i, 0));
             b.actor_mut(i).put(buff);
         } else if skill.id == S3 {
             if lumen::ABNORMAL
                 .iter()
                 .any(|key| b.actors()[i].has_catalogue_status(key))
             {
-                // S3 deals this damage to him before it cleanses him or raises his max HP.
-                let mut hit = DamageEvent::new(Some(i), DamageType::Arts, c.oath_self_damage);
-                hit.can_dodge = false;
+                let mut hit = DamageEvent::classified(
+                    Some(i), DamageType::Arts, c.oath_self_damage,
+                    DamagePath::NotApplicable,
+                    AttackType::Normal,
+                );
                 hit.is_skill = true;
                 hit.tags = vec!["skill", "lessngOath"];
                 b.deal_damage(i, hit);
@@ -123,9 +125,6 @@ pub(super) fn install(h: &mut Hooks) {
         if a.buffs().iter().any(|buff| buff.key == DUEL) {
             profile.hits = 2; // S2 hits twice
         }
-        if a.flag(Flag::Silence) && a.skill_definition().is_some_and(|k| k.id == S3) {
-            b.activate_ready_skill(i, SkillActivation::IgnoreSilence);
-        }
     });
     h.on_before_status.on(0, false, |b, _, i, event| {
         if lumen::ABNORMAL.contains(&event.status.key())
@@ -134,7 +133,7 @@ pub(super) fn install(h: &mut Hooks) {
             event.cancel = true;
         }
     });
-    h.on_damage_hit.on(0, false, |b, target, hit| {
+    h.on_damage_hit.either_kit::<Lessing>(0, false, |b, target, hit| {
         let a = &b.actors()[target];
         if let Some(c) = a.unit_config::<Lessing>().copied().filter(|_| !a.hidden) {
             if c.damage_cut > 0.
@@ -164,36 +163,35 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let a = &b.actors()[source];
         if let Some(c) = a.unit_config::<Lessing>()
-            && let Some(blocker) = b.actors()[target].blocker()
+            && b.actors()[target].blocker() == Some(source)
         {
-            if hit.is_attack {
-                let scale = if a.buffs().iter().any(|buff| buff.key == OATH) {
-                    c.oath_block_scale
-                } else {
-                    1.
-                };
-                hit.amount *= c.block_scale * scale;
-            }
-            if blocker == source {
-                hit.def_ignore_pct += c.block_penetration;
-            }
+            hit.def_ignore_pct += c.block_penetration;
         }
     });
-    h.on_fatal.on(-60, false, |b, i, _, _, prevented| {
+    h.on_damage_calculate.from_kit::<Lessing>(0, false, |b, target, hit| {
+        let Some(i) = hit.source else { return };
+        let a = &b.actors()[i];
+        if let Some(c) = a.unit_config::<Lessing>()
+            && b.actors()[target].blocker().is_some()
+            && a.buffs().iter().any(|buff| buff.key == OATH)
+        {
+            hit.amount *= c.oath_block_scale;
+        }
+    });
+    h.on_fatal.on(fatal_order::TALENT, false, |b, i, _, _, outcome| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Lessing>().and_then(|c| c.rebirth) else {
             return;
         };
         let seq = a.deployment();
-        if *prevented
-            || a.flag(Flag::Undying)
+        if !outcome.is_lethal()
             || a.content()
                 .get::<RebornAt>()
                 .is_some_and(|used| used.0 == seq)
         {
             return;
         }
-        *prevented = true;
+        outcome.hold();
         let a = b.actor_mut(i);
         a.content_mut().insert(RebornAt(seq));
         a.put(Buff::new(

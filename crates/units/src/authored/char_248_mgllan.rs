@@ -1,4 +1,5 @@
-// 麦哲伦 and her drones.
+use simcore_engine::engine::Cadence;
+use simcore_engine::engine::Schedule;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DeathReason, Flag};
@@ -35,8 +36,8 @@ struct Drone {
     hidden_range: Range,
 }
 
-#[derive(Debug, Default)]
-struct PulseAt(f64);
+#[derive(Debug)]
+struct PulseAt(Schedule);
 #[derive(Debug, Default)]
 struct DeployedAt(f64);
 
@@ -123,6 +124,9 @@ fn drone_kit(_: &UnitContent, u: &mut UnitContent, d: &Value) -> Result<bool, St
     if mode == 0 {
         u.profile.no_attack = true;
     }
+    if mode == 1 {
+        u.profile.can_hit_fly = true;
+    }
     if mode == 2 {
         u.profile.splash_radius = BLAST;
     }
@@ -166,7 +170,7 @@ fn sync_drone(b: &mut Battle, i: usize, j: usize, c: Magallan) {
 
 fn restart_pulse(b: &mut Battle, i: usize, c: Magallan) {
     if c.mode == 0 && c.pulse > 0. {
-        let next = b.time() + c.pulse;
+        let next = Cadence::delayed(c.pulse).starting(b.time());
         b.actor_mut(i).content_mut().insert(PulseAt(next));
     }
 }
@@ -297,22 +301,14 @@ fn install_magallan(b: &mut Battle, owner: usize) {
         } else if !want && has {
             b.actor_mut(i).remove(HIDDEN);
         }
-        let a = &b.actors()[i];
-        if c.mode != 0
-            || !up
-            || !a
-                .content()
-                .get::<PulseAt>()
-                .is_some_and(|t| now + 1e-9 >= t.0)
-        {
+        if c.mode != 0 || !up || !b.actor_mut(i).content_mut().get_mut::<PulseAt>().is_some_and(|t| t.0.due(now)) {
             return;
         }
-        let (status, duration) = if a.active {
+        let (status, duration) = if b.actors()[i].active {
             (Status::Bind, c.active)
         } else {
             (Status::Sluggish, c.passive)
         };
-        b.actor_mut(i).content_mut().get_or_default::<PulseAt>().0 += c.pulse;
         if duration <= 0. {
             return;
         }

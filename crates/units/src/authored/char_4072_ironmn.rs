@@ -1,5 +1,6 @@
 // 白铁 and his devices.
 use super::*;
+use simcore_engine::engine::{Cadence, Schedule};
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use serde_json::json;
 use simcore_engine::engine::{RedeployCost, Battle, Buff, DamageEvent, HealOptions};
@@ -65,8 +66,8 @@ struct Device {
 #[derive(Default, Debug)]
 struct Supply {
     active: Option<bool>,
-    next: BTreeMap<usize, f64>,
-    bleed_at: f64,
+    next: BTreeMap<usize, Schedule>,
+    bleed_at: Option<Schedule>,
 }
 
 pub(super) fn configure(
@@ -227,21 +228,17 @@ fn supply(b: &mut Battle, d: usize, targets: &[usize], mode: bool, period: f64, 
     if m.active != Some(mode) {
         m.active = Some(mode);
         m.next.clear();
-        m.bleed_at = now + 1.;
+        m.bleed_at = Some(Cadence::delayed(1.).starting(now));
     }
     m.next.retain(|j, _| targets.contains(j));
     let mut ready = vec![];
     for &j in targets {
-        let at = m.next.entry(j).or_insert(now + period);
-        if now + 1e-9 >= *at {
-            *at += period;
+        let at = m.next.entry(j).or_insert_with(|| Cadence::delayed(period).starting(now));
+        if at.due(now) {
             ready.push(j);
         }
     }
-    let bleed = now + 1e-9 >= m.bleed_at;
-    if bleed {
-        m.bleed_at += 1.;
-    }
+    let bleed = m.bleed_at.as_mut().is_some_and(|clock| clock.due(now));
     for j in ready {
         b.gain_skill_points(j, 1., SpSource::Device, SpGainOptions::default());
     }
@@ -261,17 +258,13 @@ fn fire_crab(b: &mut Battle, d: usize, c: &Device) {
         return;
     };
     let Some(o) = b.actors()[d].summon_owner() else { return };
-    let atk = if b.actors()[o].alive {
-        b.actors()[o].attack()
-    } else {
-        0.
-    };
     let mut targets = b.grid_targets(d, &c.shot_grid, false);
     b.sort_enemy_targets(d, &mut targets, None);
     if drain > 0. {
         b.apply_skipped_loss(d, b.actors()[d].max_hp() * drain, Some(d), &["device"]);
     }
-    if let Some(&j) = targets.first().filter(|_| atk > 0.) {
+    if let Some(&j) = targets.first().filter(|_| b.actors()[o].alive) {
+        let device = b.deployed_ref(d);
         b.projectile_from(
             d,
             b.actors()[d].position(),
@@ -279,8 +272,10 @@ fn fire_crab(b: &mut Battle, d: usize, c: &Device) {
             10.,
             true,
             move |b, t, x, y| {
+                let Some(d) = device.live(b) else { return };
+                let atk = b.actors()[o].attack();
                 let hit = |b: &mut Battle, v, scale| {
-                    let mut dmg = DamageEvent::new(Some(d), DamageType::Phys, atk * scale);
+                    let mut dmg = crab_shot(d, atk * scale);
                     dmg.is_skill = true;
                     dmg.tags = vec!["summon", "skill"];
                     b.deal_damage(v, dmg);
@@ -456,7 +451,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
         b.return_stocked_device(d, delay, RedeployCost::Base);
     });
-    h.on_damage_hit.on(100, false, |b, d, hit| {
+    h.on_damage_hit.to_kit::<Device>(100, false, |b, d, hit| {
         if let Some(DeviceKind::Crab { repair, .. }) =
             b.actors()[d].unit_config::<Device>().map(|c| c.kind)
         {
@@ -529,4 +524,23 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
+}
+
+fn crab_shot(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::Phys,
+        amount,
+        DamagePath::Ranged,
+        AttackType::Normal,
+    )
+}
+
+#[test]
+fn crab_shot_classification() {
+    let hit = crab_shot(1, 10.);
+    assert_eq!(
+        (hit.kind, hit.path, hit.attack_type),
+        (DamageType::Phys, DamagePath::Ranged, AttackType::Normal),
+    );
 }

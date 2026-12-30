@@ -625,9 +625,49 @@ fn unavailable_fusion_product_leaves_components_owned() {
     assert!(m.players[0].item_cards().any(|p| p.id == b));
 }
 
+// Use the tier stock unless a piece has its own limit.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn command_swap_uses_the_current_row_and_resets_a_reselected_chain() {
+fn season_limits_override_base_stock() {
+    const MUELSYSE: &str = "chess_char_6_19_a";
+    const DICE: &str = "chess_item_5_06_e_a";
+    let mut data = season().raw().clone();
+    let solo = GameData::new(Arc::new(data.clone()), "mode_single_20");
+    let coop = GameData::new(Arc::new(data.clone()), "mode_multi_normal");
+    assert_eq!((solo.pool_copies(MUELSYSE), coop.pool_copies(MUELSYSE)), (4, 8));
+    // Another sixth-tier operator keeps its tier's five.
+    assert_eq!(solo.pool_copies("chess_char_6_01_a"), 5);
+    for (id, copies) in [
+        ("3_15", 5),
+        ("3_16", 6),
+        ("5_05", 6),
+        ("5_06", 5),
+        ("5_09", 5),
+        ("5_11", 5),
+        ("5_12", 5),
+        ("6_01", 5),
+        ("6_07", 5),
+        ("6_09", 5),
+        // The overrides the season's table already has.
+        ("2_06", 5),
+        ("4_01", 7),
+        ("4_02", 6),
+        // The rest go by tier.
+        ("5_01", 7),
+        ("6_02", 3),
+    ] {
+        assert_eq!(solo.item_pool_copies(&format!("chess_item_{id}_e_a")), Some(copies), "{id}");
+    }
+    data["config"]["economy"]["poolCopiesOverrides"][MUELSYSE] = json!(3);
+    data["config"]["economy"]["itemPoolCopiesOverrides"][DICE] = json!(2);
+    let table = GameData::new(Arc::new(data), "mode_single_20");
+    assert_eq!(table.pool_copies(MUELSYSE), 3);
+    assert_eq!(table.item_pool_copies(DICE), Some(2));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn command_swap_uses_the_current_row_and_keeps_what_a_command_has_used() {
     use std::collections::BTreeSet;
 
     let gd = season();
@@ -707,12 +747,17 @@ fn command_swap_uses_the_current_row_and_resets_a_reselected_chain() {
     let record = &m.players[0].command["records"]["aceffect_band_70"];
     assert_eq!(
         record,
-        &json!({"currentCost":1, "used":0, "round":8, "readyRound":0, "totalUsed":0})
+        &json!({"currentCost":2.0, "used":0, "round":8, "readyRound":0, "totalUsed":1.0})
     );
     pick(&mut m, "aceffect_band_109");
-    let records = &m.players[0].command["records"];
-    assert!(records.get("aceffect_band_108").is_none());
-    assert_eq!(records["aceffect_band_109"]["totalUsed"], 0);
+    assert_eq!(m.players[0].command["records"]["aceffect_band_109"]["totalUsed"], 1);
+
+    // 至纯凝结: once per match, however often the command is drawn.
+    pick(&mut m, "aceffect_band_99");
+    m.players[0].command["records"]["aceffect_band_99"]["totalUsed"] = json!(1);
+    pick(&mut m, "aceffect_band_70");
+    pick(&mut m, "aceffect_band_99");
+    assert_eq!(m.command_view(0)["reason"], "exhausted");
 }
 
 #[test]
@@ -878,7 +923,7 @@ fn a_full_target_takes_equipment_once_the_player_names_what_to_destroy() {
         "a piece the host does not wear"
     );
     assert_eq!(worn_by(&m, host), worn, "refusals change nothing");
-    // The player names the later piece, not the earliest: that one goes.
+    // The player chooses the later piece for replacement.
     assert!(m.can_equip_replacing(0, new, host, Some(worn[1])));
     m.equip(0, new, host, Some(worn[1])).unwrap();
     assert_eq!(worn_by(&m, host), [worn[0], new]);
@@ -1036,7 +1081,7 @@ fn sargon_discount_counts_gains_across_shop_levels() {
     };
     let level = m.players[0].shop.level;
     gain(&mut m, "chess_char_1_02_a");
-    gain(&mut m, "chess_char_1_04_a"); // not 萨尔贡
+    gain(&mut m, "chess_char_1_04_a"); // Only the first gain counts toward the 萨尔贡 discount.
     assert_eq!(progress(&m), 1.);
     m.level_up(0).unwrap();
     assert_eq!(m.players[0].shop.level, level + 1);
@@ -1301,4 +1346,375 @@ fn layer_steps_reached_before_a_view_pay_nothing_and_later_ones_pay_once() {
         }
         assert_eq!(gear(&m), 1, "{bond}");
     }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_refreshing_command_settles_as_the_players_refresh() {
+    for (band, effect) in [
+        ("band_support", "aceffect_band_74"),
+        ("band_yan", "aceffect_band_79"),
+        ("band_high", "aceffect_band_106"),
+    ] {
+        let mut m = game(season());
+        m.players[0].band_id = Some(band.into());
+        start_prep(&mut m, 2);
+        put_board(
+            &mut m,
+            &["chess_char_1_19_a", "chess_char_3_01_a", "chess_char_3_02_a"],
+        );
+        acquire(&mut m, "chess_char_2_07_a", false);
+        start_prep(&mut m, 3);
+        m.begin_command_prep(0);
+        m.players[0].funds = 20.;
+        m.freeze(0).unwrap();
+        let before = layers(&m, "lethaniaShip");
+        m.use_command(0, effect, &json!({})).unwrap();
+        assert!(!m.players[0].shop.frozen, "{effect}");
+        assert!(m.players[0].shop.slots.iter().all(|s| s["frozen"] != true));
+        assert_eq!(m.players[0].round["refreshes"], json!(1.), "{effect}");
+        let gained = layers(&m, "lethaniaShip") - before;
+        assert_eq!(gained, 3., "{effect}");
+        m.refresh(0).unwrap();
+        assert_eq!(layers(&m, "lethaniaShip") - before, gained, "{effect}");
+    }
+}
+
+// The goods a command promises stay on the shelf beside the slot 奇迹 fills.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_refreshing_command_keeps_its_promise_beside_mira() {
+    let mut base = game(season());
+    base.players[0].band_id = Some("band_support".into());
+    start_prep(&mut base, 9);
+    put_board(&mut base, &["chess_char_2_07_a", "chess_char_5_14_a"]);
+    base.begin_command_prep(0);
+    base.players[0].layers.insert("miraShip".into(), 100.);
+    base.players[0].shop.level = 4;
+    base.players[0].funds = 20.;
+    for seed in 1..=50 {
+        let mut m = base.clone();
+        m.rng = crate::match_state::MatchRng::new(seed);
+        m.use_command(0, "aceffect_band_74", &json!({})).unwrap();
+        let tiers: Vec<_> = m.players[0]
+            .shop
+            .slots
+            .iter()
+            .filter(|s| s["kind"] == "chess")
+            .map(|s| m.gd.tier_of(s["id"].as_str().unwrap()))
+            .collect();
+        assert_eq!(tiers.last(), Some(&4), "seed {seed}");
+        assert!(tiers.contains(&5), "seed {seed}: {tiers:?}");
+    }
+}
+
+// 灵知 promises 谢拉格 operators on the next refresh. What else fills slots on that refresh leaves them there.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_special_refresh_keeps_its_operators_beside_other_refresh_effects() {
+    let bonds = |m: &Match, bond: &str| {
+        let ps = &m.players[0];
+        ps.shop
+            .slots
+            .iter()
+            .filter_map(|s| ps.chess(&m.gd, s["id"].as_str()?))
+            .filter(|r| r["bonds"].as_array().unwrap().contains(&json!(bond)))
+            .count()
+    };
+    let pepe = season().raw()["bands"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, b)| {
+            crate::array(&b["buffs"])
+                .iter()
+                .any(|b| b["key"] == "shop_up_bond_refresh_once")
+        })
+        .unwrap()
+        .0
+        .clone();
+    for mira in [false, true] {
+        let mut base = game(season());
+        if !mira {
+            base.players[0].band_id = Some(pepe.clone());
+        }
+        start_prep(&mut base, 9);
+        base.players[0].shop.level = 4;
+        if mira {
+            put_board(&mut base, &["chess_char_2_07_a", "chess_char_5_14_a"]);
+            base.players[0].layers.insert("miraShip".into(), 100.);
+        }
+        acquire(&mut base, "chess_char_4_09_a", true);
+        for seed in 1..=100 {
+            let mut m = base.clone();
+            m.rng = crate::match_state::MatchRng::new(seed);
+            start_prep(&mut m, 10);
+            if !mira {
+                m.players[0].counters.insert("band:pepe:special".into(), json!(1.));
+            }
+            m.refresh(0).unwrap();
+            assert!(bonds(&m, "kjeragShip") >= 2, "mira {mira}, seed {seed}");
+            if mira {
+                let shop = &m.players[0].shop;
+                let last = shop.slots.iter().rfind(|s| s["kind"] == "chess").unwrap();
+                assert_eq!(m.gd.tier_of(last["id"].as_str().unwrap()), 4, "seed {seed}");
+            }
+        }
+    }
+}
+
+// 夕 copies an operator with its equipment. The copied equipment merges when the next preparation starts.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn copied_equipment_waits_for_the_next_preparation_to_merge() {
+    use crate::player::acquire::ItemGain;
+    let id = "chess_item_1_01_e_a";
+    let mut m = game(season());
+    m.players[0].band_id = Some("band_copy".into());
+    start_prep(&mut m, 3);
+    put_board(&mut m, &["chess_char_1_06_a"]);
+    m.begin_command_prep(0);
+    let host = m.players[0].board[0].1.uid;
+    let need = m.item_merge_need(id).unwrap();
+    for i in 0..need - 1 {
+        let item = m.acquire_item(0, id, ItemGain::default()).unwrap();
+        if i == 0 {
+            m.equip(0, item, host, None).unwrap();
+        }
+    }
+    let held = |m: &Match, id: &str| {
+        let ps = &m.players[0];
+        let worn = ps.all_chess().into_iter().flat_map(|p| p.items.iter().flatten());
+        ps.item_cards().chain(worn).filter(|p| p.id == id).count()
+    };
+    let golden = "chess_item_1_01_e_b";
+    let view = m.command_view(0);
+    let target = crate::array(&view["targets"])
+        .iter()
+        .find(|t| t["uid"] == host)
+        .unwrap()
+        .clone();
+    m.use_command(0, "aceffect_band_96", &target).unwrap();
+    assert_eq!((held(&m, id), held(&m, golden)), (need, 0));
+    m.end_player_prep(0);
+    start_prep(&mut m, 4);
+    m.check_item_merges(0, true);
+    assert_eq!((held(&m, id), held(&m, golden)), (0, 1));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_command_draft_offers_only_commanders_of_the_mode() {
+    let single = Arc::new(GameData::new(release().raw().clone(), "mode_single_20"));
+    for (gd, offered) in [(season(), true), (single, false)] {
+        let mut m = game(gd);
+        m.players[0].band_id = Some("band_random".into());
+        start_prep(&mut m, 4);
+        let seen = (0..512).any(|_| {
+            m.players[0].command_drafts.clear();
+            assert!(m.open_skill_change_draft(0, "skill_change_1"));
+            crate::array(&m.players[0].command_drafts[0]["cards"])
+                .iter()
+                .any(|id| id == "aceffect_band_94")
+        });
+        assert_eq!(seen, offered);
+    }
+}
+
+// 简易通讯机 draws another operator of the holder's first bond.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn communicator_draws_another_operator_of_the_first_bond() {
+    use crate::player::acquire::ItemGain;
+    let mut m = game(season());
+    start_prep(&mut m, 5);
+    m.players[0].shop.level = 4;
+    put_board(&mut m, &["chess_char_2_17_a"]);
+    let host = m.players[0].board[0].1.uid;
+    let mut drawn = std::collections::BTreeSet::new();
+    for _ in 0..40 {
+        for slot in m.players[0].hand.iter_mut() {
+            *slot = None;
+        }
+        let item = m.acquire_item(0, "chess_item_2_06_e_a", ItemGain::default()).unwrap();
+        m.equip(0, item, host, None).unwrap();
+        drawn.extend(m.players[0].hand.iter().flatten().filter(|p| p.kind == PieceKind::Chess).map(|p| p.id.clone()));
+    }
+    assert!(drawn.len() > 1 && !drawn.contains("chess_char_2_17_a"), "{drawn:?}");
+    for id in &drawn {
+        let chess = m.gd.chess(id).unwrap();
+        assert!(crate::array(&chess["bonds"]).contains(&json!("visiShip")), "{id}");
+        assert_ne!(chess["charId"], "char_4147_mitm", "{id}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn siege_counts_victoria_tiers_for_both_bonds() {
+    let siege = "chess_char_5_14_a";
+    for (golden, per_tier) in [(false, 2.), (true, 4.)] {
+        for (lineup, tiers) in [
+            (&["chess_char_2_07_a"][..], 1.),
+            (&["chess_char_2_07_a", "chess_char_1_05_a", "chess_char_4_15_a"], 3.),
+        ] {
+            let mut m = game(season());
+            start_prep(&mut m, 7);
+            let id = if golden { "chess_char_5_14_b" } else { siege };
+            put_board(&mut m, &[lineup, &[id]].concat());
+            assert!(m.players[0].bonds["miraShip"].active);
+            m.trigger_garrisons(0, m.players[0].board.last().unwrap().1.uid, "SERVER_PREP_FIN");
+            assert_eq!(layers(&m, "miraShip"), per_tier * tiers);
+            let victoria = if tiers > 1. { per_tier * tiers } else { 0. };
+            assert_eq!(layers(&m, "victoriaShip"), victoria);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn mira_puts_the_shops_tier_in_the_last_slot_of_every_new_shop() {
+    let mut base = game(season());
+    start_prep(&mut base, 11);
+    put_board(&mut base, &["chess_char_2_07_a", "chess_char_5_14_a"]);
+    base.players[0].layers.insert("miraShip".into(), 100.);
+    base.players[0].shop.level = 5;
+    let last = |m: &Match| {
+        let shop = &m.players[0].shop;
+        let slot = shop.slots.iter().rfind(|s| s["kind"] == "chess").unwrap();
+        m.gd.tier_of(slot["id"].as_str().unwrap())
+    };
+    for seed in 1..=50 {
+        let mut m = base.clone();
+        m.rng = crate::match_state::MatchRng::new(seed);
+        start_prep(&mut m, 12);
+        assert_eq!(last(&m), 5, "round start, seed {seed}");
+        m.refresh(0).unwrap();
+        assert_eq!(last(&m), 5, "refresh, seed {seed}");
+        m.freeze(0).unwrap();
+        let kept = m.players[0].shop.slots.clone();
+        start_prep(&mut m, 13);
+        for (old, new) in kept.iter().zip(&m.players[0].shop.slots) {
+            assert_eq!(old["id"], new["id"], "frozen, seed {seed}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_personnel_record_thaws_the_shop() {
+    use crate::player::acquire::ItemGain;
+    let mut m = game(season());
+    start_prep(&mut m, 9);
+    put_board(&mut m, &["chess_char_3_01_a"]);
+    let host = m.players[0].board[0].1.uid;
+    let item = m.acquire_item(0, "chess_item_5_09_e_a", ItemGain::default()).unwrap();
+    m.freeze(0).unwrap();
+    m.equip(0, item, host, None).unwrap();
+    let shop = &m.players[0].shop;
+    assert!(!shop.frozen);
+    assert!(shop.slots.iter().all(|s| s["frozen"] != true));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_command_draft_leaves_out_commands_whose_rounds_are_over() {
+    let mut m = game(season());
+    m.players[0].band_id = Some("band_random".into());
+    for (round, tea, forge) in [(2, true, true), (3, false, true), (13, false, true), (14, false, false)] {
+        start_prep(&mut m, round);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..512 {
+            m.players[0].command_drafts.clear();
+            assert!(m.open_skill_change_draft(0, "skill_change_1"));
+            for id in crate::array(&m.players[0].command_drafts[0]["cards"]) {
+                seen.insert(id.as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(seen.contains("aceffect_band_8"), tea, "round {round}");
+        assert_eq!(seen.contains("aceffect_band_77"), forge, "round {round}");
+    }
+}
+
+// 升华 and 整备 take effect on the very next purchase, also when it is the copy that would complete a merge.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_next_purchase_upgrades_before_merging() {
+    use crate::player::acquire::ItemGain;
+    for (key, kind, id, golden) in [
+        ("effect:builtin_next_buy_elite", "chess", "chess_char_1_19_a", "chess_char_1_19_b"),
+        ("effect:builtin_next_buy_golden_item", "item", "chess_item_1_01_e_a", "chess_item_1_01_e_b"),
+    ] {
+        let mut m = game(season());
+        start_prep(&mut m, 11);
+        let copies = if kind == "chess" {
+            for _ in 0..2 {
+                acquire(&mut m, id, false);
+            }
+            2
+        } else {
+            m.acquire_item(0, id, ItemGain::default()).unwrap();
+            1
+        };
+        m.players[0].funds = 20.;
+        m.players[0].effects.push(json!({"id":"card","key":key,"counter":1,"params":{"count":1}}));
+        let held = |m: &Match, id: &str| {
+            let ps = &m.players[0];
+            ps.hand.iter().chain(&ps.temp).flatten().filter(|p| p.id == id).count()
+        };
+        assert!(m.set_shop_slot(0, 0, kind, Some(id), None, None));
+        m.buy(0, 0).unwrap();
+        assert_eq!((held(&m, id), held(&m, golden)), (copies, 1), "{kind}");
+        assert!(m.players[0].effects.is_empty(), "{kind}");
+        assert!(m.players[0].offers.is_empty(), "{kind}");
+        // The card is spent: the next copy merges as usual.
+        assert!(m.set_shop_slot(0, 0, kind, Some(id), None, None));
+        m.buy(0, 0).unwrap();
+        assert_eq!((held(&m, id), held(&m, golden)), (0, 2), "{kind}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn bounty_drafts_leave_out_the_modes_inactive_enemies() {
+    let gd = season();
+    let mut rng = simcore_model::rng::Rng::new(1);
+    for round in [6, 9] {
+        for _ in 0..200 {
+            for card in crate::choices::bounty_draft_cards(&gd, &mut rng, 6, &json!({"bountyDraft":"hunterEarly"}), round) {
+                let enemy = card["enemyKey"].as_str().unwrap();
+                assert!(!gd.inactive_enemies.contains(enemy), "{enemy}");
+            }
+        }
+    }
+}
+
+/// 信标 hands on the operator it takes: a teammate gets it next round even if everyone else has emptied the pool.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_beacon_delivers_its_operator_from_an_emptied_pool() {
+    use crate::{match_state::MatchOptions, player::acquire::ItemGain, player_state::Seat};
+
+    let seats: Vec<Seat> = ["a", "b"]
+        .into_iter()
+        .enumerate()
+        .map(|(seat, id)| serde_json::from_value(json!({"playerId": id, "seat": seat})).unwrap())
+        .collect();
+    let mut m = Match::new(season(), MatchOptions { seed: 0 }, seats).unwrap();
+    start_prep(&mut m, 8);
+    let id = "chess_char_4_09_a";
+    let held = |m: &Match| m.players[1].all_chess().iter().filter(|p| p.id == id).count();
+    let uid = acquire(&mut m, id, false);
+    deploy(&mut m, uid, 3);
+    let left = m.pool.left(id);
+    let beacon = m.acquire_item(0, "chess_item_5_02_e_a", ItemGain::default()).unwrap();
+    m.equip(0, beacon, uid, None).unwrap();
+    assert_eq!(m.pool.left(id), left, "the copy travels with the operator");
+    m.pool.take(id, left, false);
+    assert_eq!((m.pool.left(id), held(&m)), (0, 0));
+    start_prep(&mut m, 9);
+    m.emit_effect(0, "onRoundStart", json!({"round": 9}));
+    assert_eq!(held(&m), 1);
+    assert!(!m.players[0].effects.iter().any(|e| e["key"] == "effect:builtin_gift"));
+    m.pool.give(id, left);
+    assert_eq!(m.pool.left(id), left);
 }

@@ -30,28 +30,34 @@ impl NationBonuses {
 impl Battle {
     pub(in crate::engine) fn attack_damage_with_skill(
         &mut self,
-        source: usize,
+        cast: AttackCast,
         target: usize,
         kind: DamageType,
         amount: f64,
         path: AttackPath,
         is_skill: bool,
-        source_attack: Option<u32>,
     ) -> f64 {
+        let source = cast.source;
         let melee = self.actors[source].enemy_attack_profile().melee_damage;
         let path = if melee { AttackPath::Melee } else { path };
-        let mut event = DamageEvent::new(Some(source), kind, amount);
-        event.path = Some(path);
-        event.is_attack = true;
+        let mut event = cast.damage(kind, amount, path.into(), AttackType::Normal);
         event.is_skill = is_skill;
-        event.source_attack = source_attack;
-        self.resolve_event(DamageOrigin::Direct(source, path), target, event)
+        self.resolve_event(DamageOrigin::Direct(source, path.into()), target, event)
+    }
+
+    pub fn deal_funnel_damage(&mut self, target: usize, event: DamageEvent) {
+        if let Some(i) = event.source
+            && let Some(attach) = self.actors[i].op.as_ref().and_then(|c| c.funnel_attachment)
+        {
+            attach(self, i, target);
+        }
+        self.deal_damage(target, event);
     }
 
     /// Apply content-authored HP damage using the same hooks and injury pipeline as attacks.
     pub fn deal_damage(&mut self, target: usize, event: DamageEvent) -> f64 {
-        let origin = match (event.source, event.is_attack, event.credit) {
-            (Some(i), true, _) => DamageOrigin::Direct(i, event.path.unwrap_or(AttackPath::Melee)),
+        let origin = match (event.source, event.is_attack(), event.credit) {
+            (Some(i), true, _) => DamageOrigin::Direct(i, event.path),
             (Some(i), false, _) if event.attack_type == AttackType::Addition => {
                 DamageOrigin::Additional(i)
             }
@@ -72,7 +78,8 @@ impl Battle {
             self.apply_gauge(j, event);
             return 0.;
         }
-        if !self.actors[j].alive || self.actors[j].hidden {
+        // A lethal hit makes the target ineligible immediately.
+        if !self.has_hp(j) || self.actors[j].hidden {
             return 0.;
         }
         // Dodged or blocked hits still count as incoming
@@ -86,6 +93,11 @@ impl Battle {
         }
         let source = event.source;
         if let DamageOrigin::Direct(i, _) = origin {
+            if event.is_skill && self.actors[i].active
+                && let Some(attach) = self.actors[i].op.as_ref().and_then(|c| c.skill_attachment)
+            {
+                attach(self, i, j);
+            }
             self.on_attack_scale(i, &mut event.amount);
         }
         self.on_damage_hit(j, &mut event);
@@ -103,10 +115,8 @@ impl Battle {
             self.apply_gauge(j, event);
             return 0.;
         }
-        if source.is_some()
-            && event.calculation == Calculation::Base
-            && !self.hooks.on_damage_calculate.is_empty()
-        {
+        if let Some(i) = event.calculation_source() {
+            self.apply_unit_trait(i, j, &mut event);
             self.on_damage_calculate(j, &mut event);
             if event.cancel || !self.actors[j].alive {
                 return 0.;
@@ -139,29 +149,28 @@ impl Battle {
         // Apply the faction attack bonus before the
         // target's defence or resistance reduces the damage.
         // `event.amount` is then the hit's final attack.
-        if event.calculation != Calculation::Resolved
-            && t.enemy.is_some()
+        if t.enemy.is_some()
             && matches!(
                 origin,
                 DamageOrigin::Direct(..) | DamageOrigin::Skill(_) | DamageOrigin::Additional(_)
             )
             && let Some((a, c)) = a.and_then(|a| a.op.as_ref().map(|c| (a, c)))
         {
-            let best = self
-                .content
-                .get_or_default::<NationBonuses>()
-                .strongest(&self.actors, a.field_owner);
             event.amount *= Talent::nation_attack_multiplier(
-                best,
+                || self.content.get_or_default::<NationBonuses>().strongest(&self.actors, a.field_owner),
                 &c.nation,
                 t.hp.get() / t.s.hp,
                 a.hp.get() / a.s.hp,
             );
         }
+        if kind == DamageType::Arts && origin != DamageOrigin::Share {
+            event.amount += t.add(Attr::ArtsAttackAddition);
+        }
         let amount = event.amount;
         let mut damage = match kind {
+            _ if origin == DamageOrigin::Share => amount,
             DamageType::Phys => event.physical_damage(a, t, amount),
-            DamageType::Arts => event.arts_damage(a, t, amount, true),
+            DamageType::Arts => event.arts_damage(a, t, amount, false),
             DamageType::True => amount,
             DamageType::Elemental => {
                 amount
@@ -180,9 +189,7 @@ impl Battle {
                 return 0.;
             }
         };
-        if event.calculation == Calculation::Resolved {
-            damage = amount;
-        } else if let Some(a) = a {
+        if let Some(a) = a {
             outgoing *= a.mul(Attr::DmgDealtMul)
                 * match kind {
                     DamageType::Arts => a.mul(Attr::ArtsDealtMul),
@@ -194,8 +201,9 @@ impl Battle {
         if !damage.is_finite() || damage < 0. {
             damage = 0.;
         }
+        let recipient = self.deployed_ref(j);
         self.on_damage_output(j, &mut event, &mut damage);
-        if event.cancel || !self.actors[j].alive {
+        if event.cancel || recipient.live(self).is_none() {
             return 0.;
         }
         damage = if damage.is_finite() {
@@ -203,9 +211,9 @@ impl Battle {
         } else {
             0.
         };
-        if source.is_some() && !self.hooks.on_damage_before_apply.is_empty() {
+        if source.is_some() {
             self.on_damage_before_apply(j, &mut event, &mut damage);
-            if event.cancel || !self.actors[j].alive {
+            if event.cancel || recipient.live(self).is_none() {
                 return 0.;
             }
             damage = if damage.is_finite() {
@@ -214,23 +222,11 @@ impl Battle {
                 0.
             };
         }
-        if self.actors[j].is_boss() {
-            let t = &self.actors[j];
-            let multiplier = match kind {
-                DamageType::Phys => t.mul(Attr::DmgTakenMul) * t.mul(Attr::PhysTakenMul),
-                DamageType::Arts => t.mul(Attr::DmgTakenMul) * t.mul(Attr::ArtsTakenMul),
-                DamageType::Elemental => t.mul(Attr::ElementalTakenMul),
-                _ => t.mul(Attr::DmgTakenMul) * t.mul(Attr::TrueTakenMul),
-            };
-            let estimate = damage * multiplier;
-            if estimate.is_finite() && self.boss_hit_cancelled(j, estimate) {
-                return 0.;
-            }
+        if event.attack_missed() && event.cancel_for(DamageCancellation::Miss) {
+            damage = 0.;
         }
-        // SP for being hit is gained before the target's buffs can dodge or block.
-        // Hits rejected earlier and direct HP loss never get here.
         let target = &self.actors[j];
-        if !event.no_sp
+        if !event.cancel && !event.no_sp
             && origin != DamageOrigin::Deepsea
             && let Some(skill) = target.op.as_ref().and_then(|op| op.skill.as_ref())
             && skill.sp_type == SpType::Hurt
@@ -248,12 +244,9 @@ impl Battle {
             &mut damage,
             kind,
             &event,
-            event.can_dodge && origin != DamageOrigin::EnemyBleed,
+            event.can_dodge,
         );
-        if stopped {
-            self.hit_taken(j, Some(&event)); // dodged / blocked (a full shield notifies through HP)
-        }
-        // Mark a fully absorbed hit as cancelled. Effects
+        // Mark a dodged, blocked or fully absorbed hit as cancelled. Effects
         // that exclude cancelled damage must still
         // distinguish full absorption from a partial shield.
         let hit_counted = damage > 0.0
@@ -262,17 +255,23 @@ impl Battle {
             && !self.actors[j].flag(Flag::HitCount)
             && !matches!(kind, DamageType::Arts | DamageType::True);
         let hit_cancelled = hit_counted && (self.actors[j].flag(Flag::HitCancel) || hit_rejected);
-        if (cancelled || hit_cancelled) && !stopped && !event.tags.contains(&CANCELLED) {
+        if (stopped || cancelled || hit_cancelled) && !event.tags.contains(&CANCELLED) {
             event.tags.push(CANCELLED);
         }
-        if !stopped && !hit_cancelled {
-            self.on_damage_landing(j, &event, damage);
+        // Each listener decides whether to handle a cancelled hit.
+        self.on_damage_landing(j, &event, if hit_cancelled { 0. } else { damage });
+        if recipient.live(self).is_none() {
+            return 0.;
         }
-        // Callbacks wait until HP loss and any resulting departure have settled.
-        let removed = if stopped {
+        let previous = self.opened_by_hit.replace(j);
+        self.hit_taken(j, Some(&event));
+        self.opened_by_hit = previous;
+        // Apply the final field limit after spending shields.
+        // Run callbacks after resolving HP and departures.
+        let removed = if stopped || self.boss_hit_cancelled(j, damage) {
             0.
         } else {
-            self.settle_injury(origin, j, &event, damage)
+            self.settle_injury(origin, j, &mut event, damage)
         };
         for settled in after {
             match settled {

@@ -62,9 +62,6 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|err| format!("{}: {err}", path.display()))
 }
 
-/// The Beast of the final assault. Its levels' overrides write its block volume.
-const BEAST: &str = "enemy_2124_dyjsfg";
-
 impl Season {
     pub const VERSION: &'static str = "act3autochess@V3_1_1";
 
@@ -90,13 +87,8 @@ impl Season {
                 Ok(pack)
             })
             .map_err(|err| format!("{}: {err}", path.display()))?;
-        let mut levels = raw["waves"].as_object().into_iter().flat_map(Map::values);
-        if !levels.any(|w| w["overrides"][BEAST]["stats"]["blockCnt"].is_number()) {
-            eprintln!(
-                "warning: waves.json: no blockCnt for {BEAST}: this data package is older than the program, so the \
-                 Beast takes one block too many and bounty pages draw from outdated groups"
-            );
-        }
+        pack.check_waves(&raw)
+            .map_err(|err| format!("{}{}{err}", folder.display(), std::path::MAIN_SEPARATOR))?;
         Ok(Self {
             modes: Modes::new(Arc::new(raw)),
             pack: Arc::new(pack),

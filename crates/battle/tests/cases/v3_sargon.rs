@@ -43,21 +43,20 @@ fn nearest_pick(b: &Battle, i: usize) -> Option<Tile> {
     let (row, col) = b.actors()[i].tile();
     b.range_tiles_of(i)
         .filter(|&p| b.battlefield().walkable(p))
-        .min_by_key(|&(r, c)| (r - row).abs() + (c - col).abs())
+        .min_by_key(|&(r, c)| ((r - row).abs() + (c - col).abs(), r, c))
 }
 
-/// Nearest by squared distance, lowest row then column on a tie: a diagonal tile ranks ahead of one two
-/// straight steps away, and the range's order does not matter.
-fn euclid_pick(b: &Battle, i: usize) -> Option<Tile> {
+/// The first of the nearest tiles in the order the range lists them, which turns with the caster.
+fn listed_pick(b: &Battle, i: usize) -> Option<Tile> {
     let (row, col) = b.actors()[i].tile();
     b.range_tiles_of(i)
         .filter(|&p| b.battlefield().walkable(p))
-        .min_by_key(|&(r, c)| ((r - row).pow(2) + (c - col).pow(2), r, c))
+        .min_by_key(|&(r, c)| (r - row).abs() + (c - col).abs())
 }
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn sargon_quicksand_takes_the_first_listed_tile_at_the_least_manhattan_distance() {
+fn sargon_quicksand_takes_the_first_tile_at_the_least_manhattan_distance() {
     let pack = support::pack();
     let mut b = field(pack);
     let slime = loop {
@@ -75,8 +74,8 @@ fn sargon_quicksand_takes_the_first_listed_tile_at_the_least_manhattan_distance(
         .collect();
     let caster = *casters
         .iter()
-        .find(|&&i| nearest_pick(&b, i).is_some() && nearest_pick(&b, i) != euclid_pick(&b, i))
-        .expect("a caster whose range ranks a diagonal tile and a straight one differently");
+        .find(|&&i| nearest_pick(&b, i).is_some() && nearest_pick(&b, i) != listed_pick(&b, i))
+        .expect("a caster whose range lists another of the nearest tiles first");
     let tile = nearest_pick(&b, caster).unwrap();
     let cost = b.actors()[caster].skill_definition().unwrap().cost;
     b.gain_skill_points(caster, cost, SpSource::Talent, SpGainOptions::default());
@@ -101,4 +100,69 @@ fn sargon_quicksand_takes_the_first_listed_tile_at_the_least_manhattan_distance(
         "no quicksand on {tile:?} (caster {})",
         b.actors()[caster].key()
     );
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_sand_of_two_seats_shares_one_checker() {
+    #[derive(Debug, Default)]
+    struct Burns(Vec<f64>);
+    let mut spec = crate::base_spec();
+    let bonds = json!({"sargonShip": {"active": true, "tier": 2, "count": 6, "layers": 0}});
+    let units = |col: i64| {
+        let mut units: Vec<_> = MEMBERS.iter().enumerate().map(|(i, (id, row, _, _))| {
+            json!({"uid": i + 1, "kind": "chess", "chessId": id, "row": row, "col": col, "dir": "RIGHT",
+                   "items": [], "skillIndex": 0, "potential": 1})
+        }).collect();
+        units.truncate(1);
+        json!(units)
+    };
+    spec["kind"] = json!("unite");
+    spec["rect"]["c1"] = json!(18);
+    spec["flags"]["layerGainsEnabled"] = json!(false);
+    spec["players"][0]["units"] = units(5);
+    spec["players"][0]["bonds"] = bonds;
+    let mut other = spec["players"][0].clone();
+    other["playerId"] = json!("ai_1");
+    other["seat"] = json!(1);
+    other["colOffset"] = json!(8);
+    other["units"] = units(8);
+    spec["players"].as_array_mut().unwrap().push(other);
+    spec["spawns"] = json!([{"time": 0.1, "enemyKey": "enemy_1007_slime", "count": 1, "interval": 1, "routeIndex": 0}]);
+    spec["enemyOverrides"] = json!({"enemy_1007_slime": {"stats": {"atk": 0, "maxHp": 1e9, "moveSpeed": 0}}});
+    let pack = support::pack();
+    let mut data = pack.resolve(&spec).unwrap();
+    data["effect"] = pack.effects().clone();
+    let mut b = support::build(&spec, &data).unwrap();
+    for _ in 0..20 {
+        support::step(&mut b).unwrap();
+    }
+    let slime = b.actors().iter().position(|a| a.is_enemy()).unwrap();
+    let tiles = [0, 1].map(|i| {
+        let tile = nearest_pick(&b, i).unwrap();
+        if !b.actors()[i].active {
+            b.gain_skill_points(i, 200., SpSource::Talent, SpGainOptions::IGNORE_LOCK);
+            assert!(b.activate_ready_skill(i, SkillActivation::StoredCharge));
+        }
+        tile
+    });
+    assert_ne!(tiles[0], tiles[1]);
+    b.hooks_mut().on_damage_hit.on(1000, false, |b, _, hit| {
+        if hit.tags.contains(&"bond:sargon") {
+            let now = b.time();
+            b.content_mut().get_or_default::<Burns>().0.push(now);
+        }
+    });
+    let start = b.time();
+    for frame in 0..30 * 6 {
+        for i in [0, 1] {
+            b.stop_skill(i);
+        }
+        let (row, col) = tiles[usize::from(frame % 9 > 4)];
+        b.actor_mut(slime).set_position((f64::from(col), f64::from(row)));
+        support::step(&mut b).unwrap();
+    }
+    let burns = &b.content().get::<Burns>().unwrap().0;
+    assert_eq!(burns.len(), 1, "{burns:?}");
+    assert!((burns[0] - start - 5.).abs() < 0.1, "{burns:?} from {start}");
 }

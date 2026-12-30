@@ -109,7 +109,8 @@ impl PlayerState {
         self.reach(gd, p, owner).allows(self, map, round, at)
     }
 
-    pub(crate) fn deployment_blocked(&self, round: i32, at: Tile) -> bool {
+    /// A chest stands there. The terrain under it is as it was.
+    pub fn deployment_blocked(&self, round: i32, at: Tile) -> bool {
         self.command_marks.iter().any(|m| {
             m["enemyId"] == "enemy_9038_achest"
                 && m["row"] == at.0
@@ -365,7 +366,7 @@ impl Match {
                 if p.kind == PieceKind::Item {
                     return Err(MoveError(
                         "BAD_TARGET",
-                        Some("items are equipped, not placed"),
+                        Some("use equip to give the item to a chess piece"),
                     ));
                 }
                 let direction = dir.or_else(|| to.get("dir"));

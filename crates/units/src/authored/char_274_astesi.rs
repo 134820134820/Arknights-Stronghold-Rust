@@ -1,3 +1,4 @@
+use simcore_engine::engine::{Beat, Cadence};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff};
@@ -14,7 +15,7 @@ struct Sky {
 
 #[derive(Debug, Default)]
 struct Stacks {
-    elapsed: f64,
+    elapsed: Beat,
     count: usize,
 }
 
@@ -67,15 +68,8 @@ fn install_owned(b: &mut Battle, i: usize) {
             if stack.count >= max {
                 return;
             }
-            stack.elapsed += dt;
             let before = stack.count;
-            for _ in 0..8 {
-                if stack.elapsed + 1e-9 < interval || stack.count >= max {
-                    break;
-                }
-                stack.elapsed -= interval;
-                stack.count += 1;
-            }
+            stack.count += stack.elapsed.advance_many(dt, Cadence::delayed(interval), max.saturating_sub(before).min(8));
             if stack.count != before {
                 let mut buff = Buff::new("astesi:sky", json!({"aspd": aspd * stack.count as f64}));
                 buff.persist = true;

@@ -3,7 +3,7 @@ use crate::support;
 
 use serde_json::json;
 use simcore::pack::Pack;
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 const YAN: [(&str, i32, i32); 6] = [
@@ -74,7 +74,7 @@ fn six_yan_rider_draws_rampage_as_the_fifth_element() {
             }
         });
     for _ in 0..2000 {
-        b.deal_damage(slime, DamageEvent::new(Some(0), DamageType::Phys, 1.));
+        b.deal_damage(slime, crate::support::ordinary_damage(Some(0), DamageType::Phys, 1.));
     }
     let seen = b
         .content()

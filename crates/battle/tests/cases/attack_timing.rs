@@ -59,7 +59,7 @@ fn first_swing(key: &str, timing: Value) -> (f64, u64, f64) {
 }
 
 fn frames(wind: f64) -> u64 {
-    // the engine's countdown: one tick per DT until cd − DT ≤ 1e-9
+    // Count the frames in a wind-up with a tolerance of 1e-9 seconds.
     let (mut cd, mut n) = (wind, 0);
     while cd - DT > 1e-9 {
         cd -= DT;
@@ -80,7 +80,7 @@ fn bigbo_strikes_at_its_attack2_event_stretched_by_1_1() {
         json!({"T":1.9,"s":1,"event":22. / 30.,"wait":1,"mas":1.1,"preDelay":0,"clip":"Attack2"});
     let (wind, ticks, iv) = first_swing("enemy_1001_bigbo", timing);
     assert!((iv - 6.).abs() < 1e-12, "{iv}");
-    assert!((wind - 1.1 * 22. / 30.).abs() < 1e-9, "{wind}");
+    assert!((wind - f64::from(1.1_f32) * 22. / 30.).abs() < 1e-9, "{wind}");
     assert_eq!(ticks, 25);
     assert_eq!(ticks, frames(1.1 * 22. / 30.));
     let (old, old_ticks, _) = first_swing("enemy_1001_bigbo", Value::Null);
@@ -99,7 +99,8 @@ fn cbgpro_uncapped_clip_stretches_to_its_interval() {
         json!({"T":32. / 30.,"s":1,"event":14. / 30.,"wait":1,"mas":-1,"preDelay":0,"clip":"Attack"});
     let (wind, ticks, iv) = first_swing("enemy_1325_cbgpro", timing);
     assert!((iv - 1.5).abs() < 1e-12, "{iv}");
-    assert!((wind - 1.5 * 14. / 32.).abs() < 1e-12, "{wind}");
+    let scale = 1.5_f32 / (32. / 30.);
+    assert!((wind - f64::from(scale) * 14. / 30.).abs() < 1e-12, "{wind}");
     assert!((wind - 0.65625).abs() < 1e-6, "{wind}");
     assert_eq!(ticks, 20);
 }
@@ -134,12 +135,18 @@ fn duskls_strike_follows_its_animator_speed() {
         min_post_delay: 0.,
         cycle: false,
         group: false,
+        projectile: None,
+        bound: false,
+        shot_wait: Default::default(),
+        no_target: false,
+        close: false,
         interrupt: false,
         back: None,
         down: None,
         channel: None,
         pick: [None; 3],
         select: 0,
+        aim: Default::default(),
         three: None,
         reload: None,
         slowed: true,
@@ -160,7 +167,7 @@ fn bslime_clip_longer_than_its_interval_plays_faster() {
         json!({"T":2.5,"s":1,"event":14. / 30.,"wait":1,"mas":1,"preDelay":0,"clip":"Attack"});
     let (wind, ticks, iv) = first_swing("enemy_1021_bslime", timing);
     assert!((iv - 1.7).abs() < 1e-12, "{iv}");
-    assert!((wind - 0.68 * 14. / 30.).abs() < 1e-12, "{wind}");
+    assert!((wind - f64::from(1.7_f32 / 2.5) * 14. / 30.).abs() < 1e-12, "{wind}");
     assert_eq!(ticks, 10);
 }
 

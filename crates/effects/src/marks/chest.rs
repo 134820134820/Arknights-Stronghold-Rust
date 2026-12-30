@@ -79,12 +79,12 @@ fn touch_chests(b: &mut Battle, _: f64) {
         let Some(device) = chest.actor.filter(|_| !chest.touched) else {
             continue;
         };
-        let key = (chest.tile.0 * 21 + chest.tile.1) as u16;
+        let (x, y) = (f64::from(chest.tile.1), f64::from(chest.tile.0));
         if b.actors().iter().enumerate().any(|(enemy, actor)| {
             !actor.hidden
                 && !actor.is_flying()
                 && b.in_enemy_list(enemy)
-                && b.body_in_keys(enemy, &[key])
+                && actor.overlaps_circle(x, y, 0.5)
         }) {
             touched.push((i, device));
         }

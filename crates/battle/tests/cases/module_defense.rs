@@ -1,7 +1,6 @@
 use crate::operator_field::{advance, cast, close, enemy, field, scenario, setup};
 use crate::support;
 use serde_json::json;
-use simcore_engine::engine::DamageEvent;
 use simcore_engine::unit_content::DamageType;
 
 #[test]
@@ -23,9 +22,15 @@ fn module_executor_dodges_both_types_through_half_ammo() {
     for (rounds, enabled) in [(full, true), (half, true), (half - 1, false)] {
         b.spend_skill_ammo(0, b.actors()[0].skill_rounds() - rounds, None);
         assert_eq!(b.actors()[0].skill_rounds(), rounds);
+        let dodge = |b: &simcore_engine::engine::Battle| {
+            b.actors()[0].buffs().iter().any(|x| x.key == "excu2:ammoDodge")
+        };
+        assert!(dodge(&b));
+        advance(&mut b, 6);
+        assert_eq!(dodge(&b), enabled);
         for kind in [DamageType::Phys, DamageType::Arts] {
             let dodges = (0..60)
-                .filter(|_| b.deal_damage(0, DamageEvent::new(Some(j), kind, 10.)) == 0.)
+                .filter(|_| b.deal_damage(0, crate::support::ordinary_damage(Some(j), kind, 10.)) == 0.)
                 .count();
             eprintln!("{kind:?} {rounds}/{full} dodged {dodges}");
             assert_eq!(dodges > 0, enabled);
@@ -52,7 +57,7 @@ fn module_mudrock_scales_non_sarkaz_damage_after_defense() {
         (DamageType::Arts, 1200.),
     ] {
         close(
-            b.deal_damage(j, DamageEvent::new(Some(0), kind, 1000.)),
+            b.deal_damage(j, crate::support::ordinary_damage(Some(0), kind, 1000.)),
             expected,
         );
     }
@@ -85,13 +90,14 @@ fn module_gavial_phys_resistance_also_works_with_s2() {
         let j = enemy(&b);
         let amount = b.actors()[0].defense() + 500.;
         close(
-            b.deal_damage(0, DamageEvent::new(Some(j), DamageType::Phys, amount)),
+            b.deal_damage(0, crate::support::ordinary_damage(Some(j), DamageType::Phys, amount)),
             400.,
         );
         let hp = b.actors()[0].effective_max_hp();
         b.actor_mut(0).set_current_hp(hp * 0.4);
+        advance(&mut b, 1);
         close(
-            b.deal_damage(0, DamageEvent::new(Some(j), DamageType::Phys, amount)),
+            b.deal_damage(0, crate::support::ordinary_damage(Some(j), DamageType::Phys, amount)),
             500.,
         );
     }
@@ -120,11 +126,11 @@ fn module_gavial_exposes_blocked_foes_to_all_physical_damage() {
     assert_eq!(enemies.iter().filter(|x| x.1 == Some(0)).count(), 3);
     for (j, blocker) in enemies {
         close(
-            b.deal_damage(j, DamageEvent::new(None, DamageType::Arts, 1000.)),
+            b.deal_damage(j, crate::support::ordinary_damage(None, DamageType::Arts, 1000.)),
             1000.,
         );
         close(
-            b.deal_damage(j, DamageEvent::new(None, DamageType::Phys, 1000.)),
+            b.deal_damage(j, crate::support::ordinary_damage(None, DamageType::Phys, 1000.)),
             if blocker == Some(0) { 1100. } else { 1000. },
         );
     }
@@ -135,7 +141,7 @@ fn module_gavial_exposes_blocked_foes_to_all_physical_damage() {
 fn module_horn_switches_bonuses_on_revival() {
     let mut b = setup("char_4039_horn", 0, 1, Some("uniequip_003_horn"), 25);
     let before = (b.actors()[0].defense(), b.actors()[0].interval());
-    b.deal_damage(0, DamageEvent::new(None, DamageType::True, 100000.));
+    b.deal_damage(0, crate::support::ordinary_damage(None, DamageType::True, 100000.));
     advance(&mut b, 15);
     let a = &b.actors()[0];
     eprintln!(
@@ -156,7 +162,7 @@ fn module_hoshiguma_only_successful_blocks_grant_attack() {
     let base = b.actors()[0].attack();
     let mut blocked = 0;
     for _ in 0..32 {
-        if b.deal_damage(0, DamageEvent::new(Some(j), DamageType::True, 1.)) == 0. {
+        if b.deal_damage(0, crate::support::ordinary_damage(Some(j), DamageType::True, 1.)) == 0. {
             blocked += 1;
         }
         close(

@@ -1,6 +1,7 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use simcore_engine::engine::{
-    AttackType, Attr, Battle, Buff, BuffTicker, Calculation, DamageEvent, hooks::Hooks,
+    AttackType, Battle, Buff, DamageEvent, hooks::Hooks,
 };
 
 pub(super) const SKILLS: &[&str] = &["skchr_bluep_1", "skchr_bluep_2"];
@@ -59,18 +60,18 @@ fn poison_tick(battle: &mut Battle, bearer: usize, buff: &Buff) {
     if !t.alive {
         return;
     }
-    // Damage without a source on a buff that keeps its operator: it cannot trigger bond effects that require an
-    // attacker, but the kill is the operator's.
-    let mut dmg = DamageEvent::sourceless(DamageType::Arts, buff.ticker.unwrap().data, None, buff.source);
-    dmg.attack_type = AttackType::Buff;
-    dmg.calculation = Calculation::Precomputed;
+    let mut dmg = DamageEvent::classified_sourceless(
+        DamageType::Arts, buff.ticker.unwrap().data, None, buff.source,
+        DamagePath::NotApplicable,
+        AttackType::Buff,
+    );
     dmg.tags = vec!["talent", "dot", "bluep:poison"];
     battle.deal_damage(bearer, dmg);
 }
 
 // 神经毒素: every main attack hit (re)applies a 1 s arts tick, refresh 'extend' (the clock is kept).
 fn poison_hit(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
-    let Some(i) = d.source.filter(|_| d.is_attack) else {
+    let Some(i) = d.source.filter(|_| d.is_attack()) else {
         return;
     };
     let Some(c) = battle.actors()[i].unit_config::<Poison>().copied() else {
@@ -83,33 +84,19 @@ fn poison_hit(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
     let mut buff = Buff::new("bluep:poison", Value::Null);
     buff.left = c.duration;
     buff.source = Some(i);
-    buff.ticker = Some(BuffTicker {
-        interval: 1.0,
-        acc: 0.0,
-        data: c.damage,
-        tick: poison_tick,
-    });
-    battle.actor_mut(target).renew_periodic(buff);
-}
-
-// Every 0.1 s: the module's attack speed while a ground enemy is in range.
-fn ground_tick(battle: &mut Battle, i: usize, ground: f64) {
-    let a = &battle.actors()[i];
-    let want = a.alive
-        && battle
-            .current_range_targets(i, true, false, None, 0)
-            .iter()
-            .any(|&j| !battle.actors()[j].is_flying());
-    battle.hold_stats(i, GROUND, want.then(|| [(Attr::Aspd, ground)]));
+    buff.ticker = Some(Cadence::delayed(1.0).ticker(c.damage * if d.is_skill {
+            battle.actors()[i].skill_definition().and_then(|s| s.attack.attack_scale).unwrap_or(1.)
+        } else {
+            1.
+        }, poison_tick));
+    battle.actor_mut(target).put_or_extend(buff);
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_damage_hit.on(0, false, poison_hit);
+    hooks.on_damage_hit.from_kit::<Poison>(0, false, poison_hit);
     hooks.install_unit.on(0, false, |b, i| {
         if let Some(c) = b.actors()[i].unit_config::<Poison>().copied() {
-            if c.ground > 0.0 {
-                b.hold_aura_on(i, Watch::ANYONE, move |b| ground_tick(b, i, c.ground));
-            }
+            install_ground_aspd(b, i, GROUND, None, 1, c.ground);
         }
     });
 }

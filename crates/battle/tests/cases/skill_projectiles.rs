@@ -2,7 +2,7 @@
 //! liquid-nitrogen shells, Logos' execution splash and talent shots.
 use crate::support;
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, Buff, Frame, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, Flag, Frame, SpGainOptions, SpSource};
 use simcore_model::combat::Status;
 
 const DT: f64 = Frame::FIELD.seconds;
@@ -305,7 +305,7 @@ fn tinman_second_skill_without_ground_target(first: (f64, f64), flying: bool) ->
     first_hit(&b, js[1], "zone").is_some()
 }
 
-// With no ground enemy in range, S2 is thrown at a tile instead: the farthest one straight ahead, two
+// With no ground enemy in range, S2 targets the farthest tile straight ahead, two
 // tiles in front of Tin Man here. It never aims at a flying enemy.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
@@ -371,8 +371,39 @@ fn podenco_spores_hit_a_late_enemy_when_it_enters() {
     }
 }
 
-// A target that dies between the cast's start and the throw still gets the bottle where it fell, and the
-// spores take whoever stands there.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn podenco_spores_let_go_of_an_enemy_that_leaves() {
+    let mut b = board(vec![op(PODENCO, 1, 3)], 6, 1);
+    watch(&mut b);
+    let j = enemies(&b)[0];
+    first_spell(&mut b, 0, "skchr_podego_2");
+    for _ in 0..40 {
+        if first_hit(&b, j, "zone").is_some() {
+            break;
+        }
+        step(&mut b, 1);
+    }
+    let held = |b: &Battle| (b.actors()[j].flag(Flag::Silence), b.actors()[j].buffs().iter().any(|v| v.key == "sluggish"));
+    let at = b.actors()[j].position();
+    step(&mut b, 1);
+    assert_eq!(held(&b), (true, true));
+    step(&mut b, 3);
+    b.actor_mut(j).set_position((9., 9.));
+    step(&mut b, 1);
+    assert_eq!(held(&b), (false, false));
+    // Back before the second is up: nothing until its next hit.
+    step(&mut b, 5);
+    b.actor_mut(j).set_position(at);
+    step(&mut b, 5);
+    assert_eq!(held(&b), (false, false));
+    step(&mut b, 20);
+    assert_eq!(held(&b), (true, true));
+    // The cloud ends 5 s after the landing.
+    step(&mut b, 6 * 30);
+    assert_eq!(held(&b), (false, false));
+}
+
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn podenco_throws_where_a_target_dead_in_the_windup_fell() {
@@ -397,6 +428,49 @@ fn podenco_throws_where_a_target_dead_in_the_windup_fell() {
     assert_eq!(dead.len(), 1, "{js:?}");
     let other = js.into_iter().find(|&j| b.actors()[j].alive).unwrap();
     assert!(first_hit(&b, other, "zone").is_some());
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn podenco_spores_hold_their_statuses_and_follow_her_attack() {
+    let mut b = board(vec![op(PODENCO, 1, 3)], 6, 1);
+    watch(&mut b);
+    let j = enemies(&b)[0];
+    first_spell(&mut b, 0, "skchr_podego_2");
+    b.actor_mut(0).set_attack_timing(10., None);
+    let slowed = |b: &Battle| {
+        let a = &b.actors()[j];
+        (a.flag(Flag::Silence), a.buffs().iter().any(|f| f.key == "sluggish"))
+    };
+    while !b.actors()[j].flag(Flag::Silence) {
+        step(&mut b, 1);
+        assert!(b.time() < 30.);
+    }
+    let landed = b.time();
+    let home = b.actors()[j].position();
+    b.actor_mut(j).set_position((12., 9.));
+    step(&mut b, 2);
+    assert_eq!(slowed(&b), (false, false));
+    b.actor_mut(j).set_position(home);
+    step(&mut b, 1);
+    assert_eq!(slowed(&b), (false, false));
+    step(&mut b, 30);
+    assert_eq!(slowed(&b), (true, true));
+    while b.time() < landed + 1.5 {
+        step(&mut b, 1);
+    }
+    let hp = b.actors()[j].hp();
+    step(&mut b, 30);
+    let plain = hp - b.actors()[j].hp();
+    b.actor_mut(0).put(Buff::new("test:atk", json!({"atkPct":1.})));
+    let hp = b.actors()[j].hp();
+    step(&mut b, 30);
+    let doubled = hp - b.actors()[j].hp();
+    assert!(plain > 0. && doubled > plain * 1.5, "{plain} {doubled}");
+    while b.time() < landed + 5.2 {
+        step(&mut b, 1);
+    }
+    assert_eq!(slowed(&b), (false, false));
 }
 
 const WEEDY: &str = "chess_char_4_05_a";
@@ -830,4 +904,85 @@ fn logos_execution_splashes_only_on_a_kill() {
     assert!(b.actors()[spared].alive);
     assert!(first_hit(&b, spared, "execute").is_some());
     assert_eq!(first_hit(&b, other, "logosPerish"), None);
+}
+
+/// Frames from unit 0's attacks to their first hits, with the tiles in between, for up to three attacks.
+fn attack_flights(id: &str, skill: usize, open: bool) -> Vec<(i64, f64)> {
+    #[derive(Debug, Default)]
+    struct Flights {
+        sent: Option<(f64, f64)>,
+        landed: Option<f64>,
+        done: Vec<(i64, f64)>,
+    }
+    let mut b = crate::spell_field::field(id, skill);
+    if open {
+        crate::spell_field::cast(&mut b);
+    }
+    b.content_mut().insert(Flights::default());
+    b.hooks_mut().on_attack.on(0, false, move |b, i, targets, skill, _| {
+        if i == 0 && !targets.is_empty() && skill == open {
+            let ((x, y), (ex, ey)) = (b.actors()[0].position(), b.actors()[targets[0]].position());
+            let sent = (b.time(), (ex - x).hypot(ey - y));
+            let f = b.content_mut().get_mut::<Flights>().unwrap();
+            // A hit without a projectile lands before the attack is reported.
+            if f.landed == Some(sent.0) {
+                f.done.push((0, sent.1));
+            } else {
+                f.sent.get_or_insert(sent);
+            }
+        }
+    });
+    b.hooks_mut().on_damage_landing.on(0, false, |b, _, d, _| {
+        if d.source == Some(0) && d.is_attack() && !d.off_target {
+            let now = b.time();
+            let f = b.content_mut().get_mut::<Flights>().unwrap();
+            if let Some((at, reach)) = f.sent.take() {
+                f.done.push((frames(at, now), reach));
+                f.landed = None;
+            } else {
+                f.landed = Some(now);
+            }
+        }
+    });
+    for _ in 0..900 {
+        step(&mut b, 1);
+        if b.content().get::<Flights>().unwrap().done.len() == 3 {
+            break;
+        }
+    }
+    let flights = b.content().get::<Flights>().unwrap().done.clone();
+    assert!(!flights.is_empty(), "{id} {skill}");
+    flights
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn attacks_launch_their_configured_projectiles() {
+    for (id, skill, open, speed) in [
+        ("chess_char_2_02_a", 0, false, 10.),
+        ("chess_char_3_09_a", 0, false, 6.),
+        ("char_2027_wang", 0, false, 8.),
+        ("chess_char_5_23_a", 0, false, 10.),
+        ("chess_char_5_18_a", 0, false, 10.),
+        ("chess_char_5_18_a", 0, true, 15.),
+        ("chess_char_4_02_a", 2, false, 10.),
+        ("chess_char_4_02_a", 2, true, 6.),
+        ("chess_char_6_08_a", 2, false, 10.),
+        ("chess_char_6_02_a", 1, false, 10.),
+        ("chess_char_6_02_a", 1, true, 99.),
+    ] {
+        for (flight, reach) in attack_flights(id, skill, open) {
+            let expected = (reach * 30. / speed - 1e-9).ceil() as i64;
+            assert!((flight - expected).abs() <= 1, "{id} {skill} {open}: {flight}, {reach} tiles");
+        }
+    }
+    for id in ["char_103_angel", "char_1013_chen2"] {
+        let flights = attack_flights(id, 0, false);
+        assert!(flights.iter().all(|f| f.0 == 0), "{id} {flights:?}");
+    }
+    for (id, skill, open, wait) in [("char_172_svrash", 1, false, 0.22), ("chess_char_6_02_a", 2, true, 0.3)] {
+        for (flight, _) in attack_flights(id, skill, open).into_iter().take(1) {
+            assert!((flight as f64 - wait * 30.).abs() <= 1., "{id}: {flight}");
+        }
+    }
 }

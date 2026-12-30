@@ -1,6 +1,6 @@
 use crate::operator_field::{cast, field, losses, setup};
 use crate::support;
-use simcore_engine::engine::{Battle, DamageEvent, Flag, SkillActivation, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Flag, SkillActivation, SpGainOptions, SpSource};
 use simcore_engine::unit_content::DamageType;
 
 #[derive(Debug, Default)]
@@ -96,7 +96,7 @@ fn necras_crown_swallows_at_loop_end_then_upgrades() {
         .collect();
     let target = enemies[4];
     for &j in &enemies[..4] {
-        b.deal_damage(j, DamageEvent::new(Some(0), DamageType::True, 200000.));
+        b.deal_damage(j, crate::support::ordinary_damage(Some(0), DamageType::True, 200000.));
     }
     for _ in 0..30 {
         support::step(&mut b).unwrap();
@@ -165,7 +165,7 @@ fn flametail_red_pine_strikes_twice_on_the_fixed_clip() {
         b.actors()[0]
             .buffs()
             .iter()
-            .any(|x| x.key == "flamtl:redPine")
+            .any(|x| x.key == "flamtl:redPineAura")
     );
     let hits = losses(&mut b, target, 31);
     assert_eq!(hits[0].0, 17);
@@ -371,7 +371,7 @@ fn angelina_default_s1_and_s3_have_tracking_projectiles() {
         }
         panic!("missing attack for slot {skill}, active={active}");
     });
-    assert_eq!(flights, [2, 2, 2]);
+    assert_eq!(flights, [3, 3, 3]);
 }
 
 #[test]
@@ -431,4 +431,94 @@ fn mountain_s3_knocks_back_with_the_second_strike() {
         }
     }
     assert_eq!(strikes, 2);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn bagpipe_rolls_her_talent_at_every_strike() {
+    #[derive(Debug, Default)]
+    struct Strikes(Vec<(u32, f64)>);
+    let mut b = field("char_222_bpipe", 1, 2);
+    b.hooks_mut().on_damage_calculate.on(-100, false, |b, _, hit| {
+        if hit.source == Some(0) && hit.is_skill {
+            let strike = (b.tick, hit.amount / b.actors()[0].attack());
+            b.content_mut().get_or_default::<Strikes>().0.push(strike);
+        }
+    });
+    for _ in 0..14 {
+        cast(&mut b);
+        for _ in 0..60 {
+            support::step(&mut b).unwrap();
+        }
+    }
+    let strikes = &b.content().get::<Strikes>().unwrap().0;
+    let near = |x: f64, y: f64| (x - y).abs() < 1e-6;
+    let extra: Vec<_> = strikes.iter().filter(|s| near(s.1, 1.3)).map(|s| s.0).collect();
+    let main: Vec<_> = strikes.iter().filter(|s| !near(s.1, 1.3)).collect();
+    let base = main.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+    let boosted: Vec<_> = main.iter().filter(|s| near(s.1, base * 1.3)).map(|s| s.0).collect();
+    assert_eq!(boosted, extra);
+    // The two strikes of one cast do not share a roll.
+    assert!(main.chunks(2).any(|pair| !near(pair[0].1, pair[1].1)), "{main:?}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_status_of_a_double_strike_comes_with_the_first() {
+    for (id, key) in [("chess_char_6_07_a", "bind"), ("char_1050_chen3", "silence")] {
+        let mut b = field(id, 0, 1);
+        let target = b.actors().iter().position(|a| a.is_enemy()).unwrap();
+        cast(&mut b);
+        let held = |b: &Battle| b.actors()[target].buffs().iter().any(|f| f.status_key() == key);
+        assert!(!held(&b));
+        let mut hits = 0;
+        for _ in 0..90 {
+            let hp = b.actors()[target].hp();
+            support::step(&mut b).unwrap();
+            hits += usize::from(b.actors()[target].hp() < hp);
+            if held(&b) {
+                break;
+            }
+        }
+        assert!(held(&b), "{id}");
+        assert_eq!(hits, 1, "{id}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn mountain_selects_one_group_per_swing_until_departure() {
+    use crate::attack_field as lane;
+    #[derive(Default, Debug)]
+    struct Volley(Vec<(u32, usize)>);
+
+    for leave in [false, true] {
+        let mut b = lane::field(vec![lane::op("chess_char_4_19_b", 2, 4)], 5, 8);
+        lane::step(&mut b, 30);
+        b.hooks_mut().on_damage_output.on(0, false, |b, j, d, _| {
+            if d.source == Some(0) && d.is_attack() && d.is_skill && let Some(n) = d.source_attack() {
+                b.content_mut().get_or_default::<Volley>().0.push((n, j));
+            }
+        });
+        lane::cast(&mut b);
+        for _ in 0..180 {
+            lane::step(&mut b, 1);
+            if b.content().get::<Volley>().is_some() {
+                break;
+            }
+        }
+        let first = b.content().get::<Volley>().unwrap().0.clone();
+        assert!(first.len() >= 2);
+        for &(_, j) in &first[..2] {
+            b.lose_hp(j, 1e8, None, &[]);
+        }
+        if leave {
+            lane::exit(&mut b, 0, false);
+        }
+        lane::step(&mut b, 22);
+        let all = &b.content().get::<Volley>().unwrap().0;
+        let next: Vec<_> = all[first.len()..].iter().filter(|(n, _)| *n == first[0].0).collect();
+        assert_eq!(next.len(), if leave { 0 } else { first.len() }, "{all:?}");
+        assert_eq!(next.iter().collect::<std::collections::BTreeSet<_>>().len(), next.len(), "{all:?}");
+    }
 }

@@ -40,30 +40,13 @@ pub(super) const HOOKS: Hooks = Hooks {
     }),
     // Scales the amount before defense.
     hit_out: Some(|battle, source, _, _, event| {
-        if event.is_attack
+        if event.is_attack()
             && let Some(strike) = battle.actors()[source].content().get::<Strike>()
         {
             event.amount *= strike.scale;
         }
     }),
-    dealt: Some(|battle, source, target, _, _, _| {
-        // The attack deals a second physical hit at the same scale.
-        let actor = &battle.actors()[source];
-        if let Some(strike) = actor.content().get::<Strike>()
-            && battle.actors()[target].is_alive()
-        {
-            let mut event = DamageEvent::new(
-                Some(source),
-                DamageType::Phys,
-                actor.attack() * strike.scale,
-            );
-            event.can_dodge = false;
-            event.tags.push("enemyAbility");
-            battle.deal_damage(target, event);
-        }
-    }),
-    // The count advances only on a completed attack.
-    after_attack: Some(|battle, source, _, _| {
+    after_attack: Some(|battle, source, _, _, _| {
         battle
             .actor_mut(source)
             .content_mut()

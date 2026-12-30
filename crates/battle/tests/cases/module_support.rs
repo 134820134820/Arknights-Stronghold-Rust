@@ -1,6 +1,6 @@
 use crate::operator_field::{advance, cast, close, enemy, scenario, setup};
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageEvent, Flag};
+use simcore_engine::engine::{Battle, Buff, Flag};
 use simcore_engine::unit_content::DamageType;
 
 #[test]
@@ -26,7 +26,7 @@ fn module_mostima_uses_personal_recovery_rate() {
         let mut b = setup("char_213_mostma", 0, 1, module, 30);
         let start = b.actors()[0].skill_points();
         advance(&mut b, 180);
-        close(b.actors()[0].skill_points() - start, rate * 6.);
+        close(b.actors()[0].skill_points() - start, (rate * 7_f64).floor() - rate.floor());
     }
 }
 
@@ -40,15 +40,15 @@ fn module_nymph_recovers_once_during_nearby_element_bursts() {
         close(b.actors()[0].skill_points() - start, 1.);
         let j = enemy(&b);
         for target in [j, j + 1] {
-            let mut hit = DamageEvent::new(Some(0), DamageType::Element, 5000.);
+            let mut hit = crate::support::ordinary_damage(Some(0), DamageType::Element, 5000.);
             hit.element = Some(element);
             b.deal_damage(target, hit);
         }
         advance(&mut b, 6);
         assert!(b.actors()[j].flag(Flag::BurstLock));
         let start = b.actors()[0].skill_points();
-        advance(&mut b, 60);
-        close(b.actors()[0].skill_points() - start, 2.4);
+        advance(&mut b, 100);
+        close(b.actors()[0].skill_points() - start, 4.);
         for target in [j, j + 1] {
             b.reposition_enemy(target, (1., 9.));
         }
@@ -56,6 +56,38 @@ fn module_nymph_recovers_once_during_nearby_element_bursts() {
         let start = b.actors()[0].skill_points();
         advance(&mut b, 30);
         close(b.actors()[0].skill_points() - start, 1.);
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn nymph_gains_from_an_enemy_that_turned_target_free_inside_her_range() {
+    for (module, before, stacks) in [(Some("none"), false, 1), (Some("none"), true, 0), (Some("uniequip_002_nymph"), false, 0)] {
+        let mut b = setup("chess_char_6_10_b", 1, 1, module, 30);
+        let j = enemy(&b);
+        let hide = |b: &mut Battle| {
+            let mut free = Buff::new("test:free", json!({}));
+            free.flags = json!({"untargetable":true});
+            b.actor_mut(j).put(free);
+        };
+        let at = b.actors()[j].position();
+        b.reposition_enemy(j, (1., 9.));
+        advance(&mut b, 3);
+        if before {
+            hide(&mut b);
+        }
+        b.reposition_enemy(j, at);
+        advance(&mut b, 3);
+        if !before {
+            hide(&mut b);
+        }
+        advance(&mut b, 3);
+        let mut hit = crate::support::ordinary_damage(Some(0), DamageType::Element, 5000.);
+        hit.element = Some("apoptosis");
+        b.deal_damage(j, hit);
+        assert!(b.actors()[j].flag(Flag::BurstLock));
+        let keys = b.actors()[0].buffs().iter().filter(|f| f.key == "nymph:key").count();
+        assert_eq!(keys, stacks, "{module:?} {before}");
     }
 }
 
@@ -83,7 +115,7 @@ fn module_dusk_freeling_feeds_one_sp_per_45_frames() {
             b.withdraw_token(token);
             let sp = b.actors()[0].skill_points();
             advance(&mut b, 45);
-            close(b.actors()[0].skill_points() - sp, 1.5 + tokens.len() as f64);
+            close(b.actors()[0].skill_points() - sp, (if count == 2 && tokens.is_empty() { 2. } else { 1. }) + tokens.len() as f64);
         }
     }
 }
@@ -111,7 +143,7 @@ fn dusk_y_renewed_freeling_keeps_a_single_recovery_timer() {
     b.end_skill(0);
     let sp = b.actors()[0].skill_points();
     advance(&mut b, 45);
-    close(b.actors()[0].skill_points() - sp, 1.5 + 1.);
+    close(b.actors()[0].skill_points() - sp, 1. + 1.);
 }
 
 #[test]

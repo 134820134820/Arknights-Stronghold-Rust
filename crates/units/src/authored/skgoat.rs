@@ -1,5 +1,6 @@
+use simcore_engine::engine::Cadence;
 use super::*;
-use simcore_engine::engine::{AuraClock, Battle};
+use simcore_engine::engine::{Battle};
 
 pub(super) const SKILLS: &[&str] = &["skcom_atk_up[2]", "skchr_skgoat_2"];
 
@@ -49,15 +50,14 @@ fn install(b: &mut Battle, owner: usize) {
         let i = owner;
         let a = &b.actors()[i];
         if !a.alive || a.hidden || !a.active {
-            b.pulse_aura(i, AURA, now, None, |_| AuraClock { first: 0., interval: 0. });
+            b.aura_foes(i, AURA, false, |_| false);
+            b.stop_pulses(i, AURA);
             return ON_CHANGE;
         }
         let c = *a.unit_config::<Quicksand>().unwrap();
-        // Enemies that cannot be targeted are left out. Leaving the aura ends an enemy's clock, so one that
-        // returns is slowed at once.
-        let inside: Vec<_> = b.aura_enemies_in_range(i, true).into_iter().map(|j| (i, j)).collect();
-        let due = b.pulse_aura(i, AURA, now, Some(&inside), |_| AuraClock { first: 0., interval: c.interval });
-        for (_, j) in due {
+        let inside = b.aura_foes(i, AURA, true, |e| !e.is_target_free());
+        let due = b.pulse_targets(i, AURA, now, &inside, Cadence::immediate(c.interval));
+        for j in due {
             b.status(i, j, Status::Sluggish, c.sluggish);
         }
         b.next_pulse(i, AURA)

@@ -12,22 +12,29 @@ pub(super) fn read(input: AbilityInput<'_>) -> f64 {
     num(&blink["bb"], "cooldown", num(blink, "cooldown", 30.))
 }
 
-fn nearest_tile(battle: &Battle, from: (f64, f64), exit: Option<(i32, i32)>) -> Option<(f64, f64)> {
-    let (r0, c0) = ((from.1 + 0.5).floor() as i32, (from.0 + 0.5).floor() as i32);
-    let mut best: Option<((i32, i32), f64)> = None;
-    for dr in -6..=6 {
-        for dc in -6..=6 {
-            let (r, c) = (r0 + dr, c0 + dc);
-            if Some((r, c)) == exit || !battle.ground_at(f64::from(c), f64::from(r)) {
-                continue;
-            }
-            let d = simcore_model::math::hypot(f64::from(c) - from.0, f64::from(r) - from.1);
-            if best.is_none_or(|(_, bd)| d < bd - 1e-9) {
-                best = Some(((r, c), d));
-            }
+/// Choose the nearest tile around the attacker with a route to the exit. Staying on the same tile costs no blink.
+fn landing_tile(battle: &Battle, hunter: usize, attacker: usize) -> Option<(f64, f64)> {
+    let me = &battle.actors()[hunter];
+    let (exit, (x, y)) = (me.route_destination(), me.position());
+    let grid = battle.battlefield();
+    let (r0, c0) = battle.actors()[attacker].tile();
+    let mut best = None;
+    let mut least = f64::INFINITY;
+    for tile in (r0 - 1..=r0 + 1).flat_map(|r| (c0 - 1..=c0 + 1).map(move |c| (r, c))) {
+        if Some(tile) == exit
+            || !grid.inside(tile)
+            || !grid.ground_passable(tile)
+            || exit.is_some_and(|exit| !grid.ground_reachable(tile, exit))
+        {
+            continue;
+        }
+        let (dx, dy) = (f64::from(tile.1) - x, f64::from(tile.0) - y);
+        let d = dx * dx + dy * dy;
+        if d < least {
+            (best, least) = (Some(tile), d);
         }
     }
-    best.map(|((r, c), _)| (f64::from(c), f64::from(r)))
+    best.filter(|&tile| tile != me.tile()).map(|(r, c)| (f64::from(c), f64::from(r)))
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -49,7 +56,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         {
             return;
         }
-        let Some(to) = nearest_tile(battle, attacker.position(), me.route_destination()) else {
+        let Some(to) = landing_tile(battle, i, src) else {
             return;
         };
         let actor = battle.actor_mut(i);
@@ -61,7 +68,11 @@ pub(super) const HOOKS: Hooks = Hooks {
         // The action under way ends first.
         interrupt_casts(actor);
         reset_main_attack_at_cast_end(actor, "Blink", false);
-        blink_state::blink(battle, i, to);
+        blink_state::blink(battle, i, move |b| {
+            let actor = b.actor_mut(i);
+            actor.set_position(to);
+            actor.clear_route();
+        });
     }),
     ..Hooks::EMPTY
 };

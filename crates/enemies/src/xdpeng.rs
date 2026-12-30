@@ -36,7 +36,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let now = b.time();
         let a = b.actor_mut(i);
         tick_skill(a, "switch", 0.);
-        let unbalanced = a.displacement_active(now);
+        let unbalanced = a.is_unbalanced();
         let next = match a.content().get::<Switch>().copied() {
             None if unbalanced => Switch::Unbalanced,
             None | Some(Switch::Done) => return,

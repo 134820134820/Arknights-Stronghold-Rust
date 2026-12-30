@@ -30,7 +30,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         b.hooks_mut()
             .on_skill_open
             .on(1000, false, |b, unit, skill| {
-                if crate::cast_succeeds(skill) {
+                if crate::starts_skill(skill) {
                     stack_on_skill(b, unit);
                 }
             });

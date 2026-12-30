@@ -1,3 +1,4 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use simcore_engine::engine::{Battle, Buff};
 
@@ -45,7 +46,7 @@ impl Bonds {
     }
 
     fn start(self, battle: &mut Battle, scope: &shadow::ItemScope) {
-        scope.every(battle, self.unit, 0.5, true, move |battle, scope| {
+        scope.every(battle, self.unit, Cadence::immediate(0.5), move |battle, scope| {
             let count = battle
                 .owner_effects(self.unit)
                 .map_or(0, |(effects, _)| effects.layers.active_count())

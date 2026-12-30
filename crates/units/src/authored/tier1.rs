@@ -1,11 +1,19 @@
-// Shared helpers: conditional SP recovery, enemy-in-range checks and reveal.
-use simcore_engine::engine::{Battle, Flag, SpSource, hooks::Watch};
+use simcore_engine::engine::{Battle, Flag, hooks::Watch};
 use simcore_model::combat::Status;
 
-#[derive(Debug)]
-struct SpTimeBonus {
-    per_sec: f64,
-    condition: fn(&Battle, usize) -> bool,
+#[derive(Debug, Default)]
+struct AlchemyUnits(usize);
+
+pub(super) fn throw_alchemy_unit(battle: &mut Battle) {
+    battle.content_mut().get_or_default::<AlchemyUnits>().0 += 1;
+}
+
+pub(super) fn end_alchemy_unit(battle: &mut Battle) {
+    battle.content_mut().get_or_default::<AlchemyUnits>().0 -= 1;
+}
+
+pub(super) fn alchemy_unit_out(battle: &Battle) -> bool {
+    battle.content().get::<AlchemyUnits>().is_some_and(|units| units.0 > 0)
 }
 
 pub(super) fn sp_time_bonus(
@@ -17,23 +25,7 @@ pub(super) fn sp_time_bonus(
     if !(per_sec > 0.) {
         return;
     }
-    battle
-        .actor_mut(unit)
-        .content_mut()
-        .insert(SpTimeBonus { per_sec, condition });
-    battle
-        .hooks_mut()
-        .on_sp_gain
-        .on_owned(unit, 0, false, |b, i, amount, reason, _| {
-            let dt = b.dt();
-            if b.hook_owner() == Some(i)
-                && reason == SpSource::Time
-                && let Some(bonus) = b.actors()[i].content().get::<SpTimeBonus>()
-                && (bonus.condition)(b, i)
-            {
-                *amount += bonus.per_sec * dt;
-            }
-        });
+    battle.actor_mut(unit).set_sp_time_bonus(per_sec, condition);
 }
 
 pub(super) fn enemy_in_range(b: &Battle, i: usize) -> bool {
@@ -45,7 +37,7 @@ pub(super) fn enemy_in_range(b: &Battle, i: usize) -> bool {
 pub(super) fn reveal_aura(b: &mut Battle, i: usize) {
     b.hold_aura_on(i, Watch::ANYONE, move |b| {
         let up = b.actors()[i].alive && !b.actors()[i].hidden;
-        let foes = b.operator_count()..b.actors().len();
+        let foes = b.spawned_indices();
         b.lease_timed_status(i, foes, Status::Reveal, |b, j| {
             let foe = &b.actors()[j];
             up && foe.is_enemy()
@@ -56,4 +48,3 @@ pub(super) fn reveal_aura(b: &mut Battle, i: usize) {
         });
     });
 }
-

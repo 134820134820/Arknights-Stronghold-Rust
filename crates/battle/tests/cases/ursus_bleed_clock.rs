@@ -1,7 +1,7 @@
 use crate::healing_field::{build, spec, step, unit};
 use crate::support;
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 // The 乌萨斯 bleed pulses 10 times, once a second, the first one second after the hit. Each bleed runs on
@@ -71,7 +71,7 @@ fn ursus_bleed_pulses_from_one_second_on_its_own_clock_until_the_source_dies() {
         sample(&mut b, &mut pulses);
     }
     assert_eq!(at(&pulses, 3.).len(), 2);
-    b.deal_damage(e, DamageEvent::new(None, DamageType::True, 2.0e9));
+    b.deal_damage(e, crate::support::ordinary_damage(None, DamageType::True, 2.0e9));
     assert!(!b.actors()[e].alive);
     while b.time() < t2 + 12. {
         sample(&mut b, &mut pulses);

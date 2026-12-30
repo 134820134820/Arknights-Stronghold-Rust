@@ -190,6 +190,7 @@ fn heal_formation(b: &mut Battle, i: usize, c: Pallas) {
                 && !a.hidden
                 && !a.device
                 && !a.is_enemy()
+                && !a.flag(Flag::HealFree)
                 && selectable(a, i, j)
                 && (if minos_only {
                     minos(a)
@@ -214,7 +215,7 @@ fn heal_formation(b: &mut Battle, i: usize, c: Pallas) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_damage_taken.on(0, false, |b, t, d, _| {
+    h.on_damage_taken.from_kit::<Pallas>(0, false, |b, t, d, _| {
         let Some(i) = d.source else {
             return;
         };
@@ -226,7 +227,7 @@ pub(super) fn install(h: &mut Hooks) {
             heal_formation(b, i, c);
         }
     });
-    h.on_attack_hit.on(0, false, |b, i, t, impact| {
+    h.on_attack_buffs.on(0, false, |b, i, t, impact| {
         if !impact.is_skill() || !b.actors()[t].alive || !b.actors()[t].is_enemy() {
             return;
         }

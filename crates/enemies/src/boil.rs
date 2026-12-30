@@ -2,7 +2,7 @@
 use super::*;
 use simcore_model::combat::Status;
 #[derive(Debug, Default)]
-struct Elapsed(f64);
+struct Elapsed(Beat);
 pub(super) fn read(a: AbilityInput<'_>) -> (f64, f64, f64) {
     let r = num(
         &a.overrides["stats"],
@@ -30,11 +30,9 @@ pub(super) const HOOKS: Hooks = Hooks {
             iv = 1.;
         }
         let elapsed = &mut e.content_mut().get_or_default::<Elapsed>().0;
-        *elapsed += dt;
-        if *elapsed < iv - 1e-9 {
+        if !elapsed.advance(dt, Cadence::delayed(iv)) {
             return;
         }
-        *elapsed -= iv;
         if e.is_born() {
             return;
         }
@@ -53,6 +51,8 @@ pub(super) const HOOKS: Hooks = Hooks {
                 j,
                 b.actors()[i].attack() * scale,
                 DamageType::Arts,
+                DamagePath::NotApplicable,
+                AttackType::Buff,
             );
             flame_vine::burn(b, i, j, b.actors()[i].attack() * ratio);
         }

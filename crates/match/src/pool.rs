@@ -1,7 +1,8 @@
-use crate::{array, gamedata::GameData, number, pick, shuffle, truthy};
+use crate::{array, gamedata::GameData, number, shuffle, truthy};
 use serde_json::Value;
 use simcore_model::rng::Rng;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -119,6 +120,28 @@ pub struct Entry {
     pub tier_exempt: bool,
 }
 
+#[derive(Clone)]
+struct DrawProbe {
+    wanted: BTreeSet<String>,
+    exact: bool,
+}
+
+fn lean(probe: Option<&DrawProbe>, weights: &mut [(&str, f64)]) {
+    let Some(probe) = probe else {
+        return;
+    };
+    let is_wanted = |id: &str| probe.wanted.contains(id);
+    let sum = |on: bool| weights.iter().filter(|(id, _)| is_wanted(id) == on).map(|(_, w)| w.max(0.)).sum::<f64>();
+    let (on, off) = (sum(true), sum(false));
+    if probe.exact && on > 0. {
+        weights.iter_mut().filter(|(id, _)| !is_wanted(id)).for_each(|(_, w)| *w = 0.);
+    } else if on > 0. && off > 0. {
+        weights.iter_mut().filter(|(id, _)| is_wanted(id)).for_each(|(_, w)| *w *= 99. * off / on);
+    } else {
+        weights.iter_mut().filter(|(_, w)| *w > 0.).for_each(|(_, w)| *w = 1.);
+    }
+}
+
 type EntryFilter<'a> = dyn Fn(&str, &Entry) -> bool + 'a;
 pub struct RollOptions<'a> {
     pub max_tier: i32,
@@ -141,10 +164,10 @@ impl Default for RollOptions<'_> {
 
 #[derive(Clone)]
 pub struct SharedPool {
-    gd: Arc<GameData>,
     // Match snapshots share the sorted inventory until a purchase or return.
     entries: Arc<BTreeMap<String, Entry>>,
     pub banned: Vec<String>,
+    probe: Option<DrawProbe>,
 }
 
 impl SharedPool {
@@ -165,9 +188,9 @@ impl SharedPool {
             })
             .collect();
         Self {
-            gd,
             entries: Arc::new(entries),
             banned: ban.into_iter().collect(),
+            probe: None,
         }
     }
     pub fn entries(&self) -> impl Iterator<Item = (&String, &Entry)> {
@@ -193,6 +216,9 @@ impl SharedPool {
         e.left -= taken;
         taken
     }
+    pub fn refill(&mut self) {
+        Arc::make_mut(&mut self.entries).values_mut().for_each(|e| e.left = e.cap);
+    }
     pub fn give(&mut self, id: &str, n: i32) -> i32 {
         let Some(e) = Arc::make_mut(&mut self.entries)
             .get_mut(id)
@@ -204,8 +230,9 @@ impl SharedPool {
         e.left += given;
         given
     }
-    fn eligible<'b>(&'b self, opts: &RollOptions<'b>) -> Vec<(&'b str, i32)> {
-        self.entries
+    fn eligible<'b>(&'b self, opts: &RollOptions<'b>) -> Vec<(&'b str, f64)> {
+        let mut eligible: Vec<_> = self
+            .entries
             .iter()
             .map(|(id, e)| (id, e, false))
             .chain(opts.extra.iter().map(|(id, e)| (id, e, true)))
@@ -217,8 +244,10 @@ impl SharedPool {
                     )
                     && opts.filter.is_none_or(|f| f(id, e))
             })
-            .map(|(id, e, _)| (id.as_str(), if opts.ignore_counts { 1 } else { e.left }))
-            .collect()
+            .map(|(id, e, _)| (id.as_str(), if opts.ignore_counts { 1. } else { f64::from(e.left) }))
+            .collect();
+        lean(self.probe.as_ref(), &mut eligible);
+        eligible
     }
     pub fn roll<'b>(&'b self, rng: &mut Rng, opts: &RollOptions<'b>) -> Option<&'b str> {
         self.chess_draw(opts)(rng)
@@ -231,72 +260,20 @@ impl SharedPool {
         opts: &RollOptions<'b>,
     ) -> impl Fn(&mut Rng) -> Option<&'b str> + use<'b> {
         let eligible = self.eligible(opts);
-        let total: f64 = eligible.iter().map(|p| f64::from(p.1)).sum();
+        let total: f64 = eligible.iter().map(|p| p.1).sum();
         move |rng| {
             if total <= 0. {
                 return None;
             }
             let mut draw = rng.draw() * total;
             for &(id, count) in &eligible {
-                draw -= f64::from(count);
+                draw -= count;
                 if draw < 0. {
                     return Some(id);
                 }
             }
             eligible.last().map(|p| p.0)
         }
-    }
-    pub fn tier_shares(&self, max_tier: i32) -> BTreeMap<i32, f64> {
-        let mut tiers = BTreeMap::new();
-        for e in self
-            .entries
-            .values()
-            .filter(|e| e.tier <= max_tier && e.left > 0)
-        {
-            *tiers.entry(e.tier).or_insert(0.) += f64::from(e.left);
-        }
-        let total: f64 = tiers.values().sum();
-        for n in tiers.values_mut() {
-            *n /= total;
-        }
-        tiers
-    }
-    pub fn roll_item(
-        &self,
-        rng: &mut Rng,
-        max_tier: i32,
-        stock: Option<&SharedItemPool>,
-        owned: &[&Value],
-    ) -> Option<&str> {
-        let shares = self.tier_shares(max_tier);
-        let mut draw = rng.draw();
-        let tier = if shares.is_empty() {
-            1 + (draw * f64::from(max_tier.max(1))).floor() as i32
-        } else {
-            shares
-                .iter()
-                .find_map(|(&tier, share)| {
-                    draw -= share;
-                    (draw < 0.).then_some(tier)
-                })
-                .unwrap_or_else(|| *shares.last_key_value().unwrap().0)
-        };
-        for tier in (1..=tier).rev().chain(tier + 1..=6) {
-            let Some(ids) = self.gd.shop_items_by_tier.get(&tier) else {
-                continue;
-            };
-            let list: Vec<_> = ids
-                .iter()
-                .map(String::as_str)
-                .filter(|id| stock.is_none_or(|stock| stock.can_gain(id, owned)))
-                .collect();
-            if list.is_empty() {
-                continue;
-            }
-            // Shop IDs are already unique and stock-checked. All have equal weight.
-            return pick(rng, &list).copied();
-        }
-        None
     }
     pub fn snapshot(&self) -> BTreeMap<&str, i32> {
         self.entries
@@ -310,10 +287,11 @@ impl SharedPool {
 #[derive(Clone)]
 pub struct SharedItemPool {
     gd: Arc<GameData>,
+    probe: Option<DrawProbe>,
 }
 impl SharedItemPool {
     pub fn new(gd: Arc<GameData>) -> Self {
-        Self { gd }
+        Self { gd, probe: None }
     }
     pub fn cap(&self, id: &str) -> Option<i32> {
         self.gd.item_pool_copies(id)
@@ -321,8 +299,10 @@ impl SharedItemPool {
     pub fn need(&self, id: &str) -> i32 {
         if self.gd.is_golden(id) { 2 } else { 1 }
     }
-    pub fn held(&self, id: &str, owned: &[&Value]) -> i32 {
-        let base = self.gd.base_id_of(id);
+    fn owned_copies<'b>(
+        &'b self,
+        owned: &'b [&'b Value],
+    ) -> impl Iterator<Item = (Cow<'b, str>, i32)> {
         owned
             .iter()
             .flat_map(|piece| {
@@ -331,8 +311,18 @@ impl SharedItemPool {
                     .chain(array(&piece["items"]).iter())
             })
             .filter_map(|p| p["id"].as_str())
-            .filter(|id| self.gd.base_id_of(id) == base)
-            .map(|id| self.need(id))
+            .flat_map(|id| match self.gd.fused_from(id) {
+                Some([one, other]) => [Some(one.as_str()), Some(other.as_str())],
+                None => [Some(id), None],
+            })
+            .flatten()
+            .map(|id| (self.gd.base_id_of(id), self.need(id)))
+    }
+    pub fn held(&self, id: &str, owned: &[&Value]) -> i32 {
+        let base = self.gd.base_id_of(id);
+        self.owned_copies(owned)
+            .filter(|(id, _)| *id == base)
+            .map(|(_, copies)| copies)
             .sum()
     }
     /// None represents unlimited stock.
@@ -345,6 +335,36 @@ impl SharedItemPool {
     pub fn can_gain(&self, id: &str, owned: &[&Value]) -> bool {
         self.left(id, owned).is_none_or(|n| n >= self.need(id))
     }
+    /// What an equipment slot of the shop can show, weighted by the copies left of each item.
+    pub fn shop_weights(&self, max_tier: i32, owned: &[&Value]) -> Vec<(&str, f64)> {
+        let mut held = BTreeMap::new();
+        for (id, copies) in self.owned_copies(owned) {
+            *held.entry(id).or_insert(0) += copies;
+        }
+        self.gd
+            .shop_items_by_tier
+            .range(..=max_tier)
+            .flat_map(|(_, ids)| ids)
+            .filter_map(|id| {
+                let left = self.cap(id)? - held.get(id.as_str()).copied().unwrap_or(0);
+                (left > 0).then_some((id.as_str(), f64::from(left)))
+            })
+            .collect()
+    }
+    /// Draw an available copy at or below shop level, excluding `replaced`.
+    /// The weights are estimates based on the stock remaining at this shop level.
+    pub fn roll_shop_item(
+        &self,
+        rng: &mut Rng,
+        max_tier: i32,
+        owned: &[&Value],
+        replaced: Option<&str>,
+    ) -> Option<&str> {
+        let mut weights = self.shop_weights(max_tier, owned);
+        weights.retain(|(id, _)| Some(*id) != replaced);
+        lean(self.probe.as_ref(), &mut weights);
+        crate::waves::weighted_pick(rng, &weights).copied()
+    }
     pub fn pick<'b>(
         &self,
         rng: &mut Rng,
@@ -353,7 +373,7 @@ impl SharedItemPool {
         owned: &[&Value],
     ) -> Option<&'b str> {
         let mut seen = BTreeSet::new();
-        let pairs: Vec<_> = ids
+        let mut pairs: Vec<_> = ids
             .iter()
             .copied()
             .filter(|id| seen.insert(*id) && self.can_gain(id, owned))
@@ -369,8 +389,53 @@ impl SharedItemPool {
         if pairs.iter().all(|(_, w)| *w == 0.) {
             return None;
         }
+        lean(self.probe.as_ref(), &mut pairs);
         crate::waves::weighted_pick(rng, &pairs).copied()
     }
+}
+
+impl crate::match_state::Match {
+    /// Bias samples toward rare outcomes for projection. Pass `None` to restore ordinary draws.
+    pub fn probe_draws(&mut self, wanted: Option<BTreeSet<String>>) {
+        self.set_probe(wanted.map(|wanted| DrawProbe { wanted, exact: false }));
+    }
+
+    pub fn probe_candidates(&mut self, wanted: BTreeSet<String>) {
+        self.set_probe(Some(DrawProbe { wanted, exact: true }));
+    }
+
+    fn set_probe(&mut self, probe: Option<DrawProbe>) {
+        self.pool.probe.clone_from(&probe);
+        self.item_pool.probe = probe;
+    }
+
+    /// Pick from a weighted table of ids.
+    pub(crate) fn weighted_id(&mut self, mut pairs: Vec<(&str, f64)>) -> Option<String> {
+        lean(self.item_pool.probe.as_ref(), &mut pairs);
+        crate::waves::weighted_pick(&mut self.rng.meta, &pairs).map(|id| (*id).to_owned())
+    }
+
+    /// Whether an event of this chance happens.
+    pub(crate) fn chance(&mut self, chance: f64) -> bool {
+        let probe = self.item_pool.probe.is_some() && chance > 0. && chance < 1.;
+        self.rng.meta.draw() < if probe { 0.5 } else { chance }
+    }
+}
+
+#[test]
+fn candidate_probes_select_the_chain_only_where_eligible() {
+    let probe = DrawProbe {
+        wanted: BTreeSet::from(["giver".into(), "gift".into()]),
+        exact: true,
+    };
+    for id in ["giver", "gift"] {
+        let mut pool = [(id, 0.01), ("other", 99.)];
+        lean(Some(&probe), &mut pool);
+        assert_eq!(pool, [(id, 0.01), ("other", 0.)]);
+    }
+    let mut unavailable = [("gift", 0.), ("other", 9.)];
+    lean(Some(&probe), &mut unavailable);
+    assert_eq!(unavailable, [("gift", 0.), ("other", 1.)]);
 }
 
 #[test]

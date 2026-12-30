@@ -98,6 +98,42 @@ fn visible_facts_cannot_see_rng_or_other_seats_inventory() {
 }
 
 #[test]
+fn a_command_mark_identifies_the_equipment_it_spent() {
+    use serde_json::Value;
+    let marks = [
+        json!({"id":7,"round":1,"tag":"eff_band24","itemId":"gear"}),
+        json!({"id":8,"round":1,"uid":1,"tag":"eff_band17","count":2}),
+        json!({"id":9,"round":1,"enemyId":"chest","row":10,"col":5,"coin":3}),
+    ];
+    let mut with = game();
+    let piece = with.state.new_piece(PieceKind::Chess, "unit");
+    with.players[0].hand[0] = Some(piece);
+    with.players[0].command_marks = marks.to_vec();
+    let mut without = with.clone();
+    without.players[0].command_marks[0].as_object_mut().unwrap().remove("itemId");
+    let frames = |g: &crate::match_state::Match| {
+        vec![preparation(g)]
+    };
+    let drop = |frame: &mut Value| {
+        let marks = frame.pointer_mut("/observation/commandMarks");
+        for mark in marks.and_then(Value::as_array_mut).into_iter().flatten() {
+            mark.as_object_mut().unwrap().remove("itemId");
+        }
+    };
+    for solo in [false, true] {
+        if solo {
+            with.players.truncate(1);
+            without.players.truncate(1);
+        }
+        let (mut now, before) = (frames(&with), frames(&without));
+        assert_eq!(now[0]["observation"]["commandMarks"][0], json!({"tag":"eff_band24","itemId":"gear"}));
+        now.iter_mut().for_each(drop);
+        assert_eq!(now, before);
+        assert_eq!(array(&now[0]["observation"]["commandMarks"]).len(), 3);
+    }
+}
+
+#[test]
 fn marks_and_tactics_expose_visible_effects_without_internal_ids() {
     let mut g = game();
     g.players[0].effects.push(json!({
@@ -130,6 +166,54 @@ fn pick_order_uses_seats_and_hides_unavailable_cards() {
     assert_eq!(choice["taken"], json!([0]));
     assert!(choice["cards"][1].get("secret").is_none());
     assert!(!v.to_string().contains("private-"));
+}
+
+fn draft_input(observation: &Value) -> Value {
+    let mut input = observation.clone();
+    let me = input["self"].as_object_mut().unwrap();
+    for key in ["moves", "canArrange", "deployMap"] {
+        me.shift_remove(key);
+    }
+    let level = me["shop"]["level"].clone();
+    let source = me["shop"]["offer"]["source"].clone();
+    me["shop"] = json!({"level":level,"source":source});
+    input["nextEnemies"] = Value::Null;
+    input
+}
+
+#[test]
+fn a_card_page_masks_the_shop_in_the_observation() {
+    let mut g = game();
+    g.state.phase = Phase::SpDraft;
+    g.state.sp = json!({"family":"supply","order":["private-0","private-1"],"idx":0,
+        "picks":{},"taken":{},"cards":[{"idx":0,"kind":"tactic","id":"one"}]});
+    g.players[0].shop.slots = vec![json!({"kind":"chess","id":"unit","basePrice":1})];
+    g.players[0].shop.frozen = true;
+    g.players[0].shop.free_refreshes = 2;
+    g.players[0].shop.level = 3;
+    for reward in [false, true] {
+        if reward {
+            g.players[0].offers.push(json!({"source":"merge","slots":[{"id":"unit","kind":"chess","price":0}]}));
+        }
+        let offer = reward.then(|| json!({"source":"merge","slots":null,"picks":null,"taken":null}));
+        let v = view(&g, 0, DecisionKind::Card).unwrap();
+        assert_eq!(v["legal"], json!([["pickCard", 0]]));
+        let seen = &v["observation"];
+        assert_eq!(
+            seen["self"]["shop"],
+            json!({"level":3,"slots":null,"offer":offer,"frozen":null,
+                "refreshPrice":null,"freeRefreshes":null,"upgradePrice":null})
+        );
+        let mut whole = after_action(&g, 0).unwrap();
+        assert_ne!(whole["self"]["shop"], seen["self"]["shop"]);
+        whole["choice"] = seen["choice"].clone();
+        assert_eq!(draft_input(&whole), draft_input(seen));
+    }
+    g.players[0].offers.clear();
+    g.state.phase = Phase::Prep;
+    let shop = &preparation(&g)["observation"]["self"]["shop"];
+    assert_eq!(shop["slots"][0]["id"], "unit");
+    assert_eq!(shop["frozen"], true);
 }
 
 #[test]
@@ -287,6 +371,21 @@ fn overflow_prompts_without_exposing_contents_or_unlocking_hidden_items() {
         full["observation"]["self"]["temp"]
     );
     assert!(!warning.to_string().contains("second"));
+
+    let host = g.state.new_piece(PieceKind::Chess, "unit");
+    let host_uid = host.uid;
+    let mut direct = g.clone();
+    direct.players[0].hand[0] = Some(host);
+    let shown = preparation(&direct);
+    for action in [
+        json!(["destroy", uid]),
+        json!(["equip", uid, host_uid]),
+        json!(["move", uid, {"area":"temp","idx":0}]),
+    ] {
+        assert!(direct.step_preparation(0, &action).is_err(), "{action}");
+        assert!(direct.players[0].find(uid).is_some(), "{action}");
+        assert_eq!(preparation(&direct), shown, "{action}");
+    }
 
     // A different quantity or a different item in the hidden queue must
     // yield exactly the same view, including the set of possible actions.

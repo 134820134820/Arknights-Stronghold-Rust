@@ -4,7 +4,7 @@
 use crate::support;
 
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, Buff, DamageEvent, PushDirection};
+use simcore_engine::engine::{Battle, Buff, PushDirection};
 use simcore_model::combat::{DamageType, Status};
 
 struct Scene {
@@ -119,12 +119,15 @@ fn begins(b: &mut Battle, i: usize) -> u32 {
 
 /// Frames until the enemy begins its next `n` attacks, each from the one before.
 fn beats(b: &mut Battle, i: usize, n: usize) -> Vec<u32> {
-    (0..n).map(|_| begins(b, i)).collect()
+    let opening = usize::from(cooldown(b, i) > 0);
+    let mut times = vec![0; opening];
+    times.extend((opening..n).map(|_| begins(b, i)));
+    times
 }
 
 fn strike(b: &mut Battle, i: usize, kind: DamageType, amount: f64) {
     b.actor_mut(i).remove("test:sturdy");
-    b.deal_damage(i, DamageEvent::new(Some(0), kind, amount));
+    b.deal_damage(i, crate::support::ordinary_damage(Some(0), kind, amount));
     b.actor_mut(i).put(sturdy_buff());
 }
 
@@ -146,11 +149,11 @@ fn a_new_form_attacks_at_once() {
         next_attack(blocked("enemy_1504_cqbw"), hurt),
         next_attack(blocked("enemy_2008_flking"), hurt),
         next_attack(blocked("enemy_1521_dslily"), hurt),
-        next_attack(blocked("enemy_1509_mousek"), |b, i| strike(b, i, DamageType::Arts, 8000.)),
+        next_attack(blocked("enemy_1509_mousek"), |b, i| (0..3).for_each(|_| strike(b, i, DamageType::Arts, 8000.))),
         next_attack(blocked("enemy_9011_acrefr"), silence),
         next_attack(blocked("enemy_9023_acdums"), |b, i| {
             for _ in 0..12 {
-                b.deal_damage(i, DamageEvent::new(Some(0), DamageType::Arts, 1.));
+                b.deal_damage(i, crate::support::ordinary_damage(Some(0), DamageType::Arts, 1.));
             }
         }),
         next_attack(blocked("enemy_10138_xdsnow"), |b, i| {
@@ -182,7 +185,7 @@ fn the_attack_that_changes_the_form_plays_out_first() {
         beats("enemy_1388_wingnt_2", 3),
     ];
     // The fourth blade's clip lasts 40 frames of the 66, the snowball's 42 of the 90; the next attack is a frame behind either.
-    assert_eq!(found, [vec![1, 67, 67, 67, 41, 67], vec![1, 67, 67, 67, 41, 67], vec![1, 43, 91], vec![1, 43, 91]]);
+    assert_eq!(found, [vec![0, 67, 67, 67, 41, 67], vec![0, 67, 67, 67, 41, 67], vec![0, 43, 91], vec![0, 43, 91]]);
 }
 
 /// The enemy is blocked `seconds` after the last of its `shots`, all fired free: the frames its cooldown had left then,
@@ -210,10 +213,10 @@ fn a_gun_put_away_leaves_the_close_attack_ready() {
         after_the_last_shot("enemy_1213_mtrsnp", 1, 1.),
     ];
     // Their intervals are 135, 81 and 90 frames; the shots were 45, 30 and 30 frames ago.
-    assert_eq!(found, [(0, 4), (0, 3), (44, 45)]);
+    assert_eq!(found, [(0, 3), (0, 2), (44, 45)]);
 }
 
-// The jazzman attacks from the moment it is seen, whatever it did before it hid.
+// The jazzman attacks from the check that finds it seen, one every 0.3 s, whatever it did before it hid.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn the_jazzman_attacks_as_it_is_seen_again() {
@@ -222,22 +225,22 @@ fn the_jazzman_attacks_as_it_is_seen_again() {
     run_until(&mut b, 60, |b| attacks(b, i) == 1);
     let free = flagged("test:free", json!({"unblockable": true, "noMove": true}));
     b.actor_mut(i).put(free);
-    for _ in 0..2 { step(&mut b); }
-    let hidden = (b.actors()[i].stealthed(), b.actors()[i].enemy_mode());
+    run_until(&mut b, 1, |b| b.actors()[i].enemy_mode() == 0);
+    assert!(b.actors()[i].stealthed());
     let left = cooldown(&b, i);
     b.actor_mut(i).remove("test:free");
-    // Two frames for the block and for its cover to give way.
-    assert_eq!((hidden, left, begins(&mut b, i)), ((true, 0), 0, 3));
+    // Its cover gives way before the next check, nine frames after the last; the attack begins the frame after.
+    assert_eq!((left, begins(&mut b, i)), (0, 10));
 }
 
-// Every half second of its form the vanguard, the banner and the chimera look for originium underfoot. The chimera then
-// changes over a 1.87 s cast.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn originium_underfoot_readies_the_attack() {
+fn infected_ground_changes_no_form() {
     let beats = |scene: Scene, n| {
         let (mut b, found) = field(&scene, &[(scene.key, 0.)]);
-        beats(&mut b, found[0], n)
+        let beats = beats(&mut b, found[0], n);
+        assert_eq!(b.actors()[found[0]].enemy_mode(), 0);
+        beats
     };
     let found = [
         beats(on_originium("enemy_1422_lrsldr"), 3),
@@ -245,7 +248,7 @@ fn originium_underfoot_readies_the_attack() {
         beats(on_originium("enemy_1425_lrcmra"), 3),
         beats(blocked("enemy_1422_lrsldr"), 3),
     ];
-    assert_eq!(found, [[1, 14, 76], [1, 14, 126], [1, 72, 126], [1, 91, 91]]);
+    assert_eq!(found, [[0, 76, 76], [0, 126, 126], [0, 126, 126], [0, 91, 91]]);
 }
 
 // Back from the air, from its run or from its spin, or down for good, an enemy starts with a ready attack.
@@ -290,7 +293,7 @@ fn a_rush_begins_and_ends_with_a_ready_attack() {
     b.actor_mut(i).put(sturdy_buff());
     run_until(&mut b, 60, |b| b.actors()[i].enemy_mode() == 1);
     run_until(&mut b, 60, |b| b.actors()[i].blocker().is_some());
-    let caught = begins(&mut b, i);
+    let caught = cooldown(&b, i);
     let before = std::cell::Cell::new(0);
     run_until(&mut b, 60, |b| {
         let rushing = b.actors()[i].enemy_mode() == 1;
@@ -299,8 +302,7 @@ fn a_rush_begins_and_ends_with_a_ready_attack() {
         }
         !rushing
     });
-    // The frame it ends the next attack begins, 50 frames early.
-    assert_eq!((caught, before.get(), cooldown(&b, i)), (1, 50, 75));
+    assert_eq!((caught, before.get(), cooldown(&b, i)), (75, 43, 75));
 }
 
 // A convict that frees the others ends their attacks and readies the next; its own liberty comes with its attack.
@@ -316,9 +318,12 @@ fn freed_prisoners_attack_at_once() {
         before = (cooldown(&b, boss), cooldown(&b, other));
         step(&mut b);
     }
-    // Free, both attack twice as fast: the convict's cooldown goes on at that pace, and the other, with 47 frames
-    // still to wait, begins an attack of 60 on that frame. It had made three of the four that would have freed it.
-    assert_eq!((before, cooldown(&b, boss), cooldown(&b, other), attacks(&b, other)), ((147, 47), 73, 60, 3));
+    // The convict's fourth attack was to begin on this frame, and begins on the next one in the new form. The other,
+    // with 81 frames still to wait, begins an attack of 60 on this one: it had made three of the four that would have
+    // freed it.
+    assert_eq!((before, cooldown(&b, boss), cooldown(&b, other), attacks(&b, other)), ((0, 81), 0, 60, 3));
+    step(&mut b);
+    assert!(cooldown(&b, boss) > 60);
 }
 
 // The wolf reborn has one attack with one cooldown, blocked or free.
@@ -357,4 +362,15 @@ fn the_tombstone_leaves_the_operators_alone() {
     let found = read("enemy_2008_flking");
     assert!(found.2 > 0. && !found.3);
     assert_eq!(found, read("enemy_1007_slime"));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_headshot_that_loses_its_target_is_spent() {
+    let (mut b, found) = field(&free("enemy_1219_mtrbty"), &[("enemy_1219_mtrbty", 0.)]);
+    let i = found[0];
+    run_until(&mut b, 60, |b| attacks(b, i) == 1);
+    b.retreat(0, simcore_model::combat::DeathReason::Retreat, false, false);
+    for _ in 0..60 { step(&mut b); }
+    assert_eq!(b.actors()[i].enemy_mode(), 0);
 }

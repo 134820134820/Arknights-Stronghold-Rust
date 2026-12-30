@@ -102,7 +102,6 @@ pub(super) fn configure(
         extra_count: n(module, "max_cnt", 0.).floor().max(0.) as usize,
         extra_grid: grid(&d["moduleRange"]),
     }));
-    u.uses_ground_path_tiles = true;
     u.board_token = Some(board_trap);
     Ok(())
 }
@@ -206,9 +205,7 @@ fn summon(b: &mut Battle, i: usize, count: usize, limit: usize, grid: Option<&[[
             .collect()
     };
     tiles.retain(|&p| !ground_enemy(b, p));
-    let paths = b.ground_path_tiles();
     b.shuffle_tiles(&mut tiles);
-    tiles.sort_by_key(|p| !paths.contains(p));
     let mut left = count;
     for p in tiles {
         if b.spawn_kit_token(i, TRAP, p, spawned_trap_kit).is_some() {
@@ -262,7 +259,7 @@ fn dream(b: &mut Battle, i: usize) {
 }
 
 fn hurt(b: &mut Battle, j: usize, e: usize, kind: DamageType, amount: f64) {
-    let mut hit = DamageEvent::new(Some(j), kind, amount);
+    let mut hit = DamageEvent::classified(Some(j), kind, amount, DamagePath::Melee, AttackType::Normal);
     hit.is_skill = true;
     hit.tags.extend(["summon", "trap", "doroth:trap"]);
     b.deal_damage(e, hit);
@@ -298,12 +295,12 @@ fn fire(b: &mut Battle, i: usize, j: usize, trigger: Option<usize>) {
         Effect::Clear { defense, duration } => {
             let (defense, duration) = (*defense, *duration);
             if let Some(e) = trigger.filter(|&e| b.actors()[e].alive) {
-                hurt(b, j, e, DamageType::Phys, amount);
                 if defense > 0. && duration > 0. {
                     // S1's DEF cut
                     let s = StatusEvent::scaler(Status::DefDown, "doroth:defDown", duration, defense);
                     b.apply_status(Some(j), e, s);
                 }
+                hurt(b, j, e, DamageType::Phys, amount);
             }
         }
         Effect::Quicksand {
@@ -322,10 +319,10 @@ fn fire(b: &mut Battle, i: usize, j: usize, trigger: Option<usize>) {
                 *duration
             };
             for e in victims {
-                hurt(b, j, e, DamageType::Phys, amount);
                 if span > 0. {
                     b.status(j, e, Status::Bind, span);
                 }
+                hurt(b, j, e, DamageType::Phys, amount);
             }
         }
         Effect::Resonance {
@@ -459,7 +456,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             no_sp(b, i);
         }
     });

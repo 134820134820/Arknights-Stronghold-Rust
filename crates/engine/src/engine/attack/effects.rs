@@ -1,5 +1,6 @@
 use super::super::*;
 use super::helpers::DamageOrigin;
+use super::super::attributes::Compiled;
 
 impl Actor {
     /// Reapplying the same bleed replaces both the duration and its one-second clock.
@@ -34,8 +35,11 @@ impl Battle {
 
     // Fixed true damage: no hit events, no SP, no source modifiers and no invulnerability check.
     pub(crate) fn deferred_bleed_tick(&mut self, source: usize, target: usize, amount: f64) {
-        let mut hit = DamageEvent::new(Some(source), DamageType::True, amount);
-        hit.attack_type = AttackType::Buff;
+        let mut hit = DamageEvent::classified(
+            Some(source), DamageType::True, amount,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
+        );
         hit.no_sp = true;
         hit.tags = vec!["bond:ursus", "periodic"];
         self.apply_skipped_damage(target, &hit);
@@ -43,45 +47,32 @@ impl Battle {
 
     /// The bleed alone cannot take an operator below one HP.
     pub(in crate::engine) fn enemy_bleed_tick(&mut self, j: usize, amount: f64) {
-        let mut hit = DamageEvent::new(None, DamageType::Arts, amount);
+        let mut hit = stalker_bleed(amount);
         hit.tags = vec!["enemyAbility", "bleed"];
-        hit.can_dodge = false;
         hit.nonlethal = true;
         self.resolve_event(DamageOrigin::EnemyBleed, j, hit);
     }
 
-    pub(in crate::engine) fn defensive_status(
-        &mut self,
-        source: Option<usize>,
-        credit: Option<usize>,
-        j: usize,
-        damage: f64,
-        is_hp_loss: bool,
-    ) {
-        let target = &self.actors[j];
-        if !target.is_operator() {
+    pub(in crate::engine) fn reacts_to_landing(&self, j: usize) -> bool {
+        self.actors[j].is_operator() && self.owner_effects(j).is_some_and(|(effects, local)| {
+            !effects.seat_hooks::<ConcealOnDamage>().is_empty()
+                || effects.state.get::<DamageShare>().is_some_and(|share| {
+                    share.members.get(local) == Some(&true) && share.thorns.is_some()
+                })
+        })
+    }
+
+    pub(in crate::engine) fn conceal_on_damage(&mut self, j: usize) {
+        if !self.actors[j].is_operator() || !self.actors[j].alive {
             return;
         }
-        let (alive, has_hp) = (target.alive, target.alive && target.hp.get() > 0.);
         let Some((effects, local)) = self.owner_effects_mut(j) else {
             return;
-        };
-        let event = simcore_model::effect_content::DamageEvent {
-            source,
-            credit,
-            target: local,
-            target_id: j,
-            target_alive: alive,
-            has_hp,
-            enemy: false,
-            amount: damage,
-            is_gauge: false,
-            is_hp_loss,
         };
         let conceal: Vec<_> = effects
             .seat_hooks_mut::<ConcealOnDamage>()
             .iter_mut()
-            .filter_map(|h| h.on_damage(event))
+            .filter_map(|h| h.on_damage(local))
             .collect();
         for duration in conceal {
             self.status(j, j, Status::Stealth, duration);
@@ -127,6 +118,8 @@ impl Battle {
             source,
             DamageType::Arts,
             amount,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
         )
     }
 }
@@ -138,15 +131,17 @@ fn roll_injury_dodge(
     event: &DamageEvent,
     probability: Option<f64>,
     stacks: usize,
-) -> Option<bool> {
+) -> bool {
     if let Some(chance) = probability
         && (!(chance > 0.) || !(0..stacks).any(|_| battle.rng.draw() < chance.min(1.)))
     {
-        return None;
+        return false;
     }
-    let cancelled = !event.ignores_cancellation(DamageCancellation::Dodge);
-    battle.on_dodge(target, event, cancelled);
-    Some(cancelled)
+    if event.ignores_cancellation(DamageCancellation::Dodge) {
+        return false;
+    }
+    battle.on_dodge(target, event);
+    true
 }
 
 /// Walk the target's buffs in creation order: each applies its taken-damage multiplier once per stack,
@@ -192,25 +187,18 @@ pub(super) fn injury(
     event: &DamageEvent,
     can_dodge: bool,
 ) -> (bool, bool, Vec<InjuryCleanup>) {
-    // Ordinary stat modifiers have no damage-order work. Shields may be
-    // replenished in place, so inspect current storage.
-    if !battle.actors[target].buffs.iter().any(|b| {
-        b.reactions.is_some()
-            || b.compiled.injury_mod
-            || b.compiled.legacy_shield
-            || (event.attack_type == AttackType::Buff && b.compiled.buff_damage)
-    }) {
-        return (false, false, Vec::new());
-    }
+    let taken = match kind {
+        DamageType::Phys => Attr::PhysTakenMul,
+        DamageType::Arts => Attr::ArtsTakenMul,
+        DamageType::Elemental => Attr::ElementalTakenMul,
+        _ => Attr::TrueTakenMul,
+    };
     let strongest = if event.attack_type == AttackType::Buff {
         battle.actors[target]
             .buffs
             .iter()
             .filter_map(|buff| {
-                if !buff.compiled.buff_damage {
-                    return None;
-                }
-                let multiplier = buff.mods()["buffDamageMul"].as_f64()?;
+                let multiplier = buff.compiled.buff_damage();
                 (multiplier > 1.).then_some((buff.seq, multiplier))
             })
             .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
@@ -218,47 +206,43 @@ pub(super) fn injury(
         None
     };
     let dodge = match kind {
-        DamageType::Phys => "dodgePhys",
-        DamageType::Arts => "dodgeArts",
-        _ => "",
+        DamageType::Phys => Some(Attr::DodgePhys),
+        DamageType::Arts => Some(Attr::DodgeArts),
+        _ => None,
     };
-    let taken = match kind {
-        DamageType::Phys => "physTakenMul",
-        DamageType::Arts => "artsTakenMul",
-        DamageType::Elemental => "elementalTakenMul",
-        _ => "trueTakenMul",
-    };
+    let chance_of = |buff: &Buff| dodge.and_then(|id| Compiled::stat(buff, id)).unwrap_or(0.);
     let reductions: Vec<_> = fixed_reductions(&battle.actors[target].buffs, kind).collect();
-    let mut order: Vec<_> = battle.actors[target]
-        .buffs
-        .iter()
-        .filter_map(|b| {
-            let observer = b.injury.observe;
-            (observer.is_some()
-                || b.injury.reaction.is_some()
-                || b.injury.adjust.is_some()
-                || b.injury.dodge.is_some()
-                || b.shield > 0
-                || b.injury
-                    .conditional_shield
-                    .is_some_and(|shield| shield.layers > 0)
-                || (kind == DamageType::Phys && b.injury.physical_block_probability > 0.)
-                || b.injury.block_probability > 0.
-                || (!b.injury.energy_shield
-                    && (b.compiled.legacy_shield || b.absorption > 0.)
-                    && b.absorption() > 0.)
-                || (b.compiled.injury_mod
-                    && (!b.mods()["dmgTakenMul"].is_null()
-                        || !b.mods()[taken].is_null()
-                        || num(b.mods(), dodge, 0.) > 0.))
-                || strongest.is_some_and(|(seq, _)| seq == b.seq)
-                || reductions.iter().any(|&(seq, _)| seq == b.seq))
-            .then(|| (std::cmp::Reverse(b.injury.priority), b.seq, observer))
-        })
-        .collect();
-    order.sort_unstable_by_key(|(priority, seq, _)| (*priority, *seq));
-    let mut stopped = false;
-    let mut cancelled = false;
+    let mut order = Vec::new();
+    for b in &battle.actors[target].buffs {
+        if b.reactions.is_none() && !b.compiled.injury_mod && !b.compiled.legacy_shield
+            && !strongest.is_some_and(|(seq, _)| seq == b.seq)
+        {
+            continue;
+        }
+        let observer = b.injury.observe;
+        if observer.is_some()
+            || b.injury.reaction.is_some()
+            || b.injury.adjust.is_some()
+            || b.injury.dodge.is_some()
+            || b.shield > 0
+            || b.injury
+                .conditional_shield
+                .is_some_and(|shield| shield.layers > 0)
+            || (kind == DamageType::Phys && b.injury.physical_block_probability > 0.)
+            || b.injury.block_probability > 0.
+            || ((b.compiled.legacy_shield || b.absorption > 0.) && b.absorption() > 0.)
+            || (b.compiled.injury_mod
+                && (Compiled::stat(b, Attr::DmgTakenMul).is_some()
+                    || Compiled::stat(b, taken).is_some() || chance_of(b) > 0.))
+            || strongest.is_some_and(|(seq, _)| seq == b.seq)
+            || reductions.iter().any(|&(seq, _)| seq == b.seq)
+        {
+            order.push((std::cmp::Reverse(b.injury.priority), b.seq, observer));
+        }
+    }
+    order.sort_unstable_by_key(|&(priority, seq, ..)| (priority, seq));
+    let mut stopped = event.cancel;
+    let mut cancelled = event.cancel;
     let mut skip_dodge_after = None;
     let mut after = Vec::new();
     for (position, &(_, seq, observer)) in order.iter().enumerate() {
@@ -278,16 +262,11 @@ pub(super) fn injury(
             .conditional_shield
             .is_some_and(|shield| shield.layers > 0 && (shield.matches)(battle, target, event));
         let buff = &buffs[index];
-        let part = |key: &str| {
-            buff.mods()[key]
-                .as_f64()
-                .filter(|v| v.is_finite())
-                .unwrap_or(1.0)
-        };
+        let part = |id| Compiled::stat(buff, id).unwrap_or(1.);
         let multiplier = if kind == DamageType::Elemental {
             part(taken)
         } else {
-            part("dmgTakenMul") * part(taken)
+            part(Attr::DmgTakenMul) * part(taken)
         };
         for _ in 0..buff.stacks {
             *damage *= multiplier;
@@ -317,7 +296,6 @@ pub(super) fn injury(
             consumed = true;
         } else if *damage > 0.0
             && absorbs
-            && !buff.injury.energy_shield
             && !buff.injury.scripted_barrier
             && buff.absorption() > 0.0
         {
@@ -367,15 +345,22 @@ pub(super) fn injury(
         } else {
             buff.injury.block_probability
         };
-        let chance = num(buff.mods(), dodge, 0.);
+        let chance = chance_of(buff);
         let stacks = buff.stacks;
         let reaction = buff.injury.reaction;
+        let buff_source = buff.source;
         let on_block = buff.injury.on_block;
         let scripted_dodge = buff.injury.dodge;
         let observation = observer.map(|notify| (notify, buff.clone()));
         if consumed || depleted {
             cancelled |= *damage <= 0.;
-            if depleted
+            if consumed && buff.absorption() == 0. && buff.mods()["shield"].is_number()
+                && buff.value.is_some() && let Some(source) = buff_source
+            {
+                // The shield and its attribute modifiers belong to one ranked grant.
+                let key = buff.key.clone();
+                battle.withdraw_strongest(target, &key, source);
+            } else if depleted
                 || (!buff.injury.keep_empty_shield
                     && buff.shield == 0
                     && buff.absorption() == 0.0
@@ -388,10 +373,10 @@ pub(super) fn injury(
                     && scripted_dodge.is_none()
                     && reaction.is_none())
             {
-                let removed = buff.clone();
+                let callback = buff.on_injury_remove.map(|run| (run, buff.clone()));
                 battle.actors[target].remove_by_seq(seq);
-                if let Some(callback) = removed.on_injury_remove {
-                    callback(battle, target, &removed);
+                if let Some((run, removed)) = callback {
+                    run(battle, target, &removed);
                 }
             }
         }
@@ -417,17 +402,14 @@ pub(super) fn injury(
             if can_dodge && skip_dodge_after.is_none() {
                 skip_dodge_after = Some(position);
                 for &(_, later, _) in &order[position + 1..] {
-                    let Some(buff) = battle.actors[target]
-                        .buffs
-                        .iter()
-                        .find(|buff| buff.seq == later)
-                    else {
+                    let buffs = &battle.actors[target].buffs;
+                    let Some(index) = buffs.iter().position(|b| b.seq == later) else {
                         continue;
                     };
-                    let chance = num(buff.mods(), dodge, 0.);
+                    let buff = &buffs[index];
+                    let chance = chance_of(buff);
                     let stacks = buff.stacks;
-                    if roll_injury_dodge(battle, target, event, Some(chance), stacks) == Some(true)
-                    {
+                    if roll_injury_dodge(battle, target, event, Some(chance), stacks) {
                         *damage = 0.;
                         stopped = true;
                         cancelled = true;
@@ -440,7 +422,7 @@ pub(super) fn injury(
             // although scaling its zero damage leaves zero.
             if *damage > 0. || dodged {
                 after.extend(
-                    (reaction.apply)(battle, target, event, damage).map(InjuryCleanup::Callback),
+                    (reaction.apply)(battle, target, buff_source, event, damage).map(InjuryCleanup::Callback),
                 );
                 *damage = if damage.is_finite() {
                     damage.max(0.)
@@ -453,21 +435,19 @@ pub(super) fn injury(
             && *damage > 0.
             && let Some(dodge) = scripted_dodge
             && (dodge.matches)(battle, target, event)
-            && let Some(dodged) = roll_injury_dodge(battle, target, event, dodge.probability, 1)
+            && roll_injury_dodge(battle, target, event, dodge.probability, 1)
         {
             if dodge.consume_on_success {
                 battle.actors[target].remove_by_seq(seq);
             }
-            if dodged {
-                *damage = 0.;
-                stopped = true;
-                cancelled = true;
-            }
+            *damage = 0.;
+            stopped = true;
+            cancelled = true;
         }
         if can_dodge
             && *damage > 0.
             && skip_dodge_after.is_none_or(|earlier| position <= earlier)
-            && roll_injury_dodge(battle, target, event, Some(chance), stacks) == Some(true)
+            && roll_injury_dodge(battle, target, event, Some(chance), stacks)
         {
             stopped = true;
             cancelled = true;
@@ -517,4 +497,23 @@ mod tests {
         );
         assert!(get(DamageType::True).is_empty());
     }
+}
+
+fn stalker_bleed(amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        None,
+        DamageType::Arts,
+        amount,
+        DamagePath::NotApplicable,
+        AttackType::Buff,
+    )
+}
+
+#[test]
+fn stalker_bleed_classification() {
+    let hit = stalker_bleed(10.);
+    assert_eq!(
+        (hit.path, hit.attack_type),
+        (DamagePath::NotApplicable, AttackType::Buff),
+    );
 }

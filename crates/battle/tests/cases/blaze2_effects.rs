@@ -1,7 +1,7 @@
 //! 烛煌 (char_1040_blaze2): her ally burn, her burning ground and her fall.
 use crate::operator_field::{advance, cast, enemy, scenario};
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, SkillActivation, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, Flag, SkillActivation, SpGainOptions, SpSource};
 use simcore_model::combat::DamageType;
 
 const BLAZE: &str = "chess_char_6_02_a";
@@ -53,7 +53,7 @@ fn atk(b: &mut Battle, i: usize) {
 fn blaze_is_untouchable_for_a_moment_as_she_falls() {
     let mut b = field(0, 1, &[]);
     let e = enemy(&b);
-    let hit = |b: &mut Battle, amount| b.deal_damage(0, DamageEvent::new(Some(e), DamageType::True, amount));
+    let hit = |b: &mut Battle, amount| b.deal_damage(0, crate::support::ordinary_damage(Some(e), DamageType::True, amount));
     hit(&mut b, 1e7);
     assert!(b.actors()[0].alive);
     hit(&mut b, 1e7);
@@ -138,10 +138,65 @@ fn two_burning_grounds_burn_an_enemy_once() {
     assert!(hits.len() >= 4 && hits.windows(2).all(|w| w[1].0 - w[0].0 == 30), "{hits:?}");
     let slows = |b: &Battle| b.actors()[e].buffs().iter().filter(|f| f.key.starts_with("blaze2:ground") && f.mods() != &Value::Null).count();
     assert_eq!(slows(&b), 1);
-    let last = hits.len();
     b.end_skill(0);
+    let ended = b.tick;
+    assert_eq!(slows(&b), 0, "still slowed as the first skill ended");
+    let attacks = b.actors()[1].attack_count();
+    while b.actors()[1].attack_count() == attacks {
+        assert_eq!(slows(&b), 0);
+        advance(&mut b, 1);
+    }
     advance(&mut b, 32);
-    let hits = burns(&b, e);
-    assert!(hits.len() > last, "the other ground went out with the first: {hits:?}");
+    let hits: Vec<_> = burns(&b, e).into_iter().filter(|h| h.0 > ended).collect();
     assert_eq!(slows(&b), 1);
+    assert!(hits.len() >= 2 && hits[1].0 - hits[0].0 == 30, "{hits:?}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_quenched_enemy_burns_again_as_it_steps_back() {
+    let mut b = field(1, 1, &[(9, 5)]);
+    let e = enemy(&b);
+    let spot = b.actors()[e].position();
+    cast_unit(&mut b, 0);
+    cast_unit(&mut b, 1);
+    advance(&mut b, 100);
+    let mut disarmed = Buff::new("test:disarmed", Value::Null);
+    disarmed.persist = true;
+    disarmed.flags = json!({"disarm": true});
+    b.actor_mut(1).put(disarmed);
+    advance(&mut b, 20);
+    b.end_skill(0);
+    let slowed = |b: &Battle| b.actors()[e].buffs().iter().any(|f| f.key == "blaze2:ground");
+    advance(&mut b, 1);
+    assert!(!slowed(&b));
+    b.reposition_enemy(e, (3., 9.));
+    advance(&mut b, 1);
+    b.reposition_enemy(e, spot);
+    advance(&mut b, 1);
+    assert!(slowed(&b));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn blaze2_pays_for_each_complete_second() {
+    let mut b = scenario(BLAZE, 2, 1, None, 20, |_| {});
+    #[derive(Default, Debug)]
+    struct ActiveFrames(usize);
+    b.hooks_mut().on_skill_tick.for_unit(0, |b, _, _| {
+        b.content_mut().get_or_default::<ActiveFrames>().0 += 1;
+    });
+    cast(&mut b);
+    let hp = b.actors()[0].hp();
+    for _ in 0..100 {
+        if b.content_mut().get_or_default::<ActiveFrames>().0 == 29 { break; }
+        advance(&mut b, 1);
+    }
+    assert_eq!(b.content_mut().get_or_default::<ActiveFrames>().0, 29);
+    assert_eq!(b.actors()[0].hp(), hp);
+    advance(&mut b, 1);
+    let cost = hp - b.actors()[0].hp();
+    assert!(cost > 0.);
+    advance(&mut b, 30);
+    assert!((hp - b.actors()[0].hp() - cost * 2.).abs() < 1e-6);
 }

@@ -88,17 +88,20 @@ fn card<'a>(game: &'a Match, seat: usize, slot: &'a Value, price: f64) -> Option
 
 // Pricing hooks and command feasibility can mutate counters or consume random
 // numbers. Use one scratch copy for the entire menu, never the running match.
-pub(super) fn menu(game: &Match, seat: usize) -> Menu<'_> {
+// `closed`: a full-screen page covers the shop. Its level and a waiting reward are still known.
+pub(super) fn menu(game: &Match, seat: usize, closed: bool) -> Menu<'_> {
     let ps = &game.players[seat];
     let shop = &ps.shop;
     let mut scratch: Option<Match> = None;
     // A reward replaces the normal cards. Do not expose the shop behind it
     // or run any of its price hooks. Everything but the goods stays open.
-    let covered = !ps.offers.is_empty();
-    let source = ps
-        .offers
-        .first()
-        .map_or(shop.slots.as_slice(), |o| array(&o["slots"]));
+    let covered = closed || !ps.offers.is_empty();
+    let offer = ps.offers.first();
+    let source = match offer {
+        _ if closed => &[],
+        Some(o) => array(&o["slots"]),
+        None => shop.slots.as_slice(),
+    };
     let slots = source
         .iter()
         .map(|s| {
@@ -152,12 +155,13 @@ pub(super) fn menu(game: &Match, seat: usize) -> Menu<'_> {
     } else {
         game.gd.refresh_price()
     };
-    let upgrade =
-        (shop.level < game.gd.max_shop_level()).then(|| number(&shop.upgrade_price).max(0.));
+    let upgrade = (!closed && shop.level < game.gd.max_shop_level())
+        .then(|| number(&shop.upgrade_price).max(0.));
     let mut view = Value::Object(Map::with_capacity(7));
-    view["level"] = Value::from(shop.level);
-    view["slots"] = Value::Array(Vec::new());
-    view["offer"] = offer.unwrap_or(Value::Null);
+    let page = || if closed { Value::Null } else { Value::Array(Vec::new()) };
+    view["level"] = shop.level.into();
+    view["slots"] = page();
+    view["offer"] = offer.map_or(Value::Null, |o| json!({"source":o["source"],"slots":page(),"picks":o["picks"],"taken":o["taken"]}));
     view["frozen"] = json!((!covered).then_some(shop.frozen));
     view["refreshPrice"] = json!((!covered).then_some(refresh));
     view["freeRefreshes"] = json!((!covered).then_some(shop.free_refreshes));

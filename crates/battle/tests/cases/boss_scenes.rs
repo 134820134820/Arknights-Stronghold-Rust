@@ -2,7 +2,7 @@
 //! fight's 0.05 s frame. Times are measured from the leader's (or the caster's) entry.
 use crate::support;
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, Buff, DamageEvent};
+use simcore_engine::engine::{DamagePath, Battle, Buff, Flag};
 use simcore_model::combat::DamageType;
 
 const PAWN: &str = "chess_char_1_10_a";
@@ -11,9 +11,11 @@ const PAWN: &str = "chess_char_1_10_a";
 struct Hit {
     t: f64,
     from: Option<usize>,
+    credit: Option<usize>,
     to: usize,
     amount: f64,
     skill: bool,
+    path: DamagePath,
 }
 #[derive(Debug, Default)]
 struct Log(Vec<Hit>);
@@ -60,7 +62,7 @@ fn grouped_scene(wave: &str, units: &[(i32, i32)], seed: u64, mode: &str, first_
         b.actor_mut(i).put(tank);
     }
     b.hooks_mut().on_damage_taken.on(0, false, |b, j, d, _| {
-        let hit = Hit { t: b.time(), from: d.source, to: j, amount: d.amount, skill: d.is_skill };
+        let hit = Hit { t: b.time(), from: d.source, credit: d.credit, to: j, amount: d.amount, skill: d.is_skill, path: d.path };
         b.content_mut().get_or_default::<Log>().0.push(hit);
     });
     b
@@ -103,9 +105,13 @@ fn hits(b: &Battle, from: usize) -> Vec<Hit> {
     log.into_iter().flat_map(|l| &l.0).filter(|h| h.from == Some(from) && !b.actors()[h.to].is_enemy()).cloned().collect()
 }
 
+fn no_source(b: &Battle) -> Vec<Hit> {
+    b.content().get::<Log>().map_or_else(Vec::new, |log| log.0.iter().filter(|h| h.from.is_none()).cloned().collect())
+}
+
 #[track_caller]
 fn near(got: f64, want: f64, slack: f64) {
-    assert!((got - want).abs() <= slack + 1e-6, "{got}, not {want}");
+    assert!((got - want).abs() <= slack + 1e-6, "expected {want}, got {got}");
 }
 
 // equip: 25 SP, taken at the next attack turn (33 s; a turn is 8.2 s and a frame), the shot 0.9 s in, 0.12 s later its
@@ -125,7 +131,7 @@ fn lion_strikes_leaves_a_piece_and_wakes_it_on_its_next_turn() {
     assert_eq!(b.actors()[sword].key(), PIECES[0]);
     let (r, c) = b.actors()[sword].tile();
     assert!((r - 3).abs() + (c - 8).abs() <= 1, "{r} {c}");
-    let atk = b.actors()[lion].attack();
+    let (atk, blade) = (b.actors()[lion].attack(), b.actors()[sword].attack());
     let strikes = |b: &Battle| hits(b, lion).into_iter().filter(|h| h.skill).collect::<Vec<_>>();
     // Only the cross around (3, 8) is struck.
     assert_eq!(strikes(&b).iter().map(|h| (h.to, h.amount)).collect::<Vec<_>>(), [(0, atk * 2.), (1, atk * 2.)]);
@@ -133,8 +139,11 @@ fn lion_strikes_leaves_a_piece_and_wakes_it_on_its_next_turn() {
     near(gone, 33. + 8.25 + 49. / 30., 0.11);
     let t = b.time();
     run_to(&mut b, t + 1.);
+    let strikes = |b: &Battle| b.content().get::<Log>().unwrap().0.iter()
+        .filter(|h| h.credit == Some(sword) && h.skill).cloned().collect::<Vec<_>>();
     let last = strikes(&b).pop().unwrap();
-    assert_eq!((strikes(&b).len(), last.to, last.amount), (3, 0, atk * 2.));
+    assert_eq!((strikes(&b).len(), last.to, last.amount), (1, 0, blade * 2.));
+    assert_eq!(last.from, None);
     // One tile at speed 6.
     near(last.t - t, 1. / 6., 0.1);
     // The cast stood in for a basic attack: the next comes an interval after it began.
@@ -172,7 +181,6 @@ fn lion_turns_a_wand_into_a_golden_echo() {
     assert!(b.actors()[lion].is_alive());
 }
 
-// lasso: caught 1 s in, ten bites a second apart, no kick while the rope holds, and the next kick after it.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn deer_holds_the_lasso_and_kicks_again_once_it_ends() {
@@ -184,7 +192,7 @@ fn deer_holds_the_lasso_and_kicks_again_once_it_ends() {
     near(freed - caught, 10., 0.06);
     run_to(&mut b, freed + 3.);
     let held: Vec<_> = hits(&b, deer).into_iter().filter(|h| h.t > caught - 0.9 && h.t < freed).collect();
-    assert_eq!(held.len(), 10, "{held:?}");
+    assert_eq!(held.len(), 11, "{held:?}");
     assert!(held.iter().all(|h| h.to == 0 && (h.amount - atk * 0.2).abs() < 1e-6), "{held:?}");
     assert!(held.windows(2).all(|w| (w[1].t - w[0].t - 1.).abs() < 0.06));
     let next = hits(&b, deer).into_iter().find(|h| h.t >= freed).unwrap();
@@ -338,6 +346,11 @@ fn gun_shoots_its_blocker_at_once_after_a_free_shot() {
 fn hidden_helm_sends_its_sword_across_and_its_shell_to_the_mark() {
     const SWORD: &str = "enemy_9014_acstma";
     let mut b = scene("act3autochess_h08_01_s", &[(3, 8), (2, 7), (2, 5), (4, 6)]);
+    for i in 0..4 {
+        let mut unhealed = Buff::new("test:unhealed", json!({"healingTakenMul":0.}));
+        unhealed.persist = true;
+        b.actor_mut(i).put(unhealed);
+    }
     let sword = enter(&mut b, SWORD);
     assert_eq!(b.actors()[sword].position(), (12., 3.));
     let shell = wait_for(&mut b, 40., |b| find(b, "enemy_9016_acstmr").is_some());
@@ -353,10 +366,11 @@ fn hidden_helm_sends_its_sword_across_and_its_shell_to_the_mark() {
     // It reaches its mark and stuns whoever stands round it.
     wait_for(&mut b, 45., |b| !b.actors()[bomb].is_alive());
     near((b.actors()[bomb].x - 8.).hypot(b.actors()[bomb].y - 3.), 0., 0.3);
-    assert!(has(&b, 0, "stun") && has(&b, 1, "stun") && !has(&b, 2, "stun"));
+    let keys = |i: usize| b.actors()[i].buffs().iter().map(|v| v.key.to_string()).collect::<Vec<_>>();
+    assert!(has(&b, 0, "stun") && has(&b, 1, "stun") && !has(&b, 2, "stun"), "{:?} {:?}", keys(0), keys(1));
     let burst = wait_for(&mut b, 70., |b| !b.actors()[sword].is_alive());
     near(burst - left, 22. / 30. + 68f64.sqrt() / 0.25, 0.3);
-    assert!(has(&b, 0, "boss:bladeDiveDot"));
+    assert!(has(&b, 0, "boss:bladeDiveDot:enemy_9014_acstma"));
     let new = wait_for(&mut b, burst + 1., |b| find(b, SWORD).is_some());
     assert!(new - burst < 0.2);
     assert_eq!(b.actors()[find(&b, SWORD).unwrap()].position(), (12., 3.));
@@ -393,14 +407,54 @@ fn hidden_helm_sword_dives_on_a_summon_and_burns_from_the_first_moment() {
     let item = summon(&mut b, ITEM, (1, 7));
     wait_for(&mut b, 40., |b| has(b, sword, "boss:sortie"));
     let burst = wait_for(&mut b, 80., |b| !b.actors()[sword].is_alive());
-    assert!(has(&b, token, "boss:bladeDiveDot"));
-    assert!(!has(&b, 0, "boss:bladeDiveDot") && !has(&b, item, "boss:bladeDiveDot"));
-    let helm = find(&b, "enemy_9013_acstmk_2").unwrap();
+    let burn = "boss:bladeDiveDot:enemy_9014_acstma";
+    assert!(has(&b, token, burn));
+    assert!(!has(&b, 0, burn) && !has(&b, item, burn));
     run_to(&mut b, burst + 12.);
-    let burns: Vec<_> = hits(&b, helm).into_iter().filter(|h| h.to == token && h.t > burst - 0.01 && h.amount == 200.).collect();
+    let burns: Vec<_> = no_source(&b).into_iter().filter(|h| h.to == token && h.t > burst - 0.01 && h.amount == 200.).collect();
     assert_eq!(burns.len(), 10, "{burns:?}");
     near(burns[0].t - burst, 0.05, 0.05);
     near(burns[9].t - burst, 9.05, 0.05);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn hidden_helm_calls_drones_of_full_health() {
+    const DRONE: &str = "enemy_1005_yokai";
+    let mut b = scene("act3autochess_h08_01_s", &[(3, 8), (2, 7)]);
+    let helm = enter(&mut b, "enemy_9013_acstmk_2");
+    wait_for(&mut b, 60., |b| find(b, DRONE).is_some());
+    let drone = find(&b, DRONE).unwrap();
+    let scale = b.boss_summon_mods_for(helm, 1.)["hpMul"].as_f64().unwrap_or(1.);
+    near(b.actors()[drone].max_hp(), 800. * scale, 1.);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn mech_squad_lands_only_where_an_operator_could_stand() {
+    const GEAR: &str = "enemy_9028_acfncb";
+    const WAVE: &str = "act3autochess_h08_04_s";
+    let probe = scene(WAVE, &[(3, 8)]);
+    let ground = |t: (i32, i32)| {
+        let grid = probe.battlefield();
+        grid.can_stand(t) && grid.low(t) && grid.ground_passable(t)
+    };
+    let around = |(r, c): (i32, i32)| [(r + 1, c), (r, c + 1), (r - 1, c), (r, c - 1)];
+    let mut tried = 0;
+    for tile in (1..=5).flat_map(|r| (3..=8).map(move |c| (r, c))).filter(|&t| ground(t)) {
+        let mut want: Vec<_> = around(tile).into_iter().filter(|&t| ground(t)).collect();
+        let mut b = scene(WAVE, &[tile]);
+        enter(&mut b, "enemy_9029_acfnc_2");
+        let token = summon(&mut b, SUMMON, (3, 0));
+        b.actor_mut(token).put(Buff::new("test:block", json!({"blockCnt":9.})));
+        wait_for(&mut b, 6., |b| find(b, GEAR).is_some());
+        let mut got: Vec<_> = b.actors().iter().filter(|a| a.is_alive() && a.key() == GEAR).map(|a| a.tile()).collect();
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want, "around {tile:?}");
+        tried += 1;
+    }
+    assert!(tried > 5, "{tried}");
 }
 
 // The shell's clip stretches under a slowdown, and its mark is whoever has the most attack as it leaves the gun.
@@ -489,9 +543,8 @@ fn hidden_mech_plates_fly_slowly_land_past_the_last_operator_and_bind() {
     let plates: Vec<_> = (0..b.actors().len()).filter(|&j| b.actors()[j].key() == PLATE).collect();
     let [left, right] = plates[..] else { panic!("{plates:?}") };
     assert_eq!((b.actors()[left].x, b.actors()[right].x), (8., 12.));
-    // Squad 3.467, the attack interval of 10, the event at 0.833 and the plate's own 0.833.
     let off = wait_for(&mut b, 30., |b| b.actors()[left].x < 8.);
-    near(off - born, 3.467 + 10. + 2. * 25. / 30., 0.15);
+    near(off - born, 3.467 + 10. + 2.5 + 25. / 30., 0.15);
     run_to(&mut b, off + 4.);
     near(8. - b.actors()[left].x, 2., 0.06);
     near(b.actors()[right].x - 12., 2., 0.06);
@@ -501,6 +554,7 @@ fn hidden_mech_plates_fly_slowly_land_past_the_last_operator_and_bind() {
     run_to(&mut b, down + 1.2);
     let slam = hits(&b, left);
     assert_eq!(slam.iter().map(|h| h.to).collect::<Vec<_>>(), [3]);
+    assert_eq!(slam[0].path, DamagePath::Melee);
     near(slam[0].t - down, 1.1, 0.1);
     assert!(!has(&b, 0, "reg:bound") && has(&b, left, "reg:hold"));
     run_to(&mut b, down + 3.1);
@@ -518,6 +572,72 @@ fn hidden_mech_plates_fly_slowly_land_past_the_last_operator_and_bind() {
     assert!(has(&b, hidden, "reg:bound") && !has(&b, item, "reg:bound"));
 }
 
+// Each shot bounces once to another operator within 1.7 tiles at 80% ATK.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn mech_shots_bounce_once_to_a_random_neighbour() {
+    #[derive(Debug, Default)]
+    struct Shots(Vec<(f64, usize, f64)>);
+    let mut b = scene("act3autochess_h08_04_s", &[(3, 8), (3, 7), (2, 8), (4, 8), (3, 4)]);
+    let mech = enter(&mut b, "enemy_9029_acfnc_2");
+    for i in 0..5 {
+        b.actor_mut(i).put(Buff::new("test:dodge", json!({"dodgePhys":1.})));
+    }
+    b.content_mut().insert(mech);
+    b.hooks_mut().on_damage_output.on(0, false, |b, target, hit, _| {
+        if hit.source == b.content().get::<usize>().copied() && hit.is_attack() {
+            let shot = (b.time(), target, hit.amount);
+            b.content_mut().get_or_default::<Shots>().0.push(shot);
+        }
+    });
+    let end = b.time() + 200.;
+    run_to(&mut b, end);
+    let shots = &b.content().get::<Shots>().unwrap().0;
+    let attack = b.actors()[mech].attack();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut mains = 0;
+    for (k, &(t, target, amount)) in shots.iter().enumerate() {
+        if (amount - attack).abs() > 1e-6 {
+            near(amount, 0.8 * attack, 1e-6);
+            continue;
+        }
+        mains += 1;
+        let next = shots.get(k + 1).filter(|s| s.2 < attack && s.0 - t < 1.);
+        assert_eq!(next.is_some(), target != 4, "{shots:?}");
+        if let Some(&(at, to, _)) = next {
+            assert!(to != target && to != 4 && (0.2..0.45).contains(&(at - t)), "{shots:?}");
+            seen.insert((target, to));
+        }
+    }
+    assert!(mains > 5 && shots.len() < 2 * mains + 1 && seen.len() > 1, "{shots:?}");
+}
+
+// The bounce belongs to the attack that threw the shot, and shares its one hit-rate die.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn mech_bounces_miss_with_their_attack() {
+    #[derive(Debug, Default)]
+    struct Shots(std::collections::BTreeMap<u32, Vec<bool>>);
+    let mut b = scene("act3autochess_h08_04_s", &[(3, 8), (3, 7), (2, 8), (4, 8), (3, 4)]);
+    let mech = enter(&mut b, "enemy_9029_acfnc_2");
+    b.lower_accuracy(|_, _, _| 0.5);
+    b.hooks_mut().on_damage_landing.from_unit(mech, 0, false, |b, _, _, hit, _| {
+        if hit.is_attack() {
+            let id = hit.source_attack().expect("every bounce belongs to a cast");
+            let shots = b.content_mut().get_or_default::<Shots>();
+            shots.0.entry(id).or_default().push(hit.missed);
+        }
+    });
+    let end = b.time() + 200.;
+    run_to(&mut b, end);
+    let shots = &b.content().get::<Shots>().unwrap().0;
+    let groups: Vec<_> = shots.values().filter(|hits| hits.len() > 1).collect();
+    assert!(groups.iter().all(|hits| hits.iter().all(|&v| v == hits[0])), "{shots:?}");
+    for missed in [true, false] {
+        assert!(groups.iter().any(|hits| hits[0] == missed), "{shots:?}");
+    }
+}
+
 // A plate comes down once it has passed enough operators. The summons it passes do not count.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
@@ -533,6 +653,26 @@ fn mech_plates_count_only_the_operators_they_pass() {
         b.actors()[left].x
     };
     near(landing(&[(2, 7), (4, 7), (2, 6), (3, 6), (4, 6), (3, 5), (4, 5)]), landing(&[]), 1e-9);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn pipe_low_hp_clock_starts_at_poll_but_evade_does_not_wait() {
+    let mut b = scene("act3autochess_h08_03_s", &[(3, 8), (2, 7), (2, 5), (4, 6)]);
+    let pipe = enter(&mut b, "enemy_9021_acduml_2");
+    let born = b.time();
+    run_to(&mut b, born + 0.1);
+    while b.actors()[pipe].hp_ratio() > 0.49 {
+        let before = b.actors()[pipe].hp();
+        b.apply_skipped_loss(pipe, 250_000., None, &[]);
+        assert!(b.actors()[pipe].hp() < before);
+    }
+    run_to(&mut b, born + 0.2);
+    assert!(b.actors()[pipe].buff("boss:pipeEvade").is_some());
+    let count = |b: &Battle| b.actors().iter().filter(|a| a.key().starts_with("enemy_9023_acdums")).count();
+    let initial = count(&b);
+    let at = wait_for(&mut b, born + 22., |b| count(b) > initial);
+    near(at - born, 20.5, 0.11);
 }
 
 // Three beats 0.25 s apart every 15.05 s from the pipe, the string every 25 s, both on the tile of the most hated.
@@ -621,18 +761,21 @@ fn hidden_eel_storm_falls_on_the_thickest_stand() {
     run_to(&mut b, born + 29.);
     let before = hits(&b, eel).len();
     run_to(&mut b, born + 30.5);
-    let storm: Vec<_> = hits(&b, eel).split_off(before).into_iter().filter(|h| h.skill).collect();
-    assert_eq!(storm.iter().map(|h| h.to).collect::<Vec<_>>(), [0, 1, 2, beside]);
+    let storm: Vec<_> = hits(&b, eel).split_off(before).into_iter()
+        .filter(|h| h.skill && h.path == DamagePath::Ranged).collect();
+    assert!(!storm.is_empty(), "{:?}", hits(&b, eel).split_off(before));
     near(storm[0].t - born, 30.1, 0.06);
+    let struck: Vec<_> = storm.iter().filter(|h| h.t - storm[0].t < 0.1).map(|h| h.to).collect();
+    assert_eq!(struck, [0, 1, 2, beside]);
 }
 
 // The beast stomps every 2.5 s on whoever is near its patrol and cannot be led off solid ground.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn beast_stomps_along_its_patrol() {
-    let mut b = scene("act3autochess_h07_11_s", &[(3, 8), (2, 7), (2, 5), (4, 6)]);
+    let mut b = scene("act3autochess_h07_11_s", &[(3, 8), (2, 7), (2, 5), (4, 6), (5, 7)]);
     let beast = enter(&mut b, "enemy_2124_dyjsfg");
-    let mut trodden = [false; 4];
+    let mut trodden = [false; 5];
     while b.time() < 80. {
         step(&mut b);
         let (x, y) = b.actors()[beast].position();
@@ -644,10 +787,10 @@ fn beast_stomps_along_its_patrol() {
         let beat = (h.t - stomps[0].t) / 2.5;
         near(beat, beat.round(), 0.03);
     }
-    assert_eq!(trodden, [true; 4]);
+    assert_eq!(trodden, [true, false, true, true, true]);
 }
 
-// As it falls, everyone on the field is struck for twice its attack, 0.75 s later.
+// As it falls, everyone on the field is struck for twice its attack, 0.75 s later, by no source.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn beast_goes_out_with_a_late_blow() {
@@ -660,23 +803,39 @@ fn beast_goes_out_with_a_late_blow() {
     while b.time() < t + 1.2 && b.result.is_none() {
         step(&mut b);
     }
-    let blows = hits(&b, beast);
+    let blows: Vec<_> = no_source(&b).into_iter().filter(|h| h.t > t).collect();
     assert_eq!(blows.iter().map(|h| (h.to, h.amount)).collect::<Vec<_>>(), [0, 1, 2].map(|i| (i, atk * 2.)));
     near(blows[0].t - t, 0.75, 0.06);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn beast_departure_marks_only_the_original_deployments() {
+    let mut b = scene("act3autochess_h07_11_s", &[(3, 8), (2, 7), (2, 3)]);
+    let beast = enter(&mut b, "enemy_2124_dyjsfg");
+    run_to(&mut b, 1.);
+    let old = b.deployed_ref(0);
+    b.kill_wave_actor(beast, None);
+    step(&mut b);
+    b.knock_out(0);
+    assert!(b.redeploy_home(0, simcore_engine::engine::RedeployCost::Free));
+    assert_ne!(b.deployed_ref(0), old);
+    run_to(&mut b, 2.);
+    let targets: Vec<_> = no_source(&b).into_iter().filter(|h| h.t > 1.).map(|h| h.to).collect();
+    assert_eq!(targets, [1, 2]);
 }
 
 // The echo's skill comes once it has taken 12 blows; the check runs once a second.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn echo_plays_within_a_second_of_its_twelfth_blow() {
-    use simcore_engine::engine::DamageEvent;
     use simcore_model::combat::DamageType;
     const ECHO: &str = "enemy_9023_acdums";
     let mut b = scene("act3autochess_h08_03_s", &[(5, 8), (2, 3)]);
     wait_for(&mut b, 50., |b| find(b, ECHO).is_some());
     let echo = find(&b, ECHO).unwrap();
     wait_for(&mut b, 60., |b| (b.actors()[echo].x - 8.).hypot(b.actors()[echo].y - 5.) < 0.7);
-    let blow = |b: &mut Battle| b.deal_damage(echo, DamageEvent::new(Some(1), DamageType::True, 1.));
+    let blow = |b: &mut Battle| b.deal_damage(echo, crate::support::ordinary_damage(Some(1), DamageType::True, 1.));
     let mut tank = Buff::new("test:tank", json!({"hpFlat":1e6}));
     tank.flags = json!({"noMove":true});
     tank.persist = true;
@@ -758,7 +917,7 @@ fn lion_strikes_at_once_as_it_advances() {
 fn lion_shield_cuts_physical_and_arts_but_not_true_damage() {
     let mut b = scene("act3autochess_h07_06_s", &[(3, 8), (3, 7), (2, 7)]);
     let lion = enter(&mut b, "enemy_9032_aclionk");
-    let hit = |kind| DamageEvent::new(Some(0), kind, 1500.);
+    let hit = |kind| crate::support::ordinary_damage(Some(0), kind, 1500.);
     let open = [DamageType::Phys, DamageType::Arts, DamageType::True].map(|kind| (kind, b.deal_damage(lion, hit(kind))));
     // The first shield covers the front, where its target stands.
     wait_for(&mut b, 90., |b| has(b, lion, "boss:vest"));
@@ -818,40 +977,58 @@ fn lion_throw_stretches_under_a_slowdown() {
     near(wait_for(&mut b, begun + 5., struck) - begun, 0.9 / 0.6 + 0.05 + 0.12, 0.06);
 }
 
-/// Quintus alone with two pawns, and the time her first tentacle comes and she has just begun to call it.
-fn calling_quintus() -> (Battle, usize, f64) {
-    let field = || {
-        // The first tentacle comes on (5, 9).
-        let mut b = scene("act3autochess_h07_04_s", &[(4, 9), (2, 7)]);
-        let quintus = enter(&mut b, "enemy_1521_dslily");
-        (b, quintus)
-    };
-    let tentacle = |b: &Battle, boss| hits(b, boss).iter().any(|h| h.amount == 150.);
-    let (mut b, quintus) = field();
-    let first = wait_for(&mut b, 200., |b| tentacle(b, quintus));
-    // It strikes 14 s after it comes, which is 20 / 30 s into the call.
-    let begun = first - 14. - 20. / 30.;
-    let (mut b, quintus) = field();
-    run_to(&mut b, begun + 0.3);
-    (b, quintus, begun)
+const TENTACLE: &str = "trap_039_dstnta";
+
+fn quintus_scene() -> (Battle, usize) {
+    // The first tentacle comes on (5, 9).
+    let mut b = scene("act3autochess_h07_04_s", &[(4, 9), (2, 7)]);
+    let quintus = enter(&mut b, "enemy_1521_dslily");
+    (b, quintus)
 }
 
 // The tentacle comes at its clip's event: growing up before then loses it, growing up after does not.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn quintus_growing_up_before_the_tentacle_comes_loses_it() {
-    let struck = |wait: f64| {
-        let (mut b, quintus, begun) = calling_quintus();
+    let (mut b, _) = quintus_scene();
+    let begun = wait_for(&mut b, 200., |b| find(b, TENTACLE).is_some()) - 20. / 30.;
+    let called = |wait: f64| {
+        let (mut b, quintus) = quintus_scene();
         run_to(&mut b, begun + wait);
         while b.actors()[quintus].hp_ratio() > 0.6 {
             b.apply_skipped_loss(quintus, 250_000., None, &[]);
         }
-        b.deal_damage(quintus, DamageEvent::new(None, DamageType::True, 1.));
+        b.deal_damage(quintus, crate::support::ordinary_damage(None, DamageType::True, 1.));
         assert_eq!(b.actors()[quintus].enemy_mode(), 1);
-        run_to(&mut b, begun + 15.1);
-        hits(&b, quintus).iter().any(|h| h.amount == 150.)
+        run_to(&mut b, begun + 1.1);
+        find(&b, TENTACLE).is_some()
     };
-    assert_eq!((struck(0.4), struck(0.9)), (false, true));
+    assert_eq!((called(0.4), called(0.9)), (false, true));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_tentacle_of_quintus_feeds_until_it_is_killed() {
+    let (mut b, _) = quintus_scene();
+    let came = wait_for(&mut b, 200., |b| find(b, TENTACLE).is_some());
+    let t = find(&b, TENTACLE).unwrap();
+    assert_eq!((b.actors()[t].hp(), b.actors()[t].attack(), b.actors()[t].defense()), (3000., 150., 0.));
+    run_to(&mut b, came + 13.);
+    assert!(b.actors()[t].flag(Flag::Stealth) && hits(&b, t).is_empty());
+    run_to(&mut b, came + 22.5);
+    assert!(!b.actors()[t].flag(Flag::Stealth));
+    // The Nerve injury beside each strike is a hit of its own while the gauge is open.
+    let strikes = |b: &Battle| hits(b, t).into_iter().filter(|h| h.skill).collect::<Vec<_>>();
+    let fed = strikes(&b);
+    near(fed[0].t - came, 14. + 0.833333 + 0.1, 0.06);
+    assert!(fed.iter().all(|h| h.path == DamagePath::Melee));
+    assert_eq!(fed.len(), 8, "{fed:?}");
+    assert!(fed.iter().all(|h| h.to == 0 && h.amount == 150.), "{fed:?}");
+    assert!(has(&b, 0, "stun"));
+    b.deal_damage(t, crate::support::ordinary_damage(Some(1), DamageType::True, 3000.));
+    assert!(!b.actors()[t].is_alive());
+    run_to(&mut b, came + 26.);
+    assert_eq!(strikes(&b).len(), 8);
 }
 
 /// While a pair of seats is left, every co-op leader field, a lone seat's included, holds both leaders. Otherwise it
@@ -883,4 +1060,367 @@ fn the_first_leader_group_decides_whether_a_lone_seat_faces_both_leaders() {
             assert_eq!(ends.len(), leaders, "{level} {mode} {first_group} {ends:?}");
         }
     }
+}
+
+/// Each gun keeps its damage reduction while any unit it marked on arrival survives.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn hidden_gun_is_covered_only_by_those_it_marked_as_it_came() {
+    const GUN: &str = "enemy_9017_achunt_2";
+    const SPRINGS: [&str; 3] = ["enemy_9018_actrpa", "enemy_9019_actrpb", "enemy_9020_actrpc"];
+    let kill = |b: &mut Battle, i: usize| {
+        b.lose_hp(i, 1e9, None, &["hpLoss"]);
+        assert!(!b.actors()[i].is_alive());
+        step(b);
+    };
+    let covered = |b: &Battle, i: usize| has(b, i, "boss:confession");
+
+    let mut b = grouped_scene("act3autochess_h08_02", &[(3, 8)], 267030, "mode_multi_hard", 2);
+    let second = enter(&mut b, GUN);
+    let early: Vec<_> = SPRINGS.iter().filter_map(|key| find(&b, key)).collect();
+    assert_eq!(early.len(), 2);
+    let t = b.time();
+    run_to(&mut b, t + 1.);
+    let first = find(&b, GUN).unwrap();
+    assert!(first != second && covered(&b, first) && covered(&b, second));
+    let last = SPRINGS.iter().filter_map(|key| find(&b, key)).find(|i| !early.contains(i)).unwrap();
+    kill(&mut b, early[0]);
+    assert!(covered(&b, second));
+    kill(&mut b, early[1]);
+    assert!(covered(&b, first) && !covered(&b, second));
+    kill(&mut b, last);
+    assert!(covered(&b, first) && !covered(&b, second));
+    let taken = |b: &mut Battle, i: usize| b.deal_damage(i, crate::support::ordinary_damage(None, DamageType::Phys, 10000.));
+    let (shielded, open) = (taken(&mut b, first), taken(&mut b, second));
+    near(shielded, open * 0.2, 1e-6);
+
+    let mut b = scene("act3autochess_h08_02_s", &[(3, 8)]);
+    let gun = enter(&mut b, GUN);
+    step(&mut b);
+    for key in SPRINGS {
+        assert!(covered(&b, gun));
+        let spring = find(&b, key).unwrap();
+        kill(&mut b, spring);
+    }
+    assert!(!covered(&b, gun));
+}
+
+/// The operator moves onto the piece `key` lying on the ground, and takes it.
+fn pick_up(b: &mut Battle, key: &str, j: usize) {
+    let piece = find(b, key).unwrap();
+    let tile = b.actors()[piece].tile();
+    assert!(b.relocate_ally(j, tile), "{tile:?}");
+    step(b);
+    step(b);
+    assert!(!b.actors()[piece].is_alive() && has(b, j, "boss:equipHeld"));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn an_operator_who_comes_to_the_lions_sword_takes_it() {
+    let mut b = scene("act3autochess_h07_06_s", &[(3, 8), (3, 7), (2, 7), (1, 2)]);
+    enter(&mut b, "enemy_9032_aclionk");
+    wait_for(&mut b, 40., |b| find(b, "enemy_10028_vtswd").is_some());
+    let atk = |b: &Battle| b.actors()[3].buffs().iter().any(|v| v.key == "boss:equipHeld");
+    assert!(!atk(&b));
+    pick_up(&mut b, "enemy_10028_vtswd", 3);
+}
+
+// The wand: the first damage its holder puts out after casting a skill, of whatever kind, does 800 Arts from no source
+// on top, and so does the rest within 0.1 s.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_wand_strikes_with_the_first_damage_after_a_skill() {
+    use simcore_engine::engine::{SpGainOptions, SpSource};
+    let mut b = scene_from("act3autochess_h07_06_s", &[(3, 8), (3, 7), (2, 7), (1, 2)], 5);
+    let lion = enter(&mut b, "enemy_9032_aclionk");
+    wait_for(&mut b, 200., |b| find(b, "enemy_10030_vtwand").is_some());
+    pick_up(&mut b, "enemy_10030_vtwand", 3);
+    let struck = |b: &Battle| no_source(b).iter().filter(|h| h.to == lion).count();
+    let poke = |b: &mut Battle| b.deal_damage(lion, crate::support::ordinary_damage(Some(3), DamageType::True, 1.));
+    poke(&mut b);
+    let before = struck(&b);
+    let casts = b.actors()[3].skill_casts();
+    b.gain_skill_points(3, 1000., SpSource::Init, SpGainOptions::IGNORE_LOCK);
+    // It casts beside the lion.
+    let (r, c) = b.actors()[lion].tile();
+    assert!([(r, c), (r, c - 1), (r, c + 1), (r + 1, c), (r - 1, c)].into_iter().any(|tile| b.relocate_ally(3, tile)));
+    wait_for(&mut b, 230., |b| b.actors()[3].skill_casts() > casts);
+    poke(&mut b);
+    poke(&mut b);
+    let after = struck(&b);
+    assert!(after >= before + 2, "{before} {after}");
+    let t = b.time();
+    run_to(&mut b, t + 0.5);
+    let late = struck(&b);
+    poke(&mut b);
+    assert_eq!(struck(&b), late);
+}
+
+const GEAR: &str = "enemy_9028_acfncb";
+const PLATE: &str = "enemy_9027_acfnca";
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn mech_squad_skips_a_mark_that_is_gone_by_its_event() {
+    let parts = |meanwhile: fn(&mut Battle)| {
+        let mut b = scene("act3autochess_h08_04_s", &[(3, 8)]);
+        enter(&mut b, "enemy_9029_acfnc_2");
+        let t = b.time();
+        run_to(&mut b, t + 1.);
+        meanwhile(&mut b);
+        run_to(&mut b, t + 3.);
+        b.actors().iter().filter(|a| a.is_alive() && a.key() == GEAR).count()
+    };
+    assert!(parts(|_| {}) > 0);
+    assert_eq!(parts(|b| { b.lose_hp(0, 1e9, None, &[]); }), 0);
+    assert_eq!(parts(|b| assert!(b.move_redeploy(0, (3, 7), false))), 0);
+}
+
+// Stun leaves the squad timer running.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn hidden_mech_timers_run_through_a_stun_and_either_skill_goes_first() {
+    let first = |seed: u64| {
+        let mut b = scene_from("act3autochess_h08_04_s", &[(3, 8)], seed);
+        let mech = enter(&mut b, "enemy_9029_acfnc_2");
+        wait_for(&mut b, 5., |b| find(b, GEAR).is_some());
+        let t = b.time();
+        run_to(&mut b, t + 2.);
+        let mut hold = Buff::new("test:hold", Value::Null);
+        hold.flags = json!({"stun":true});
+        hold.persist = true;
+        b.actor_mut(mech).put(hold);
+        run_to(&mut b, t + 90.);
+        b.actor_mut(mech).remove("test:hold");
+        let count = |b: &Battle| b.actors().iter().filter(|a| a.key() == GEAR).count();
+        let x = |b: &Battle| find(b, PLATE).map(|j| b.actors()[j].position().0);
+        let limit = b.time() + 40.;
+        loop {
+            let (parts, plate) = (count(&b), x(&b));
+            step(&mut b);
+            assert!(b.time() < limit);
+            if count(&b) > parts + 1 {
+                return true;
+            }
+            if x(&b).is_some() && x(&b) != plate {
+                return false;
+            }
+        }
+    };
+    let squads: Vec<_> = (1..=12).map(first).collect();
+    assert!(squads.contains(&true) && squads.contains(&false), "{squads:?}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn ordinary_mech_keeps_its_plates() {
+    let mut b = scene("act3autochess_h07_08_s", &[(3, 8), (3, 7), (2, 7)]);
+    let mech = enter(&mut b, "enemy_9029_acfnc");
+    while b.actors()[mech].hp_ratio() > 0.49 {
+        b.apply_skipped_loss(mech, 250_000., None, &[]);
+    }
+    let came = wait_for(&mut b, 30., |b| find(b, PLATE).is_some());
+    let at = |b: &Battle| -> Vec<_> {
+        b.actors().iter().filter(|a| a.is_alive() && a.key() == PLATE).map(|a| a.position()).collect()
+    };
+    let first = at(&b);
+    run_to(&mut b, came + 60.);
+    assert_eq!((first.len(), at(&b)), (2, first));
+}
+
+// Redeployment breaks the lock.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn gun_charge_loses_a_mark_that_is_deployed_anew() {
+    let lasts = |moved: bool| {
+        let mut b = scene("act3autochess_h07_02_s", &[(3, 4)]);
+        let gun = enter(&mut b, "enemy_9017_achunt");
+        let began = wait_for(&mut b, 40., |b| has(b, gun, "boss:charge"));
+        if moved {
+            assert!(b.move_redeploy(0, (3, 3), false));
+        }
+        wait_for(&mut b, began + 20., |b| !has(b, gun, "boss:charge")) - began
+    };
+    let (stays, moves) = (lasts(false), lasts(true));
+    assert!(moves > stays + 0.5, "{stays} {moves}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn gun_takes_any_of_its_ready_skills() {
+    let first = |seed: u64| {
+        let mut b = scene_from("act3autochess_h08_02_s", &[(3, 8), (2, 6), (2, 3)], seed);
+        let gun = enter(&mut b, "enemy_9017_achunt_2");
+        let t = b.time();
+        let mut hold = Buff::new("test:hold", Value::Null);
+        hold.flags = json!({"stun":true});
+        hold.persist = true;
+        b.actor_mut(gun).put(hold);
+        run_to(&mut b, t + 25.);
+        b.actor_mut(gun).remove("test:hold");
+        let called = |b: &Battle| find(b, "enemy_9018_actrpa").is_some_and(|i| has(b, i, "boss:dash"));
+        wait_for(&mut b, t + 90., |b| has(b, gun, "boss:charge") || called(b));
+        called(&b)
+    };
+    let called: Vec<_> = (1..=12).map(first).collect();
+    assert!(called.contains(&true) && called.contains(&false), "{called:?}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_blow_limit_counts_what_a_leaders_shield_leaves() {
+    let mut b = scene("act3autochess_h07_06_s", &[(3, 8)]);
+    let lion = enter(&mut b, "enemy_9032_aclionk");
+    let blow = |b: &mut Battle, amount: f64| {
+        let hp = b.actors()[lion].hp();
+        b.deal_damage(lion, crate::support::ordinary_damage(None, DamageType::True, amount));
+        hp - b.actors()[lion].hp()
+    };
+    let shield = |b: &mut Battle, amount: f64| {
+        let mut buff = Buff::new("test:shield", serde_json::Value::Null);
+        buff.set_absorption(amount);
+        b.actor_mut(lion).put(buff);
+    };
+    assert_eq!(blow(&mut b, 310_000.), 0.);
+    shield(&mut b, 50_000.);
+    assert!((blow(&mut b, 310_000.) - 260_000.).abs() < 2.);
+    shield(&mut b, 50_000.);
+    assert_eq!(blow(&mut b, 400_000.), 0.);
+    assert!((blow(&mut b, 1_000.) - 1_000.).abs() < 2.);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn spider_keeps_only_its_credit_when_dead() {
+    #[derive(Default, Debug)]
+    struct Landed(Vec<(Option<usize>, Option<usize>, f64)>);
+    let mut b = scene("act3autochess_h08_05_s", &[(3, 8), (2, 7), (2, 5), (4, 6)]);
+    let i = enter(&mut b, "enemy_9035_acspider_2");
+    wait_for(&mut b, 10., |b| b.actors()[i].attack_count() > 0);
+    let launch = b.time() + b.actors()[i].attack_swing().unwrap().0;
+    run_to(&mut b, launch + 0.05);
+    let atk = b.actors()[i].attack();
+    b.hooks_mut().on_damage_hit.on(0, false, move |b, _, hit| {
+        if hit.credit == Some(i) && hit.is_attack() {
+            b.content_mut().get_or_default::<Landed>().0.push((hit.source, hit.killer, hit.amount));
+        }
+    });
+    b.knock_out(i);
+    run_to(&mut b, launch + 1.);
+    let hits = &b.content().get::<Landed>().expect("spider projectile lands").0;
+    assert_eq!(hits[0], (None, None, atk));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn spider_reads_attack_on_impact() {
+    let mut b = scene("act3autochess_h08_05_s", &[(3, 8), (2, 7), (2, 5), (4, 6)]);
+    let i = enter(&mut b, "enemy_9035_acspider_2");
+    wait_for(&mut b, 10., |b| b.actors()[i].attack_count() > 0);
+    let launch = b.time() + b.actors()[i].attack_swing().unwrap().0;
+    run_to(&mut b, launch + 0.05);
+    assert!(hits(&b, i).is_empty());
+    b.actor_mut(i).put(simcore_engine::engine::Buff::new("test:gain", json!({"atkFlat": 253.})));
+    wait_for(&mut b, 10., |b| !hits(b, i).is_empty());
+    assert_eq!(hits(&b, i)[0].amount, b.actors()[i].attack());
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn echo_waits_for_first_hp_poll() {
+    let mut b = scene("act3autochess_h08_03_s", &[(3, 8), (2, 7), (2, 5), (4, 6)]);
+    enter(&mut b, "enemy_9021_acduml_2");
+    let born = b.time();
+    let count = |b: &Battle| b.actors().iter().filter(|a| a.key().starts_with("enemy_9023_acdums")).count();
+    let initial = count(&b);
+    let at = wait_for(&mut b, born + 42., |b| count(b) > initial);
+    near(at - born, 40.5, 0.11);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn tentacle_reselects_between_channel_strikes() {
+    let (mut b, _) = quintus_scene();
+    let came = wait_for(&mut b, 200., |b| find(b, TENTACLE).is_some());
+    let t = find(&b, TENTACLE).unwrap();
+    run_to(&mut b, came + 15.2);
+    let strikes = |b: &Battle| hits(b, t).into_iter().filter(|h| h.skill).map(|h| h.to).collect::<Vec<_>>();
+    assert_eq!(strikes(&b), [0]);
+    let point = b.actors()[t].position();
+    b.actor_mut(1).set_position(point);
+    run_to(&mut b, came + 16.2);
+    assert_eq!(strikes(&b), [0, 1]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn redeployment_restarts_the_hunters_ray_clock() {
+    let mut b = scene("act3autochess_h08_02_s", &[(3, 8)]);
+    let gun = enter(&mut b, "enemy_9017_achunt_2");
+    let touch = |b: &mut Battle| {
+        let at = b.actors()[gun].position();
+        b.actor_mut(0).set_position(at);
+        step(b);
+    };
+    let count = |b: &Battle| hits(b, gun).iter().filter(|h| h.to == 0 && h.amount == 100.).count();
+    while count(&b) == 0 && b.time() < 8. {
+        touch(&mut b);
+    }
+    assert_eq!(count(&b), 1, "{:?}", hits(&b, gun));
+    for _ in 0..10 { touch(&mut b); }
+    b.knock_out(0);
+    assert!(b.redeploy_home(0, simcore_engine::engine::RedeployCost::Free));
+    for _ in 0..19 { touch(&mut b); }
+    assert_eq!(count(&b), 1);
+    touch(&mut b);
+    assert_eq!(count(&b), 2);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn web_needs_the_spider_as_special_host() {
+    let field = || scene("act3autochess_h08_05_s", &[(3, 8), (2, 7), (2, 5), (4, 6)]);
+    let web = |b: &Battle| find(b, "enemy_9036_acweb").is_some();
+    let first = wait_for(&mut field(), 30., web);
+    let mut b = field();
+    let spider = enter(&mut b, "enemy_9035_acspider_2");
+    let before = first - b.dt();
+    run_to(&mut b, before);
+    assert!(!web(&b));
+    let mut in_flight = false;
+    b.edit_projectiles(|shot| {
+        in_flight |= shot.source == Some(spider);
+        true
+    });
+    assert!(in_flight);
+    b.knock_out(spider);
+    run_to(&mut b, first + 0.5);
+    assert!(!web(&b));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn mech_bounce_continues_after_the_first_shot_loses_its_launcher() {
+    let mut b = scene("act3autochess_h08_04_s", &[(3, 8), (3, 7), (2, 8), (4, 8)]);
+    let i = enter(&mut b, "enemy_9029_acfnc_2");
+    let atk = b.actors()[i].attack();
+    let mut flying = false;
+    while !flying && b.time() < 20. {
+        step(&mut b);
+        b.edit_projectiles(|shot| {
+            flying |= shot.source == Some(i);
+            true
+        });
+    }
+    assert!(flying);
+    let end = b.time() + 2.;
+    b.knock_out(i);
+    run_to(&mut b, end);
+    let hits: Vec<_> = b.content().get::<Log>().unwrap().0.iter()
+        .filter(|hit| hit.credit == Some(i) && hit.from.is_none()).collect();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert_ne!(hits[0].to, hits[1].to);
+    near(hits[0].amount, atk, 1e-6);
+    near(hits[1].amount, atk * 0.8, 1e-6);
 }

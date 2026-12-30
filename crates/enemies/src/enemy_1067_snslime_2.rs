@@ -31,7 +31,11 @@ pub(super) fn explode(battle: &mut Battle, source: usize, p: Params) {
             .collect();
         for target in targets {
             if scale > 0. {
-                hurt(battle, Some(source), target, amount, DamageType::Phys);
+                hurt(
+                    battle, Some(source), target, amount, DamageType::Phys,
+                    DamagePath::NotApplicable,
+                    AttackType::Splash,
+                );
             }
             if cold > 0. && battle.actors()[target].is_alive() {
                 battle.apply_status(Some(source), target, StatusEvent::new(Status::Cold, cold));

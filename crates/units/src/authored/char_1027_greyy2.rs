@@ -1,5 +1,6 @@
+use simcore_engine::engine::Cadence;
 use super::*;
-use simcore_engine::engine::{Battle, DamageEvent, hooks::Hooks};
+use simcore_engine::engine::{Battle, DamageEvent, Payload, hooks::Hooks};
 use simcore_model::projectile_flight::flight;
 
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", "skchr_greyy2_2"];
@@ -61,18 +62,16 @@ fn config(battle: &Battle, i: usize) -> Option<Greyy2> {
     battle.actors()[i].unit_config::<Greyy2>().copied()
 }
 
-fn pulse(battle: &mut Battle, i: usize, (x, y): (f64, f64), atk: &mut f64, b: Ball) {
-    if battle.actors()[i].alive && !battle.actors()[i].hidden {
-        *atk = battle.actors()[i].s.atk;
-    }
-    // Each pulse hits ground enemies only.
+fn pulse(battle: &mut Battle, shot: Payload, (x, y): (f64, f64), b: Ball) {
     for e in battle.foes_overlapping_circle((x, y), BALL_R) {
         if battle.actors()[e].is_flying() {
             continue;
         }
-        battle.damage_non_attack(i, e, DamageType::Arts, *atk * b.scale);
+        let mut hit = shot.hit(battle, DamageType::Arts, shot.attack(battle) * b.scale, DamagePath::Ranged, AttackType::Normal);
+        hit.is_skill = true;
+        battle.deal_damage(e, hit);
         if battle.actors()[e].alive && b.slow > 0.0 && battle.rng_draw() < b.chance {
-            battle.status(i, e, Status::Sluggish, b.slow);
+            shot.status(battle, e, Status::Sluggish, b.slow);
         }
     }
 }
@@ -93,32 +92,32 @@ fn launch_ball(battle: &mut Battle, i: usize) {
     };
     let from = battle.actors()[i].position();
     let speed = flight("projectile_chr_greyy2_s2").speed;
+    let shot = battle.payload(i);
     battle.projectile_from(i, from, aim, speed, true, move |battle, _, x, y| {
-        settle_ball(battle, i, (x, y), b);
+        settle_ball(battle, shot, (x, y), b);
     });
 }
 
-fn settle_ball(battle: &mut Battle, i: usize, at: (f64, f64), b: Ball) {
-    let mut atk = battle.actors()[i].s.atk;
-    pulse(battle, i, at, &mut atk, b);
+fn settle_ball(battle: &mut Battle, shot: Payload, at: (f64, f64), b: Ball) {
+    pulse(battle, shot, at, b);
     if !(b.duration > 0.0) {
         return;
     }
     // The ball is not tied to her: it keeps pulsing if she leaves.
     let mut elapsed = 0.0;
-    battle.every_effect(b.interval, false, move |battle| {
+    battle.schedule_periodic(Cadence::delayed(b.interval), None, move |battle| {
         elapsed += b.interval;
         if elapsed > b.duration + 1e-9 {
             return false;
         }
-        pulse(battle, i, at, &mut atk, b);
+        pulse(battle, shot, at, b);
         true
     });
 }
 
 // Talent: a main hit on a live target rolls the 停顿.
 fn main_hit(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
-    let Some(i) = d.source.filter(|_| d.is_attack) else {
+    let Some(i) = d.source.filter(|_| d.is_attack()) else {
         return;
     };
     let Some(c) = config(battle, i) else { return };
@@ -136,7 +135,7 @@ fn main_hit(battle: &mut Battle, target: usize, d: &mut DamageEvent) {
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_damage_hit.on(0, false, main_hit);
+    hooks.on_damage_hit.from_kit::<Greyy2>(0, false, main_hit);
     hooks.on_skill_spell.on(0, false, |b, i, k| {
         if k.id == S2 {
             launch_ball(b, i);

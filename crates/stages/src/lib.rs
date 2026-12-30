@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use simcore_engine::engine::hooks::ON_CHANGE;
 use simcore_engine::engine::{
-    Actor, Attr, Buff,
+    Actor, Attr, Beat, Buff, Cadence,
     stage::{COLS, ROWS, StageRules},
 };
 use simcore_model::{
@@ -41,7 +41,7 @@ struct Pulse {
 }
 
 #[derive(Debug, Default)]
-struct PulseState(BTreeMap<&'static str, (u64, f64)>);
+struct PulseState(BTreeMap<&'static str, (u64, Beat)>);
 
 #[derive(Debug, Default)]
 struct ActiveTile(Option<usize>);
@@ -210,10 +210,6 @@ impl StageContent {
 }
 
 impl StageRules for StageContent {
-    fn terrain_at(&self, x: f64, y: f64) -> Option<&'static str> {
-        self.terrain[index(rounded_tile(x, y))?].map(|rule| TILE_RULES[rule].0)
-    }
-
     fn enabled(&self) -> bool {
         self.has_terrain || self.rules.len() > TILE_RULES.len()
     }
@@ -264,13 +260,11 @@ impl StageRules for StageContent {
             .entry(effect.key)
             .or_default();
         if pulse.0 != buff.seq {
-            *pulse = (buff.seq, 0.);
+            *pulse = (buff.seq, Beat::default());
         }
-        pulse.1 += dt;
-        if pulse.1 < 1. - 1e-9 {
+        if !pulse.1.advance(dt, Cadence::delayed(1.)) {
             return None;
         }
-        pulse.1 -= 1.;
         (effect.damage > 0.).then_some((effect.damage, effect.deepsea))
     }
 }

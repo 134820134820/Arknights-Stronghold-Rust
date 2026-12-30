@@ -48,6 +48,8 @@ pub struct RouteRow {
     pub checkpoints: Vec<Checkpoint>,
     pub end_offset: (f64, f64),
     pub cursor_offset: (f64, f64),
+    /// How far to either side, in x and y, an enemy may enter.
+    pub spawn_random: (f64, f64),
     pub visit_every_checkpoint: bool,
     pub always_check: bool,
     pub patrol: bool,
@@ -180,6 +182,7 @@ impl RouteRow {
             checkpoints,
             end_offset: offset(&v["endOffset"]),
             cursor_offset: offset(&v["cursorOffset"]),
+            spawn_random: place(&v["spawnRandom"]).unwrap_or_default(),
             visit_every_checkpoint: v["visitEveryCheckPoint"] == true,
             always_check: v["alwaysCheckCurrentPoint"] == true,
             patrol: false,
@@ -221,6 +224,7 @@ impl RouteRow {
             checkpoints,
             end_offset: offset(&v["endOffset"]),
             cursor_offset: offset(&v["cursorOffset"]),
+            spawn_random: place(&v["spawnRandom"]).unwrap_or_default(),
             visit_every_checkpoint: v["visitEveryCheckPoint"] == true,
             always_check: v["alwaysCheckCurrentPoint"] == true,
             patrol: v["patrol"] == true,
@@ -283,6 +287,7 @@ impl RouteRow {
             "motion": if self.fly { "FLY" } else { "WALK" },
             "start": pair(self.start), "end": pair(self.end), "checkpoints": checkpoints,
             "endOffset": offset(self.end_offset), "cursorOffset": offset(self.cursor_offset),
+            "spawnRandom": [self.spawn_random.0, self.spawn_random.1],
             "visitEveryCheckPoint": self.visit_every_checkpoint, "alwaysCheckCurrentPoint": self.always_check,
         })
     }

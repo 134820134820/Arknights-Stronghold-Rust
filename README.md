@@ -5,11 +5,11 @@
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B_(Edition_2024)-b7410e?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-2563eb?style=flat-square)](LICENSE)
 [![Season](https://img.shields.io/badge/Season-act3autochess%40V3__1__1_(2.8.01)-0f766e?style=flat-square)](#数据与运行)
-[![Release](https://img.shields.io/badge/Release-v0.3.3-4f46e5?style=flat-square)](../../releases/tag/v0.3.3)
+[![Release](https://img.shields.io/badge/Release-v0.3.4-4f46e5?style=flat-square)](../../releases/tag/v0.3.4)
 
 <p>
   <a href="#背景">背景</a> ·
-  <a href="#v033-更新">v0.3.3 更新</a> ·
+  <a href="#v034-更新">v0.3.4 更新</a> ·
   <a href="#性能">性能</a> ·
   <a href="#数据与运行">数据与运行</a> ·
   <a href="#整局接口json-lines">接口</a> ·
@@ -30,37 +30,40 @@
 
 项目最初期从 [sganggs/Stronghold-Protocol](https://github.com/sganggs/Stronghold-Protocol) 获得了很大启发与起步参考——上游能把如此庞杂的卫戍协议玩法完整复刻出来本身非常厉害。不过在后续面向 AI 训练与实机对齐的过程中，我们结合实机对局表现对机制与边界做了大量独立核对和修正，整体口径更偏向实机，因此在部分细节和结算上会与原版 JS 模拟器存在刻意差异，属于正常现象。
 
-## v0.3.3 更新
+## v0.3.4 更新
 
-在 v0.3.2 上集中修正首领战和攻击的计时。数据包换成 r6，需要重新下载。
+本版集中修正了战斗、联机和对局流程中的 900 多处细节。**从 v0.3.3 升级时，请同时更新代码和[数据包 r8](#数据与运行)。**
 
-- **性能**　战斗速度是原版 JS 模拟器的 15 倍，见[性能](#性能)。
-- **修复**（贴近真机）　再部署费用，首领战的帧长和小怪漏怪规则，10 个首领（含隐藏形态）的技能，攻击间隔和出手时刻，联机首领战落单一席的关卡，以及一批干员、召唤物和敌人的单项修正。
-- **接口**　观测新增 `lineupReads`；联机模式只开 1 席时，`reset` 可以用 `teamShare` 指定这一席顶几分之几支队伍；`enemy_traits`、`wave_sites` 两张表的内容有更新，存过的程序需要重新取一次。
+- **性能**　这一版更新量大，战斗速度比 v0.3.3 略有下降，单线程仍是原版 JS 模拟器的 13.3 倍，详见[性能](#性能)。我们已经在筹划重构战斗内核，预计速度还会有成倍提升。
+- **战斗**　修正了选敌、弹体、闪避和光环的结算，涉及 11 个首领、近 180 名干员、70 多种敌人，以及多项装备和盟约效果。
+- **联机**　首领战漏怪和超时只扣全队共用生命。普通战转入联防时，保留存活干员的生命比例和倒地干员的再部署进度。
+- **接口**　观测新增 `teamLp`，轮选期间部分商店字段会返回 `null`。技能、模组和练度的输入校验更严格。动态库 ABI 升至 6，缓存过 `enemy_traits` 和 `wave_sites` 的程序需要重新获取这两张表。
 
-逐条说明见 [v0.3.3 发布说明](../../releases/tag/v0.3.3)，更早的更新见 [Releases](../../releases)。
+升级步骤和接口变动见 [v0.3.4 发布说明](../../releases/tag/v0.3.4)，更早的更新见 [Releases](../../releases)。
 
 ## 性能
 
 以原版 JS 模拟器的速度为 1。打同样的 600 场战斗（单人 20 级，第 1–15 回合各 40 场，含首领战），只计战斗模拟本身：
 
-| | [原版 JS 模拟器](https://github.com/sganggs/Stronghold-Protocol) | **本项目 v0.3.3** | 本项目 v0.3.1 | [AlphaArk](https://github.com/Archettto/alpha-ark) |
+| | [原版 JS 模拟器](https://github.com/sganggs/Stronghold-Protocol) | **本项目 v0.3.4** | 本项目 v0.3.1 | [AlphaArk](https://github.com/Archettto/alpha-ark) |
 | --- | ---: | ---: | ---: | ---: |
-| 单线程 | 1×（67.3 ms/场） | **14.9×** | 10.0× | 6.8× |
-| 12 线程 | 1×（81 场/秒） | **16.9×** | 10.8× | 8.1× |
+| 单线程 | 1×（67.4 ms/场） | **13.3×** | 10.0× | 6.8× |
+| 12 线程 | 1×（82 场/秒） | **14.9×** | 10.8× | 8.0× |
+
+这一版比 v0.3.3 略有下降。
 
 ## 数据与运行
 
-需要 **Rust 1.88+** 和 C 编译器。源码不含游戏数据，请下载 [`v0.3.3`](../../releases/tag/v0.3.3) 附带的 `act3autochess-v3_1_1-data-r6.tar.gz`，在仓库根目录解压得到 `./data/`：
+需要 **Rust 1.88+** 和 C 编译器。源码不含游戏数据，请下载 [`v0.3.4`](../../releases/tag/v0.3.4) 附带的 `act3autochess-v3_1_1-data-r8.tar.gz`，在仓库根目录解压得到 `./data/`：
 
 ```bash
-tar -xzf act3autochess-v3_1_1-data-r6.tar.gz
+tar -xzf act3autochess-v3_1_1-data-r8.tar.gz
 cargo build --release --locked
 ```
 
-`data/battle.json` 是战斗定义，`data/season/` 是 16 张赛季表，须用本版的数据包。
+`data/battle.json` 是战斗定义，`data/season/` 是 16 张赛季表，须用本版的数据包，旧的数据包会在加载时报错。
 
-已知差异：联机绝境第 11–15 回合的敌人生命未跟进 2026-12-23 更新；单人 9–19 级的敌人强度为估计值。
+已知差异：联机绝境第 11–15 回合的敌人生命未跟进 2026-12-23 更新；单人 9–14 级的敌人强度为估计值；调度中心装备格的出货概率是按样本作的估计。
 
 ```bash
 # 随机策略跑一局，参数为数据目录、模式、席位数
@@ -81,11 +84,17 @@ python examples/random_policy.py ./target/release/simcore ./data mode_multi_norm
 {"kind":"normal","version":"act3autochess@V3_1_1","seed":1,"stageId":"act3autochess_m01","rect":{"r0":9,"r1":12,"c0":2,"c1":10},"players":[{"playerId":"p0"}],"spawns":[{"enemyKey":"enemy_1000_gopro_2","time":0,"route":{"start":{"row":9,"col":2},"end":{"row":9,"col":10}}}]}
 ```
 
-自己写战场时，如果阵容里有会让整备区棋子补位上场的特质或盟约，席位除了 `contentInfo.handPieces` 还要给 `bench`：每项是那张棋子的配置，外加手牌位置 `idx` 和盟约 `bonds`。缺了会报 `missing hand loadout`。用 `match` 打整局时会自动带上。
+自己写战场时，整备区里的棋子用席位的 `bench` 给出：每项是那张棋子的配置，外加手牌位置 `idx` 和盟约 `bonds`。会让整备区棋子补位上场的特质和盟约，以及在整备区也生效的天赋，都从这里读。用 `match` 打整局时会自动带上。
 
 ```json
 "bench":[{"uid":9,"kind":"chess","chessId":"chess_char_1_12_a","items":[],"skillIndex":0,"potential":1,"cultivate":1,"idx":0,"bonds":["raidShip"]}]
 ```
+
+单场战斗还支持以下可选字段。
+
+- 单位的 `isInBattle` 设为 `false` 时，暂不参加开场部署。
+- `carryState.respawnProgress` 表示倒地干员已完成的再部署进度，取值为 0–1。
+- 路线的 `"spawnRandom":[x,y]` 指定出生位置在两个方向上的随机偏移范围。
 
 测试分两档，后一档会用到数据包：
 
@@ -120,6 +129,8 @@ SIMCORE_DATA="$PWD/data" cargo test --release --workspace -- --include-ignored
 
 - `observation` 是该席此刻能看到的全部：商店、手牌、棋盘、盟约、下一波敌人、队友公开信息。看不到的东西不会出现在里面。
 - `legal` 是可以直接提交的动作。
+- `observation.teamLp` 是首领回合里全队共用的生命，其余回合为 `null`；`self.lp` 和 `allies[].lp` 始终是各席个人生命。首领战漏怪和超时扣的是共用生命。单席带 `teamShare` 时，这里给的是折算到全队的值，即本席生命除以份额。
+- 轮选卡的页面盖住商店时，`self.shop` 只有 `level` 和待领奖励的来源，其余字段为 `null`。
 - `observation.self.lineupReads` 是本次休整里游戏看过几次场上阵容或已激活的盟约，休整开始时为 0，只增不减。比较动作前后的值，没变就说明这一步的结果与当时谁在场无关。
 - 摆位动作数量太多，不放进 `legal`，用 `observation.self.moves` 表示，每个能摆的棋子一项：
   - `mask[i]` 对应 `deployMap[i]` 这一格，第 `j` 位为 1 就能朝 `directions[j]` 摆放。手牌里的用 `["deploy",uid,行,列,朝向]`，场上的换格用 `["move",uid,行,列,朝向]`，原地转向用 `["turn",uid,行,列,朝向]`。
@@ -139,7 +150,7 @@ SIMCORE_DATA="$PWD/data" cargo test --release --workspace -- --include-ignored
 [{"ops":{"char_355_ethan":{"potential":1,"cultivate":2}},"loadout":{"chess_char_1_01_a":{"skill":0}}}]
 ```
 
-`ops` 是练度，`potential` 1–6、`cultivate` 0–3。`loadout` 指定技能（从 0 开始）和模组，`diy` 是自选位。
+`ops` 是练度，`potential` 1–6、`cultivate` 0–3。`loadout` 指定技能（从 0 开始）和模组，`diy` 是自选位，没有固定技能的自选干员要写明 `skillIndex`。
 
 `notOwned` 列出没有的干员，由替补顶上，例如 `{"notOwned":["chess_char_5_02_a"]}`。填的是基础棋子 ID（不是 `char_` 开头的干员 ID，也不能是金色棋子或自选位），而且该棋子要有替补，否则开局报错。
 
@@ -151,7 +162,7 @@ SIMCORE_DATA="$PWD/data" cargo test --release --workspace -- --include-ignored
 
 1. `open` 加载数据。之后每个请求带调用方自定的局号 `game_id`，支持中途接入。
 2. `live_view` 传入当前局面，返回决策编号 `decision_id`、`observation` 和 `legal`，格式与上一节相同。
-3. `live_project` 返回某个动作执行后的预期局面；`live_plan` 把目标阵型拆成逐步移动。动作为 `["end"]` 时，`live_project` 另附 `replay`，即本席开战前的完整局面；联机首领战中敌人波次由全队共享，其 `wave` 为 `null`。
+3. `live_project` 返回某个动作执行后的预期局面；`live_plan` 把目标阵型拆成逐步移动。动作为 `["end"]` 时，`live_project` 另附 `replay`，即本席开战前的完整局面，其中 `carry` 是指令、标记、计数、商店等其余状态；波次无法确定时 `wave` 为 `null`。
 4. 动作执行后再次调用 `live_view`，在 `confirm` 中带上决策编号和动作：
    - `confirmed`　动作已生效，同时返回下一个决策。
    - `waiting`　尚未观察到变化，`paths` 列出需要重新读取的字段。
@@ -163,6 +174,8 @@ SIMCORE_DATA="$PWD/data" cargo test --release --workspace -- --include-ignored
 
 - `{"op":"enemy_traits","mode":"mode_single_20"}`　每个敌人的面板数值、攻击方式、免疫、召唤物和机制标签，另附标签释义、逐回合倍率和首领名单。首领生命和 `trap_185_vtlntw`「黄金回响」不乘回合倍率。
 - `{"op":"wave_sites","mode":"mode_single_20"}`　`flights` 是各回合飞行敌人依次经过的格，`parts` 和 `summons` 是首领的部件和召唤物出现的格与时刻。格子与 `deployMap` 同一坐标；首领场按左席给出，右席的列换成 `20 - 列`。
+
+联机首领回合的休整页显示的是全队合计生命，照样填在 `view.self.lp`；返回的观测把它放在 `teamLp`，未知的个人生命为 `null`。
 
 出错、`waiting` 和 `conflict` 不修改已记录的状态。无法观察到的字段为 `null`，并列入 `unknown`，不以 0 或推测值填充。联机轮选中途接入时，`choice.order` 里已选完的位置可以传 `null`。
 
@@ -203,6 +216,7 @@ lib.simcore_request.argtypes = ctypes.c_void_p, ctypes.c_char_p
 lib.simcore_request.restype = ctypes.c_void_p
 lib.simcore_free.argtypes = lib.simcore_destroy.argtypes = ctypes.c_void_p,
 
+assert lib.simcore_abi_version() == 6
 handle = lib.simcore_create()  # 一个句柄跟一局
 
 def ask(request):

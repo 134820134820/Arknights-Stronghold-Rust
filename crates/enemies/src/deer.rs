@@ -1,6 +1,5 @@
 use super::helpers::most_hated;
 use super::*;
-use simcore_engine::engine::BuffTicker;
 
 const DOOM_CLIP: f64 = 80. / 30.;
 const DOOM_EVENT: f64 = 2.0;
@@ -81,32 +80,29 @@ fn attach_lasso(b: &mut Battle, i: usize, j: usize, duration: f64, scale: f64) {
     b.status(i, j, Status::Stun, duration);
     let mut buff = Buff::new("boss:surge", Value::Null);
     buff.left = duration;
-    buff.ticker = Some(BuffTicker {
-        interval: 1.,
-        acc: 0.,
-        data: scale,
-        tick: |b, target, buff| {
-            let Some(&Surge(source)) = b.actors()[target].content().get::<Surge>() else {
-                b.record_missing_field(target, "content.surge.source");
-                return;
-            };
-            let Some(ticker) = buff.ticker else {
-                b.record_missing_field(target, "buff.ticker.data");
-                return;
-            };
-            let mut event = DamageEvent::new(
-                Some(source),
-                DamageType::Arts,
-                b.actors()[source].attack() * ticker.data,
-            );
-            event.can_dodge = false;
-            event.tags.push("enemyAbility");
-            b.deal_damage(target, event);
-        },
-    });
+    buff.ticker = Some(Cadence::delayed(1.).ticker(scale, |b, target, buff| {
+        let Some(&Surge(source)) = b.actors()[target].content().get::<Surge>() else {
+            b.record_missing_field(target, "content.surge.source");
+            return;
+        };
+        let Some(ticker) = buff.ticker else {
+            b.record_missing_field(target, "buff.ticker.data");
+            return;
+        };
+        let mut event = DamageEvent::classified(
+            Some(source),
+            DamageType::Arts,
+            b.actors()[source].attack() * ticker.data,
+            DamagePath::Ranged,
+            AttackType::Buff,
+        );
+        event.tags.push("enemyAbility");
+        b.deal_damage(target, event);
+    }));
     let a = b.actor_mut(j);
     a.content_mut().insert(Surge(i));
     a.put(buff);
+    super::helpers::projectile_hit(b, i, j, b.actors()[i].attack() * scale, DamageType::Arts);
 }
 
 fn start_attack(b: &mut Battle, i: usize, n: usize) {
@@ -118,18 +114,17 @@ fn start_attack(b: &mut Battle, i: usize, n: usize) {
         b.record_missing_field(i, "acdeer.attackTiming");
         return;
     };
-    a.record_attack(now);
+    let attack = b.begin_enemy_attack(i, DamageType::Phys);
     b.after_effect(wind, false, move |b| {
         if !super::helpers::attack_event_pending(&b.actors()[i], b.time(), now) {
             return;
         }
         let targets = most_hated(b, i);
-        sweep(b, i, &targets, n);
+        sweep(b, i, &targets, n, attack);
     });
 }
 
-// The sweep advances at 5 tiles/s after release.
-fn sweep(b: &mut Battle, i: usize, targets: &[usize], n: usize) {
+fn sweep(b: &mut Battle, i: usize, targets: &[usize], n: usize, attack: AttackCast) {
     let mut cols = Vec::new();
     for &target in targets {
         let col = b.actors()[target].tile().1;
@@ -154,14 +149,16 @@ fn sweep(b: &mut Battle, i: usize, targets: &[usize], n: usize) {
                     .filter(|(_, a)| a.is_alive() && !a.is_enemy() && !a.is_device())
                     .map(|(j, _)| j)
                     .collect();
-                for target in allies {
-                    if b.actors()[target].tile() == (row, col) && b.enemy_area_selectable(i, target)
-                    {
-                        let mut event =
-                            DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack());
-                        event.is_attack = true;
-                        b.deal_damage(target, event);
-                    }
+                let struck = allies.into_iter().find(|&target| {
+                    b.actors()[target].tile() == (row, col) && b.enemy_area_selectable(i, target)
+                });
+                if let Some(target) = struck {
+                    let event = attack.damage(
+                        DamageType::Phys, b.actors()[i].attack(),
+                            DamagePath::Ranged,
+                            AttackType::Normal,
+                        );
+                    b.deal_damage(target, event);
                 }
             });
         }
@@ -279,8 +276,11 @@ pub(super) const HOOKS: Hooks = Hooks {
                         for j in targets {
                             let amount = b.actors()[i].attack() * scale;
                             if amount > 0. {
-                                let mut event = DamageEvent::new(Some(i), DamageType::Arts, amount);
-                                event.can_dodge = false;
+                                let mut event = DamageEvent::classified(
+                                    Some(i), DamageType::Arts, amount,
+                                    DamagePath::Melee,
+                                    AttackType::Normal,
+                                );
                                 event.is_skill = true;
                                 event.tags.push("enemyAbility");
                                 b.deal_damage(j, event);

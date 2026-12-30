@@ -36,6 +36,7 @@ pub(super) fn configure(
     if interval > 0.0 && step > 0.0 {
         unit.talents.push(Talent::TimedAttackSpeed {
             interval,
+            first: First::AfterInterval,
             step,
             cap: n(t, "max_stack_cnt", 5.0) as usize,
         });

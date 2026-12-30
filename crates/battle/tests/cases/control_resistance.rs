@@ -189,10 +189,10 @@ fn vines_resist_each_eligible_control() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn baton_checks_the_actual_resistible_effect() {
-    use simcore_engine::engine::{DamageEvent, SkillActivation, SpGainOptions, SpSource};
+    use simcore_engine::engine::{SkillActivation, SpGainOptions, SpSource};
     use simcore_model::combat::DamageType;
     let hit =
-        |b: &mut Battle, j| b.deal_damage(j, DamageEvent::new(Some(0), DamageType::Arts, 1000.));
+        |b: &mut Battle, j| b.deal_damage(j, crate::support::ordinary_damage(Some(0), DamageType::Arts, 1000.));
     for item in ["chess_item_4_12_e_a", "chess_item_6_05_e_a"] {
         let (mut b, j) = build_field(SLIME, [&[item], &[]], "chess_char_5_21_a", 2);
         let base = hit(&mut b, j);
@@ -312,5 +312,44 @@ fn closures_slow_down_follows_resistance() {
             (left - seconds).abs() < 0.04,
             "resist {resist}: {left} s left"
         );
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn riot_gear_passes_a_status_on_out_of_range_but_only_during_a_skill() {
+    use crate::equipment_field::{setup, start};
+    use simcore_engine::engine::SkillActivation;
+
+    for (id, skill, spreads) in [("chess_char_1_07_b", 1, true), ("chess_char_4_08_a", 0, false)] {
+        let mut spec = setup(id, &["chess_item_6_05_e_a"]);
+        spec["players"][0]["units"][0]["skillIndex"] = json!(skill);
+        spec["spawns"][0]["count"] = json!(2);
+        spec["spawns"][0]["interval"] = json!(0.);
+        spec["routes"][0]["start"] = json!([10, 0]);
+        let mut b = start(&spec);
+        if spreads {
+            b.add_skill_charge(0);
+            assert!(b.activate_ready_skill(0, SkillActivation::StoredCharge));
+        }
+        for _ in 0..60 {
+            if b.actors()[0].active {
+                break;
+            }
+            step(&mut b, 1);
+        }
+        assert!(b.actors()[0].active, "{id}");
+        let foes: Vec<_> = (0..b.actors().len()).filter(|&i| b.actors()[i].is_enemy()).collect();
+        assert_eq!(foes.len(), 2);
+        assert!(!b.body_in_current_range(0, foes[0]), "{id}");
+        let mut passed = false;
+        for _ in 0..40 {
+            for &foe in &foes {
+                b.actor_mut(foe).remove("stun");
+            }
+            assert!(b.status(0, foes[0], Status::Stun, 1.));
+            passed |= b.actors()[foes[1]].has_catalogue_status(Status::Stun.key());
+        }
+        assert_eq!(passed, spreads, "{id}");
     }
 }

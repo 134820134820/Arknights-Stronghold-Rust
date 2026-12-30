@@ -233,6 +233,8 @@ fn item_event(
                 } else {
                     let bonds = bonds_of(m,p);
                     m.destroy_piece(seat,p.uid);
+                    let base = gd.base_id_of(&p.id);
+                    let copies = m.pool.take(&base,p.pool_copies,true);
                     let tier = gd.tier_of(&p.id);
                     let mut ids = vec![];
                     for _ in 0..default("refresh_cnt",2).max(1) {
@@ -242,14 +244,24 @@ fn item_event(
                     if let Some(to) = most_bond_mate(m,seat,&bonds) {
                         let to_id = m.players[to].player_id.clone();
                         m.players[seat].effects.push(json!({"id":format!("gift:{}",piece.uid),"key":"effect:builtin_gift","hidden":true,"battle":false,"iconKind":"choice",
-                            "params":{"toPlayerId":to_id,"chessId":p.id,"bonds":bonds}}));
+                            "params":{"toPlayerId":to_id,"chessId":p.id,"bonds":bonds,"copies":copies}}));
+                    } else {
+                        m.pool.give(&base,copies);
                     }
                 }
             },
             ("equip_destory_first_bond_char","onEquip") => if let Some(p) = holder {
                 if let Some(first) = bonds_of(m,p).first() {
+                    // Prefer another operator of the same bond. Allow the holder when it is the only choice.
+                    let diy = m.players[seat].diy_records.clone();
+                    let char_of = |id: &str| diy.get(id).or_else(|| gd.chess(id)).map(|c| c["charId"].clone());
+                    let own = char_of(&p.id);
+                    let base = gd.base_id_of(&p.id);
+                    let other = |id: &str| char_of(id) != own;
                     for _ in 0..count(1).max(1) {
-                        if let Some(id) = m.roll_meta_chess_options(seat,level,None,Some(first),None,false,&[&gd.base_id_of(&p.id)]) {
+                        let drawn = m.roll_meta_chess_options(seat,level,None,Some(first),Some(&other),false,&[&base])
+                            .or_else(|| m.roll_meta_chess_options(seat,level,None,Some(first),None,false,&[&base]));
+                        if let Some(id) = drawn {
                             m.grant_chess(seat,&id,&source,false,true);
                         }
                     }
@@ -264,12 +276,18 @@ fn item_event(
                 ps.add_funds((f64::from(default("value",0))+grown).max(0.));
             }
             ("use_equip_spe_goods_equip","onEquip") => {
-                let mut ids = vec![];
-                for _ in 0..default("option_count",3).max(1) {
-                    let list: Vec<_> = (1..=level.max(1)).flat_map(|t| gd.shop_items_by_tier.get(&t).into_iter().flatten()).filter(|id| !ids.contains(id)).collect();
-                    if let Some(id) = pick(&mut m.rng.meta,&list) { ids.push(*id); }
-                }
-                let ids: Vec<_> = ids.into_iter().cloned().collect();
+                let ids = m.draw_meta(|m, rng| {
+                    let stock = m.owned_stock();
+                    let owned: Vec<_> = stock.iter().collect();
+                    let mut goods: Vec<_> = gd.shop_items_by_tier.range(..=level).flat_map(|(_, ids)| ids).map(String::as_str).collect();
+                    let mut ids = vec![];
+                    for _ in 0..default("option_count",3).max(1) {
+                        let Some(id) = m.item_pool.pick(rng,&goods,None,&owned) else { break; };
+                        goods.retain(|other| *other != id);
+                        ids.push(id.to_owned());
+                    }
+                    ids
+                });
                 m.push_item_offer(seat,&ids,"item",None,label,Some(default("select_count",1).max(1)));
             }
             ("equip_destory_skill_pool","onEquip") => {
@@ -281,7 +299,11 @@ fn item_event(
                 let mut used = Vec::new();
                 for i in 0..m.players[seat].shop.slots.len() {
                     if i >= cap {
-                        let id = m.roll_item_id(None,None,level,6,&[]);
+                        let id = m.draw_meta(|m, rng| {
+                            let stock = m.owned_stock();
+                            let owned: Vec<_> = stock.iter().collect();
+                            m.item_pool.roll_shop_item(rng, level, &owned, None).map(str::to_owned)
+                        });
                         m.set_shop_slot(seat,i,"item",id.as_deref(),None,None);
                     } else {
                         let id = {
@@ -294,7 +316,12 @@ fn item_event(
                         used.extend(id);
                     }
                 }
-                // It counts as a refresh by the player, the first of the round included.
+                // Thaw the goods and count the refresh toward the first player refresh of the round.
+                let shop = &mut m.players[seat].shop;
+                shop.frozen = false;
+                for slot in shop.slots.iter_mut().filter(|s| !s.is_null()) {
+                    slot["frozen"] = json!(false);
+                }
                 m.after_refresh(seat, true, 0.);
             },
             _ => continue,
@@ -418,7 +445,7 @@ fn content_info(m: &Match, seat: usize, ev: &mut Value) {
     }
 }
 
-fn persistent_event(m: &mut Match, seat: usize, hook: &str, reference: &Value, ev: &Value) -> bool {
+fn persistent_event(m: &mut Match, seat: usize, hook: &str, reference: &Value, _ev: &Value) -> bool {
     let params = &reference["params"];
     let id = &reference["id"];
     match (reference["key"].as_str().unwrap_or_default(), hook) {
@@ -447,40 +474,13 @@ fn persistent_event(m: &mut Match, seat: usize, hook: &str, reference: &Value, e
                         most_bond_mate(m, seat, &bonds)
                     })
             });
-            if to.zip(chess).is_none_or(|(to, chess)| {
-                m.grant_chess(to, chess, "effect:builtin_gift", false, true)
-                    .is_some()
-            }) {
-                m.players[seat].effects.retain(|r| r["id"] != *id);
-            }
-        }
-        ("effect:builtin_next_buy_elite" | "effect:builtin_next_buy_golden_item", "onBuy") => {
-            let elite = reference["key"] == "effect:builtin_next_buy_elite";
-            let kind = if elite { "chess" } else { "item" };
-            if ev["kind"] == kind
-                && let Some(uid) = ev["piece"]["uid"].as_u64()
-            {
-                let changed = if elite {
-                    m.promote(seat, uid)
-                } else {
-                    m.upgrade_item(seat, uid)
-                };
-                if changed {
-                    let effects = &mut m.players[seat].effects;
-                    if let Some(i) = effects.iter().position(|r| r["id"] == *id) {
-                        let n = effects[i]["counter"]
-                            .as_f64()
-                            .filter(|&n| n != 0.)
-                            .unwrap_or(1.)
-                            - 1.;
-                        if n > 0. {
-                            effects[i]["counter"] = json!(n);
-                        } else {
-                            effects.remove(i);
-                        }
-                    }
+            if let Some(chess) = chess {
+                m.pool.give(&gd.base_id_of(chess), crate::int(&params["copies"]).unwrap_or(0));
+                if let Some(to) = to {
+                    m.grant_chess(to, chess, "effect:builtin_gift", false, false);
                 }
             }
+            m.players[seat].effects.retain(|r| r["id"] != *id);
         }
         (key, "onPrepEnd") if key.starts_with("choice:") => {
             return m.update_tactic_gate(seat, reference);
@@ -665,20 +665,20 @@ fn garrison_event(
                     .count() as f64,
                 Some("same_row") => same_row,
                 Some("same_bond_diff_lv") => {
-                    for &b in &listed {
-                        let ps = m.lineup(seat);
-                        let tiers: std::collections::BTreeSet<_> = ps
-                            .board
-                            .iter()
-                            .filter(|(_, p)| {
-                                p.kind == PieceKind::Chess
-                                    && piece_bonds(&gd, ps, p).iter().any(|id| id == b)
-                            })
-                            .map(|(_, p)| gd.tier_of(&p.id))
-                            .collect();
-                        m.add_layers(seat, b, cap(tiers.len() as f64 * multi), require, &source);
-                    }
-                    return true;
+                    // The first listed bond's operators are counted; every listed bond gains the same.
+                    let ps = m.lineup(seat);
+                    let tiers: std::collections::BTreeSet<_> = ps
+                        .board
+                        .iter()
+                        .filter(|(_, p)| {
+                            p.kind == PieceKind::Chess
+                                && piece_bonds(&gd, ps, p)
+                                    .iter()
+                                    .any(|id| Some(&id.as_str()) == listed.first())
+                        })
+                        .map(|(_, p)| gd.tier_of(&p.id))
+                        .collect();
+                    tiers.len() as f64
                 }
                 _ => 0.,
             };
@@ -1144,8 +1144,8 @@ fn roll_garrison_equip(
                 (w > 0.).then_some((id, w))
             })
             .collect();
-        if let Some(id) = crate::waves::weighted_pick(&mut m.rng.meta, &pairs) {
-            return Some((*id).into());
+        if let Some(id) = m.weighted_id(pairs) {
+            return Some(id);
         }
     }
     m.roll_meta_pool(seat, id)
@@ -1506,18 +1506,31 @@ impl Match {
     }
 }
 
-/// Miracle (miraShip): new shop goods may make the next refresh free, whether the player refreshed or the round
-/// start replaced them.
-pub(crate) fn roll_next_refresh_free(m: &mut Match, seat: usize) {
+/// From 100 layers, 奇迹 fills the last operator slot at the shop’s tier on opening and refresh.
+pub(crate) fn settle_mira_goods(m: &mut Match, seat: usize) {
     let ps = &m.players[seat];
-    if ps.shop.free_refreshes > 0 || !ps.bonds.get("miraShip").is_some_and(|b| b.active) {
+    if !ps.bonds.get("miraShip").is_some_and(|b| b.active) {
         return;
     }
     let layers = ps.layers.get("miraShip").copied().unwrap_or(0.);
-    let record = m.gd.bond("miraShip").unwrap_or(&Value::Null);
+    let gd = m.gd.clone();
+    let record = gd.bond("miraShip").unwrap_or(&Value::Null);
+    let force = buff_params(record, "bond_layer_shop_same_tier");
+    if force["layer"].as_f64().is_some_and(|n| layers >= n)
+        && let Some(&i) = chess_slots(m, seat).last()
+    {
+        let level = m.players[seat].shop.level;
+        let frozen = m.players[seat].shop.slots[i]["frozen"].as_bool();
+        if let Some(id) = m.roll_meta_chess(seat, 6, Some(level), None, None) {
+            m.set_shop_slot(seat, i, "chess", Some(&id), None, frozen);
+        }
+    }
+    if m.players[seat].shop.free_refreshes > 0 {
+        return;
+    }
     let p = buff_params(record, "bond_refresh_shop_next_free");
     let chance = (number(&p["baseprob"]) + number(&p["prob"]) * layers).clamp(0., 1.);
-    if m.rng.meta.draw() < chance {
+    if m.chance(chance) {
         m.players[seat].shop.free_refreshes += 1;
     }
 }
@@ -1569,17 +1582,7 @@ fn bond_event(m: &mut Match, seat: usize, hook: &str, id: &str, ev: &mut Value) 
             }
         }
         ("miraShip", "onRefresh") if active.is_some() && !truthy(&ev["trigger"]) => {
-            let force = buff("bond_layer_shop_same_tier");
-            if force["layer"].as_f64().is_some_and(|n| layers >= n)
-                && let Some(&i) = chess_slots(m, seat).first()
-            {
-                let lvl = m.players[seat].shop.level;
-                let frozen = m.players[seat].shop.slots[i]["frozen"].as_bool();
-                if let Some(id) = m.roll_meta_chess(seat, 6, Some(lvl), None, None) {
-                    m.set_shop_slot(seat, i, "chess", Some(&id), None, frozen);
-                }
-            }
-            roll_next_refresh_free(m, seat);
+            settle_mira_goods(m, seat);
         }
         ("visiShip" | "miraShip", _) if catch_up && active.is_some() => {
             if let Some((key, p)) = layer_reward(&gd, id) {

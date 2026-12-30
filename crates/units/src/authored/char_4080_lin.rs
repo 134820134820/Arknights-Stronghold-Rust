@@ -1,4 +1,5 @@
 use super::*;
+use simcore_engine::engine::{Beat, Cadence};
 use serde_json::json;
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_engine::engine::{SpGainOptions, SpSource, Battle, Buff, DamageEvent, Flag};
@@ -29,7 +30,7 @@ struct Lin {
 #[derive(Debug, Default)]
 struct Shelter {
     allies: Vec<usize>,
-    elapsed: f64,
+    refresh: Beat,
 }
 
 #[derive(Debug, Default)]
@@ -137,10 +138,12 @@ fn burst(battle: &mut Battle, source: usize, holder: usize, config: Lin) {
     }
     for enemy in victims {
         if battle.actors()[enemy].is_alive() && config.burst > 0. {
-            let mut hit = DamageEvent::new(
+            let mut hit = DamageEvent::classified(
                 Some(source),
                 DamageType::Arts,
                 battle.actors()[source].attack() * config.burst,
+                DamagePath::NotApplicable,
+                AttackType::Normal,
             );
             hit.tags.extend(["talent", GLASS]);
             battle.deal_damage(enemy, hit);
@@ -192,6 +195,7 @@ fn drop_copy(battle: &mut Battle, holder: usize) {
     actor.content_mut().get_or_default::<Regrowth>().0 = None;
 }
 
+/// Ground allies keep the effect after leaving range until the skill ends.
 fn shelter_tick(battle: &mut Battle, source: usize, config: Lin) {
     let allies: Vec<_> = battle
         .actors()
@@ -203,26 +207,21 @@ fn shelter_tick(battle: &mut Battle, source: usize, config: Lin) {
                 && !ally.is_enemy()
                 && !ally.is_device()
                 && !ally.is_hidden()
+                && !ally.is_flying()
                 && !ally.flag(Flag::Isolated)
                 && battle.in_current_range(source, i))
             .then_some(i)
         })
         .collect();
-    let shelter = battle
-        .actor_mut(source)
-        .content_mut()
-        .get_or_default::<Shelter>();
-    let previous = std::mem::replace(&mut shelter.allies, allies.clone());
-    for ally in allies
-        .iter()
-        .copied()
-        .filter(|ally| !previous.contains(ally))
-    {
-        raise(battle, source, ally, config);
+    let mut held = std::mem::take(&mut battle.actor_mut(source).content_mut().get_or_default::<Shelter>().allies);
+    held.retain(|&ally| battle.actors()[ally].is_alive());
+    for ally in allies {
+        if !held.contains(&ally) {
+            held.push(ally);
+            raise(battle, source, ally, config);
+        }
     }
-    for ally in previous.into_iter().filter(|ally| !allies.contains(ally)) {
-        drop_copy(battle, ally);
-    }
+    battle.actor_mut(source).content_mut().get_or_default::<Shelter>().allies = held;
 }
 
 fn damaged(b: &mut Battle, holder: usize, event: &DamageEvent, amount: f64) {
@@ -280,7 +279,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             refill(b, source, target, config, buff);
         }
     });
-    hooks.on_damage_taken.on(0, false, |b, i, hit, _| {
+    hooks.on_damage_landing.to_kit::<Lin>(0, false, |b, i, hit, _| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Lin>().copied() else {
             return;
@@ -290,8 +289,6 @@ pub(super) fn install(hooks: &mut Hooks) {
             && c.sp > 0.
             && c.sp_chance > 0.
             && !hit.no_sp
-            && hit.kind != DamageType::Element
-            && !hit.tags.contains(&"hpLoss")
             && b.rng_draw() < c.sp_chance
         {
             b.gain_skill_points(i, c.sp, SpSource::Talent, SpGainOptions::default());
@@ -327,9 +324,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             && let Some(c) = b.actors()[i].unit_config::<Lin>().copied()
         {
             let state = b.actor_mut(i).content_mut().get_or_default::<Shelter>();
-            state.elapsed += dt;
-            if state.elapsed + 1e-9 >= 0.1 {
-                state.elapsed = 0.;
+            if state.refresh.advance(dt, Cadence::delayed(0.1)) {
                 shelter_tick(b, i, c);
             }
         }
@@ -349,7 +344,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         }
         b.actor_mut(i).remove(KEEP);
     });
-    hooks.on_attack_hit.on(0, false, |b, i, target, impact| {
+    hooks.on_attack_buffs.on(0, false, |b, i, target, impact| {
         if impact.is_skill()
             && b.actors()[target].is_alive()
             && let Some(c) = b.actors()[i]
@@ -380,7 +375,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                 }
             }
         });
-    hooks.on_damage_hit.on(0, false, |b, target, hit| {
+    hooks.on_damage_hit.from_kit::<Lin>(0, false, |b, target, hit| {
         let Some(i) = hit.source else { return };
         let Some(c) = b.actors()[i]
             .unit_config::<Lin>()

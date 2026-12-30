@@ -3,8 +3,53 @@ use super::super::*;
 const BURN_BURST: &str = "burnBurst";
 const RAMPAGE_BURST: &str = "rampageBurst";
 
-/// The unit whose damage filled the gauge. A burst's own damage only names it as original source: the burst
-/// itself has no source, so what it kills is nobody's.
+impl DamageEvent {
+    pub fn buildup(source: usize, element: &'static str, amount: f64) -> Self {
+        let mut hit = Self::classified(
+            Some(source), DamageType::Element, amount, DamagePath::NotApplicable, AttackType::None,
+        );
+        hit.element = Some(element);
+        hit
+    }
+}
+
+impl hooks::DamageOutputEvent {
+    pub fn add_element(&mut self, owner: usize, element: &'static str, ratio: f64, tag: &'static str) {
+        self.from_unit(owner, 0, false, move |b, i, j, _, _| {
+            if b.actors[j].is_enemy() {
+                b.add_element(i, j, element, ratio, vec![tag]);
+            }
+        });
+    }
+}
+
+impl hooks::DamageLandingEvent {
+    pub fn ally_element(
+        &mut self, owner: usize, kind: DamageType, element: &'static str, ratio: f64, tag: &'static str,
+        covers: impl Fn(&Battle, usize, usize, &DamageEvent) -> bool + 'static,
+    ) {
+        self.on_owned(owner, 0, false, move |b, j, hit, _| {
+            let Some(i) = hit.source else { return };
+            let a = &b.actors[owner];
+            if hit.kind == kind && i != owner && !b.actors[i].is_enemy() && b.actors[j].is_enemy()
+                && a.active && a.alive && !a.hidden && !a.spell_pending() && covers(b, i, j, hit)
+            {
+                b.add_element(owner, j, element, ratio, vec!["skill", tag]);
+            }
+        });
+    }
+}
+
+impl Battle {
+    pub fn add_element(&mut self, i: usize, j: usize, element: &'static str, ratio: f64, tags: Vec<&'static str>) {
+        if ratio > 0. {
+            let mut hit = DamageEvent::buildup(i, element, self.actors[i].attack() * ratio);
+            hit.tags = tags;
+            self.apply_gauge(j, hit);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct BurstCredit(Option<usize>);
 
@@ -12,6 +57,8 @@ struct BurstCredit(Option<usize>);
 struct Rampage {
     damage: f64,
     credit: Option<usize>,
+    /// When an ability last raised `damage`.
+    ability_tick: Option<u32>,
 }
 
 /// The element injury of one actor, per element.
@@ -20,7 +67,6 @@ pub(in crate::engine) struct Gauges {
     burn: f64,
     neural: f64,
     erosion: f64,
-    necrosis: f64,
     apoptosis: f64,
     rampage: f64,
     /// A gauge is full and its burst is being resolved.
@@ -34,21 +80,19 @@ impl Gauges {
             "apoptosis" => self.apoptosis,
             "neural" => self.neural,
             "erosion" => self.erosion,
-            "necrosis" => self.necrosis,
             "rampage" => self.rampage,
             _ => 0.,
         }
     }
 
     fn total(&self) -> f64 {
-        self.burn + self.neural + self.necrosis + self.apoptosis + self.erosion + self.rampage
+        self.burn + self.neural + self.apoptosis + self.erosion + self.rampage
     }
 
     fn largest(&self) -> f64 {
         self.burn
             .max(0.)
             .max(self.neural)
-            .max(self.necrosis)
             .max(self.apoptosis)
             .max(self.erosion)
             .max(self.rampage)
@@ -121,6 +165,7 @@ impl Battle {
             && (healer == target
                 || !((a.flag(Flag::NoHeal) && !a.heals_through(healer))
                     || a.op.as_ref().is_some_and(|c| c.profile.no_heal)))
+            && !a.heal_free_for(healer)
     }
 
     pub fn heal_element(&mut self, target: usize, amount: f64, element: Option<&str>) -> f64 {
@@ -133,7 +178,6 @@ impl Battle {
             for (name, value) in [
                 ("burn", &mut g.burn),
                 ("neural", &mut g.neural),
-                ("necrosis", &mut g.necrosis),
                 ("apoptosis", &mut g.apoptosis),
                 ("erosion", &mut g.erosion),
                 ("rampage", &mut g.rampage),
@@ -179,12 +223,7 @@ impl Battle {
                 .iter_mut()
                 .find(|f| f.seq == seq)
             {
-                lock.ticker = Some(BuffTicker {
-                    interval: 1.,
-                    acc: 1. - dt,
-                    data: 0.,
-                    tick: Self::apoptosis_tick,
-                });
+                lock.ticker = Some(Cadence::new(1., First::After(dt)).ticker(0., Self::apoptosis_tick));
             }
         });
         self.actors[target].put(lock);
@@ -209,65 +248,29 @@ impl Battle {
             }
             (DamageType::Arts, 100.)
         };
-        let mut d = DamageEvent::new(None, kind, amount);
+        let mut d = DamageEvent::classified(None, kind, amount, DamagePath::NotApplicable, AttackType::Buff);
         d.credit = self.actors[target]
             .content
             .get::<BurstCredit>()
             .and_then(|c| c.0);
         d.element = Some("apoptosis");
-        d.attack_type = AttackType::Buff;
         d.tags = vec!["burst", "apoptosis", "dot"];
         d.no_sp = true;
         self.deal_damage(target, d);
     }
 
-    fn necrosis_burst(&mut self, target: usize, credit: Option<usize>) {
-        // Necrosis burst: ATK -20% and 100 damage per second for 12 s, with the gauge locked meanwhile.
-        let mut lock = Buff::new("necrosisBurst", json!({"atkMul": 0.8}));
-        lock.flags = json!({"burstLock": true});
-        lock.left = 12.;
-        lock.ticker = Some(BuffTicker {
-            interval: 1.,
-            acc: 0.,
-            data: 100., // Damage per second.
-            tick: Self::necrosis_tick,
-        });
-        self.actors[target]
-            .fields
-            .content
-            .insert(BurstCredit(credit));
-        self.actors[target].put(lock);
-    }
-
-    fn necrosis_tick(&mut self, target: usize, buff: &Buff) {
-        let Some(ticker) = buff.ticker else { return };
-        let mut damage = DamageEvent::new(None, DamageType::True, ticker.data);
-        damage.credit = self.actors[target]
-            .content
-            .get::<BurstCredit>()
-            .and_then(|c| c.0);
-        damage.attack_type = AttackType::Buff;
-        damage.tags = vec!["burst", "necrosis"];
-        self.deal_damage(target, damage);
-    }
-
-    // The rampage burst: attack speed up and true damage every second for 15 s, during which the gauge is locked.
     fn rampage_burst(&mut self, target: usize, credit: Option<usize>) {
         let enemy = self.actors[target].is_enemy_entity();
         let mut lock = Buff::new(RAMPAGE_BURST, json!({"aspd": if enemy {20} else {50}}));
         lock.flags = json!({"burstLock": true});
         lock.left = 15.;
-        lock.ticker = Some(BuffTicker {
-            interval: 1.,
-            acc: 0.,
-            data: 0.,
-            tick: Self::rampage_tick,
-        });
+        lock.ticker = Some(Cadence::delayed(1.).ticker(0., Self::rampage_tick));
         let actor = &mut self.actors[target];
         let install = !enemy && actor.content.get::<Rampage>().is_none();
         actor.fields.content.insert(Rampage {
             damage: if enemy { 160. } else { 100. },
             credit,
+            ability_tick: None,
         });
         actor.put(lock);
         // Attack volleys and active casts count as the ability events.
@@ -280,9 +283,9 @@ impl Battle {
                     }
                 });
             self.hooks_mut()
-                .on_skill_start
-                .on_owned(target, 0, false, |b, i, _| {
-                    if b.hook_owner() == Some(i) {
+                .on_skill_spell
+                .on_owned(target, 0, false, |b, i, skill| {
+                    if b.hook_owner() == Some(i) && !skill.cast_event_only {
                         b.rampage_ability(i);
                     }
                 });
@@ -290,9 +293,13 @@ impl Battle {
     }
 
     fn rampage_ability(&mut self, i: usize) {
+        let tick = self.tick;
         let a = &mut self.actors[i];
         if !a.is_enemy_entity() && a.in_rampage_burst() {
-            if let Some(state) = a.fields.content.get_mut::<Rampage>() {
+            // a skill's spell that is itself an attack is one ability
+            if let Some(state) = a.fields.content.get_mut::<Rampage>()
+                && state.ability_tick.replace(tick) != Some(tick)
+            {
                 state.damage = (state.damage + 50.).min(600.);
             }
         }
@@ -308,15 +315,21 @@ impl Battle {
         // On an enemy the rampage burst is elemental damage over time and gives no SP. On an operator it is
         // plain true damage: it charges 受击 SP and does not count as damage over time.
         let mut damage = if enemy {
-            let mut damage = DamageEvent::new(None, DamageType::Elemental, state.damage);
+            let mut damage = DamageEvent::classified(
+                None, DamageType::Elemental, state.damage,
+                DamagePath::NotApplicable,
+                AttackType::Buff,
+            );
             damage.element = Some("rampage");
-            damage.attack_type = AttackType::Buff;
             damage.tags = vec!["burst", "rampage", "dot"];
             damage.no_sp = true;
             damage
         } else {
-            let mut damage = DamageEvent::new(None, DamageType::True, state.damage);
-            damage.attack_type = AttackType::Normal;
+            let mut damage = DamageEvent::classified(
+                None, DamageType::True, state.damage,
+                DamagePath::NotApplicable,
+                AttackType::Normal,
+            );
             damage.tags = vec!["burst", "rampage"];
             damage
         };
@@ -357,7 +370,7 @@ impl Battle {
         let Some(element) = event.element else { return };
         if !matches!(
             element,
-            "burn" | "neural" | "apoptosis" | "erosion" | "necrosis" | "rampage"
+            "burn" | "neural" | "apoptosis" | "erosion" | "rampage"
         ) {
             self.fault
                 .get_or_insert_with(|| format!("unsupported element gauge {element}"));
@@ -406,7 +419,6 @@ impl Battle {
                 "apoptosis" => &mut g.apoptosis,
                 "neural" => &mut g.neural,
                 "erosion" => &mut g.erosion,
-                "necrosis" => &mut g.necrosis,
                 "rampage" => &mut g.rampage,
                 _ => &mut g.burn,
             } = fill;
@@ -432,8 +444,6 @@ impl Battle {
             self.rampage_burst(target, event.credit);
         } else if self.actors[target].alive && element == "apoptosis" {
             self.apoptosis_burst(target, event.credit);
-        } else if self.actors[target].alive && element == "necrosis" {
-            self.necrosis_burst(target, event.credit);
         } else if self.actors[target].alive {
             let enemy = self.actors[target].is_enemy_entity();
             let mut lock = match element {
@@ -475,7 +485,7 @@ impl Battle {
                 (_, false) => (DamageType::Arts, 1200.),
             };
             if self.actors[target].alive {
-                let mut hit = DamageEvent::new(None, kind, damage);
+                let mut hit = element_burst(element, enemy, kind, damage);
                 hit.credit = event.credit;
                 hit.tags = vec!["burst", element];
                 hit.element = Some(element);
@@ -496,14 +506,40 @@ fn element_priority_uses_the_largest_healable_gauge() {
     let g = &mut a.gauges;
     g.neural = 3.;
     g.erosion = 4.;
-    g.necrosis = 5.;
     g.apoptosis = 6.;
     g.rampage = 7.;
-    assert_eq!(a.element_total(), 27.);
+    assert_eq!(a.element_total(), 22.);
     assert_eq!(a.healable_element_injury(), 7.);
     a.gauges.pending = true;
     assert_eq!(a.largest_gauge(), 7.);
     assert_eq!(a.healable_element_injury(), 0.);
     a.reset_element_gauges();
     assert_eq!(a.element_total(), 0.);
+}
+
+fn element_burst(element: &str, enemy: bool, kind: DamageType, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        None,
+        kind,
+        amount,
+        DamagePath::NotApplicable,
+        if element == "neural" && !enemy {
+            AttackType::None
+        } else {
+            AttackType::Normal
+        },
+    )
+}
+
+#[test]
+fn element_burst_classification() {
+    let hit = element_burst("neural", false, DamageType::True, 10.);
+    assert_eq!(
+        (hit.path, hit.attack_type),
+        (DamagePath::NotApplicable, AttackType::None),
+    );
+    let enemy = element_burst("neural", true, DamageType::Elemental, 10.);
+    assert_eq!(enemy.attack_type, AttackType::Normal);
+    let fire = element_burst("burn", false, DamageType::Arts, 10.);
+    assert_eq!(fire.attack_type, AttackType::Normal);
 }

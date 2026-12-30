@@ -1,10 +1,11 @@
 use super::*;
-use simcore_engine::engine::StatusEvent;
+use simcore_engine::engine::{Grant, StatusEvent};
 use simcore_model::combat::Status;
 
 #[derive(Debug, Clone, Copy)]
 struct Riot {
     unit: usize,
+    triggered: bool,
     probability: f64,
     duration: f64,
 }
@@ -12,8 +13,11 @@ struct Riot {
 #[derive(Debug, Default)]
 struct Copying(bool);
 
+const ABILITY: &str = "act3autochess_equip_acarm145_ability";
+const ENEMY: &str = "act3autochess_equip_acarm145_buff[enemy]";
+
 pub(super) fn apply(unit: usize, _: &str, key: &str, p: &Value, effects: &mut PlayerEffects) {
-    if key != "act3autochess_equip_acarm145_ability" {
+    if key != ABILITY {
         return;
     }
     let probability = number(&p["prob"]).unwrap_or(0.);
@@ -21,6 +25,7 @@ pub(super) fn apply(unit: usize, _: &str, key: &str, p: &Value, effects: &mut Pl
     if probability > 0. && duration > 0. {
         effects.add_seat_hook(Riot {
             unit,
+            triggered: false,
             probability,
             duration,
         });
@@ -47,7 +52,64 @@ fn passed_as(status: Status) -> Option<Status> {
 /// affected enemy, excluding that enemy itself.
 const RADIUS: f64 = 1.;
 
+/// The first carrier to start a skill spreads statuses until that skill ends.
+fn refresh(b: &mut Battle, unit: usize) {
+    let carrier = &b.actors()[unit];
+    let active = carrier.alive && !carrier.hidden && crate::skill_running(carrier)
+        && worn(b, unit).is_some();
+    b.lease_strongest(
+        0..b.actors().len(), ENEMY, unit, Grant::unranked(1.),
+        |b, j| active && crate::located_enemy(&b.actors()[j]),
+        |_, _| Value::Null,
+    );
+}
+
+fn worn(b: &Battle, unit: usize) -> Option<Riot> {
+    let (effects, local) = b.owner_effects(unit)?;
+    effects.seat_hooks::<Riot>().iter().copied().find(|riot| riot.unit == local && riot.triggered)
+}
+
+fn skill_changed(b: &mut Battle, unit: usize) {
+    let Some((effects, local)) = b.owner_effects(unit) else { return };
+    if !effects.seat_hooks::<Riot>().iter().any(|riot| riot.unit == local) {
+        return;
+    }
+    let running = crate::skill_running(&b.actors()[unit]);
+    let seat = b.field_slot(unit);
+    for riot in b.field_effects_mut(seat).seat_hooks_mut::<Riot>() {
+        if riot.unit == local {
+            riot.triggered = running;
+        }
+    }
+    refresh(b, unit);
+}
+
+fn cover(b: &mut Battle, unit: usize, scope: &shadow::ItemScope) {
+    scope.hold(b, unit, move |b, _| refresh(b, unit));
+}
+
+pub(super) fn start(b: &mut Battle, landing: Landing) {
+    for (unit, _) in landing.items::<Riot>(b, |riot| riot.unit) {
+        cover(b, unit, &shadow::ItemScope::default());
+    }
+}
+
+pub(super) fn lend(b: &mut Battle, unit: usize, _: &str, _: &Value, scope: &shadow::ItemScope) {
+    cover(b, unit, scope);
+    scope.on_dispose(move |b| {
+        if worn(b, unit).is_none() {
+            for j in 0..b.actors().len() {
+                b.withdraw_strongest(j, ENEMY, unit);
+            }
+        }
+    });
+}
+
 pub(super) fn install(hooks: &mut Hooks) {
+    hooks.on_effect_setup.on(0, true, |b| start(b, Landing::Opening));
+    // The next status in the same frame uses the updated queue.
+    hooks.on_skill_open.on(0, false, |b, unit, _| skill_changed(b, unit));
+    hooks.on_skill_end.on(0, false, |b, unit, _| skill_changed(b, unit));
     hooks
         .on_status_applied
         .on(0, false, |b, source, victim, event, entered| {
@@ -63,37 +125,20 @@ pub(super) fn install(hooks: &mut Hooks) {
             let Some(passed) = passed_as(event.status) else {
                 return;
             };
-            let carriers: Vec<_> = b
-                .player_effect_rosters()
-                .flat_map(|(effects, roster)| {
-                    effects
-                        .seat_hooks::<Riot>()
-                        .iter()
-                        .copied()
-                        .map(move |mut riot| {
-                            riot.unit += roster.start;
-                            riot
-                        })
-                })
-                .collect();
-            for Riot {
-                unit,
-                probability,
-                duration,
-            } in carriers
+            // Only a status inflicted by a carrier can spread, and only on an enemy whose buff is that carrier's.
+            let Some(unit) = source.filter(|&unit| crate::skill_running(&b.actors()[unit])) else {
+                return;
+            };
+            let carrier = &b.actors()[unit];
+            if !carrier.alive
+                || carrier.hidden
+                || b.actors()[victim].buff(ENEMY).is_none_or(|buff| buff.source != Some(unit))
             {
-                let carrier = &b.actors()[unit];
-                // Only a status inflicted by this carrier can spread.
-                if source != Some(unit)
-                    || !carrier.alive
-                    || carrier.hidden
-                    || !carrier.active
-                    || !b.body_in_current_range(unit, victim)
-                {
-                    continue;
-                }
+                return;
+            }
+            if let Some(Riot { probability, duration, .. }) = worn(b, unit) {
                 if probability < 1. && b.rng_draw() >= probability {
-                    continue;
+                    return;
                 }
                 let (x, y) = b.actors()[victim].position();
                 // The affected enemy spreads the status to its own side.
@@ -103,7 +148,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                     .iter()
                     .enumerate()
                     .filter(|&(j, a)| {
-                        j != victim && crate::located_enemy(a) && a.body_near(x, y, RADIUS)
+                        j != victim && crate::located_enemy(a) && a.centre_in_circle(x, y, RADIUS)
                     })
                     .map(|(j, _)| j)
                     .collect();

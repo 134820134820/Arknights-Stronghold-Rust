@@ -1,3 +1,4 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -72,14 +73,7 @@ pub(super) fn configure(
         push_mod(&mut skill.mods, "aspd", n(bb, "attack_speed", 0.));
     }
     // S2's first cast uses the normal finite clock; later casts keep it infinite.
-    for talent in &mut unit.talents {
-        if let Talent::Permanent { key, mods } = talent
-            && key == "trait:stalker"
-        {
-            // His base stats already carry the trait's reduced taunt.
-            mods.retain(|(attr, _)| attr != "taunt");
-        }
-    }
+
     unit.kit_config = Some(std::sync::Arc::new(Kingdom {
         skill: id,
         sluggish: n(bb, "sluggish", 0.),
@@ -99,27 +93,15 @@ fn up(a: &Actor) -> bool {
     a.alive && !a.hidden
 }
 
-fn providers(b: &Battle) -> impl Iterator<Item = (usize, &Kingdom)> {
-    b.actors()
-        .iter()
-        .enumerate()
-        .filter_map(|(i, a)| a.unit_config::<Kingdom>().filter(|_| up(a)).map(|c| (i, c)))
+fn tiles(b: &Battle, unit: usize) -> Vec<Tile> {
+    b.range_tiles_of(unit).collect()
 }
 
-fn tiles(b: &Battle) -> Vec<Tile> {
-    let mut tiles = Vec::new();
-    for (unit, _) in providers(b) {
-        for tile in b.range_tiles_of(unit) {
-            if !tiles.contains(&tile) {
-                tiles.push(tile);
-            }
-        }
-    }
-    tiles
+fn foes_on_domain(b: &Battle, unit: usize) -> Vec<usize> {
+    b.enemies_on_tiles(&tiles(b, unit), TileCoverage::Occupied, false)
 }
 
-// Reads current positions, so it is also right in the middle of enemy movement.
-fn foes_now(b: &Battle, tiles: &[Tile], allow_flying: bool) -> Vec<usize> {
+fn foes_now(b: &Battle, tiles: &[Tile]) -> Vec<usize> {
     b.actors()
         .iter()
         .enumerate()
@@ -129,16 +111,16 @@ fn foes_now(b: &Battle, tiles: &[Tile], allow_flying: bool) -> Vec<usize> {
                 && !a.flag(Flag::Untargetable)
                 && !a.flag(Flag::Sleep)
                 && !a.stealthed()
-                && (allow_flying || !a.is_flying())
+                && !a.is_flying()
                 && a.body_tiles().any(|tile| tiles.contains(&tile)))
             .then_some(i)
         })
         .collect()
 }
 
-fn strike(b: &mut Battle, source: usize, target: usize, amount: f64, tag: &'static str) {
+fn strike(b: &mut Battle, source: usize, target: usize, amount: f64, tag: &'static str, path: DamagePath) {
     let skill = tag == SPREAD_TAG;
-    let mut hit = DamageEvent::new(
+    let mut hit = DamageEvent::classified(
         Some(source),
         if skill {
             DamageType::Phys
@@ -146,6 +128,8 @@ fn strike(b: &mut Battle, source: usize, target: usize, amount: f64, tag: &'stat
             DamageType::Arts
         },
         amount,
+        path,
+        AttackType::Normal,
     );
     hit.is_skill = skill;
     hit.tags = vec![if skill { "skill" } else { "talent" }, tag];
@@ -204,14 +188,14 @@ fn spread(b: &mut Battle, _: usize, buff: &Buff, hit: &DamageEvent, _: f64, _: b
         b.set_extra_range(unit, range);
     }
     if c.spread_scale > 0. {
-        // The spread hits ground enemies only.
-        for target in foes_now(b, &footprint, false) {
+        for target in foes_now(b, &footprint) {
             strike(
                 b,
                 unit,
                 target,
                 b.actors()[unit].attack() * c.spread_scale,
                 SPREAD_TAG,
+                DamagePath::Melee,
             );
         }
     }
@@ -223,7 +207,7 @@ fn halt_key(unit: usize) -> String {
 
 fn halt(b: &mut Battle, unit: usize, duration: f64) {
     let key = halt_key(unit);
-    for target in b.enemies_on_tiles(&tiles(b), TileCoverage::Occupied, true) {
+    for target in foes_on_domain(b, unit) {
         if b.actors()[target].buffs().iter().any(|f| f.key == key) {
             continue;
         }
@@ -244,7 +228,7 @@ fn guard_key(unit: usize) -> String {
 fn guard(b: &mut Battle, unit: usize) {
     let a = &b.actors()[unit];
     let on = up(a) && a.active;
-    let domain = if on { tiles(b) } else { Default::default() };
+    let domain = if on { tiles(b, unit) } else { Default::default() };
     let key = guard_key(unit);
     let all = 0..b.actors().len();
     b.lease_aura(
@@ -279,29 +263,21 @@ pub(super) fn install(h: &mut Hooks) {
         // value of those on the field.
         b.hooks_mut().on_tick.watch(unit, Watch::ANYONE, |b, _| {
             let Some(unit) = b.hook_owner() else { return };
-            let on = up(&b.actors()[unit]);
-            if on {
+            if up(&b.actors()[unit]) {
                 cache_leave(b, unit);
+                return;
             }
-            let providers: Vec<_> = providers(b).map(|(i, c)| (i, c.aspd_cut)).collect();
-            let cut = providers.iter().map(|(_, c)| *c).fold(0., f64::max);
-            let holds = on && cut > 0. && providers.first().is_some_and(|p| p.0 == unit);
-            let foes = if holds {
-                b.enemies_on_tiles(&tiles(b), TileCoverage::Occupied, false)
-            } else {
-                Vec::new()
-            };
-            b.lease_on(&foes, COLLAPSE, unit, cut, || json!({"aspd":-cut}));
+            for target in 0..b.actors().len() {
+                if b.actors()[target].buffs().iter().any(|f| f.key == COLLAPSE) {
+                    b.withdraw_strongest(target, COLLAPSE, unit);
+                }
+            }
         });
         if c.slow < 0. {
             // a scaler of the final value all of them share
             b.hold_aura_on(unit, Watch::ANYONE, move |b| {
-                let foes = if up(&b.actors()[unit]) {
-                    let range: Vec<_> = b.range_tiles_of(unit).collect();
-                    b.enemies_on_tiles(&range, TileCoverage::Collider, true)
-                } else {
-                    Vec::new()
-                };
+                let on = up(&b.actors()[unit]);
+                let foes = b.aura_foes(unit, "dminon:ambx", on, |e| !e.is_target_free() && !e.is_flying());
                 b.lease_on(&foes, "dminon:ambx", unit, Grant::unranked(c.slow), || {
                     json!({"moveMul": (1. + c.slow).max(0.)})
                 });
@@ -323,7 +299,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let deployment = a.deployment();
-        b.every_owned_effect(unit, 1., false, move |b| {
+        b.schedule_periodic(Cadence::immediate(1.), Some(unit), move |b| {
             let a = &b.actors()[unit];
             if !a.alive || a.deployment() != deployment {
                 return false;
@@ -332,8 +308,12 @@ pub(super) fn install(h: &mut Hooks) {
                 return true;
             }
             let amount = a.attack() * c.collapse;
-            for target in b.enemies_on_tiles(&tiles(b), TileCoverage::Occupied, false) {
-                strike(b, unit, target, amount, COLLAPSE);
+            for target in foes_on_domain(b, unit) {
+                strike(b, unit, target, amount, COLLAPSE, DamagePath::Melee);
+                if c.aspd_cut > 0. {
+                    // This frame still counts down on it.
+                    b.apply_strongest(target, COLLAPSE, 1. + b.dt(), c.aspd_cut, json!({"aspd": -c.aspd_cut}), Some(unit));
+                }
             }
             true
         });
@@ -374,44 +354,22 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_damage_hit
         .on(NO_DODGE_PRIORITY, false, |b, target, hit| {
-            use DamageCancellation::{Block, Dodge, Miss};
             let enemy = &b.actors()[target];
             if !enemy.is_enemy()
+                || enemy.is_flying()
                 || !matches!(hit.kind, DamageType::Phys | DamageType::Arts)
-                || hit.ignored_cancellations.contains(&Dodge)
-                || !providers(b).any(|(i, c)| c.skill == S2 && b.actors()[i].active)
+                || hit.ignored_cancellations.contains(&DamageCancellation::Dodge)
+                || !b.actors().iter().enumerate().any(|(i, a)| {
+                    a.active
+                        && up(a)
+                        && a.unit_config::<Kingdom>().is_some_and(|c| c.skill == S2)
+                        && b.range_tiles_of(i).any(|p| enemy.body_tiles().any(|tile| tile == p))
+                })
             {
                 return;
             }
-            let domain = tiles(b);
-            if !enemy.body_tiles().any(|tile| domain.contains(&tile)) {
-                return;
-            }
-            hit.ignored_cancellations = match (
-                hit.ignored_cancellations.contains(&Block),
-                hit.ignored_cancellations.contains(&Miss),
-            ) {
-                (false, false) => &[Dodge],
-                (true, false) => &[Block, Dodge],
-                (false, true) => &[Miss, Dodge],
-                (true, true) => &[Block, Miss, Dodge],
-            };
+            hit.ignore_dodge();
         });
-    h.on_before_attack.on(0, false, |b, unit, targets, _, _| {
-        if !b.actors()[unit].active
-            || !b.actors()[unit]
-                .unit_config::<Kingdom>()
-                .is_some_and(|c| c.skill == S3)
-            || providers(b).count() < 2
-        {
-            return;
-        }
-        for target in b.enemies_on_tiles(&tiles(b), TileCoverage::Occupied, false) {
-            if !targets.contains(&target) {
-                targets.push(target);
-            }
-        }
-    });
     h.on_before_skill_cleanup.on(0, false, |b, unit| {
         let Some(c) = b.actors()[unit].unit_config::<Kingdom>() else {
             return;
@@ -449,24 +407,19 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = a.unit_config::<Kingdom>().copied() else {
             return;
         };
-        let (atk, mut area) = a
+        let (atk, area) = a
             .content()
             .get::<Field>()
             .and_then(|f| f.leave.as_ref())
             .filter(|(seq, _, _)| *seq == a.deployment())
             .map_or_else(
-                || (a.attack(), b.range_tiles_of(unit).collect()),
+                || (a.attack(), tiles(b, unit)),
                 |(_, atk, tiles)| (*atk, tiles.clone()),
             );
-        for tile in tiles(b) {
-            if !area.contains(&tile) {
-                area.push(tile);
-            }
-        }
         let boundary = move |b: &mut Battle| {
-            for target in foes_now(b, &area, false) {
+            for target in foes_now(b, &area) {
                 if c.boundary > 0. {
-                    strike(b, unit, target, atk * c.boundary, BOUNDARY_TAG);
+                    strike(b, unit, target, atk * c.boundary, BOUNDARY_TAG, DamagePath::NotApplicable);
                 }
                 if c.stun > 0. && b.actors()[target].alive {
                     b.status(unit, target, Status::Stun, c.stun);

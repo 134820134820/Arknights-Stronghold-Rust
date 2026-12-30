@@ -1,5 +1,6 @@
+use simcore_engine::engine::Cadence;
 use super::*;
-use simcore_engine::engine::{AttackPath, Battle, Buff, BuffTicker, DamageEvent};
+use simcore_engine::engine::{Battle, Buff, DamageEvent};
 
 pub(super) const SKILLS: &[&str] = &["skchr_liesel_1", "skchr_liesel_2"];
 const SPLASH: f64 = 1.7;
@@ -87,8 +88,7 @@ fn fire(b: &mut Battle, i: usize, cfg: Liesel, shot: usize) {
     let locks = &mut b.actor_mut(primary).content_mut().get_or_default::<CastLocks>().0;
     locks.retain(|&(source, until)| source != i && until > now + 1e-9);
     locks.push((i, now + EXCLUDE));
-    // S2's shot follows its target and hits only when it stops, at the end of its flight.
-    b.after_projectile(BOLTS[shot], i, LIFE[shot], false, move |b| {
+    b.after_bound_projectile(BOLTS[shot], i, LIFE[shot], false, move |b| {
         let targets = b.foes_overlapping_circle(b.actors()[primary].position(), SPLASH);
         let boost = cfg
             .boost
@@ -100,10 +100,12 @@ fn fire(b: &mut Battle, i: usize, cfg: Liesel, shot: usize) {
             if !b.actors()[j].alive {
                 continue;
             }
-            // A normal ranged hit on every target in the circle.
-            let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
+            let mut hit = DamageEvent::classified(
+                Some(i), DamageType::Arts, amount,
+                DamagePath::Ranged,
+                AttackType::Normal,
+            );
             hit.tags = vec!["liesel:cast"];
-            hit.path = Some(AttackPath::Ranged);
             if j != primary {
                 hit.off_target = true;
             }
@@ -130,12 +132,7 @@ fn dot(b: &mut Battle, i: usize, j: usize, amount: f64, duration: f64) {
         let mut buff = Buff::new(&key, Value::Null);
         buff.left = duration;
         buff.source = Some(i);
-        buff.ticker = Some(BuffTicker {
-            interval: DOT_INTERVAL,
-            acc: 0.,
-            data: amount,
-            tick: dot_tick,
-        });
+        buff.ticker = Some(Cadence::delayed(DOT_INTERVAL).ticker(amount, dot_tick));
         target.put(buff);
     }
 }
@@ -143,7 +140,11 @@ fn dot(b: &mut Battle, i: usize, j: usize, amount: f64, duration: f64) {
 /// Arts damage, fixed when the effect was applied.
 fn dot_tick(b: &mut Battle, j: usize, buff: &Buff) {
     let Some(amount) = buff.ticker.as_ref().map(|t| t.data) else { return };
-    let mut dot = DamageEvent::sourceless(DamageType::Arts, amount, buff.source, buff.source);
+    let mut dot = DamageEvent::classified_sourceless(
+        DamageType::Arts, amount, buff.source, buff.source,
+        DamagePath::Ranged,
+        AttackType::Buff,
+    );
     dot.tags = vec!["liesel:dot", "dot"];
     b.deal_damage(j, dot);
 }
@@ -176,11 +177,8 @@ fn install_talent(b: &mut Battle, i: usize) {
                 .get_or_default::<AttackBoost>()
                 .0 = boost;
         });
-    h.on_damage_hit.on_owned(i, 0, false, |b, _, hit| {
-        if let Some(i) = hit
-            .source
-            .filter(|&i| hit.is_attack && b.hook_owner() == Some(i))
-        {
+    h.on_damage_hit.from_unit(i, 0, false, |b, i, _, hit| {
+        if hit.is_attack() {
             let actor = &b.actors()[i];
             if actor
                 .content

@@ -1,6 +1,8 @@
 use super::*;
 use simcore_engine::engine::Battle;
 
+const AURA: &str = "acarm136";
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FirstAid {
     pub(super) unit: usize,
@@ -32,20 +34,25 @@ impl FirstAid {
 
     pub(super) fn start(self, battle: &mut Battle, scope: &shadow::ItemScope) {
         let kit = self;
+        scope.hold(battle, kit.unit, move |battle, _| {
+            let on = battle.actors()[kit.unit].alive;
+            battle.aura_allies(kit.unit, AURA, on, |b, j| {
+                let (carrier, ally) = (&b.actors()[kit.unit], &b.actors()[j]);
+                ally.is_operator() && ally.field_seat() == carrier.field_seat() && b.in_current_range(kit.unit, j)
+            });
+        });
         let seen = std::cell::RefCell::new(HashSet::new());
         // The recipient is checked as soon as damage or healing is applied, before the next hit.
         let hook = battle.hooks_mut().on_modifier_applied.on(
             0,
             false,
             move |battle, _, _, target, _, _| {
-                let carrier = &battle.actors()[kit.unit];
                 let ally = &battle.actors()[target];
-                if !carrier.alive
+                if !battle.actors()[kit.unit].alive
+                    || !ally.alive
                     || ally.hp() <= 0.
                     || ally.hp_ratio() >= kit.threshold
-                    || ally.field_seat() != carrier.field_seat()
-                    || !battle.deployment_members(false).any(|(i, _)| i == target)
-                    || !battle.in_current_range(kit.unit, target)
+                    || !battle.in_aura(kit.unit, AURA, target)
                 {
                     return;
                 }
@@ -56,6 +63,9 @@ impl FirstAid {
                 battle.heal(kit.unit, target, ally.max_hp() * kit.ratio, false);
             },
         );
-        scope.on_dispose(move |_| hook.remove());
+        scope.on_dispose(move |battle| {
+            hook.remove();
+            battle.aura_allies(kit.unit, AURA, false, |_, _| false);
+        });
     }
 }

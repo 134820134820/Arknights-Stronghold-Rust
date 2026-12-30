@@ -9,20 +9,145 @@ struct Projection {
     random: BTreeSet<String>,
     checks: Vec<String>,
     uncertain_layers: BTreeSet<String>,
-    // Waiting positions out of sight whose random content differs by roll.
     unseen: BTreeSet<usize>,
-    // State that no later view shows and that differs by roll.
     hidden: BTreeSet<String>,
     // The action drew from any random stream.
     rolled: bool,
 }
 
 const ROLL_SAMPLES: u32 = 16;
-// Rolls tried to reproduce the view that confirms an action.
+// Rolls tried until a wanted piece comes. The rule can draw something else first, such as the bond it is from.
+const DRAW_SAMPLES: u32 = 6;
 const MATCH_SAMPLES: u32 = 160;
 
-// The part of a seat that no view shows. After a confirmed action it comes from a roll that agrees with the view.
-fn hidden(ps: &PlayerState) -> Value {
+/// Sample possible outcomes, including draws that can trigger merges or special effects.
+pub(super) fn rolls(
+    base: &Match,
+    seat: usize,
+    play: impl Fn(Match) -> Result<Match, String>,
+) -> Result<Vec<Match>, String> {
+    let roll = |seed, wanted| {
+        let mut start = base.clone();
+        if let Some(ids) = wanted {
+            start.probe_candidates(ids);
+        }
+        probe_roll(start, seed, &play)
+    };
+    let mut out = vec![roll(1, None)?];
+    let (now, start) = (&out[0].rng, MatchRng::new(1));
+    let drawn = now.meta.0 != start.meta.0 || now.draft.0 != start.draft.0 || now.setup.0 != start.setup.0;
+    for seed in 2..=if drawn { ROLL_SAMPLES } else { 3 } {
+        out.push(roll(seed, None)?);
+    }
+    if drawn {
+        for seed in 1..=ROLL_SAMPLES / 2 {
+            out.push(roll(seed, Some(BTreeSet::new()))?);
+        }
+        let old: BTreeSet<_> = base.players[seat].all_chess().iter().map(|p| p.uid).collect();
+        let gained = |game: &Match| game.players[seat].all_chess().iter().filter(|p| !old.contains(&p.uid)).count();
+        let operators = out.iter().map(gained).max().unwrap_or(0);
+        let mut eventful = base.eventful_draws(seat, operators);
+        eventful.extend(out[0].eventful_draws(seat, operators));
+        let gear: Vec<_> = eventful.iter().filter(|id| base.gd.item(id).is_some()).cloned().collect();
+        for id in eventful {
+            let wanted = BTreeSet::from([id.clone()]);
+            for seed in 1..=DRAW_SAMPLES {
+                let game = roll(seed, Some(wanted.clone()))?;
+                let parts = game.new_parts(seat, base);
+                out.push(game);
+                if !parts.contains(&id) {
+                    continue;
+                }
+                if base.gd.item(&id).is_none() {
+                    for item in &gear {
+                        if !parts.contains(item) {
+                            out.push(roll(seed, Some(BTreeSet::from([id.clone(), item.clone()])))?);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn matching(
+    seat: usize,
+    hidden_varies: bool,
+    sample: impl Fn(u32) -> Result<Option<Match>, String>,
+    reproduces: impl Fn(&Value) -> bool,
+    misses: &mut Vec<Value>,
+) -> Result<Option<(Match, Value, BTreeSet<String>)>, String> {
+    let mut found: Option<(Value, Match, Value)> = None;
+    let mut ambiguous = BTreeSet::new();
+    for seed in 1..=MATCH_SAMPLES {
+        if found.is_some() && (!hidden_varies || seed > ROLL_SAMPLES) {
+            break;
+        }
+        let Some(game) = sample(seed)? else {
+            continue;
+        };
+        let frame = decision::after_action(&game, seat)?;
+        if !reproduces(&frame) {
+            misses.push(frame);
+            continue;
+        }
+        let print = hidden(&game.players[seat]);
+        if let Some((first, _, _)) = &found {
+            varied(first, &print, "/hidden", &mut ambiguous);
+        } else {
+            found = Some((print, game, frame));
+        }
+    }
+    if found.is_some() {
+        misses.clear();
+    }
+    Ok(found.map(|(_, game, frame)| (game, frame, ambiguous)))
+}
+
+pub(super) fn rest_context(mut open: BTreeSet<String>) -> BTreeSet<String> {
+    open.extend(["/self/shop/slots", "/self/shop/offer", "/self/command/usable"].map(String::from));
+    open
+}
+
+pub(super) fn match_rest(
+    seat: usize,
+    hidden_varies: bool,
+    sample: impl Fn(u32) -> Result<Option<Match>, String>,
+    view: &Value,
+    mut open: BTreeSet<String>,
+    rolls: &mut Vec<Value>,
+) -> Result<Option<(Match, Value, BTreeSet<String>)>, String> {
+    for area in gear::AREAS {
+        open.remove(area);
+    }
+    matching(seat, hidden_varies, sample, |frame| compare(frame, view, &open).is_empty(), rolls)
+}
+
+fn probe_roll(
+    mut base: Match,
+    seed: u32,
+    play: impl Fn(Match) -> Result<Match, String>,
+) -> Result<Match, String> {
+    base.rng = MatchRng::new(seed);
+    let mut game = play(base)?;
+    game.probe_draws(None);
+    Ok(game)
+}
+
+pub(super) fn roll_toward(
+    mut base: Match,
+    seed: u32,
+    arrivals: &BTreeSet<String>,
+    play: impl Fn(Match) -> Result<Match, String>,
+) -> Result<Match, String> {
+    base.probe_draws(seed.is_multiple_of(2).then(|| arrivals.clone()));
+    probe_roll(base, seed, play)
+}
+
+// Recover hidden state from a sample consistent with the observed transition.
+pub(super) fn hidden(ps: &PlayerState) -> Value {
     let mut ps = ps.clone();
     ps.lp = 0.;
     ps.funds = 0.;
@@ -51,6 +176,7 @@ fn hidden(ps: &PlayerState) -> Value {
 }
 
 const VISIBLE: &[&str] = &[
+    "/teamLp",
     "/self/lp",
     "/self/funds",
     "/self/strategy",
@@ -91,7 +217,7 @@ fn slots(page: &Value) -> Value {
         })
         .collect()
 }
-// The slot a shop upgrade adds may appear at the left edge. Accept exactly that shift.
+// Allow a new vacancy at the left edge when the rest of the stock shifts as a group.
 fn left_vacancy(old: &Value, predicted: &Value, seen: &Value) -> bool {
     let (Some(old), Some(want), Some(got)) =
         (old.as_array(), predicted.as_array(), seen.as_array())
@@ -124,7 +250,7 @@ fn shop_expansion_preserves_every_existing_slot() {
     assert!(!left_vacancy(&want, &want, &json!([null, 1, null, 2, 3])));
 }
 
-// Keep the position and expiry of a gain out of sight, never what one roll made of it.
+// Keep the expiry and position of a hidden draw. Its identity stays unknown.
 fn forget_unseen(game: &mut Match, seat: usize, unseen: &BTreeSet<usize>) {
     for &i in unseen {
         if let Some(Some(piece)) = game.players[seat].temp.get_mut(i) {
@@ -161,10 +287,18 @@ pub(super) fn fact(v: &Value, path: &str) -> Value {
             })
             .unwrap_or(Value::Null),
         "/choice" => raw["kind"].clone(),
+        "/commandMarks" => {
+            let mut marks = raw.clone();
+            for mark in marks.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+                mark.shift_remove("itemId");
+            }
+            marks
+        }
         _ => raw.clone(),
     }
 }
-// Compare layers by bond: a bond that left the lineup keeps its layers.
+// Bond rows are keyed by ID and may disappear while dormant. A changed
+// lineup alone does not invalidate every layer balance.
 pub(super) fn varied_layers(game: &Match, alt: &Match, seat: usize, out: &mut BTreeSet<String>) {
     let a = &game.players[seat].layers;
     let b = &alt.players[seat].layers;
@@ -175,7 +309,25 @@ pub(super) fn varied_layers(game: &Match, alt: &Match, seat: usize, out: &mut BT
     }
 }
 
-// An operator gained out of sight can add layers to any of its bonds.
+pub(super) fn open_layers(base: &Match, game: &Match, alts: &[Match], seat: usize) -> BTreeSet<String> {
+    let mut open = BTreeSet::new();
+    for alt in alts {
+        varied_layers(game, alt, seat, &mut open);
+    }
+    if !open.is_empty() {
+        open.extend(active_layers(base, seat));
+        open.extend(active_layers(game, seat));
+    }
+    open
+}
+
+fn active_layers(game: &Match, seat: usize) -> impl Iterator<Item = String> {
+    let bonds = game.players[seat].bonds.iter();
+    bonds.filter(|(id, bond)| bond.active && !game.gd.no_stack(id)).map(|(id, _)| format!("/self/bonds/{id}"))
+}
+
+// A hidden chess gain can increase the incoming unit's bonds, including
+// bonds absent from the current lineup and from a finite set of rolls.
 pub(super) fn unread_gain_layers(game: &Match, out: &mut BTreeSet<String>) {
     for id in &game.gd.bond_ids {
         if !game.gd.no_stack(id) && game.bond_live(id) {
@@ -287,12 +439,23 @@ pub fn reject(status: &str, issues: Vec<Value>) -> Value {
 }
 
 impl Reading {
-    fn apply(&self, action: &Value, seed: u32) -> Result<Match, String> {
-        self.apply_on(&self.game, action, seed)
+    pub(super) fn shown_layers(&self) -> Value {
+        let mut rows = fact(&self.frame["observation"], "/self/bonds");
+        let open = |id: &str| {
+            let path = format!("/self/bonds/{id}");
+            self.frame["unknown"].as_array().is_some_and(|paths| paths.iter().any(|p| *p == path))
+        };
+        if let Some(rows) = rows.as_object_mut() {
+            for (id, layers) in rows {
+                if self.bonds_unread || open(id) {
+                    *layers = Value::Null;
+                }
+            }
+        }
+        rows
     }
-    fn apply_on(&self, base: &Match, action: &Value, seed: u32) -> Result<Match, String> {
-        let mut game = base.clone();
-        game.rng = MatchRng::new(seed);
+    /// Play the action on a game whose random streams are set.
+    fn apply(&self, game: Match, action: &Value) -> Result<Match, String> {
         let seat = self.seat;
         if action[0] == "pickCommand" && !game.players[seat].command["records"].is_object() {
             return Err("cannot replace command without the current strategy".into());
@@ -306,7 +469,9 @@ impl Reading {
             }
             game.plan_move(seat, action)?.action()
         } else {
-            if !rows(&self.frame, "legal")?.contains(action) && action[0] != "pickDiy" {
+            if !rows(&self.frame, "legal")?.contains(action)
+                && !matches!(action[0].as_str(), Some("pickDiy"))
+            {
                 return Err("action not in this reading".into());
             }
             action.clone()
@@ -314,19 +479,22 @@ impl Reading {
         Flow::observed_action(game, seat, self.kind, &raw)
     }
     fn predict(&self, action: &Value) -> Result<Projection, String> {
-        let mut game = self.apply(action, 1)?;
         let seat = self.seat;
+        let mut rolls = rolls(&self.game, seat, |game| self.apply(game, action))?;
+        let mut game = rolls.remove(0);
         let before = &self.frame["observation"];
         let mut expected = decision::after_action(&game, seat)?;
         let mut random = BTreeSet::new();
-        let mut uncertain_layers = BTreeSet::new();
+        let mut uncertain_layers = open_layers(&self.game, &game, &rolls, seat);
         let initial = MatchRng::new(1);
-        let changed = game.rng.meta.0 != initial.meta.0
+        let rolled = game.rng.meta.0 != initial.meta.0
             || game.rng.draft.0 != initial.draft.0
-            || game.rng.setup.0 != initial.setup.0;
-        let rolled =
-            changed || game.rng.shop.0 != initial.shop.0 || game.rng.waves.0 != initial.waves.0;
-        // A later seat may take any team card that is left, and its effect reaches this seat.
+            || game.rng.setup.0 != initial.setup.0
+            || game.rng.shop.0 != initial.shop.0
+            || game.rng.waves.0 != initial.waves.0;
+        if action[0] == "end" && game.rng.meta.0 != initial.meta.0 {
+            uncertain_layers.extend(active_layers(&self.game, seat));
+        }
         if self.kind == DecisionKind::Card
             && game.state.phase == simcore_match::match_state::Phase::SpDraft
         {
@@ -349,12 +517,9 @@ impl Reading {
         let mut unseen = BTreeSet::new();
         let print = hidden(&game.players[seat]);
         let mut hidden_paths = BTreeSet::new();
-        let rolls = if changed { ROLL_SAMPLES } else { 3 };
-        for seed in 2..=rolls {
-            let alt = self.apply(action, seed)?;
+        for alt in rolls {
             let other = decision::after_action(&alt, seat)?;
             varied(&expected, &other, "", &mut random);
-            varied_layers(&game, &alt, seat, &mut uncertain_layers);
             varied(
                 &print,
                 &hidden(&alt.players[seat]),
@@ -394,8 +559,7 @@ impl Reading {
                 random.insert(path.to_owned());
             }
         }
-        // The layers of a bond that was not in the lineup have never been read.
-        let known = fact(before, "/self/bonds");
+        let known = self.shown_layers();
         for id in fact(&expected, "/self/bonds")
             .as_object()
             .into_iter()
@@ -406,19 +570,24 @@ impl Reading {
                 random.insert(format!("/self/bonds/{id}"));
             }
         }
+        if self.bonds_unread {
+            random.insert("/self/bonds".into());
+        }
         for k in ["nextEnemies", "boss", "factions", "allies"] {
             expected[k] = before[k].clone();
+        }
+        if before["self"]["lp"].is_null() {
+            expected["self"]["lp"] = Value::Null;
         }
         if overlaps(&random, "/self/shop/slots")
             && expected["self"]["command"]["targetType"] == "SHOP_SLOT"
         {
-            // A command's targets in the shop depend on the roll.
+            // Roll-dependent command targets can all be absent in a finite sample.
             random.insert("/self/command/usable".into());
             random.insert("/self/command/targets".into());
         }
         let was_covered = !before["self"]["shop"]["offer"].is_null();
         if was_covered && action[0] == "pickReward" {
-            // The next reward page and the shop behind it have never been seen.
             if !expected["self"]["shop"]["offer"].is_null() {
                 random.insert("/self/shop/offer/slots".into());
             } else {
@@ -439,7 +608,9 @@ impl Reading {
             checks.push("/choice".to_owned());
         } else {
             for &path in VISIBLE {
-                if !overlaps(&random, path) && !eq(&fact(before, path), &fact(&expected, path)) {
+                if (!overlaps(&random, path) || gear::AREAS.contains(&path))
+                    && !eq(&fact(before, path), &fact(&expected, path))
+                {
                     checks.push(path.to_owned());
                 }
             }
@@ -455,8 +626,10 @@ impl Reading {
                     }
                 }
             }
-            if matches!(action[0].as_str(), Some("sell" | "equip" | "destroy"))
-                && has_source(before, action)
+            if matches!(
+                action[0].as_str(),
+                Some("sell" | "equip" | "destroy")
+            ) && has_source(before, action)
                 && !has_source(&expected, action)
             {
                 checks.push("/source".to_owned());
@@ -485,15 +658,17 @@ impl Reading {
             rolled,
         })
     }
-    // When the action brings a bond into the lineup, its layers become visible. Take the earlier layers that lead to
-    // the shown ones and apply the action again.
+    // A bond row first shown by this action fixes its earlier unread layers:
+    // replay the roll from the count that reproduces the shown layers.
     fn sample(
         &self,
         action: &Value,
         seed: u32,
+        arrivals: &BTreeSet<String>,
         shown: &[(String, f64)],
     ) -> Result<Option<Match>, String> {
-        let game = self.apply(action, seed)?;
+        let play = |base| roll_toward(base, seed, arrivals, |game| self.apply(game, action));
+        let game = play(self.game.clone())?;
         if shown.is_empty() {
             return Ok(Some(game));
         }
@@ -514,7 +689,7 @@ impl Reading {
             ps.layers.insert(id.clone(), fixed);
         }
         ps.bonds = compute_bonds(&base.gd, ps);
-        self.apply_on(&base, action, seed).map(Some)
+        play(base).map(Some)
     }
     pub fn project(&self, action: &Value) -> Result<Value, String> {
         let p = self.predict(action)?;
@@ -537,8 +712,6 @@ impl Reading {
         }
         Ok(out)
     }
-    // A gain can merge into a promotion instead of overflowing. When every roll that matches the visible inventory
-    // agrees on the overflow warning, keep it.
     fn resolve_overflow(
         &self,
         action: &Value,
@@ -547,8 +720,7 @@ impl Reading {
     ) -> Result<(), String> {
         let seat = self.seat;
         let mut matching = None;
-        for seed in 1..=ROLL_SAMPLES {
-            let mut game = self.apply(action, seed)?;
+        for mut game in rolls(&self.game, seat, |game| self.apply(game, action))? {
             let shown = decision::after_action(&game, seat)?;
             if shown["self"]["shop"]["offer"].is_null() != view["self"]["shop"]["offer"].is_null()
                 || ["/self/board", "/self/hand", "/self/temp"]
@@ -593,15 +765,21 @@ impl Reading {
         let seat = self.seat;
         let mut next = old.clone();
         let waiting = |path: &str| Ok(Err(reject("waiting", vec![json!({"path":path})])));
+        // An action that opens a page is proven by that page. What it covers is checked once it closes.
+        let opens = before["choice"].is_null()
+            && !view["choice"].is_null()
+            && (p.expected["choice"]["kind"] == view["choice"]["kind"]
+                || p.random.contains("/choice"));
         if action[0] == "end" {
             if view["battle"] != true || view["round"] != old.round {
                 return waiting("/battle");
             }
         } else if self.kind != DecisionKind::Prep
-            || matches!(
-                action[0].as_str(),
-                Some("pickPersonalChoice" | "pickCommand")
-            ) && view["self"].is_null()
+            || view["self"].is_null()
+                && (matches!(
+                    action[0].as_str(),
+                    Some("pickPersonalChoice" | "pickCommand")
+                ) || opens)
         {
             if self.kind == DecisionKind::Prep && view["round"] != old.round {
                 return waiting("/round");
@@ -621,12 +799,36 @@ impl Reading {
             {
                 return waiting("/choice");
             }
+            if view["round"] == old.round && view["self"]["board"].is_array() {
+                let before = decision::after_action(&self.game, seat)?;
+                let mut misses = Vec::new();
+                let mut open = rest_context(old.unknown.union(&old.unread).cloned().collect());
+                if p.rolled {
+                    let arrivals = gear::arrivals(&self.game, &before, view);
+                    let sample = |seed| self.sample(action, seed, &arrivals, &[]);
+                    let found = match_rest(seat, !p.hidden.is_empty(), sample, view, open.clone(), &mut misses)?;
+                    if let Some((game, expected, ambiguous)) = found {
+                        p.game = game;
+                        p.expected = expected;
+                        p.hidden = ambiguous;
+                    }
+                }
+                if old.has_inventory() {
+                    open.extend(p.random.iter().cloned());
+                    let mut issues = gear::reconcile(&self.game, &before, &p.expected, &misses, view, &open);
+                    issues.retain(|x| !verified.iter().any(|v| x["path"] == *v));
+                    if !issues.is_empty() {
+                        return Ok(Err(reject("conflict", issues)));
+                    }
+                }
+            }
         } else {
             if view["round"] != old.round || !view["self"].is_object() {
                 return waiting("/self");
             }
+            let leader = self.game.gd.is_leader_round(old.round);
             for path in [
-                "/self/lp",
+                if leader { "/teamLp" } else { "/self/lp" },
                 "/self/funds",
                 "/self/board",
                 "/self/hand",
@@ -650,6 +852,7 @@ impl Reading {
             let mut evidence = false;
             if action[0] == "pickReward"
                 && !p.expected["self"]["shop"]["offer"].is_null()
+                && !p.random.contains("/self/shop/offer")
                 && view["self"]["shop"]["offer"].is_null()
             {
                 return waiting("/self/shop/offer");
@@ -676,9 +879,8 @@ impl Reading {
                     evidence = true;
                 }
             }
-            // A random outcome is taken from the roll that reproduces the view. Counters and effects on which such
-            // rolls disagree stay unknown.
-            let known = fact(before, "/self/bonds");
+            // Confirm the outcome against visible changes. Hidden values that differ across matching rolls stay unresolved.
+            let known = self.shown_layers();
             let seen = fact(view, "/self/bonds");
             let shown = seen
                 .as_object()
@@ -691,7 +893,8 @@ impl Reading {
                 .collect::<Vec<_>>();
             let mut unmatched = old.unknown.clone();
             unmatched.extend(["/self/shop/slots".into(), "/self/shop/offer".into()]);
-            // A command's targets in the shop depend on the roll.
+            unmatched.extend(verified.iter().filter(|path| !overlaps(&p.random, path)).cloned());
+            // Roll-dependent command targets can all be absent in a finite sample.
             for path in ["/self/command/usable", "/self/command/targets"] {
                 if p.random.contains(path) {
                     unmatched.insert(path.into());
@@ -709,30 +912,18 @@ impl Reading {
                 frame["self"]["shop"]["offer"].is_null() == view["self"]["shop"]["offer"].is_null()
                     && compare(frame, view, &unmatched).is_empty()
             };
-            // Pieces carry counters of their own, so a different inventory or balance needs that roll too.
+            let mut rolls = Vec::new();
             if !p.hidden.is_empty() || !shown.is_empty() || p.rolled && !reproduces(&p.expected) {
-                let mut found: Option<(Value, Match, Value)> = None;
-                let mut ambiguous = BTreeSet::new();
-                for seed in 1..=MATCH_SAMPLES {
-                    if found.is_some() && (p.hidden.is_empty() || seed > ROLL_SAMPLES) {
-                        break;
-                    }
-                    let Some(sample) = self.sample(action, seed, &shown)? else {
-                        continue;
-                    };
-                    let frame = decision::after_action(&sample, seat)?;
-                    if !reproduces(&frame) {
-                        continue;
-                    }
-                    let print = hidden(&sample.players[seat]);
-                    if let Some((first, _, _)) = &found {
-                        varied(first, &print, "/hidden", &mut ambiguous);
-                    } else {
-                        found = Some((print, sample, frame));
-                    }
-                }
-                if let Some((_, mut game, frame)) = found {
+                let arrivals = gear::arrivals(&self.game, before, view);
+                let sample = |seed| self.sample(action, seed, &arrivals, &shown);
+                let found = matching(seat, !p.hidden.is_empty(), sample, reproduces, &mut rolls)?;
+                if let Some((mut game, frame, ambiguous)) = found {
                     forget_unseen(&mut game, seat, &p.unseen);
+                    for path in ["/self/shop/slots", "/self/shop/offer"] {
+                        if fact(&frame, path) != fact(&p.expected, path) {
+                            p.random.insert(path.into());
+                        }
+                    }
                     for path in VISIBLE {
                         if let (Some(v), Some(slot)) =
                             (frame.pointer(path), p.expected.pointer_mut(path))
@@ -767,7 +958,7 @@ impl Reading {
                     &fact(view, slots_path),
                 )
             {
-                // The sold cards shift along with the rest.
+                // Shift the known sold cards along with the readable stock.
                 if fact(&p.expected, slots_path) != fact(view, slots_path) {
                     let slots = &mut p.game.players[seat].shop.slots;
                     let n = slots.len();
@@ -776,14 +967,14 @@ impl Reading {
                 ignore.insert(slots_path.into());
             }
             ignore.extend(old.unread.iter().cloned());
-            let issues = compare(&p.expected, view, &ignore)
+            let issues = gear::reconcile(&self.game, before, &p.expected, &rolls, view, &ignore)
                 .into_iter()
                 .filter(|x| !verified.iter().any(|v| x["path"] == *v))
                 .collect::<Vec<_>>();
             if !issues.is_empty() {
                 let pending = issues.iter().all(|issue| {
                     let path = issue["path"].as_str().unwrap();
-                    eq(&fact(before, path), &issue["seen"])
+                    !overlaps(&ignore, path) && eq(&fact(before, path), &issue["seen"])
                 });
                 return Ok(Err(reject(
                     if pending { "waiting" } else { "conflict" },
@@ -801,6 +992,7 @@ impl Reading {
             next.context["disabledBonds"] = json!(p.game.state.disabled_bonds);
         }
         next.record(&p.game);
+        ledger::keep_known(&mut next.player, &old.player, &p.hidden)?;
         next.unknown.extend(p.hidden);
         if p.random.contains("/self/overflowWarning") {
             next.unknown.insert("/self/overflowWarning".into());
@@ -811,7 +1003,7 @@ impl Reading {
             &mut next.unknown,
             p.uncertain_layers,
         );
-        if action[0] == "end" || self.kind != DecisionKind::Prep || view["self"].is_null() {
+        if action[0] == "end" || view["round"] != old.round || !view["self"]["board"].is_array() {
             next.unread.extend(p.random.iter().cloned());
         }
         next.prepared |= p.game.state.phase == simcore_match::match_state::Phase::Prep;
@@ -838,7 +1030,6 @@ impl Reading {
         }
         Ok(Ok(next))
     }
-    /// Replace the moves the caller cannot make: a `turn` becomes a move to a free tile and back.
     pub fn moves(
         &self,
         steps: Vec<MoveStep>,

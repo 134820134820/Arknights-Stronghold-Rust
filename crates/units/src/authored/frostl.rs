@@ -36,6 +36,8 @@ pub(super) fn configure(
     let (duration, bind_chance) = if skill.id == SKILLS[0] {
         skill.kind = instant_kind(skill.charges);
         skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.0));
+        skill.attack.ignore_ranged_scale = true;
+        skill.attack.ranged_scale_at_launch = true;
         (n(bb, "duration", 0.0), None)
     } else {
         push_mod(&mut skill.mods, "aspd", n(bb, "attack_speed", 0.0));
@@ -51,7 +53,7 @@ pub(super) fn configure(
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_damage_hit.on(0, false, |b, target, hit| {
+    h.on_damage_hit.from_kit::<Frostleaf>(0, false, |b, target, hit| {
         let Some(i) = hit.source else {
             return;
         };
@@ -61,18 +63,21 @@ pub(super) fn install(h: &mut Hooks) {
         };
         if cfg.module_arts > 0.0
             && a.alive
-            && hit.is_attack
+            && hit.is_attack()
             && !hit.off_target
             && !hit.tags.contains(&"chain")
         {
             // The module deals additional Arts damage.
-            let mut extra = DamageEvent::new(Some(i), DamageType::Arts, a.s.atk * cfg.module_arts);
-            extra.attack_type = AttackType::Addition;
+            let mut extra = DamageEvent::classified(
+                Some(i), DamageType::Arts, a.s.atk * cfg.module_arts,
+                DamagePath::NotApplicable,
+                AttackType::Addition,
+            );
             extra.tags.extend(["frostl:module", "addition"]);
             b.deal_damage(target, extra);
         }
     });
-    h.on_attack_hit.on(0, false, |b, i, target, impact| {
+    h.on_attack_buffs.on(0, false, |b, i, target, impact| {
         let Some(cfg) = b.actors()[i].unit_config::<Frostleaf>() else {
             return;
         };

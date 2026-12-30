@@ -1,7 +1,8 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, Calculation, DamageEvent, DeathReason, HealOptions, hooks::Hooks,
+    AttackType, Battle, Buff, DamageEvent, DeathReason, Flag, HealOptions, hooks::Hooks,
 };
 use simcore_model::math::{atan2, cos, sin};
 use std::f64::consts::PI;
@@ -16,6 +17,7 @@ const BERSERK: &str = "talent:hsgma2:berserk";
 const KARMA: &str = "hsgma2:karma";
 const MODULE: &str = "hsgma2:moduleCounter";
 const ASTX: &str = "hsgma2:astx";
+const SHIELD: &str = "hsgma2:shield";
 const DYING: &str = "skill:hsgma2:dying";
 
 // Motion, radius and slow of the thrown shield, and the S2 cap.
@@ -76,7 +78,6 @@ struct Hoshiguma {
 struct State {
     ego: Option<Ego>,
     overflow: bool,
-    berserk: Option<f64>,
     shield: Option<Shield>,
     dying: bool,
 }
@@ -91,7 +92,6 @@ struct Ego {
 struct Shield {
     angle: f64,
     turned: f64,
-    elapsed: f64,
 }
 
 pub(super) fn configure(
@@ -186,16 +186,10 @@ fn talents_tick(b: &mut Battle, i: usize, c: Hoshiguma) {
     let a = b.actor_mut(i);
     let state = a.content_mut().get_or_default::<State>();
     state.overflow = false;
-    if let Some(mut ego) = state.ego {
+    if let Some(ego) = state.ego {
         if !a.alive || a.hidden {
             leave_ego(b, i);
         } else {
-            let surplus = a.hp() - 1.;
-            if surplus > 0. && ego.pool > 0. {
-                let used = surplus.min(ego.pool);
-                ego.pool -= used;
-                a.set_current_hp(a.hp() - used);
-            }
             if ego.pool <= 1e-9 {
                 leave_ego(b, i);
             } else {
@@ -211,42 +205,34 @@ fn talents_tick(b: &mut Battle, i: usize, c: Hoshiguma) {
             }
         }
     }
+}
 
-    let a = b.actor_mut(i);
-    if c.high <= c.low
-        || [c.res_start, c.res_end, c.atk_start, c.atk_end]
-            .iter()
-            .all(|&v| v == 0.)
-    {
-        return;
+fn spell_bonus(b: &mut Battle, i: usize) {
+    if let Some(c) = b.actors()[i].unit_config::<Hoshiguma>().copied() {
+        limit_bonus(b, i, c, false);
     }
-    if !a.alive || a.hidden {
-        a.remove(BERSERK);
-        a.content_mut().get_or_default::<State>().berserk = None;
+}
+
+fn low_attack(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    let c = a.unit_config::<Hoshiguma>().unwrap();
+    let on = a.hp_ratio() <= c.low && c.extra > 0.;
+    b.hold_stats(i, "hsgma2:low", on.then_some([(simcore_engine::engine::Attr::AtkPct, c.extra)]));
+}
+
+fn limit_bonus(b: &mut Battle, i: usize, c: Hoshiguma, update_res: bool) {
+    use simcore_engine::engine::Attr;
+    let a = &b.actors()[i];
+    if c.high <= c.low || !a.is_alive() || a.is_hidden() {
         return;
     }
     let f = ((c.high - a.hp_ratio()) / (c.high - c.low)).clamp(0., 1.);
-    let state = a.content_mut().get_or_default::<State>();
-    if state.berserk.is_some_and(|old| (old - f).abs() < 1e-4) {
-        return;
+    if update_res {
+        let res = c.res_start + (c.res_end - c.res_start) * f;
+        b.hold_stats(i, BERSERK, (res != 0.).then_some([(Attr::ResFlat, res)]));
     }
-    let res = c.res_start + (c.res_end - c.res_start) * f;
-    let atk =
-        c.atk_start + (c.atk_end - c.atk_start) * f + if f >= 1. - 1e-9 { c.extra } else { 0. };
-    if res == 0. && atk == 0. {
-        state.berserk = None;
-        a.remove(BERSERK);
-    } else {
-        state.berserk = Some(f);
-        let mut mods = serde_json::Map::new();
-        if res != 0. {
-            mods.insert("resFlat".into(), json!(res));
-        }
-        if atk != 0. {
-            mods.insert("atkPct".into(), json!(atk));
-        }
-        a.put(Buff::new(BERSERK, Value::Object(mods)));
-    }
+    let atk = c.atk_start + (c.atk_end - c.atk_start) * f;
+    b.hold_stats(i, "hsgma2:atk", (atk != 0.).then_some([(Attr::AtkPct, atk)]));
 }
 
 fn shield_at(b: &Battle, i: usize, sh: Shield) -> (f64, f64) {
@@ -263,16 +249,19 @@ fn touching(b: &Battle, i: usize, sh: Shield) -> impl Iterator<Item = usize> + '
 }
 
 fn shield_pulse(b: &mut Battle, i: usize, sh: Shield, c: Hoshiguma) {
-    let targets = touching(b, i, sh).collect::<Vec<_>>();
-    for j in targets {
+    let inside = touching(b, i, sh).collect::<Vec<_>>();
+    let clock = Cadence::immediate(c.pulse_interval);
+    for j in b.pulse_targets(i, SHIELD, b.time(), &inside, clock) {
         b.status(i, j, Status::Sluggish, c.sluggish);
         if !b.actors()[j].alive {
             continue;
         }
-        let mut hit = DamageEvent::new(
+        let mut hit = DamageEvent::classified(
             Some(i),
             DamageType::Arts,
             b.actors()[i].s.atk * c.shield_scale,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
         );
         hit.is_skill = true;
         hit.tags = vec!["skill", "hsgma2:shield"];
@@ -310,14 +299,17 @@ fn counter(b: &mut Battle, i: usize, buff: &Buff, hit: &DamageEvent, _: f64, _: 
         return;
     }
     let scale = if skill { c.counter } else { c.module };
-    let mut hit = DamageEvent::new(Some(i), DamageType::Arts, a.s.atk * scale);
-    hit.calculation = Calculation::Precomputed;
+    let mut hit = DamageEvent::classified(
+        Some(i), DamageType::Arts, a.s.atk * scale,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
+    );
     hit.ignore_select = true;
     hit.is_skill = skill;
     hit.tags = if skill {
-        vec!["skill", "counter"]
+        ["skill", "counter"].into()
     } else {
-        vec!["module", ASTX, "counter"]
+        ["module", ASTX, "counter"].into()
     };
     b.deal_damage(j, hit);
 }
@@ -358,18 +350,28 @@ fn install_module(b: &mut Battle, i: usize) {
 pub(super) fn install(h: &mut Hooks) {
     // The counter buff is permanent: units hold it from the roster setup on, even undeployed.
     h.on_roster_setup.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             install_module(b, i);
         }
     });
     h.install_unit.on(0, false, install_module);
+    h.install_unit.on(0, false, |b, i| {
+        let Some(c) = b.actors()[i].unit_config::<Hoshiguma>().copied() else { return };
+        recheck_on_deploy(b, i, BERSERK, 0.25, move |b, i| limit_bonus(b, i, c, true));
+        if c.extra > 0. {
+            recheck_on_deploy(b, i, "hsgma2:low", 0.1, low_attack);
+        }
+    });
+    h.on_before_attack_launch.on(0, false, |b, i, _, _| spell_bonus(b, i));
+    h.on_skill_spell.on(0, false, |b, i, _| spell_bonus(b, i));
     h.on_deploy.on(0, false, |b, i, _| {
         if b.actors()[i].unit_config::<Hoshiguma>().is_some() {
             b.actor_mut(i).content_mut().insert(State::default());
+            low_attack(b, i);
             leave_ego(b, i);
         }
     });
-    h.on_hp_damage.on(-50, false, |b, i, _, hp| {
+    h.on_hp_delta.for_kit::<Hoshiguma>(0, |b, i, delta| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Hoshiguma>() else {
             return;
@@ -381,32 +383,42 @@ pub(super) fn install(h: &mut Hooks) {
         let before = a.hp();
         let now = b.time();
         let state = b.actor_mut(i).content_mut().get_or_default::<State>();
-        if let Some(ego) = &mut state.ego {
-            ego.last_hurt = now;
-            if ego.pool + hp.amount < cap {
-                ego.pool += hp.amount;
-                hp.amount = 0.;
-            } else {
-                state.overflow = true;
+        if *delta > 0. {
+            if let Some(ego) = &mut state.ego {
+                let used = delta.min(ego.pool);
+                ego.pool -= used;
+                *delta -= used;
+                if ego.pool <= 1e-9 {
+                    leave_ego(b, i);
+                }
             }
-        } else if hp.amount >= before {
-            let over = hp.amount - before;
-            if over < cap {
-                hp.amount = (before - 1.).max(0.);
-                enter_ego(b, i, over);
+            return;
+        }
+        if *delta == 0. {
+            return;
+        }
+        if before + *delta > 0. && state.ego.is_none() {
+            return;
+        }
+        let excess = if before > 1. { -*delta - before } else { -*delta };
+        let pool = state.ego.map_or(0., |ego| ego.pool) + excess;
+        if pool >= cap {
+            state.overflow = true;
+        } else {
+            *delta = 1. - before;
+            if let Some(ego) = &mut state.ego {
+                ego.pool = pool;
+                ego.last_hurt = now;
             } else {
-                state.overflow = true;
+                enter_ego(b, i, pool);
             }
         }
     });
-    h.on_fatal.on(-40, false, |b, i, _, amount, prevented| {
+    h.on_fatal.on(fatal_order::DAMAGE, false, |b, i, _, amount, outcome| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Hoshiguma>() else {
             return;
         };
-        if *prevented {
-            return;
-        }
         let cap = c.cap * a.max_hp();
         let state = b.actor_mut(i).content_mut().get_or_default::<State>();
         let overflow = std::mem::take(&mut state.overflow);
@@ -414,11 +426,24 @@ pub(super) fn install(h: &mut Hooks) {
         if !state.dying && (overflow || pool >= cap) {
             return;
         }
-        *prevented = true;
+        *outcome = Fatal::Averted;
         if let Some(ego) = &mut state.ego {
             ego.pool = pool.min(cap);
         } else {
             enter_ego(b, i, pool.min(cap));
+        }
+    });
+    h.on_fatal.on(fatal_order::CLAMP_MINUS_HP, false, |b, i, _, _, outcome| {
+        let a = &b.actors()[i];
+        let Some(c) = a.unit_config::<Hoshiguma>() else { return };
+        if *outcome == Fatal::Held && a.flag(Flag::Undeadable) {
+            let limit = (c.cap * a.max_hp() - 1.).max(0.);
+            let state = b.actor_mut(i).content_mut().get_or_default::<State>();
+            if let Some(ego) = &mut state.ego {
+                ego.pool = limit;
+            } else {
+                enter_ego(b, i, limit);
+            }
         }
     });
     on_kit_tick::<Hoshiguma>(h, |b, _, slots| {
@@ -445,7 +470,7 @@ pub(super) fn install(h: &mut Hooks) {
                 return;
             };
             let state = a.content().get::<State>();
-            if skill.id == S2 && state.is_none_or(|s| s.shield.is_none()) {
+            if skill.id == S2 && state.is_some_and(|s| s.shield.is_some()) {
                 profile.hits = 3;
                 profile.attack_scale = c.throw_scale;
                 // The target cap applies to the ordered list of enemies in range plus those she blocks.
@@ -454,13 +479,9 @@ pub(super) fn install(h: &mut Hooks) {
                 profile.hits = 4;
             }
         });
-    h.on_skill_attack_performed.on(0, false, |b, i, _| {
+    h.on_skill_spell.on(0, false, |b, i, skill| {
         let a = &b.actors()[i];
-        if !a.skill_definition().is_some_and(|skill| skill.id == S2)
-            || a.content()
-                .get::<State>()
-                .is_some_and(|s| s.shield.is_some())
-        {
+        if skill.id != S2 {
             return;
         }
         let Some(c) = a.unit_config::<Hoshiguma>().copied() else {
@@ -471,7 +492,6 @@ pub(super) fn install(h: &mut Hooks) {
         let sh = Shield {
             angle: atan2(f64::from(fr - r), f64::from(fc - col)),
             turned: 0.,
-            elapsed: 0.,
         };
         b.actor_mut(i)
             .content_mut()
@@ -491,13 +511,9 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(mut sh) = a.content().get::<State>().and_then(|s| s.shield) else {
             return;
         };
-        sh.elapsed += dt;
-        while sh.elapsed + 1e-9 >= c.pulse_interval {
-            sh.elapsed -= c.pulse_interval;
-            shield_pulse(b, i, sh, c);
-            if !b.actors()[i].active {
-                return;
-            }
+        shield_pulse(b, i, sh, c);
+        if !b.actors()[i].active {
+            return;
         }
         let speed = if touching(b, i, sh).next().is_some() {
             1. - SHIELD_SLOW
@@ -518,6 +534,7 @@ pub(super) fn install(h: &mut Hooks) {
         if a.unit_config::<Hoshiguma>().is_some() {
             a.remove(KARMA);
             a.content_mut().get_or_default::<State>().shield = None;
+            b.stop_pulses(i, SHIELD);
         }
     });
     h.on_skill_stopped.on(0, false, |b, i| {
@@ -554,21 +571,19 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_hp_damage.on(-60, false, |b, j, hit, hp| {
-        for i in shelters(b, j) {
-            let before = b.actors()[j].hp();
-            if hp.amount >= before {
-                let over = hp.amount - before;
-                hp.amount = (before - 1.).max(0.);
+        let over = hp.amount - b.actors()[j].hp();
+        if over >= 0. {
+            if let Some(&i) = shelters(b, j).first() {
                 b.lose_hp(i, over, hit.credit, &["skill", "hsgma2:shoulder"]);
             }
         }
     });
-    h.on_fatal.on(-40, false, |b, j, _, _, prevented| {
-        if !*prevented && !shelters(b, j).is_empty() {
-            *prevented = true;
+    h.on_fatal.on(fatal_order::UNDEADABLE, false, |b, j, _, _, outcome| {
+        if !shelters(b, j).is_empty() {
+            outcome.hold();
         }
     });
-    h.on_damage_output.on(-20, false, |b, j, hit, _| {
+    h.on_damage_output.from_kit::<Hoshiguma>(-20, false, |b, j, hit, _| {
         let Some(i) = hit.source else { return };
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Hoshiguma>() else {
@@ -577,7 +592,7 @@ pub(super) fn install(h: &mut Hooks) {
         let t = &b.actors()[j];
         if !a.active
             || c.module <= 0.
-            || !hit.is_attack
+            || !hit.is_attack()
             || hit.attack_type != AttackType::Normal
             || hit.tags.contains(&ASTX)
             || hit.kind == DamageType::Element
@@ -587,10 +602,12 @@ pub(super) fn install(h: &mut Hooks) {
         {
             return;
         }
-        let mut extra = DamageEvent::new(Some(i), DamageType::Arts, a.s.atk * c.module);
-        extra.attack_type = AttackType::Addition;
-        extra.calculation = Calculation::Precomputed;
-        extra.parent = Some(Box::new(hit.clone()));
+        let mut extra = DamageEvent::classified(
+            Some(i), DamageType::Arts, a.s.atk * c.module,
+            DamagePath::NotApplicable,
+            AttackType::Addition,
+        );
+        extra.parent_attack = Some(hit.is_attack());
         extra.tags = vec!["module", ASTX];
         b.deal_damage(j, extra);
     });

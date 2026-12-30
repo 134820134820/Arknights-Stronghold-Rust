@@ -1,7 +1,8 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, AttackPath, AttackType, Battle, Buff, BuffTicker, DamageCancellation, DamageEvent,
+    Actor, AttackType, Battle, Buff, DamageEvent,
     DeathReason, HealOptions,
 };
 
@@ -10,6 +11,7 @@ const S2: &str = "skchr_ascln_2";
 const S3: &str = "skchr_ascln_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const DREAD: &str = "ascln:dread";
+const HEAL: &str = "ascln:heal";
 const SHADOW: &str = "talent:ascln:shadow";
 
 #[derive(Clone, Copy, Debug)]
@@ -58,14 +60,7 @@ pub(super) fn configure(
             skill.range = grid(&d["skill"]["rangeGrid"]);
         }
     }
-    for talent in &mut u.talents {
-        if let Talent::Permanent { key, mods } = talent
-            && key == "trait:stalker"
-        {
-            // Her taunt is already part of her stats.
-            mods.retain(|(attr, _)| attr != "taunt");
-        }
-    }
+
     let interval = n(t0, "interval", 1.);
     if n(t1, "attack_speed", 0.) != 0. || n(t1, "attack_speed_add", 0.) != 0. {
         // 噬光残影 comes before the bonds' buffs. Its value needs the stage, so this holds its place and the
@@ -140,53 +135,62 @@ fn dread_tick(b: &mut Battle, j: usize, buff: &Buff) {
     if !src.alive || src.hidden {
         b.actor_mut(j).remove_by_seq(buff.seq);
     } else if let Some(cfg) = src.unit_config::<Ascalon>().filter(|c| c.ratio > 0.) {
-        let mut hit = DamageEvent::new(
+        let mut hit = DamageEvent::classified(
             Some(i),
             DamageType::Arts,
             src.attack() * cfg.ratio * ticker.data,
+            DamagePath::Melee,
+            AttackType::Buff,
         );
-        hit.attack_type = AttackType::Buff;
-        hit.path = Some(AttackPath::Melee);
-        hit.can_dodge = false;
         hit.tags = vec!["talent", "dot", DREAD];
         b.deal_damage(j, hit);
     }
 }
 
-/// One stack of layers for every 阿斯卡纶: all of them add layers to the first one's, which keeps her attack, ratio
-/// and slow and leaves with her.
-fn add_dread(b: &mut Battle, i: usize, j: usize, cfg: Ascalon) {
+/// All copies of 阿斯卡纶 add layers to the first stack. Its source determines the damage and slow.
+fn add_dread(b: &mut Battle, i: usize, j: usize, cfg: Ascalon, spread: bool) {
     let target = &b.actors()[j];
     if !target.alive || target.hp() <= 0. || cfg.duration <= 0. {
         return;
     }
     let old = target.buffs().iter().find(|f| f.key == DREAD);
     let owner = old.and_then(|f| f.source).unwrap_or(i);
+    let duration = cfg.duration;
     let cfg = b.actors()[owner].unit_config::<Ascalon>().copied().unwrap_or(cfg);
-    let mut clock = old.and_then(|buff| buff.ticker).unwrap_or(BuffTicker {
-        interval: cfg.interval,
-        acc: 0.,
-        data: 0.,
-        tick: dread_tick,
-    });
+    let mut clock = old.and_then(|buff| buff.ticker).unwrap_or(Cadence::delayed(cfg.interval).ticker(0., dread_tick));
     clock.data = (clock.data + 1.).min(cfg.cap);
-    let mut buff = Buff::new(
-        DREAD,
-        json!({"moveMul": (1. - cfg.slow * clock.data).max(0.)}),
-    );
+    let slow = cfg.slow * clock.data;
+    let mods = if old.map_or(spread, |old| old.mods().get("movePct").is_some()) {
+        json!({"movePct": -slow})
+    } else {
+        json!({"moveMul": (1. - slow).max(0.)})
+    };
+    let mut buff = Buff::new(DREAD, mods);
     if let Some(old) = old {
         // Keep the tick clock and attachment order when a hit refreshes the debuff.
         buff.seq = old.seq;
     }
     buff.ticker = Some(clock);
     buff.source = Some(owner);
+    buff.left = duration;
+    b.actor_mut(j).extend_periodic(buff);
+}
+
+/// The module's mark is a STACK buff beside the dread, so it has a first holder of its own.
+fn mark_heal(b: &mut Battle, i: usize, j: usize, cfg: Ascalon) {
+    let target = &b.actors()[j];
+    if cfg.heal <= 0. || cfg.duration <= 0. || !target.alive || target.hp() <= 0. {
+        return;
+    }
+    let mut buff = Buff::new(HEAL, serde_json::Value::Null);
+    buff.source = Some(i);
     buff.left = cfg.duration;
-    b.actor_mut(j).put(buff);
+    b.actor_mut(j).put_or_extend(buff);
 }
 
 fn slow(b: &mut Battle, i: usize, value: f64) {
     let on = b.actors()[i].alive && !b.actors()[i].hidden && b.actors()[i].active;
-    let foes = if on { b.range_targets_in_index_order(i, false) } else { Vec::new() };
+    let foes = b.aura_foes(i, "ascln:s2slow", on, |e| !e.is_target_free());
     b.lease_on(&foes, "ascln:s2slow", i, value, || json!({"moveMul": (1. - value).max(0.)}));
 }
 
@@ -202,71 +206,31 @@ fn heal_self(battle: &mut Battle, owner: usize, ratio: f64) {
     battle.heal_with_options(owner, owner, amount, HealOptions::SELF);
 }
 
-#[derive(Debug)]
-struct MissRoll {
-    id: u32,
-    miss: bool,
-}
-
 #[derive(Debug, Default)]
 struct MissOwners(Vec<usize>);
 
-// One miss roll for a whole volley, after the priority-300 cuts.
-fn miss_hit(battle: &mut Battle, target: usize, event: &mut DamageEvent) {
+fn cloak(battle: &Battle, enemy: usize, kind: DamageType) -> f64 {
     let Some(MissOwners(owners)) = battle.content().get::<MissOwners>() else {
-        return;
+        return 0.;
     };
-    let Some(enemy) = event.source else { return };
-    let source = &battle.actors()[enemy];
-    if !source.is_enemy()
-        || source.is_flying()
-        || !event.is_attack
-        || event.cancel
-        || !matches!(event.kind, DamageType::Phys | DamageType::Arts)
-    {
-        return;
+    if battle.actors()[enemy].is_flying() {
+        return 0.;
     }
-    let last = event.source_attack.and_then(|id| {
-        source
-            .content()
-            .get::<MissRoll>()
-            .filter(|roll| roll.id == id)
-    });
-    let (miss, first) = if let Some(roll) = last {
-        (roll.miss, false)
-    } else {
-        let mut cut: f64 = 0.;
-        for &i in owners {
+    owners
+        .iter()
+        .filter_map(|&i| {
             let unit = &battle.actors()[i];
-            if let Some(config) = unit.unit_config::<Ascalon>()
-                && s3_active(unit)
-                && battle.body_in_current_range(i, enemy)
-            {
-                cut = cut.max(if event.kind == DamageType::Arts {
-                    config.miss_arts
-                } else {
-                    config.miss_phys
-                });
-            }
-        }
-        let miss = cut > 0. && battle.rng_draw() < cut.min(1.);
-        if let Some(id) = event.source_attack {
-            battle
-                .actor_mut(enemy)
-                .content_mut()
-                .insert(MissRoll { id, miss });
-        }
-        (miss, true)
-    };
-    if !miss {
-        return;
-    }
-    if event.cancel_for(DamageCancellation::Miss) {
-        battle.stop_propagation();
-    }
+            let config = unit.unit_config::<Ascalon>()?;
+            (s3_active(unit) && battle.body_in_current_range(i, enemy))
+                .then_some(config)
+        })
+        .min_by(|a, b| (a.miss_arts + a.miss_phys).total_cmp(&(b.miss_arts + b.miss_phys)))
+        .map_or(0., |c| if kind == DamageType::Arts { c.miss_arts } else { c.miss_phys })
+}
+
+fn cloak_heal(battle: &mut Battle, target: usize) {
     let unit = &battle.actors()[target];
-    if first
-        && s3_active(unit)
+    if s3_active(unit)
         && let Some(config) = unit.unit_config::<Ascalon>()
         && config.miss_heal > 0.
     {
@@ -275,8 +239,13 @@ fn miss_hit(battle: &mut Battle, target: usize, event: &mut DamageEvent) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
+    h.on_damage_landing.to_kit::<Ascalon>(0, false, |b, target, hit, _| {
+        if hit.missed && hit.cancel {
+            cloak_heal(b, target);
+        }
+    });
     h.on_roster_setup.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             let a = &b.actors()[i];
             if let Some(cfg) = a.unit_config::<Ascalon>().copied() {
                 shadow(b, i, a.home_tile(), cfg, true);
@@ -291,13 +260,16 @@ pub(super) fn install(h: &mut Hooks) {
         if a.skill_definition().is_some_and(|s| s.id == S3)
             && (cfg.miss_phys > 0. || cfg.miss_arts > 0.)
         {
+            if b.content().get::<MissOwners>().is_none() {
+                b.lower_base_accuracy(cloak);
+            }
             b.content_mut().get_or_default::<MissOwners>().0.push(i);
         }
         if cfg.module_slow < 0. {
             let key = format!("ascln:ambx#{}", i + 1);
             b.hold_aura_on(i, Watch::ANYONE, move |b| {
                 let on = b.actors()[i].alive && !b.actors()[i].hidden;
-                let foes = if on { b.range_targets_in_index_order(i, false) } else { Vec::new() };
+                let foes = b.aura_foes(i, "ascln:ambx", on, |e| !e.is_target_free() && !e.is_flying());
                 b.lease_on(&foes, &key, i, cfg.module_slow, || {
                     json!({"moveMul": (1. + cfg.module_slow).max(0.)})
                 });
@@ -320,16 +292,17 @@ pub(super) fn install(h: &mut Hooks) {
             slow(b, i, cfg.range_slow);
         }
     });
-    h.on_damage_taken.on(0, false, |b, j, hit, _| {
+    h.on_damage_output.from_kit::<Ascalon>(0, false, |b, j, hit, _| {
         if let Some(i) = hit.source
-            && hit.is_attack
+            && hit.attack_type == AttackType::Normal
             && hit.kind != DamageType::Element
             && b.actors()[j].is_enemy()
             && b.actors()[i].alive
             && !b.actors()[i].hidden
             && let Some(cfg) = b.actors()[i].unit_config::<Ascalon>().copied()
         {
-            add_dread(b, i, j, cfg);
+            add_dread(b, i, j, cfg, false);
+            mark_heal(b, i, j, cfg);
         }
     });
     h.on_death_context.on(0, false, |b, j, reason, _, _| {
@@ -340,16 +313,17 @@ pub(super) fn install(h: &mut Hooks) {
             let Some(cfg) = a.unit_config::<Ascalon>().copied() else {
                 continue;
             };
-            let mine = |f: &Buff| f.key == DREAD && f.source == Some(i);
+            let mine = |f: &Buff, key: &str| f.key == key && f.source == Some(i);
             if j == i {
-                // Only enemies still in the enemy list; a fallen one already dropped from it keeps its debuff.
-                for k in b.operator_count()..b.actors().len() {
-                    if b.in_enemy_list(k) && b.actors()[k].buffs().iter().any(mine) {
-                        b.actor_mut(k).remove(DREAD);
+                for k in b.spawned_indices() {
+                    for key in [DREAD, HEAL] {
+                        if b.in_enemy_list(k) && b.actors()[k].buffs().iter().any(|f| mine(f, key)) {
+                            b.actor_mut(k).remove(key);
+                        }
                     }
                 }
             } else if foe && reason == DeathReason::Killed && a.alive && !a.hidden {
-                if cfg.heal > 0. && b.actors()[j].buffs().iter().any(mine) {
+                if cfg.heal > 0. && b.actors()[j].buffs().iter().any(|f| mine(f, HEAL)) {
                     heal_self(b, i, cfg.heal);
                 }
                 if cfg.radius > 0.
@@ -359,16 +333,15 @@ pub(super) fn install(h: &mut Hooks) {
                 {
                     for k in b.centre_foes_in_radius(fall, cfg.radius) {
                         if k != j && !b.actors()[k].is_flying() && b.can_target_with_profile(i, k) {
-                            add_dread(b, i, k, cfg);
+                            add_dread(b, i, k, cfg, true);
+                            mark_heal(b, i, k, cfg);
                         }
                     }
                 }
             }
         }
     });
-    h.on_damage_hit.on(290, false, miss_hit); // after the priority-300 cuts
-    // The S3 dodge heal triggers only on damage from an enemy.
-    h.on_dodge.on(0, false, |b, target, event, _| {
+    h.on_dodge.on(0, false, |b, target, event| {
         let unit = &b.actors()[target];
         if let Some(config) = unit.unit_config::<Ascalon>()
             && config.miss_heal > 0.

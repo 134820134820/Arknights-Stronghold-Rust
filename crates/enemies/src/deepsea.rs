@@ -1,5 +1,5 @@
 use super::*;
-use simcore_engine::engine::{AttackType, DamageEvent};
+use simcore_engine::engine::{AttackType, DAMAGE_WITHOUT_MODIFY, DamageEvent};
 #[derive(Clone, Debug)]
 pub(super) enum Params {
     Diver(f64),
@@ -14,8 +14,9 @@ pub(super) fn read(a: AbilityInput<'_>) -> Params {
 }
 #[derive(Default, Debug)]
 struct Water {
-    elapsed: f64,
+    elapsed: Beat,
     wet: bool,
+    drown: Beat,
 }
 pub(super) const HOOKS: Hooks = Hooks {
     attack_profile: Some(|_, a| EnemyAttackProfile {
@@ -39,36 +40,38 @@ pub(super) const HOOKS: Hooks = Hooks {
         let wet = b.in_deep_water(i);
         let e = b.actor_mut(i);
         let water = e.content_mut().get_or_default::<Water>();
-        water.elapsed += dt;
-        if water.elapsed < 0.25 - 1e-9 {
+        let atk = match *a.config::<Params>().unwrap() {
+            Params::Diver(atk) => atk,
+            Params::Sailor(damage, _) => {
+                let due = water.drown.at_frame_start(dt, Cadence::immediate(1.));
+                if due && wet && damage > 0. {
+                    let mut d = DamageEvent::classified(
+                        None, DamageType::True, damage,
+                        DamagePath::NotApplicable,
+                        AttackType::None,
+                    );
+                    d.tags = vec!["dot", "periodic", "drown", DAMAGE_WITHOUT_MODIFY];
+                    d.no_sp = true;
+                    b.deal_damage(i, d);
+                }
+                return;
+            }
+        };
+        if !water.elapsed.advance(dt, Cadence::delayed(0.2)) {
             return;
         }
-        water.elapsed -= 0.25;
         let old = std::mem::replace(&mut water.wet, wet);
-        match *a.config::<Params>().unwrap() {
-            Params::Diver(atk) => {
-                if wet && !old {
-                    let mut f = Buff::new("ab:swim", json!({"atkPct":atk}));
-                    f.flags = json!({"stealth":true});
-                    e.put(f);
-                    // It swims while in the sea.
-                    e.switch_enemy_mode(1);
-                } else if old && !wet {
-                    e.remove("ab:swim");
-                    e.switch_enemy_mode(0);
-                }
-                if wet {
-                    e.remove("terrain:deepsea");
-                }
-            }
-            Params::Sailor(damage, _) if wet && damage > 0. => {
-                let mut d = DamageEvent::new(None, DamageType::True, damage * 0.25);
-                d.tags = vec!["dot", "periodic", "drown"];
-                d.no_sp = true;
-                d.attack_type = AttackType::Buff;
-                b.deal_damage(i, d);
-            }
-            _ => {}
+        if wet && !old {
+            let mut f = Buff::new("ab:swim", json!({"atkPct":atk}));
+            f.flags = json!({"stealth":true});
+            e.put(f);
+            e.switch_enemy_mode(1);
+        } else if old && !wet {
+            e.remove("ab:swim");
+            e.switch_enemy_mode(0);
+        }
+        if wet {
+            e.remove("terrain:deepsea");
         }
     }),
     attack_turn: Some(|b, i, a, own_only| {
@@ -77,9 +80,14 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         None
     }),
-    after_attack: Some(|b, i, a, t| {
+    hit_out: Some(|b, i, j, a, event| {
         if let Some(Params::Sailor(_, stun)) = a.config::<Params>() {
-            strike_stun::apply(b, i, *stun, t);
+            strike_stun::put(b, i, j, *stun, event);
+        }
+    }),
+    after_attack: Some(|b, i, a, t, _| {
+        if let Some(Params::Sailor(_, stun)) = a.config::<Params>() {
+            skill_sp::ChargedStrike::strike(b.actor_mut(i), stun.cost, t);
         }
     }),
     ..Hooks::EMPTY

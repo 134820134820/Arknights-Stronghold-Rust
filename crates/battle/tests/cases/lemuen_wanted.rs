@@ -2,7 +2,6 @@ use crate::support;
 use crate::trait_field::{build, spec, unit, wait_enemies};
 use serde_json::{Value, json};
 use simcore::pack::Pack;
-use simcore_engine::engine::DamageEvent;
 use simcore_model::combat::DamageType;
 
 fn lemuen_loss(pack: &Pack, module: &str, x: f64, wanted: bool, attack: bool) -> f64 {
@@ -18,8 +17,10 @@ fn lemuen_loss(pack: &Pack, module: &str, x: f64, wanted: bool, attack: bool) ->
         b.actor_mut(e).put(Buff::new("lemuen:wanted", Value::Null));
     }
     let before = b.actors()[e].current_hp();
-    let mut hit = DamageEvent::new(Some(0), DamageType::Phys, 1000.);
-    hit.is_attack = attack;
+    let mut hit = crate::support::ordinary_damage(Some(0), DamageType::Phys, 1000.);
+    if attack {
+        hit = b.unit_attack(0).bind(hit);
+    }
     b.deal_damage(e, hit);
     before - b.actors()[e].current_hp()
 }

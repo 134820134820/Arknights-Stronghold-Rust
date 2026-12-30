@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, hooks::Hooks};
+use simcore_engine::engine::{Battle, Buff, HealOptions, hooks::Hooks};
 
 pub(super) const SKILLS: &[&str] = &["skchr_helage_1", "skchr_helage_2", "skchr_helage_3"];
 
@@ -21,7 +21,10 @@ struct Helage {
 }
 
 #[derive(Debug)]
-struct Rose(u32);
+struct Rose {
+    deployment: u32,
+    healed: bool,
+}
 
 #[derive(Debug)]
 struct BerserkValue(f64);
@@ -123,49 +126,48 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_battle_start.on(1, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             if let Some(cfg) = b.actors()[i].unit_config::<Helage>().copied() {
                 regen(b, i, cfg);
             }
         }
     });
     h.install_unit.on(0, false, |b, i| {
-        if b.actors()[i].unit_config::<Helage>().is_none() {
-            return;
+        let Some(cfg) = b.actors()[i].unit_config::<Helage>().copied() else { return };
+        recheck_on_deploy(b, i, BERSERK, 0.25, move |b, i| berserk(b, i, cfg));
+        if cfg.protect > 0. {
+            recheck_on_deploy(b, i, "helage:protect", 0.1, move |b, i| protect(b, i, cfg));
         }
-        b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
+        b.hooks_mut().on_tick.on_owned(i, 0, false, move |b, _| {
             let Some(i) = b.hook_owner() else { return };
-            let Some(cfg) = b.actors()[i].unit_config::<Helage>().copied() else {
-                return;
-            };
-            berserk(b, i, cfg);
             regen(b, i, cfg);
-            protect(b, i, cfg);
         });
     });
-    h.on_damage_hit.on(0, false, |b, i, _| {
-        if let Some(cfg) = b.actors()[i].unit_config::<Helage>().copied() {
-            protect(b, i, cfg);
-        }
-    });
-    h.on_fatal.on(-50, false, |b, i, _, _, prevented| {
+    h.on_fatal.on(fatal_order::TALENT, false, |b, i, _, _, outcome| {
         let a = b.actor_mut(i);
-        if *prevented
-            || a.content
-                .get::<Rose>()
-                .is_some_and(|r| r.0 == a.deployment())
-        {
+        let deployment = a.deployment();
+        let rose = a.content.get::<Rose>().filter(|r| r.deployment == deployment).map(|r| r.healed);
+        if !outcome.is_lethal() || rose == Some(true) {
             return;
         }
-        if let Some(cfg) = a
-            .unit_config::<Helage>()
-            .copied()
-            .filter(|cfg| cfg.rise > 0.)
-        {
-            let deployment = a.deployment();
-            a.content_mut().insert(Rose(deployment));
-            *prevented = true;
-            a.set_current_hp((a.max_hp() * cfg.rise).max(1.));
+        let Some(rise) = a.unit_config::<Helage>().map(|cfg| cfg.rise).filter(|&rise| rise > 0.) else {
+            return;
+        };
+        outcome.hold();
+        if rose.is_none() {
+            a.content_mut().insert(Rose { deployment, healed: false });
+            b.after_effect(0.01, false, move |b| {
+                let a = b.actor_mut(i);
+                if a.deployment() == deployment {
+                    a.content_mut().insert(Rose { deployment, healed: true });
+                    let heal = a.max_hp() * rise;
+                    let options = HealOptions {
+                        ignore_heal_free: true,
+                        ..HealOptions::SELF
+                    };
+                    b.heal_with_options(i, i, heal, options);
+                }
+            });
         }
     });
 }

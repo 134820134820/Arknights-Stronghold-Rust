@@ -1,3 +1,5 @@
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, HealOptions, RedeployCost};
@@ -50,7 +52,7 @@ struct Shadows {
 #[derive(Default, Debug)]
 struct Field {
     pack: Option<usize>,
-    elapsed: f64,
+    elapsed: Beat,
     paid: f64,
 }
 
@@ -266,7 +268,7 @@ fn pack_exit(b: &mut Battle, w: usize, c: Pack, reason: simcore_engine::engine::
     {
         return;
     }
-    b.keep_token_tile(w);
+    b.recover_token_after(w, c.respawn);
     shadows(b, w).tactical = true;
     set_shadows(b, w, c, 0);
     let seq = b.actors()[w].deployment();
@@ -303,6 +305,7 @@ fn spawn(b: &mut Battle, o: usize, c: Owner) {
 }
 // On deployment the pack starts with its initial number of shadows, or one when it is returning.
 fn pack_deploy(b: &mut Battle, w: usize, c: Pack) {
+    b.switch_attack_mode(w, 1);
     let count = if shadows(b, w).returning {
         1
     } else {
@@ -318,7 +321,7 @@ fn pack_deploy(b: &mut Battle, w: usize, c: Pack) {
     }
     let seq = b.actors()[w].deployment();
     if c.grow > 0. {
-        b.every_owned_effect(w, c.grow, false, move |b| {
+        b.schedule_periodic(Cadence::delayed(c.grow), Some(w), move |b| {
             if !b.actors()[w].alive || b.actors()[w].deployment() != seq {
                 return false;
             }
@@ -354,7 +357,7 @@ fn cast(b: &mut Battle, o: usize, c: Owner) {
     if matches!(c.cast, Cast::Dignity { .. }) {
         let f = field(b, o);
         f.paid = 0.;
-        f.elapsed = 0.;
+        f.elapsed.reset();
         return;
     }
     b.add_dp(o, c.cost);
@@ -379,35 +382,31 @@ fn gain_dp(b: &mut Battle, o: usize, cost: f64, iv: f64, cap: f64) {
     if iv <= 0. || cost <= 0. {
         return;
     }
-    field(b, o).elapsed += dt;
-    for _ in 0..8 {
+    for _ in 0..field(b, o).elapsed.advance_many(dt, Cadence::delayed(iv), 8) {
         let f = field(b, o);
-        if f.elapsed < iv - 1e-9 || f.paid + cost > cap + 1e-9 {
+        if f.paid + cost > cap + 1e-9 {
             break;
         }
-        f.elapsed -= iv;
         f.paid += cost;
         b.add_dp(o, cost);
     }
 }
-// Second talent: applies only to attacks by the owner or the live pack on an enemy the pack blocks.
+fn pierces(b: &Battle, o: usize, src: usize, j: usize) -> bool {
+    blocked_attack(b, o, src, j)
+        || b.reinforcement(o) == Some(src) && b.actors()[j].blocker().is_some()
+}
 fn blocked_attack(b: &Battle, o: usize, src: usize, j: usize) -> bool {
     b.reinforcement(o)
         .is_some_and(|w| (src == o || src == w) && b.actors()[j].blocker() == Some(w))
 }
 
-// With more than one shadow left, a fatal hit costs one shadow instead. The pack and the wolf's own
-// kit handle fatal hits at different priorities.
-fn fatal(b: &mut Battle, w: usize, prevented: &mut bool) {
-    if *prevented {
-        return;
-    }
+fn fatal(b: &mut Battle, w: usize, outcome: &mut Fatal) {
     let c = *b.actors()[w].unit_config::<Pack>().unwrap();
     let n = shadows(b, w).count;
     if n > 1 {
         set_shadows(b, w, c, n - 1);
         b.actor_mut(w).set_full();
-        *prevented = true;
+        *outcome = Fatal::Averted;
     }
 }
 
@@ -430,14 +429,14 @@ fn install_vigil(b: &mut Battle, i: usize) {
     h.on_damage_hit.on_owned(i, 0, false, |b, j, d| {
         let o = b.hook_owner().unwrap();
         let Some(src) = d.source else { return };
-        if d.is_attack && blocked_attack(b, o, src, j) {
+        if d.is_attack() && pierces(b, o, src, j) {
             d.def_ignore_flat += b.actors()[o].unit_config::<Owner>().unwrap().pen;
         }
     });
     h.on_damage_taken.on_owned(i, 0, false, |b, j, d, _| {
         let o = b.hook_owner().unwrap();
         let Some(src) = d.source else { return };
-        if !d.is_attack
+        if !d.is_attack()
             || !b.actors()[j].alive
             || !b.actors()[j].is_enemy()
             || !blocked_attack(b, o, src, j)
@@ -447,8 +446,11 @@ fn install_vigil(b: &mut Battle, i: usize) {
         let c = b.actors()[o].unit_config::<Owner>().unwrap();
         if c.bonus > 0. && b.actors()[o].active {
             let mut e =
-                DamageEvent::new(Some(src), DamageType::Arts, b.actors()[o].s.atk * c.bonus);
-            e.can_dodge = false;
+                DamageEvent::classified(
+                    Some(src), DamageType::Arts, b.actors()[o].s.atk * c.bonus,
+                    if src == o { DamagePath::Ranged } else { DamagePath::Melee },
+                    AttackType::Normal,
+                );
             e.is_skill = true;
             e.tags = vec!["skill", "vigilBonus"];
             b.deal_damage(j, e);
@@ -459,7 +461,7 @@ fn install_vigil(b: &mut Battle, i: usize) {
     if matches!(cast, Cast::Gift(_)) {
         h.on_damage_hit.on_owned(i, 0, false, |b, _, d| {
             let Some(w) = d.source else { return };
-            if d.is_attack && b.reinforcement(b.hook_owner().unwrap()) == Some(w) {
+            if d.is_attack() && b.reinforcement(b.hook_owner().unwrap()) == Some(w) {
                 if let Some(g) = b.actors()[w]
                     .content()
                     .get::<Shadows>()
@@ -510,9 +512,9 @@ fn install_pack(b: &mut Battle, i: usize) {
         }
     });
     h.on_fatal
-        .on_owned(i, if c.board { -50 } else { 0 }, false, |b, w, _, _, p| {
+        .on_owned(i, fatal_order::DAMAGE, false, |b, w, _, _, outcome| {
             if b.hook_owner() == Some(w) {
-                fatal(b, w, p);
+                fatal(b, w, outcome);
             }
         });
     h.on_death_context
@@ -529,7 +531,7 @@ fn install_pack(b: &mut Battle, i: usize) {
         }
     });
     if c.guard != 1. {
-        h.on_damage_hit.on_owned(i, 0, false, |b, w, d| {
+        h.on_damage_hit.to_unit(i, 0, false, |b, w, d| {
             if b.hook_owner() == Some(w)
                 && d.source
                     .is_some_and(|src| b.actors()[src].blocker() == Some(w))

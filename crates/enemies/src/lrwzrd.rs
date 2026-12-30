@@ -54,7 +54,7 @@ struct Beam {
     cap: f64,
     origin: (f64, f64),
     dir: (f64, f64),
-    hit: Vec<(usize, f64)>,
+    hit: Vec<(simcore_engine::engine::Deployment, f64)>,
 }
 
 #[derive(Debug, Default)]
@@ -131,17 +131,14 @@ fn beam_step(battle: &mut Battle, enemy: usize, p: &Params) {
     let targets: Vec<usize> = (0..battle.actors().len())
         .filter(|&j| in_beam(battle, enemy, j, &beam))
         .collect();
+    beam.hit.retain(|&(_, at)| now - at < REHIT - 1e-9);
     for j in targets {
-        if beam
-            .hit
-            .iter()
-            .any(|&(k, at)| k == j && now - at < REHIT - 1e-9)
-        {
+        let target = battle.deployed_ref(j);
+        if beam.hit.iter().any(|&(k, _)| k == target) {
             continue;
         }
-        beam.hit.retain(|&(k, _)| k != j);
-        beam.hit.push((j, now));
-        helpers::enemy_hit(battle, Some(enemy), j, amount, DamageType::Arts, &["laser"]);
+        beam.hit.push((target, now));
+        helpers::ranged_hit(battle, enemy, j, amount, DamageType::Arts, &["laser"]);
     }
     battle
         .actor_mut(enemy)

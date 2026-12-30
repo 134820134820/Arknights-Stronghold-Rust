@@ -1,6 +1,7 @@
 use super::*;
+use simcore_engine::engine::Landing;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Attr, Battle, Buff, DamageEvent, hooks::Hooks};
+use simcore_engine::engine::{Actor, Attr, Battle, Buff, hooks::Hooks};
 use simcore_engine::engine::{SpGainOptions, SpSource};
 
 const S1: &str = "skchr_amgoat_1";
@@ -48,6 +49,7 @@ pub(super) fn configure(
     let pen = n(tb, "magic_resist_penetrate_fixed", 0.);
     let aura = n(t0, "atk", 0.);
     let ignite_first = v("atk_scale", 1.);
+    unit.on_landing = Some(land);
     unit.kit_config = Some(std::sync::Arc::new(Amgoat {
         skill: SKILLS.iter().find(|&&id| id == skill.id).unwrap(),
         aura,
@@ -106,6 +108,13 @@ fn elite(a: &Actor) -> bool {
         .is_some_and(|e| matches!(e.rank.as_str(), "BOSS" | "ELITE"))
 }
 
+/// Grant SP when calculating attack-based damage against elites or leaders.
+pub(super) fn add_elite_sp(b: &mut Battle, i: usize, target: usize, sp: f64) {
+    if sp > 0. && elite(&b.actors()[target]) {
+        b.gain_skill_points(i, sp, SpSource::Trait, SpGainOptions::default());
+    }
+}
+
 fn deploy(b: &mut Battle, i: usize) {
     let Some(c) = b.actors()[i].unit_config::<Amgoat>().cloned() else {
         return;
@@ -137,21 +146,17 @@ fn aura(b: &mut Battle, i: usize) {
     let source = &b.actors()[i];
     let c = source.unit_config::<Amgoat>().unwrap();
     let (value, on) = (c.aura, source.alive || c.carried && !source.is_removed());
+    let allies = b.aura_allies(i, AURA, on, |b, j| {
+        let a = &b.actors()[j];
+        a.is_operator() && a.profession() == Some("CASTER")
+    });
     let all = 0..b.actors().len();
     b.lease_strongest(
         all,
         AURA,
         i,
         value,
-        |b, j| {
-            let a = &b.actors()[j];
-            on && a.alive
-                && !a.is_enemy()
-                && !a.is_device()
-                && (i == j || !a.is_isolated())
-                && a.is_operator()
-                && a.profession() == Some("CASTER")
-        },
+        |_, j| allies.contains(&j),
         |_, _| json!({"atkPct": value}),
     );
 }
@@ -226,9 +231,9 @@ pub(super) fn install(h: &mut Hooks) {
             b.actor_mut(i).remove(DUET);
         }
     });
-    h.on_damage_hit.on(50, false, |b, t, d| {
+    h.on_damage_hit.from_kit::<Amgoat>(50, false, |b, t, d| {
         if b.actors()[t].is_enemy()
-            && d.is_attack
+            && d.is_attack()
             && d.is_skill
             && !d.off_target
             && !d.tags.contains(&IGNITE)
@@ -242,53 +247,32 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_damage_taken.on(0, false, |b, t, d, _| {
-        if d.is_attack
-            && !d.off_target
-            && !d.tags.contains(&IGNITE)
-            && elite(&b.actors()[t])
+    h.on_damage_calculate.from_kit::<Amgoat>(0, false, |b, t, d| {
+        if let Some(i) = d.source
+            && let Some(sp) = b.actors()[i].unit_config::<Amgoat>().map(|c| c.elite_sp)
         {
-            if let Some(i) = d.source {
-                if let Some(sp) = b.actors()[i].unit_config::<Amgoat>().map(|c| c.elite_sp) {
-                    b.gain_skill_points(i, sp, SpSource::Trait, SpGainOptions::default());
-                }
-            }
+            add_elite_sp(b, i, t, sp);
         }
     });
-    h.on_attack_hit.on(0, false, |b, i, t, impact| {
-        let a = &b.actors()[i];
-        if !impact.is_skill() {
-            return;
+}
+
+fn land(b: &mut Battle, shot: Landing) {
+    let Some(c) = shot.config::<Amgoat>(b).filter(|c| shot.is_skill() && c.skill == S2) else { return };
+    let (splash, last) = (c.ignite_first, c.ignite_last);
+    let damage = |b: &Battle, scale, off_target| {
+        let mut hit = shot.strike(b, DamageType::Arts, scale, DamagePath::Ranged, AttackType::Normal);
+        hit.off_target = off_target;
+        hit.tags.push(IGNITE);
+        hit
+    };
+    let main = shot.main_target();
+    for j in 0..b.actors().len() {
+        let a = &b.actors()[j];
+        if Some(j) != main && a.is_area_target() && !a.stealthed() && a.overlaps_circle(shot.point.0, shot.point.1, 1.5) {
+            b.deal_damage(j, damage(b, splash, true));
         }
-        let Some(c) = a.unit_config::<Amgoat>().filter(|c| c.skill == S2) else {
-            return;
-        };
-        let (splash, last) = (a.s.atk * c.ignite_first, a.s.atk * c.ignite_last);
-        let (x, y) = b.actors()[t].position();
-        let damage = |amount, splash| {
-            let mut d = DamageEvent::new(Some(i), DamageType::Arts, amount);
-            d.is_attack = true;
-            d.is_skill = true;
-            if splash {
-                d.off_target = true;
-            }
-            d.tags.push(IGNITE);
-            d
-        };
-        for j in 0..b.actors().len() {
-            let a = &b.actors()[j];
-            let (dx, dy) = (a.x - x, a.y - y);
-            if j != t
-                && a.is_area_target()
-                && !a.stealthed()
-                && dx * dx + dy * dy <= 2.25 + 1e-9
-            {
-                b.deal_damage(j, damage(splash, true));
-                cut(b, i, j);
-            }
-        }
-        if b.actors()[t].alive && b.actors()[t].hp() > 0. {
-            b.deal_damage(t, damage(last, false));
-        }
-    });
+    }
+    if let Some(t) = main.filter(|&t| b.actors()[t].alive && b.actors()[t].hp() > 0.) {
+        b.deal_damage(t, damage(b, last, false));
+    }
 }

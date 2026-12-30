@@ -38,7 +38,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         buff.persist = true;
         battle.actor_mut(i).put(buff);
     }),
-    after_attack: Some(|battle, i, ability, target| {
+    prepare_strike: Some(|battle, i, ability, targets, _| {
         let config = ability.config::<Params>().unwrap();
         let count = &mut battle.actors_mut()[i]
             .content_mut()
@@ -46,11 +46,8 @@ pub(super) const HOOKS: Hooks = Hooks {
             .0;
         *count += 1.;
         if *count % config.every == 0. && config.stun > 0. {
-            if let Some(&(target, deployment)) = target.first() {
-                let ally = &battle.actors()[target];
-                if ally.is_alive() && ally.deployment() == deployment {
-                    battle.status(i, target, Status::Stun, config.stun);
-                }
+            if let Some(&target) = targets.first() {
+                battle.status(i, target, Status::Stun, config.stun);
             }
         }
     }),

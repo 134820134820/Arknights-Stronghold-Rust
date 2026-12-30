@@ -1,13 +1,8 @@
 use super::*;
+use simcore_engine::engine::OnExit;
 
 #[derive(Debug)]
-struct LastPulse(f64);
-
-impl Default for LastPulse {
-    fn default() -> Self {
-        Self(f64::NEG_INFINITY)
-    }
-}
+struct LastPulse(u32, f64);
 
 #[derive(Debug)]
 pub(super) struct Zone {
@@ -37,29 +32,29 @@ pub(super) fn targets(battle: &Battle, x: f64, y: f64, radius: f64) -> Vec<usize
         .collect()
 }
 
-impl WaveTimer for Zone {
-    fn fire(&mut self, battle: &mut Battle) -> Option<f64> {
-        let now = battle.time();
-        for j in targets(battle, self.x, self.y, self.radius) {
-            let a = &battle.actors()[j];
-            let last = a
-                .content()
-                .get::<LastPulse>()
-                .map_or(f64::NEG_INFINITY, |p| p.0);
-            if now - last < 1. - 1e-6 {
-                continue;
-            }
-            let amount = if battle.low_ground(j) {
-                self.low
-            } else {
-                self.high
-            };
-            if amount > 0. {
-                battle.actors_mut()[j].content_mut().insert(LastPulse(now));
-                battle.zone_damage(self.source, j, amount);
-            }
-        }
-        self.left -= 1.;
-        (self.left > 1e-6).then_some(1.)
+impl Zone {
+    pub fn start(self, battle: &mut Battle) {
+        let Self { source, x, y, radius, left, low, high } = self;
+        battle.periodic_ground(
+            left,
+            Cadence::delayed(1.),
+            OnExit::IgnoreDuringHitLock(1.),
+            move |b| targets(b, x, y, radius),
+            move |battle, j| {
+                let now = battle.time();
+                let a = &battle.actors()[j];
+                let deployment = a.deployment();
+                if a.content().get::<LastPulse>().is_some_and(|p| {
+                    p.0 == deployment && now - p.1 < 1. - 1e-6
+                }) {
+                    return;
+                }
+                let amount = if battle.low_ground(j) { low } else { high };
+                if amount > 0. {
+                    battle.actors_mut()[j].content_mut().insert(LastPulse(deployment, now));
+                    battle.zone_damage(source, j, amount);
+                }
+            },
+        );
     }
 }

@@ -1,6 +1,9 @@
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::*;
+use simcore_engine::engine::DamageEvent;
 use simcore_engine::{
-    engine::{Battle, Flag},
+    engine::{Battle, Buff, Flag, Pull},
     math::hypot,
 };
 use simcore_model::unit_content::{CastHit, CastHold};
@@ -30,7 +33,7 @@ struct Gladiia {
 #[derive(Clone, Copy, Debug)]
 struct Tornado {
     position: (f64, f64),
-    elapsed: f64,
+    elapsed: Beat,
     pulls: usize,
 }
 
@@ -67,6 +70,7 @@ pub(super) fn configure(
         }
         "skchr_glady_2" => {
             skill.range = grid(&raw["rangeGrid"]);
+            skill.target_priority = Some(TargetPriority::Blocked);
             let bat = if unit.stats.bat == 0.0 {
                 1.0
             } else {
@@ -112,14 +116,56 @@ pub(super) fn configure(
     Ok(())
 }
 
-fn drag_damage(battle: &mut Battle, unit: usize, target: usize, moved: f64, config: Gladiia) {
-    if moved > 0.0 && config.drag > 0.0 && battle.actors()[target].alive {
-        battle.damage_non_attack(
-            unit,
-            target,
-            DamageType::Arts,
-            config.drag * moved / config.drag_base,
-        );
+const RUPTURE: &str = "glady:rupture";
+const RUPTURE_INTERVAL: f64 = 0.066;
+const RUPTURE_MAX_STEP: f64 = 4.;
+
+/// How far a dragged enemy has come since the drag last hurt it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Drag {
+    source: usize,
+    per_tile: f64,
+    at: (f64, f64),
+    moved: f64,
+    acc: Beat,
+}
+
+fn drag(battle: &mut Battle, unit: usize, target: usize, config: Gladiia, pull: Pull) {
+    battle.pull_enemy(unit, target, pull);
+    if config.drag <= 0. {
+        return;
+    }
+    let dt = battle.dt();
+    let e = battle.actor_mut(target);
+    if e.buffs().iter().any(|buff| buff.key == RUPTURE) {
+        return;
+    }
+    let at = e.position();
+    e.content_mut().insert(Drag { source: unit, per_tile: config.drag / config.drag_base, at, ..Default::default() });
+    let mut buff = Buff::new(RUPTURE, serde_json::Value::Null);
+    buff.source = Some(unit);
+    buff.ticker = Some(Cadence::delayed(dt).ticker(0., drag_tick));
+    e.put(buff);
+}
+
+fn drag_tick(battle: &mut Battle, target: usize, _: &Buff) {
+    let dt = battle.dt();
+    let e = battle.actor_mut(target);
+    let at = e.position();
+    let (unbalanced, pulled) = (e.is_unbalanced(), e.is_pulled());
+    let drag = e.content_mut().get_or_default::<Drag>();
+    drag.moved += hypot(at.0 - drag.at.0, at.1 - drag.at.1);
+    drag.at = at;
+    let mut moved = 0.;
+    if drag.acc.advance(dt, Cadence::delayed(RUPTURE_INTERVAL)) || !pulled {
+        moved = std::mem::take(&mut drag.moved);
+    }
+    let Drag { source, per_tile, .. } = *drag;
+    if !pulled {
+        e.remove(RUPTURE);
+    }
+    if unbalanced && moved > 0. && moved <= RUPTURE_MAX_STEP {
+        battle.deal_damage(target, rupture(source, per_tile * moved));
     }
 }
 
@@ -130,9 +176,8 @@ fn pull_self(battle: &mut Battle, unit: usize, target: usize, config: Gladiia) {
         && config.bonus_force > 0.0
         && hypot(t.x - a.x, t.y - a.y) > config.far + 1e-9;
     let force = config.force + if far { config.bonus_force } else { 0.0 };
-    let moved = battle.pull_to_front(unit, target, force);
-    battle.release_hook(unit, target);
-    drag_damage(battle, unit, target, moved, config);
+    let pull = Pull { lets_go: config.tornado, ..Pull::hook(force, battle.front(unit)) };
+    drag(battle, unit, target, config, pull);
 }
 
 fn tornado_tick(battle: &mut Battle, unit: usize, config: Gladiia) {
@@ -145,31 +190,30 @@ fn tornado_tick(battle: &mut Battle, unit: usize, config: Gladiia) {
         return;
     };
     let targets = battle.foes_overlapping_circle(tornado.position, 1.5);
-    tornado.elapsed += dt;
-    if tornado.elapsed + 1e-9 >= config.interval {
-        tornado.elapsed -= config.interval;
+    if tornado.elapsed.at_frame_start(dt, Cadence::immediate(config.interval)) {
         tornado.pulls += 1;
         for target in targets {
+            let mut slow = Buff::new(&slow_key(unit), serde_json::json!({"moveMul": config.slow}));
+            slow.source = Some(unit);
+            slow.left = config.interval;
+            battle.actor_mut(target).put(slow);
             if tornado.pulls < config.pulls && battle.actors()[target].alive {
                 let amount = battle.actors()[unit].s.atk * config.tornado_scale;
-                battle.damage_non_attack(unit, target, DamageType::Arts, amount);
+                battle.deal_skill_damage(
+                    unit, target, DamageType::Arts, amount,
+                    DamagePath::Ranged,
+                    AttackType::Normal,
+                );
             }
-            let moved = battle.pull_enemy(
-                target,
-                config.force,
-                tornado.position,
-                tornado.position,
-                0.05,
-            );
-            battle.release_hook(unit, target);
-            drag_damage(battle, unit, target, moved, config);
+            let pull = Pull { contact: false, ..Pull::draw(config.force, tornado.position, 0.5) };
+            drag(battle, unit, target, config, pull);
         }
     }
-    battle
-        .actor_mut(unit)
-        .content_mut()
-        .get_or_default::<Cast>()
-        .0 = (tornado.pulls < config.pulls).then_some(tornado);
+    if tornado.pulls < config.pulls {
+        battle.actor_mut(unit).content_mut().get_or_default::<Cast>().0 = Some(tornado);
+    } else {
+        drop_tornado(battle, unit);
+    }
 }
 
 /// Throws the net at the tornado's place, if she can attack at this moment. No control interrupts the cast. A stun
@@ -190,7 +234,7 @@ fn cast_net(battle: &mut Battle, unit: usize, position: (f64, f64), config: Glad
     let mut left = interval;
     let mut frames = throw.delay(frame, left);
     let deployment = battle.actors()[unit].deployment();
-    battle.every_owned_effect(unit, dt, false, move |battle| {
+    battle.schedule_periodic(Cadence::delayed(dt), Some(unit), move |battle| {
         let actor = &battle.actors()[unit];
         if !actor.alive || actor.deployment() != deployment {
             return false;
@@ -206,40 +250,67 @@ fn cast_net(battle: &mut Battle, unit: usize, position: (f64, f64), config: Glad
         }
         // Once the net is gone the skill waits for the closing clip, at most for the rest of the interval or 1 s.
         let end = NET_END * (interval / NET_CLIPS).min(1.);
-        battle.hold_active_skill_time(unit, NET_LIVES + end.min((left - NET_LIVES).max(1.)));
-        battle.after_effect(NET_CLOSES, false, move |battle| {
+        let (mut rest, mut age) = (left, 0);
+        let closes = battle.frame().wait(NET_CLOSES as f32);
+        let lives = battle.frame().wait(NET_LIVES as f32);
+        battle.schedule_periodic(Cadence::delayed(dt), Some(unit), move |battle| {
             let actor = &battle.actors()[unit];
-            if actor.alive && actor.deployment() == deployment {
+            if !actor.alive || actor.deployment() != deployment {
+                return false;
+            }
+            let stunned = actor.flag(Flag::Stun);
+            rest -= dt;
+            age += 1;
+            if stunned || actor.flag(Flag::Silence) || age == lives {
+                let most = rest.max(1.);
+                battle.hold_active_skill_time(unit, if stunned { most } else { end.min(most) });
+                return false;
+            }
+            battle.hold_active_skill_time(unit, 2. * dt);
+            if age == closes {
                 for target in battle.foes_overlapping_circle(position, 1.0) {
                     pull_self(battle, unit, target, config);
                 }
             }
+            true
         });
         false
     });
 }
 
-/// The tornado slows the enemies on it.
-fn hold_tornado(battle: &mut Battle, unit: usize, slow: f64) {
-    let a = &battle.actors()[unit];
-    let tornado = a.content.get::<Cast>().and_then(|cast| cast.0).filter(|_| a.alive);
-    let foes =
-        tornado.map_or_else(Vec::new, |t| battle.foes_overlapping_circle(t.position, 1.5));
-    let key = format!("glady:slow:{}", unit + 1);
-    battle.lease_on(&foes, &key, unit, slow, || serde_json::json!({"moveMul":slow}));
+fn own_tornado_ends(battle: &mut Battle, i: usize) {
+    if battle.hook_owner() == Some(i) {
+        drop_tornado(battle, i);
+    }
+}
+
+fn slow_key(unit: usize) -> String {
+    format!("glady:slow:{}", unit + 1)
+}
+
+fn drop_tornado(battle: &mut Battle, unit: usize) {
+    battle.actor_mut(unit).content_mut().get_or_default::<Cast>().0 = None;
+    let key = slow_key(unit);
+    for j in 0..battle.actors().len() {
+        if battle.actors()[j].buffs().iter().any(|f| f.key == key) {
+            battle.actor_mut(j).remove(&key);
+        }
+    }
 }
 
 fn install_gladiia(battle: &mut Battle, unit: usize) {
     let config = *battle.actors()[unit].unit_config::<Gladiia>().unwrap();
     if config.tornado {
-        battle.hold_aura(unit, move |battle| hold_tornado(battle, unit, config.slow));
+        let hooks = battle.hooks_mut();
+        hooks.on_before_skill_cleanup.on_owned(unit, 0, false, own_tornado_ends);
+        hooks.on_death.on_owned(unit, 0, false, own_tornado_ends);
     }
     battle.hold_aura_on(unit, Watch::ANYONE, move |battle| {
         let mut hunters = Vec::new();
         if battle.actors()[unit].alive {
             let seat = battle.actors()[unit].field_seat();
             hunters = battle
-                .deployment_members(false)
+                .active_pieces()
                 .filter(|(_, a)| {
                     a.field_seat() == seat
                         && matches!(
@@ -282,11 +353,7 @@ fn install_gladiia(battle: &mut Battle, unit: usize) {
         });
     hooks
         .on_damage_hit
-        .on_owned(unit, 0, false, |battle, target, damage| {
-            let unit = battle.hook_owner().unwrap();
-            if damage.source != Some(unit) {
-                return;
-            }
+        .from_unit(unit, 0, false, |battle, unit, target, damage| {
             let to = &battle.actors()[target];
             // Against enemies at or below the weight limit,
             // scale incoming attack strength before defence or
@@ -324,17 +391,11 @@ fn install_gladiia(battle: &mut Battle, unit: usize) {
             else {
                 return;
             };
-            let (x, y) = battle.actors()[unit].position();
-            let targets = battle.current_range_targets(unit, true, false, None, 0);
-            let furthest = targets.into_iter().min_by(|&a, &b| {
-                battle.actors()[b]
-                    .body_distance(x, y)
-                    .total_cmp(&battle.actors()[a].body_distance(x, y))
-                    .then(a.cmp(&b))
-            });
+            let farthest = Some(TargetPriority::Farthest);
+            let furthest = battle.current_range_targets(unit, true, false, farthest, 1).first().copied();
             let tornado = furthest.map(|target| Tornado {
                 position: battle.actors()[target].position(),
-                elapsed: config.interval - dt,
+                elapsed: Beat::default(),
                 pulls: 0,
             });
             battle
@@ -358,10 +419,7 @@ fn install_gladiia(battle: &mut Battle, unit: usize) {
         });
     hooks
         .on_skill_tick
-        .on_owned(unit, 0, false, |battle, unit, _| {
-            if battle.hook_owner() != Some(unit) {
-                return;
-            }
+        .for_unit(unit, |battle, unit, _| {
             if let Some(config) = battle.actors()[unit]
                 .unit_config::<Gladiia>()
                 .filter(|c| c.tornado)
@@ -370,4 +428,25 @@ fn install_gladiia(battle: &mut Battle, unit: usize) {
                 tornado_tick(battle, unit, config);
             }
         });
+}
+
+fn rupture(source: usize, amount: f64) -> DamageEvent {
+    let mut hit = DamageEvent::classified(
+        Some(source),
+        DamageType::Arts,
+        amount,
+        DamagePath::NotApplicable,
+        AttackType::Buff,
+    );
+    hit.is_skill = true;
+    hit
+}
+
+#[test]
+fn rupture_classification() {
+    let hit = rupture(1, 10.);
+    assert_eq!(
+        (hit.path, hit.attack_type),
+        (DamagePath::NotApplicable, AttackType::Buff),
+    );
 }

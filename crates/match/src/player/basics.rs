@@ -178,93 +178,69 @@ impl PlayerState {
         moved
     }
 
-    pub(crate) fn set_loadout(&mut self, gd: &GameData, loadout: &Value, ops: &Value) -> bool {
-        if (!loadout.is_null() && !loadout.is_object()) || (!ops.is_null() && !ops.is_object()) {
-            return false;
+    pub(crate) fn set_loadout(&mut self, gd: &GameData, loadout: &Value, ops: &Value) -> Result<(), String> {
+        for (name, table, limit) in [("ops", ops, 256), ("loadout", loadout, 160)] {
+            if !table.is_null() && !table.as_object().is_some_and(|m| m.len() <= limit) {
+                return Err(format!("{name}: expected an object with at most {limit} entries"));
+            }
         }
         let mut normalized_ops = Map::new();
-        {
-            let mut n = 0;
-            for (id, e) in entries(ops) {
-                if !e.as_object().is_some_and(|obj| {
-                    !obj.is_empty()
-                        && obj.iter().all(|(k, v)| {
-                            matches!(k.as_str(), "potential" | "cultivate") && v.is_i64()
-                        })
-                }) {
-                    return false;
+        for (id, e) in entries(ops) {
+            if !is_id(id) || !(array(&gd.raw()["backups"]["diy"]["ownedPool"]).iter().any(|c| c == id)
+                || entries(&gd.raw()["chess"]).any(|(_, c)| c["charId"] == *id && loadout_target(c)))
+            {
+                return Err(format!("ops.{id}: expected an owned DIY or regular operator"));
+            }
+            if !e.as_object().is_some_and(|obj| !obj.is_empty()
+                && obj.keys().all(|k| matches!(k.as_str(), "potential" | "cultivate")))
+            {
+                return Err(format!("ops.{id}={e}: expected potential or cultivate"));
+            }
+            let level = |key: &str, min: i32, max: i32| {
+                if e.get(key).is_none() || (key == "cultivate" && e[key].is_null()) {
+                    return Ok(max);
                 }
-                let potential = int(&e["potential"]);
-                let cultivate = int(&e["cultivate"]);
-                if e.get("potential").is_some() && potential.is_none()
-                    || e.get("cultivate").is_some() && cultivate.is_none()
-                {
-                    return false;
-                }
-                n += 1;
-                let potential = potential.unwrap_or(6);
-                let cultivate = cultivate.unwrap_or(3);
-                if n > 256
-                    || !is_id(id)
-                    || !(1..=6).contains(&potential)
-                    || !(0..=3).contains(&cultivate)
-                    || !(array(&gd.raw()["backups"]["diy"]["ownedPool"])
-                        .iter()
-                        .any(|c| c == id)
-                        || entries(&gd.raw()["chess"])
-                            .any(|(_, c)| c["charId"] == *id && loadout_target(c)))
-                {
-                    return false;
-                }
-                if potential != 6 || cultivate != 3 {
-                    normalized_ops.insert(
-                        id.clone(),
-                        json!({"potential":potential,"cultivate":cultivate}),
-                    );
-                }
+                int(&e[key]).filter(|n| e[key].is_i64() && (min..=max).contains(n))
+                    .ok_or_else(|| format!("ops.{id}.{key}={}: expected integer {min}..={max}", e[key]))
+            };
+            let potential = level("potential", 1, 6)?;
+            let cultivate = level("cultivate", 0, 3)?;
+            if potential != 6 || cultivate != 3 {
+                normalized_ops.insert(id.clone(), json!({"potential":potential,"cultivate":cultivate}));
             }
         }
         let mut out = Map::new();
-        let mut n = 0;
         for (id, e) in entries(loadout) {
-            if !e.as_object().is_some_and(|obj| {
-                !obj.is_empty()
-                    && obj.iter().all(|(k, v)| match k.as_str() {
-                        "skill" => v.is_i64() && int(v).is_some(),
-                        "module" => v.is_string(),
-                        _ => false,
-                    })
-            }) {
-                return false;
+            if !e.as_object().is_some_and(|obj| !obj.is_empty()
+                && obj.keys().all(|k| matches!(k.as_str(), "skill" | "module")))
+            {
+                return Err(format!("loadout.{id}={e}: expected skill or module"));
             }
-            let skill = int(&e["skill"]);
-            let module = e["module"].as_str();
-            if skill.is_none() && module.is_none() {
-                continue;
-            }
-            n += 1;
-            let Some(base) = gd.chess(id).filter(|c| loadout_target(c)) else {
-                return false;
-            };
+            let base = gd.chess(id).filter(|c| is_id(id) && loadout_target(c))
+                .ok_or_else(|| format!("loadout.{id}: expected a configurable base piece"))?;
             let golden = base["goldenId"].as_str().and_then(|id| gd.chess(id));
             let options = loadout_options(base, golden);
-            let skill = skill.or(options.default_skill);
-            let module = module.or(options.default_module);
-            if n > 160
-                || !is_id(id)
-                || !skill.is_some_and(|i| options.skills.contains(&i))
-                || module.is_some_and(|m| !options.modules.contains(&m))
-            {
-                return false;
+            let skill = if e["skill"].is_null() {
+                options.default_skill
+            } else {
+                int(&e["skill"]).filter(|_| e["skill"].is_i64())
+            };
+            if !skill.is_some_and(|i| options.skills.contains(&i)) {
+                return Err(format!("loadout.{id}.skill={}: expected one of {:?}", e["skill"], options.skills));
             }
-            out.shift_remove(id);
+            let module = if e["module"].is_null() {
+                options.default_module
+            } else {
+                Some(e["module"].as_str().filter(|m| options.modules.contains(m))
+                    .ok_or_else(|| format!("loadout.{id}.module={}: expected null or one of {:?}", e["module"], options.modules))?)
+            };
             if skill != options.default_skill || module != options.default_module {
                 out.insert(id.clone(), json!({"skill":skill,"module":module}));
             }
         }
         self.loadout = out.into();
         self.ops = normalized_ops.into();
-        true
+        Ok(())
     }
 
     pub fn set_not_owned(&mut self, gd: &GameData, ids: &Value) -> bool {

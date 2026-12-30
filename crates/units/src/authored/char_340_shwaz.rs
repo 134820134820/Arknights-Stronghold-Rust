@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, StatusEvent};
+use simcore_engine::engine::{Battle, DamageEvent, StatusEvent};
 
 const S1: &str = "skchr_shwaz_1";
 const S2: &str = "skchr_shwaz_2";
@@ -9,7 +9,6 @@ pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
 const CROSSFIRE: &str = "talent:shwaz:crossfire";
 
-
 #[derive(Debug)]
 struct Schwarz {
     scale: f64,
@@ -17,7 +16,6 @@ struct Schwarz {
     duration: f64,
     normal_chance: f64,
     skill_chance: f64,
-    front: f64,
     crossfire: f64,
     squad: bool,
 }
@@ -70,9 +68,11 @@ pub(super) fn configure(
         // the snipers' and drops the rest.
         unit.talents.push(Talent::RosterPermanent {
             key: CROSSFIRE.into(),
-            mods: Vec::new(),
-            covers: |_, _| true,
+            mods: vec![("atkPct".into(), crossfire)],
+            covers: |_, _, profession| profession == "SNIPER",
             sourced: true,
+            at_least: 2,
+            adds: false,
         });
     }
     let normal_chance = n(t0, "prob", 0.);
@@ -82,7 +82,6 @@ pub(super) fn configure(
         duration: n(t0, "defdown_duration", 5.),
         normal_chance,
         skill_chance: n(bb, "talent@prob", normal_chance),
-        front,
         crossfire,
         squad,
     }));
@@ -91,14 +90,14 @@ pub(super) fn configure(
 
 fn hit(battle: &mut Battle, target: usize, damage: &mut DamageEvent) {
     let Some(source) = damage.source.filter(|_| {
-        damage.is_attack && damage.kind != DamageType::Element && battle.actors()[target].is_enemy()
+        damage.is_attack() && damage.kind != DamageType::Element && battle.actors()[target].is_enemy()
     }) else {
         return;
     };
     let Some(config) = battle.actors()[source].unit_config::<Schwarz>() else {
         return;
     };
-    let (scale, front) = (config.scale, config.front);
+    let (scale, cut, duration) = (config.scale, config.cut, config.duration);
     if !damage.off_target {
         let chance = if damage.is_skill {
             config.skill_chance
@@ -108,33 +107,25 @@ fn hit(battle: &mut Battle, target: usize, damage: &mut DamageEvent) {
         let previous = battle.actors()[source]
             .content()
             .get::<PierceRoll>()
-            .filter(|roll| damage.source_attack.is_some() && roll.volley == damage.source_attack);
+            .filter(|roll| damage.source_attack().is_some() && roll.volley == damage.source_attack());
         let proc = if let Some(previous) = previous {
             previous.proc
         } else {
             let proc = chance > 0. && battle.rng_draw() < chance;
             battle.actor_mut(source).content_mut().insert(PierceRoll {
-                volley: damage.source_attack,
+                volley: damage.source_attack(),
                 proc,
             });
             proc
         };
         if proc {
             damage.amount *= scale;
-            damage.mark::<PierceRoll>(source);
-        }
-    }
-    if front > 0. && front != 1. {
-        let actor = &battle.actors()[source];
-        let (row, col) = actor.tile();
-        let (fr, fc) = actor.front_tile();
-        let facing = (fr - row, fc - col);
-        if battle.actors()[target].body_tiles().any(|(r, c)| {
-            let (dr, dc) = (r - row, c - col);
-            dr * facing.1 == dc * facing.0 && dr * facing.0 + dc * facing.1 >= 0
-        }) {
-            damage.amount *= front;
-            damage.can_dodge = false;
+            if cut > 0. {
+                let mut event = StatusEvent::new(Status::DefDown, duration);
+                event.value = Some(cut);
+                event.group = Some("shwaz:defDown");
+                battle.apply_status(Some(source), target, event);
+            }
         }
     }
 }
@@ -148,20 +139,7 @@ fn is_sniper(ally: &simcore_engine::engine::Actor) -> bool {
 fn crossfire(battle: &mut Battle, source: usize, amount: f64) {
     let actor = &battle.actors()[source];
     let on = actor.alive && !actor.hidden;
-    let mut snipers: Vec<_> = battle
-        .actors()
-        .iter()
-        .enumerate()
-        .filter(|&(i, ally)| {
-            on && !ally.is_enemy()
-                && ally.alive
-                && !ally.hidden
-                && !ally.device
-                && (i == source || !ally.is_isolated())
-                && is_sniper(ally)
-        })
-        .map(|(i, _)| i)
-        .collect();
+    let mut snipers = battle.aura_allies(source, CROSSFIRE, on, |b, j| is_sniper(&b.actors()[j]));
     if !snipers.iter().any(|&ally| ally != source) {
         snipers.clear();
     }
@@ -172,95 +150,14 @@ fn crossfire(battle: &mut Battle, source: usize, amount: f64) {
     battle.lease_on(&snipers, CROSSFIRE, source, amount, || json!({"atkPct":amount}));
 }
 
-// Every 【狙击】 operator of her squad gets the lasting buff when there is another one in the squad.
-// The empty roster talent placed by `configure` is filled in at the same place in the order for snipers and
-// dropped for the rest. A later 黑 gives it again: an equal value is replaced in place and becomes hers.
-fn squad_crossfire(battle: &mut Battle, source: usize, amount: f64) {
-    let seat = battle.actors()[source].field_seat();
-    // (j, seq, placeholder): every squad member's 交叉火力 — the empty placeholder, or one an earlier 黑 filled.
-    let held: Vec<(usize, u64, bool)> = battle
-        .actors()
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| a.field_seat() == seat)
-        .filter_map(|(j, a)| {
-            a.buffs()
-                .iter()
-                .find(|buff| buff.key == CROSSFIRE && buff.persist)
-                .map(|buff| (j, buff.seq, n(buff.mods(), "atkPct", 0.) == 0.))
-        })
-        .collect();
-    let give = held
-        .iter()
-        .any(|&(j, _, _)| j != source && is_sniper(&battle.actors()[j]));
-    for (j, seq, placeholder) in held {
-        let stronger = battle.actors()[j].buffs().iter().any(|buff| {
-            buff.key == CROSSFIRE
-                && buff.source != Some(source)
-                && n(buff.mods(), "atkPct", 0.) > amount
-        });
-        if give && is_sniper(&battle.actors()[j]) && !stronger {
-            let mut buff = Buff::new(CROSSFIRE, json!({"atkPct":amount}));
-            buff.seq = seq; // the instance configure placed
-            buff.source = Some(source);
-            buff.persist = true;
-            battle.actor_mut(j).put(buff);
-        } else if placeholder {
-            battle.actor_mut(j).remove_by_seq(seq);
-        }
-    }
-}
-
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_damage_hit.on(0, false, hit);
-    hooks
-        .on_damage_taken
-        .on(0, false, |battle, target, damage, _| {
-            let Some(source) = damage.source.filter(|&i| damage.marked_by::<PierceRoll>(i)) else {
-                return;
-            };
-            let Some(config) = battle.actors()[source].unit_config::<Schwarz>() else {
-                return;
-            };
-            if config.cut > 0. && battle.actors()[target].hp() > 0. {
-                let mut event = StatusEvent::new(Status::DefDown, config.duration);
-                event.value = Some(config.cut);
-                event.group = Some("shwaz:defDown"); // ranked by its DEF cut
-                battle.apply_status(Some(source), target, event);
-            }
-        });
-    // The roster's shwaz fill their placeholders before the opening state (install_unit comes after it); one
-    // arriving from the hand mid-battle does it at its install_unit below.
-    hooks.on_roster_setup.on(0, false, |battle| {
-        for source in 0..battle.actors().len() {
-            if let Some(c) = battle.actors()[source]
-                .unit_config::<Schwarz>()
-                .filter(|c| c.squad && c.crossfire > 0.)
-            {
-                let amount = c.crossfire;
-                squad_crossfire(battle, source, amount);
-            }
-        }
-    });
+    hooks.on_damage_hit.from_kit::<Schwarz>(0, false, hit);
     hooks.install_unit.on(0, false, |battle, source| {
-        let Some(config) = battle.actors()[source]
+        if let Some(amount) = battle.actors()[source]
             .unit_config::<Schwarz>()
-            .filter(|c| c.crossfire > 0.)
-        else {
-            return;
-        };
-        let (amount, squad) = (config.crossfire, config.squad);
-        if squad {
-            // Only a 黑 from the hand still has placeholders here (the roster's filled theirs at roster setup).
-            let pending = battle.actors().iter().any(|a| {
-                a.buffs().iter().any(|buff| {
-                    buff.key == CROSSFIRE && buff.persist && n(buff.mods(), "atkPct", 0.) == 0.
-                })
-            });
-            if pending {
-                squad_crossfire(battle, source, amount);
-            }
-        } else {
+            .filter(|c| c.crossfire > 0. && !c.squad)
+            .map(|c| c.crossfire)
+        {
             battle.hold_aura_on(source, Watch::ANYONE, move |battle| crossfire(battle, source, amount));
         }
     });

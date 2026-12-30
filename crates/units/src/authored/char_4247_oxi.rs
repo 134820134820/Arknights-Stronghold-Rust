@@ -1,12 +1,13 @@
+use simcore_engine::engine::{Cadence, Schedule};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, AttackPath, AttackType, Battle, Buff, Calculation, CLIP_FRAME, DamageEvent, Flag, HealOptions,
-    InjuryReaction, InjurySettled, SkillActivation, TileCoverage,
+    Actor, AttackType, Battle, Buff, CLIP_FRAME, DamageEvent, Flag, HealOptions,
+    Deployment, InjuryReaction, InjurySettled, Payload, SkillActivation, TileCoverage,
 };
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
 
@@ -48,14 +49,14 @@ struct Tallulah {
 struct Rage {
     stacks: f64,
     idle_until: f64,
-    next: f64,
+    next: Schedule,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Trail {
     target: usize,
     tile: (i32, i32),
-    next: f64,
+    next: Schedule,
     expires: f64,
 }
 
@@ -63,7 +64,7 @@ struct Trail {
 struct Footprints {
     tiles: Vec<((i32, i32), f64)>,
     trails: Vec<Trail>,
-    burns: BTreeMap<usize, (f64, f64)>,
+    burns: BTreeMap<usize, (Schedule, f64)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -90,8 +91,8 @@ struct Rain {
 
 #[derive(Debug)]
 struct Wave {
-    atk: f64,
-    hit: HashSet<usize>,
+    launch: Payload,
+    hit: BTreeSet<Deployment>,
 }
 
 #[derive(Debug)]
@@ -148,8 +149,8 @@ fn volley(b: &mut Battle, i: usize, c: Heatwave, mode: usize) {
     let from = f64::from(from);
     let left = (f64::from(edge) + sign * c.exit - from).abs();
     let wave = Rc::new(RefCell::new(Wave {
-        atk: a.attack(),
-        hit: HashSet::new(),
+        launch: b.payload(i),
+        hit: BTreeSet::new(),
     }));
     for lane in first..=first + width {
         let lane = f64::from(lane);
@@ -180,10 +181,10 @@ fn volley(b: &mut Battle, i: usize, c: Heatwave, mode: usize) {
     }
 }
 
-fn explode(b: &mut Battle, i: usize, c: Heatwave, shot: &Cinder, target: usize) {
+fn explode(b: &mut Battle, c: Heatwave, shot: &Cinder, target: usize) {
     let (x, y) = b.actors()[target].position();
     let foes = b
-        .foes_in_radius((x, y), c.radius)
+        .centre_foes_in_radius((x, y), c.radius)
         .into_iter()
         .filter(|&j| j != target && !b.actors()[j].flag(Flag::Sleep))
         .collect::<Vec<_>>();
@@ -191,28 +192,24 @@ fn explode(b: &mut Battle, i: usize, c: Heatwave, shot: &Cinder, target: usize) 
         if !b.actors()[j].alive {
             continue;
         }
-        let wave = shot.wave.borrow();
-        let amount = wave.atk * c.scale * if wave.hit.contains(&j) { c.repeat } else { 1. };
-        drop(wave);
         let burst = b.actors()[j].in_burn_burst();
-        let mut hit = DamageEvent::new(
-            Some(i),
-            if burst {
-                DamageType::Elemental
-            } else {
-                DamageType::Arts
-            },
-            amount,
+        let deployment = b.deployed_ref(j);
+        let wave = shot.wave.borrow();
+        let mut hit = wave.launch.cached_hit(
+            b,
+            if burst { DamageType::Elemental } else { DamageType::Arts },
+            c.scale * if wave.hit.contains(&deployment) { c.repeat } else { 1. },
+            DamagePath::Ranged,
+            AttackType::Normal,
         );
+        drop(wave);
         if burst {
             hit.element = Some("burn");
         }
         hit.is_skill = true;
-        hit.path = Some(AttackPath::Ranged);
-        hit.calculation = Calculation::Precomputed;
         hit.tags = vec!["skill", "oxi:heatwave"];
         b.deal_damage(j, hit);
-        shot.wave.borrow_mut().hit.insert(j);
+        shot.wave.borrow_mut().hit.insert(deployment);
     }
 }
 
@@ -239,7 +236,7 @@ fn fly_cinders(b: &mut Battle, i: usize, c: Heatwave) {
             .map(|j| (j, b.actors()[j].body_distance(shot.x, shot.y)));
         let target = nearest_by_distance(candidates);
         if let Some(j) = target {
-            explode(b, i, c, shot, j);
+            explode(b, c, shot, j);
             return false;
         }
         shot.left > 1e-9 && shot.age < 25. - 1e-9 // Lifetime of the S3 heat wave.
@@ -436,9 +433,12 @@ fn retaliate(b: &mut Battle, i: usize) {
         if !b.actors()[j].alive {
             continue;
         }
-        let mut event = DamageEvent::new(Some(i), DamageType::Arts, amount);
+        let mut event = DamageEvent::classified(
+            Some(i), DamageType::Arts, amount,
+            DamagePath::Melee,
+            AttackType::Normal,
+        );
         event.is_skill = true;
-        event.path = Some(AttackPath::Melee);
         event.tags = vec!["skill", "oxi:retaliate"];
         let dealt = b.deal_damage(j, event);
         if dealt > 0. && c.heal > 0. && up(&b.actors()[i]) {
@@ -463,7 +463,7 @@ fn guard_ready(b: &Battle, i: usize, hit: &DamageEvent) -> bool {
         && !a.buffs().iter().any(|buff| buff.key == WINDOW)
 }
 
-fn guard(b: &mut Battle, i: usize, hit: &DamageEvent, damage: &mut f64) -> Option<InjurySettled> {
+fn guard(b: &mut Battle, i: usize, _: Option<usize>, hit: &DamageEvent, damage: &mut f64) -> Option<InjurySettled> {
     let c = b.actors()[i].unit_config::<Tallulah>().copied()?;
     if !b.activate_ready_skill(i, SkillActivation::Explicit) {
         return None;
@@ -527,9 +527,7 @@ fn tick_field(b: &mut Battle, i: usize, c: Tallulah) {
         let moved = tile != trail.tile;
         trail.tile = tile;
         let mut due = 0;
-        while now >= trail.next - 1e-9 && due < 8 {
-            // At most 8 steps per tick.
-            trail.next += c.field_interval;
+        while due < 8 && trail.next.due(now) {
             due += 1;
         }
         if moved || due != 0 {
@@ -558,27 +556,26 @@ fn tick_field(b: &mut Battle, i: usize, c: Tallulah) {
         let life = c.field_interval * 2.; // a burn outlasts one interval
         let field = b.actor_mut(i).content_mut().get_or_default::<Footprints>();
         if let Some(clock) = field.burns.get_mut(&j) {
-            if now < clock.0 - 1e-9 {
+            if !clock.0.due(now) {
                 continue;
             }
-            clock.0 += c.field_interval;
             if !on {
                 continue;
             }
             clock.1 = now + life;
             if can_damage {
-                let mut event = DamageEvent::new(
-                    Some(i),
+                let mut event = DamageEvent::from_value(
+                    i,
                     DamageType::Arts,
                     b.actors()[i].attack() * c.field_scale,
+                    DamagePath::NotApplicable,
+                    AttackType::Buff,
                 );
-                event.attack_type = AttackType::Buff;
-                event.calculation = Calculation::Precomputed;
                 event.tags = vec!["talent", "dot", "oxi:footprint"];
                 b.deal_damage(j, event);
             }
         } else if on {
-            field.burns.insert(j, (now + c.field_interval, now + life));
+            field.burns.insert(j, (Cadence::delayed(c.field_interval).starting(now), now + life));
         }
     }
 }
@@ -601,12 +598,12 @@ fn install_guard(b: &mut Battle, i: usize) {
 pub(super) fn install(h: &mut Hooks) {
     // The persistent guard is in place before the first deployment.
     h.on_roster_setup.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             install_guard(b, i);
         }
     });
     h.install_unit.on(0, false, |b, i| {
-        if i >= b.operator_count() {
+        if !b.in_initial_roster(i) {
             install_guard(b, i);
         }
     });
@@ -619,11 +616,7 @@ pub(super) fn install(h: &mut Hooks) {
         b.actor_mut(i).content_mut().insert(Rage {
             stacks: 0.,
             idle_until: now + c.rage_idle,
-            next: if c.rage_interval > 0. {
-                now + c.rage_interval
-            } else {
-                f64::INFINITY
-            },
+            next: Cadence::delayed(if c.rage_interval > 0. { c.rage_interval } else { f64::INFINITY }).starting(now),
         });
         b.actor_mut(i).content_mut().insert(Footprints::default());
     });
@@ -651,8 +644,8 @@ pub(super) fn install(h: &mut Hooks) {
                 let trail = Trail {
                     target,
                     tile: tile_of(&b.actors()[target]),
-                    next: now + c.field_interval,
-                    expires: now + 5., // a trail lasts 5 s
+                    next: Cadence::delayed(c.field_interval).starting(now),
+                    expires: now + 5.,
                 };
                 let trails = &mut b
                     .actor_mut(i)
@@ -676,9 +669,7 @@ pub(super) fn install(h: &mut Hooks) {
                 && let Some(rage) = b.actor_mut(i).content_mut().get_mut::<Rage>()
             {
                 let mut steps = 0;
-                while now >= rage.next - 1e-9 && steps < 8 {
-                    // At most 8 steps per tick.
-                    rage.next += c.rage_interval;
+                while steps < 8 && rage.next.due(now) {
                     if now >= rage.idle_until - 1e-9 && rage.stacks < c.rage_max {
                         rage.stacks += 1.;
                     }
@@ -790,7 +781,7 @@ pub(super) fn install(h: &mut Hooks) {
             *targets = all;
         }
     });
-    h.on_main_attack_hit.on(0, false, |b, i, j, hit| {
+    h.on_attack_buffs.on(0, false, |b, i, j, hit| {
         if hit.is_skill()
             && b.actors()[j].alive
             && b.actors()[j].is_enemy()
@@ -799,10 +790,10 @@ pub(super) fn install(h: &mut Hooks) {
             b.status(i, j, Status::Fear, fear);
         }
     });
-    h.on_damage_hit.on(0, false, |b, _, hit| {
+    h.on_damage_hit.from_kit::<Tallulah>(0, false, |b, _, hit| {
         let Some(source) = hit.source else { return };
         let actor = &b.actors()[source];
-        if hit.is_attack
+        if hit.is_attack()
             && !hit.is_skill
             && let Some(c) = actor.unit_config::<Tallulah>()
             && actor.buffs().iter().any(|buff| buff.key == STACK)
@@ -824,7 +815,7 @@ pub(super) fn install(h: &mut Hooks) {
             rage.idle_until = now + c.rage_idle;
         }
     });
-    h.on_damage_output.on(0, false, |b, _, hit, amount| {
+    h.on_damage_output.from_kit::<Tallulah>(0, false, |b, _, hit, amount| {
         let Some(i) = hit.source else { return };
         let actor = &b.actors()[i];
         if up(actor)
@@ -835,7 +826,7 @@ pub(super) fn install(h: &mut Hooks) {
             *amount *= 1. + c.rage_step * rage.stacks;
         }
     });
-    h.on_damage_taken.on(0, false, |b, j, hit, amount| {
+    h.on_damage_taken.from_kit::<Tallulah>(0, false, |b, j, hit, amount| {
         let Some(i) = hit.source else { return };
         let actor = &b.actors()[i];
         let enemy = &b.actors()[j];
@@ -846,7 +837,11 @@ pub(super) fn install(h: &mut Hooks) {
             && enemy.hp() > 0.
             && let Some(c) = actor.unit_config::<Tallulah>().filter(|c| c.gauge > 0.)
         {
-            let mut gauge = DamageEvent::new(Some(i), DamageType::Element, amount * c.gauge);
+            let mut gauge = DamageEvent::classified(
+                Some(i), DamageType::Element, amount * c.gauge,
+                DamagePath::NotApplicable,
+                AttackType::None,
+            );
             gauge.element = Some("burn");
             gauge.tags = vec!["talent", "oxi:burn"];
             b.deal_damage(j, gauge);

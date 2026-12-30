@@ -17,7 +17,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 #[derive(Debug)]
 struct Shells {
     ammo: f64,
-    shot: bool,
 }
 
 /// A gunner out of shots goes back to its close attack once nobody blocks it and its last shot is over; blocked, only
@@ -25,6 +24,33 @@ struct Shells {
 pub(super) fn put_the_gun_away(actor: &mut Actor, now: f64) {
     if actor.blocker().is_none() && !actor.in_attack_state(now) {
         actor.switch_enemy_mode(0);
+    }
+}
+
+/// The 3×3 burst of a shell on tile (r, c), which can be dodged like the shell itself.
+fn blast(battle: &mut Battle, shot: Landing, _: DamageType, _: &EnemyAbility) {
+    let (x, y) = shot.point;
+    let (r, c) = (y.round() as i32, x.round() as i32);
+    let targets = battle
+        .actors()
+        .iter()
+        .enumerate()
+        .filter_map(|(j, ally)| {
+            let (row, col) = ally.tile();
+            (Some(j) != shot.main_target()
+                && ally.is_default_ally()
+                && ally.is_alive()
+                && !ally.is_hidden()
+                && !ally.flag(Flag::Untargetable)
+                && !ally.flag(Flag::Sleep)
+                && !ally.flag(Flag::Stealth)
+                && !ally.flag(Flag::Liftoff)
+                && (r - row).abs().max((c - col).abs()) <= 1)
+                .then_some(j)
+        })
+        .collect::<Vec<_>>();
+    for ally in targets {
+        helpers::shell_hit(battle, shot, ally, DamageType::Phys, AttackType::Splash);
     }
 }
 
@@ -42,65 +68,26 @@ pub(super) const HOOKS: Hooks = Hooks {
         actor.switch_enemy_mode(headshot_mode(ammo));
         actor.content_mut().insert(Shells {
             ammo,
-            shot: false,
         });
     }),
     attack_profile: Some(|actor, _| EnemyAttackProfile {
         melee: actor.content().get::<Shells>().unwrap().ammo <= 0.,
         ..Default::default()
     }),
-    before_attack: Some(|battle, i, _| {
-        let shells = battle.actors_mut()[i]
-            .content_mut()
-            .get_mut::<Shells>()
-            .unwrap();
-        shells.shot = shells.ammo > 0.;
+    prepare_strike: Some(|_, _, ability, _, p| {
+        if p.ranged {
+            p.attack_scale = ability.config::<Params>().unwrap().scale;
+        }
     }),
-    after_attack: Some(|battle, i, _, _| {
+    after_attack: Some(|battle, i, _, _, _| {
         let actor = battle.actor_mut(i);
         let shells = actor.content_mut().get_mut::<Shells>().unwrap();
-        if shells.shot {
+        if shells.ammo > 0. {
             shells.ammo -= 1.;
             let mode = headshot_mode(shells.ammo);
             actor.switch_enemy_mode_before_attack(mode);
         }
     }),
-    hit_out: Some(|battle, i, target, ability, damage| {
-        if !damage.is_attack || !battle.actors()[i].content().get::<Shells>().unwrap().shot {
-            return;
-        }
-        let scale = ability.config::<Params>().unwrap().scale;
-        // Headshots scale the attack before defense or resistance applies.
-        damage.amount *= scale;
-        let (r, c) = battle.actors()[target].tile();
-        let targets = battle
-            .actors()
-            .iter()
-            .enumerate()
-            .filter_map(|(j, ally)| {
-                let (row, col) = ally.tile();
-                (j != target
-                    && ally.is_default_ally()
-                    && ally.is_alive()
-                    && !ally.is_hidden()
-                    && !ally.flag(Flag::Untargetable)
-                    && !ally.flag(Flag::Sleep)
-                    && !ally.flag(Flag::Stealth)
-                    && !ally.flag(Flag::Liftoff)
-                    && (r - row).abs().max((c - col).abs()) <= 1)
-                    .then_some(j)
-            })
-            .collect::<Vec<_>>();
-        for ally in targets {
-            let amount = battle.actors()[i].attack() * scale;
-            if amount > 0. {
-                let mut splash = DamageEvent::new(Some(i), DamageType::Phys, amount);
-                splash.is_skill = true;
-                splash.can_dodge = false;
-                splash.tags.extend(["enemyAbility", "splash"]);
-                battle.deal_damage(ally, splash);
-            }
-        }
-    }),
+    splash: Some(blast),
     ..Hooks::EMPTY
 };

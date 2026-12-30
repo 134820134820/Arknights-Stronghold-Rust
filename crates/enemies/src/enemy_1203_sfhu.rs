@@ -16,25 +16,19 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
-fn splash_targets(battle: &Battle, i: usize, center: usize, radius: f64) -> Vec<usize> {
-    let (x, y) = battle.actors()[center].position();
+fn splash_targets(battle: &Battle, i: impl Into<Option<usize>>, (x, y): (f64, f64), radius: f64) -> Vec<usize> {
     area_allies(battle, i, x, y, radius)
-        .filter(|&j| j != center && !battle.actors()[j].is_flying())
+        .filter(|&j| !battle.actors()[j].is_flying())
         .collect()
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
     requires_child: true,
-    hit_out: Some(|battle, i, target, _, hit| {
-        if !hit.is_attack {
-            return;
-        }
-        for j in splash_targets(battle, i, target, 1.) {
-            let amount = battle.actors()[i].attack();
-            let mut event = DamageEvent::new(Some(i), hit.kind, amount);
-            event.is_skill = true;
-            event.tags = vec!["enemyAbility", "splash"];
-            battle.deal_damage(j, event);
+    splash: Some(|b, shot, kind, _| {
+        for j in splash_targets(b, shot.source(b), shot.point, 1.) {
+            if Some(j) != shot.main_target() {
+                helpers::shell_hit(b, shot, j, kind, AttackType::Normal);
+            }
         }
     }),
     death: Some(|battle, i, ability, _| {
@@ -47,10 +41,13 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         let amount = actor.attack();
         let key = format!("ab:teaBoom:{}", i + 1);
-        for j in splash_targets(battle, i, i, 1.25) {
-            let mut hit = DamageEvent::new(None, DamageType::Arts, amount);
+        for j in splash_targets(battle, i, battle.actors()[i].position(), 1.25) {
+            let mut hit = DamageEvent::classified(
+                None, DamageType::Arts, amount,
+                DamagePath::NotApplicable,
+                AttackType::Splash,
+            );
             hit.is_skill = true;
-            hit.can_dodge = false;
             hit.tags = vec!["enemyAbility", "teaBoom"];
             battle.deal_damage(j, hit);
             if p.duration > 0. && p.aspd != 0. && battle.actors()[j].is_alive() {

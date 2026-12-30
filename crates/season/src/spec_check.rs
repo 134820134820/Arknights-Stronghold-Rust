@@ -48,6 +48,29 @@ fn number(v: &Value, what: &str, ok: impl Fn(f64) -> bool) -> Check {
         _ => Err(format!("spec value {what}")),
     }
 }
+// Health multipliers are positive. Attack speed is a signed adjustment.
+fn enemy_scale(scale: &Value, path: &str) -> Check {
+    keys(scale, SPAWN_MODS, path)?;
+    for key in [
+        "hpMul",
+        "supplyHpMul",
+        "atkMul",
+        "defMul",
+        "resMul",
+        "speedMul",
+        "aspdAdd",
+    ] {
+        let (range, valid): (&str, fn(f64) -> bool) = match key {
+            "hpMul" | "supplyHpMul" => ("a positive number", |x| x > 0.),
+            "aspdAdd" => ("a number", |_| true),
+            _ => ("a nonnegative number", |x| x >= 0.),
+        };
+        let v = &scale[key];
+        number(v, key, valid).map_err(|_| format!("{path}.{key}: expected {range}, got {v}"))?;
+    }
+    Ok(())
+}
+
 fn integer(v: &Value, what: &str, lo: i64, hi: i64) -> Check {
     match v.as_i64() {
         Some(n) if (lo..=hi).contains(&n) => Ok(()),
@@ -116,7 +139,8 @@ pub struct FieldValues<'a> {
     pub dp_rate: f64,
     pub dp_max: f64,
     pub start_cool: f64,
-    /// Fight seconds our pieces stand on the field before the wave's schedule starts (`flags.leadIn`).
+    /// Fight seconds before the wave's schedule starts (`flags.leadIn`): from the start of the fight, or in joint
+    /// defence from its last piece set down.
     pub lead_in: f64,
     pub time_limit: f64,
     pub pool: Option<(f64, f64)>,
@@ -175,6 +199,88 @@ pub fn decode_native<'a>(
     decode_fields(header, Some(seed), Ok(players), Ok(spawns))
 }
 
+pub(super) fn seat_error(player: &Value, index: usize, err: String) -> String {
+    let seat = player["seat"].as_u64().unwrap_or(index as u64);
+    format!("seat {seat}: {err}")
+}
+
+fn check_unit(unit: &Value, benched: bool, bench_keys: &[&str]) -> Check {
+    if benched {
+        keys(unit, bench_keys, "bench[]")?;
+        integer(&unit["idx"], "bench[].idx", 0, i32::MAX as i64)?;
+        if unit["kind"] != "chess"
+            || !list(&unit["bonds"], "bench[].bonds")?
+                .iter()
+                .all(Value::is_string)
+        {
+            return Err("spec value bench[]".into());
+        }
+    } else {
+        keys(unit, UNIT, "unit")?;
+        integer(&unit["row"], "unit.row", 0, 18)?;
+        integer(&unit["col"], "unit.col", 0, 20)?;
+    }
+    if !(unit["dir"].is_null()
+        || matches!(unit["dir"].as_str(), Some("UP" | "RIGHT" | "DOWN" | "LEFT")))
+    {
+        return Err("spec value unit.dir".into());
+    }
+    if !(unit["abs"].is_null() || unit["abs"].is_boolean()) {
+        return Err("spec value unit.abs".into());
+    }
+    CarryState::parse(&unit["carryState"])?;
+    if !(unit["standIn"].is_null() || unit["standIn"].is_boolean()) {
+        return Err("spec value unit.standIn".into());
+    }
+    if !unit["diy"].is_null() {
+        let pick = &unit["diy"];
+        keys(pick, &["charId", "skillIndex", "uniEquipId"], "unit.diy")?;
+        let valid_id = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        if !pick["charId"].as_str().is_some_and(valid_id) {
+            return Err("spec value unit.diy.charId".into());
+        }
+        if !pick["skillIndex"].is_null() {
+            integer(&pick["skillIndex"], "unit.diy.skillIndex", 0, 9).map_err(|_| {
+                format!(
+                    "invalid diy.skillIndex {} for {} ({}): expected integer 0..=9",
+                    pick["skillIndex"], unit["chessId"], pick["charId"]
+                )
+            })?;
+        }
+        if !pick["uniEquipId"].is_null() && !pick["uniEquipId"].as_str().is_some_and(valid_id) {
+            return Err(format!(
+                "invalid diy.uniEquipId {} for {} ({}): expected ID of 1..=64 letters, digits, '-' or '_'",
+                pick["uniEquipId"], unit["chessId"], pick["charId"]
+            ));
+        }
+    }
+    if !unit["potential"].is_null() {
+        integer(&unit["potential"], "unit.potential", 1, 6).map_err(|_| {
+            format!(
+                "invalid potential {} for {}: expected integer 1..=6",
+                unit["potential"], unit["chessId"]
+            )
+        })?;
+    }
+    if unit["kind"] == "token" && (unit["diy"].is_object() || unit["standIn"] == true) {
+        return Err("spec token with alternate operator loadout".into());
+    }
+    if !matches!(unit["kind"].as_str(), Some("chess" | "token")) {
+        return Err("spec value unit.kind".into());
+    }
+    for item in list(&unit["items"], "unit.items")? {
+        if !item.is_string() {
+            return Err("spec value unit.items".into());
+        }
+    }
+    Ok(())
+}
+
 fn decode_fields<'a>(
     spec: &'a Value,
     seed: Option<u32>,
@@ -220,10 +326,7 @@ fn decode_fields<'a>(
         }
         let scale = &flags["enemyScale"];
         if boss && !scale.is_null() {
-            keys(scale, SPAWN_MODS, "flags.enemyScale")?;
-            for key in ["hpMul", "atkMul", "speedMul", "aspdAdd", "supplyHpMul"] {
-                number(&scale[key], &format!("flags.enemyScale.{key}"), |_| true)?;
-            }
+            enemy_scale(scale, "flags.enemyScale")?;
         } else {
             empty(scale, "flags.enemyScale")?;
         }
@@ -259,7 +362,13 @@ fn decode_fields<'a>(
                     "enemyOverrides.stats",
                 )?;
                 for (k, v) in o["stats"].as_object().into_iter().flatten() {
-                    number(v, &format!("enemyOverrides.stats.{k}"), |_| true)?;
+                    if matches!(k.as_str(), "maxHp" | "hp") {
+                        number(v, k, |x| x > 0.).map_err(|_| {
+                            format!("enemyOverrides.{key}.stats.{k}: expected a positive number, got {v}")
+                        })?;
+                    } else {
+                        number(v, &format!("enemyOverrides.stats.{k}"), |_| true)?;
+                    }
                 }
                 // A wave override may carry both forms of the same radius.
                 let stats = &o["stats"];
@@ -285,7 +394,7 @@ fn decode_fields<'a>(
         return Err("shared-field layerGainsEnabled".into());
     }
     let mut owners = Vec::with_capacity(players.len());
-    for player in players {
+    for (index, player) in players.iter().enumerate() {
         keys(player, PLAYER, "player")?;
         let Some(owner) = player["playerId"].as_str() else {
             return Err("spec value playerId".into());
@@ -373,96 +482,21 @@ fn decode_fields<'a>(
             number(&mark["heal"], "commandMarks[].heal", |v| v >= 0.)?;
         }
         let units = list(&player["units"], "units")?;
-        let reserves = list(&player["commandReserves"], "commandReserves")?;
+        empty(&player["commandReserves"], "commandReserves")?;
         let bench = list(&player["bench"], "bench")?;
         let bench_keys = [UNIT, &["idx", "bonds"]].concat();
-        for (unit, reserve, benched) in units
+        for (unit, benched) in units
             .iter()
-            .map(|unit| (unit, false, false))
-            .chain(reserves.iter().map(|unit| (unit, true, false)))
-            .chain(bench.iter().map(|unit| (unit, false, true)))
+            .map(|unit| (unit, false))
+            .chain(bench.iter().map(|unit| (unit, true)))
         {
-            if benched {
-                keys(unit, &bench_keys, "bench[]")?;
-                integer(&unit["idx"], "bench[].idx", 0, i32::MAX as i64)?;
-                if unit["kind"] != "chess"
-                    || !list(&unit["bonds"], "bench[].bonds")?
-                        .iter()
-                        .all(Value::is_string)
-                {
-                    return Err("spec value bench[]".into());
-                }
-            } else {
-                keys(unit, UNIT, "unit")?;
-                integer(&unit["row"], "unit.row", 0, 18)?;
-                integer(&unit["col"], "unit.col", 0, 20)?;
-            }
-            if !(unit["dir"].is_null()
-                || matches!(unit["dir"].as_str(), Some("UP" | "RIGHT" | "DOWN" | "LEFT")))
-            {
-                return Err("spec value unit.dir".into());
-            }
-            if !(unit["abs"].is_null() || unit["abs"].is_boolean()) {
-                return Err("spec value unit.abs".into());
-            }
-            CarryState::parse(&unit["carryState"])?;
-            if reserve {
-                let target = &unit["commandReserveFor"];
-                if unit["kind"] != "chess"
-                    || target.as_i64().is_none()
-                    || !units
-                        .iter()
-                        .any(|u| u["kind"] == "chess" && u["uid"] == *target)
-                {
-                    return Err("spec value commandReserves[].commandReserveFor".into());
-                }
-            } else {
-                empty(&unit["commandReserveFor"], "unit.commandReserveFor")?;
-            }
-            if !(unit["standIn"].is_null() || unit["standIn"].is_boolean()) {
-                return Err("spec value unit.standIn".into());
-            }
-            if !unit["diy"].is_null() {
-                let pick = &unit["diy"];
-                keys(pick, &["charId", "skillIndex", "uniEquipId"], "unit.diy")?;
-                let valid_id = |s: &str| {
-                    !s.is_empty()
-                        && s.len() <= 64
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                };
-                if !pick["charId"].as_str().is_some_and(valid_id) {
-                    return Err("spec value unit.diy.charId".into());
-                }
-                if !pick["skillIndex"].is_null() {
-                    integer(&pick["skillIndex"], "unit.diy.skillIndex", 0, 9)?;
-                }
-                if !pick["uniEquipId"].is_null()
-                    && !pick["uniEquipId"].as_str().is_some_and(valid_id)
-                {
-                    return Err("spec value unit.diy.uniEquipId".into());
-                }
-            }
-            if !unit["potential"].is_null() {
-                integer(&unit["potential"], "unit.potential", 1, 6)?;
-            }
-            if unit["kind"] == "token" && (unit["diy"].is_object() || unit["standIn"] == true) {
-                return Err("spec token with alternate operator loadout".into());
-            }
-            if !matches!(unit["kind"].as_str(), Some("chess" | "token")) {
-                return Err("spec value unit.kind".into());
-            }
-            for item in list(&unit["items"], "unit.items")? {
-                if !item.is_string() {
-                    return Err("spec value unit.items".into());
-                }
-            }
+            check_unit(unit, benched, &bench_keys).map_err(|e| seat_error(player, index, e))?;
         }
     }
     let member_or_absent =
         |value: &Value| value.is_null() || value.as_str().is_some_and(|id| owners.contains(&id));
     let spawns = spawns?;
-    for spawn in spawns {
+    for (index, spawn) in spawns.iter().enumerate() {
         keys(spawn, SPAWN, "spawn")?;
         if !spawn["enemyKey"].is_string() {
             return Err("spec value spawn.enemyKey".into());
@@ -476,18 +510,7 @@ fn decode_fields<'a>(
             x >= 0. && x.fract() == 0.
         })?;
         if !spawn["mods"].is_null() {
-            keys(&spawn["mods"], SPAWN_MODS, "spawn.mods")?;
-            for k in [
-                "hpMul",
-                "atkMul",
-                "defMul",
-                "resMul",
-                "speedMul",
-                "aspdAdd",
-                "supplyHpMul",
-            ] {
-                number(&spawn["mods"][k], &format!("spawn.mods.{k}"), |_| true)?;
-            }
+            enemy_scale(&spawn["mods"], &format!("spawns[{index}].mods"))?;
         }
         if !(spawn["tag"].is_null()
             || (boss && spawn["tag"] == "boss")
@@ -561,6 +584,37 @@ fn decode_fields<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn enemy_scale_checks_health_multipliers_and_signed_attack_speed() {
+        let mut spec = json!({"kind":"boss","seed":1,"stageId":"test",
+            "rect":{"r0":0,"r1":5,"c0":0,"c1":20},"boss":{"poolMax":8,"poolHp":8},
+            "players":[{"playerId":"p"}],"spawns":[{"enemyKey":"e"}]});
+        for key in [
+            "hpMul",
+            "supplyHpMul",
+            "atkMul",
+            "speedMul",
+            "defMul",
+            "resMul",
+            "aspdAdd",
+        ] {
+            for x in [-1, 0, 1] {
+                let valid = match key {
+                    "hpMul" | "supplyHpMul" => x > 0,
+                    "aspdAdd" => true,
+                    _ => x >= 0,
+                };
+                for path in ["/spawns/0/mods", "/flags/enemyScale"] {
+                    spec["spawns"][0]["mods"] = json!({});
+                    spec["flags"]["enemyScale"] = json!({});
+                    spec.pointer_mut(path).unwrap()[key] = json!(x);
+                    let result = check(&spec);
+                    assert_eq!(result.is_ok(), valid, "{path} {key}={x}: {result:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn native_seat_uses_the_wire_checks_and_error_order() {
@@ -672,52 +726,5 @@ mod tests {
         assert_eq!(check(&spec), Ok(()));
         spec["players"][0]["commandMarks"][0]["col"] = Value::Null;
         assert!(check(&spec).unwrap_err().contains("commandMarks[].col"));
-    }
-
-    #[test]
-    fn command_reserves_require_a_deployed_chess_target() {
-        let unit = json!({"kind":"chess","uid":7,"row":1,"col":1});
-        let mut reserve = unit.clone();
-        reserve["uid"] = json!(8);
-        reserve["commandReserveFor"] = json!(7);
-        let spec = json!({"kind":"normal","seed":1,"stageId":"example",
-            "rect":{"r0":0,"r1":2,"c0":0,"c1":2},
-            "players":[{"playerId":"p","units":[unit],"commandReserves":[reserve]}]});
-        assert_eq!(check(&spec), Ok(()));
-        for (path, value, error) in [
-            (
-                "/players/0/commandReserves",
-                json!({}),
-                "commandReserves is not a list",
-            ),
-            (
-                "/players/0/commandReserves/0/kind",
-                json!("token"),
-                "commandReserves[].commandReserveFor",
-            ),
-            (
-                "/players/0/commandReserves/0/commandReserveFor",
-                json!("7"),
-                "commandReserves[].commandReserveFor",
-            ),
-            (
-                "/players/0/commandReserves/0/commandReserveFor",
-                json!(42),
-                "commandReserves[].commandReserveFor",
-            ),
-            (
-                "/players/0/units/0/kind",
-                json!("token"),
-                "commandReserves[].commandReserveFor",
-            ),
-            ("/players/0/commandReserves/0/row", json!(-1), "unit.row"),
-        ] {
-            let mut bad = spec.clone();
-            *bad.pointer_mut(path).unwrap() = value;
-            assert!(check(&bad).unwrap_err().contains(error), "{path}");
-        }
-        let mut bad = spec;
-        bad["players"][0]["units"][0]["commandReserveFor"] = json!(7);
-        assert!(check(&bad).unwrap_err().contains("unit.commandReserveFor"));
     }
 }

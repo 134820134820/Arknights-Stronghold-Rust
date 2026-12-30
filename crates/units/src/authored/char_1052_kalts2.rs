@@ -1,7 +1,7 @@
 // The operator's kit and that of her anchor summon.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, Flag, HealOptions};
+use simcore_engine::engine::{Attr, Battle, Buff, Flag, HealOptions};
 use std::collections::BTreeSet;
 
 pub(super) const SKILLS: &[&str] = &["skchr_kalts2_1", "skchr_kalts2_2", "skchr_kalts2_3"];
@@ -125,7 +125,7 @@ fn enter_t2(b: &mut Battle, i: usize, j: usize) {
     }
     let target = &b.actors()[j];
     let value = c.regen
-        * if target.nation() == Some("rhodes") {
+        * if super::group_tag::has_group_tag(target, "rhodes") {
             c.rhodes
         } else {
             1.
@@ -190,23 +190,23 @@ fn s2_can_attack(b: &mut Battle, i: usize) -> bool {
     false
 }
 
-fn s2_burst(b: &mut Battle, i: usize, j: usize, attack: Option<u32>) {
+fn s2_burst(b: &mut Battle, i: usize, point: (f64, f64), on_enemy: bool, attack: simcore_engine::engine::AttackCast) {
     let Some(c) = b.actors()[i].unit_config::<Kaltsit>() else {
         return;
     };
-    let point = b.actors()[j].position();
-    let on_enemy = b.actors()[j].is_enemy();
-    let atk = b.actors()[i].attack();
-    let (damage, heal, sluggish) = (atk * c.damage, atk * c.heal, c.sluggish);
+    let (damage_scale, heal_scale, sluggish) = (c.damage, c.heal, c.sluggish);
     let hurt = move |b: &mut Battle| {
+        let damage = b.actors()[i].attack() * damage_scale;
         for j in b.foes_overlapping_circle(point, BURST_RADIUS) {
             if !b.actors()[j].alive {
                 continue;
             }
-            let mut d = DamageEvent::new(Some(i), DamageType::True, damage);
-            d.is_attack = true;
+            let mut d = attack.damage(
+                DamageType::True, damage,
+                if on_enemy { DamagePath::Ranged } else { DamagePath::NotApplicable },
+                AttackType::Normal,
+            );
             d.is_skill = true;
-            d.source_attack = attack;
             d.tags.push("kalts2:s2");
             b.deal_damage(j, d);
             if on_enemy && sluggish > 0. && b.actors()[j].alive {
@@ -215,6 +215,7 @@ fn s2_burst(b: &mut Battle, i: usize, j: usize, attack: Option<u32>) {
         }
     };
     let mend = move |b: &mut Battle| {
+        let heal = b.actors()[i].attack() * heal_scale;
         let opts = HealOptions {
             ignore_heal_free: true,
             self_heal: false,
@@ -230,6 +231,7 @@ fn s2_burst(b: &mut Battle, i: usize, j: usize, attack: Option<u32>) {
                     && !a.is_device()
                     && a.overlaps_circle(point.0, point.1, BURST_RADIUS)
                     && (j == i || !a.is_isolated())
+                    && !a.heal_free_for(i)
             })
             .collect();
         for j in allies {
@@ -245,7 +247,7 @@ fn s2_burst(b: &mut Battle, i: usize, j: usize, attack: Option<u32>) {
     }
     // Both sub-projectiles stop when their source becomes invalid. Ending
     // the skill alone does not invalidate the original deployment.
-    b.after_projectile("projectile_chr_kalts2_s3_2", i, gap, !on_enemy, move |b| {
+    b.after_bound_projectile("projectile_chr_kalts2_s3_2", i, gap, !on_enemy, move |b| {
         if on_enemy {
             mend(b);
         } else {
@@ -263,7 +265,7 @@ fn t1_flags(b: &mut Battle, i: usize) {
 
 pub(super) fn install(h: &mut Hooks) {
     h.on_roster_setup.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             t1_flags(b, i);
         }
     });
@@ -273,7 +275,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         let (mode, aura, entries) = (c.mode, c.aura, c.regen_time > 0.);
         t1_flags(b, i);
-        // 医者丰碑 checks her range every tick (not without a `buff_duration`).
+        // 医者丰碑 checks her range every tick.
         if entries {
             b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
                 if let Some(i) = b.hook_owner() {
@@ -303,13 +305,14 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_main_attack_hit.on(0, false, |b, i, j, impact| {
+    h.on_live_attack_landed.on(0, false, |b, i, point, impact| {
         if impact.is_skill()
             && b.actors()[i]
                 .unit_config::<Kaltsit>()
                 .is_some_and(|c| c.mode == 1)
         {
-            s2_burst(b, i, j, impact.source_attack());
+            let on_enemy = impact.main_target().is_none_or(|j| b.actors()[j].is_enemy());
+            s2_burst(b, i, point, on_enemy, impact.attack());
         }
     });
 }

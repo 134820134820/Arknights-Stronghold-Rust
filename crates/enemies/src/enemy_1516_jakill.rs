@@ -1,5 +1,4 @@
-// enemy_1516_jakill: the warden form's sandstorm and, reborn, the killer form's piercing strike.
-use super::helpers::projectile_hit;
+use super::helpers::missile;
 use super::skill_sp::{self, SpSkill};
 use super::*;
 use simcore_engine::engine::EnemyShotTarget;
@@ -15,8 +14,7 @@ const STORM_SPEED: f64 = 10.;
 const PIERCE_CLIP: f64 = 34. / 30.;
 const PIERCE_ON_ATTACK: f64 = 11. / 30.;
 const PIERCE_DELTA: f64 = 0.2;
-/// The piercing strike hits at most two targets.
-const PIERCE_TARGETS: usize = 2;
+const PIERCE_TARGETS: usize = 1;
 
 #[derive(Clone, Debug)]
 pub(super) struct Params {
@@ -49,7 +47,8 @@ struct Warden {
     killer: bool,
 }
 
-fn finish(actor: &mut Actor, p: &Params) {
+fn finish(battle: &mut Battle, i: usize, p: &Params) {
+    let actor = battle.actor_mut(i);
     actor.content_mut().get_mut::<Warden>().unwrap().killer = true;
     // Rebirth empties SP and switches to the second form.
     skill_sp::clear(actor);
@@ -63,6 +62,7 @@ fn finish(actor: &mut Actor, p: &Params) {
     buff.persist = true;
     actor.put(buff);
     actor.finish_enemy_rebirth(1.);
+    confinement::free_all_prisoners(battle);
 }
 
 /// The sandstorm fires a shot at each target, dealing Arts damage at 100% ATK and stunning for `stun` seconds
@@ -72,14 +72,15 @@ fn cast_storm(b: &mut Battle, i: usize, skill: &SpSkill, targets: Vec<usize>) ->
     let seconds = skill.cast(b.actor_mut(i), cast);
     let stun = simcore_model::json::number(&skill.bb()["stun"]).expect("the sandstorm has no value stun");
     on_skill_event(b, i, skill.timer(), cast.at(&b.actors()[i], STORM_ON_ATTACK), move |b| {
+        let shot = b.payload(i);
         for &target in &targets {
             b.enemy_projectile(i, EnemyShotTarget::Homing(target), STORM_SPEED, false, move |b, hit, _, _| {
                 let Some(target) = hit.filter(|&j| b.actors()[j].is_alive()) else {
                     return;
                 };
-                projectile_hit(b, i, target, b.actors()[i].attack(), DamageType::Arts);
+                missile(b, shot, target, 1., DamageType::Arts);
                 if b.actors()[target].is_alive() {
-                    b.status(i, target, Status::Stun, stun);
+                    shot.status(b, target, Status::Stun, stun);
                 }
             });
         }
@@ -103,7 +104,11 @@ fn cast_pierce(b: &mut Battle, i: usize, skill: &SpSkill, targets: Vec<usize>) -
                 if !b.actors()[target].is_alive() {
                     continue;
                 }
-                let mut hit = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack());
+                let mut hit = DamageEvent::classified(
+                    Some(i), DamageType::Phys, b.actors()[i].attack(),
+                    DamagePath::Melee,
+                    AttackType::Normal,
+                );
                 hit.def_ignore_pct = penetrate;
                 hit.is_skill = true;
                 hit.tags = vec!["enemyAbility", "armorPiercing"];
@@ -126,7 +131,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         buff.persist = true;
         actor.put(buff);
     }),
-    after_attack: Some(|b, i, _, targets| skill_sp::on_attack(b, i, targets)),
+    after_attack: Some(|b, i, _, targets, _| skill_sp::on_attack(b, i, targets)),
     tick_hidden: true,
     tick: Some(|b, i, a| {
         let killer = b.actors()[i].content().get::<Warden>().unwrap().killer;
@@ -168,17 +173,16 @@ pub(super) const HOOKS: Hooks = Hooks {
             return false;
         }
         state.reborn = true;
-        confinement::free_all_prisoners(battle, None);
         let p = ability.config::<Params>().unwrap();
         start_rebirth(battle, i, p.rebirth, None);
         if p.rebirth <= 0. {
-            finish(battle.actor_mut(i), p);
+            finish(battle, i, p);
         }
         true
     }),
     buff_expired: Some(|battle, i, ability, key| {
         if key == "ab:reborn" && battle.actors()[i].is_alive() {
-            finish(battle.actor_mut(i), ability.config::<Params>().unwrap());
+            finish(battle, i, ability.config::<Params>().unwrap());
         }
     }),
     ..Hooks::EMPTY

@@ -161,7 +161,7 @@ impl Match {
         }
     }
 
-    /// Whether equipping `item` completes an item merge instead of taking a slot (`equip`).
+    /// Whether equipping `item` completes a merge.
     fn equip_merges(&self, seat: usize, item: &Piece) -> bool {
         let consume = self
             .gd
@@ -170,6 +170,7 @@ impl Match {
             .is_some_and(|k| k.starts_with("consume_on_equip"));
         // The item itself is still among the locations here (`equip` detaches it before the merge).
         !consume
+            && !item.merge_deferred()
             && self
                 .item_merge_need(&item.id)
                 .is_some_and(|n| self.item_locations(seat, &item.id).len() >= n)
@@ -179,8 +180,7 @@ impl Match {
         target.items.iter().flatten().count() < self.gd.equip_slots(&target.id).max(1) as usize
     }
 
-    /// Whether `equip` would accept this pair destroying nothing worn (a full target: not without the choice of
-    /// what to destroy), including built-in refusals.
+    /// Whether the target can accept this item while keeping all its equipment.
     pub(crate) fn can_equip(&self, seat: usize, item_uid: u64, target_uid: u64) -> bool {
         self.can_equip_replacing(seat, item_uid, target_uid, None)
     }
@@ -262,11 +262,12 @@ impl Match {
                 ps.detach(loc);
             }
             if truthy(&ev["keep"]) {
-                self.attach(seat, target_uid, item.clone(), None);
+                self.attach(seat, target_uid, item, None);
             }
         } else {
+            let merges = self.equip_merges(seat, &item);
             self.players[seat].detach(il);
-            if self.completes_item_merge(seat, &item.id)
+            if merges
                 && self
                     .merge_item(seat, &item.id, Some(item.clone()))
                     .is_some()

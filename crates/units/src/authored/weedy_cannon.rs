@@ -13,6 +13,8 @@ struct Cannon {
     attack: f64,
 }
 #[derive(Debug, Default)]
+struct HostScale(f64);
+#[derive(Debug, Default)]
 struct Clock(HeldClock);
 pub(super) fn configure(
     owner: &UnitContent,
@@ -53,6 +55,7 @@ pub(super) fn configure(
         u.skill = Some(sk);
     }
     u.profile.priority = Some(TargetPriority::Nearest);
+    u.profile.can_hit_fly = false;
     u.initial_token_flags
         .after
         .push(("trait:weedyCannon", json!({"noHeal":true})));
@@ -86,14 +89,13 @@ fn aim(b: &mut Battle, j: usize) {
     let Some(i) = b.actors()[j].summon_owner() else {
         return;
     };
-    let target = nitrogen_target(b, j, i, &c.shot);
+    let target = nitrogen_target(b, j, &c.shot);
+    let scale = c.shot.atk_scale * b.actors()[i].attack() / b.actors()[j].attack();
+    b.actor_mut(j).content_mut().get_or_default::<HostScale>().0 = scale;
     b.set_spell_targets(j, target.into_iter().collect());
 }
 fn shoot(b: &mut Battle, j: usize) {
-    let Some(c) = b.actors()[j].unit_config::<Cannon>().cloned() else {
-        return;
-    };
-    let Some(i) = b.actors()[j].summon_owner() else {
+    let Some(mut c) = b.actors()[j].unit_config::<Cannon>().cloned() else {
         return;
     };
     let Some(t) = b
@@ -104,7 +106,8 @@ fn shoot(b: &mut Battle, j: usize) {
     else {
         return;
     };
-    nitrogen_shell(b, j, i, &c.shot, c.shot.force + c.force, t);
+    c.shot.atk_scale = b.actor_mut(j).content_mut().get_or_default::<HostScale>().0;
+    nitrogen_shell(b, j, &c.shot, c.shot.force + c.force, t);
 }
 /// Weedy's third skill activates each available
 /// cannon within the specified Manhattan distance.
@@ -189,16 +192,12 @@ fn install_cannon(b: &mut Battle, j: usize) {
         }
         shoot(b, j)
     });
-    h.on_attack_hit.on_owned(j, 0, false, |b, j, t, _| {
+    h.on_attack_buffs.on_owned(j, 0, false, |b, j, t, _| {
         if b.hook_owner() != Some(j) {
             return;
         }
         if let Some(c) = b.actors()[j].unit_config::<Cannon>() {
-            if b.actors()[t].alive
-                && !b.actors()[t].is_flying()
-                && b.side_units_in_grid(j, Some(&[[0, 1], [0, 2], [0, 3]]), Some(true), 0, false)
-                    .contains(&t)
-            {
+            if b.actors()[t].alive {
                 b.push_enemy(j, t, c.force, PushDirection::Facing, false);
             }
         }

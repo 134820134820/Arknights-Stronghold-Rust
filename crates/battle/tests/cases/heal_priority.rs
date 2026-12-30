@@ -128,7 +128,7 @@ fn taraxa_s2_splash(ratios: [f64; 3]) -> Vec<usize> {
     assert!(seq(2) < seq(3) && seq(3) < seq(4), "creation order");
     b.hooks_mut()
         .on_heal
-        .on(1000, false, |b, source, target, _, _| {
+        .observe_all(1000, false, |b, source, target, _, _| {
             if source == Some(0) {
                 let t = b.time();
                 b.content_mut()
@@ -202,7 +202,7 @@ fn tocka_talent_heals(ratios: [f64; 2]) -> usize {
     }
     b.hooks_mut()
         .on_heal
-        .on(1000, false, |b, source, target, _, _| {
+        .observe_all(1000, false, |b, source, target, _, _| {
             if source == Some(0) {
                 pick(b, target);
             }
@@ -241,8 +241,7 @@ fn tocka_talent_heals_the_lower_hp_ratio_first() {
 
 const LUMEN: &str = "chess_char_4_06_a";
 
-/// 流明 with S3 at (10,3) facing right, two sluggish allies ahead (unit 1 deployed before unit 2). Returns the target
-/// of her first S3 attack, which goes to an ally with an abnormal status.
+/// Target of the first S3 heal when an ally has an abnormal status.
 fn lumen_s3_abnormal_target(ratios: [f64; 2]) -> usize {
     use simcore_engine::engine::{SkillActivation, SpGainOptions, SpSource, StatusEvent};
     use simcore_model::combat::Status;
@@ -259,7 +258,7 @@ fn lumen_s3_abnormal_target(ratios: [f64; 2]) -> usize {
     assert_eq!(b.actors()[0].key(), LUMEN);
     for j in [1, 2] {
         assert!(b.in_current_range(0, j), "{j} out of range");
-        b.apply_status(None, j, StatusEvent::new(Status::Sluggish, 1000.));
+        b.apply_status(None, j, StatusEvent::new(Status::Stun, 1000.));
     }
     b.hooks_mut()
         .on_before_attack
@@ -294,8 +293,6 @@ fn lumen_s3_abnormal_target_takes_a_lower_bucket_first() {
     assert_eq!(lumen_s3_abnormal_target([0.5001, 0.4999]), 2);
 }
 
-/// 流明 with `skill` at (10,3), ahead of her a sluggish ally at `ratio` of its HP; the healer herself is held at
-/// `own`. Returns whether the sluggish is gone three seconds after she casts at full charges, and the rounds left.
 fn lumen_treats(skill: usize, own: f64, ratio: f64) -> (bool, usize) {
     use simcore_engine::engine::{SkillActivation, SpGainOptions, SpSource, StatusEvent};
     use simcore_model::combat::Status;
@@ -314,7 +311,7 @@ fn lumen_treats(skill: usize, own: f64, ratio: f64) -> (bool, usize) {
         }
     };
     hold(&mut b);
-    b.apply_status(None, 1, StatusEvent::new(Status::Sluggish, 1000.));
+    b.apply_status(None, 1, StatusEvent::new(Status::Stun, 1000.));
     b.gain_skill_points(0, 1000., SpSource::Init, SpGainOptions::IGNORE_LOCK);
     assert!(b.activate_ready_skill(0, SkillActivation::StoredCharge));
     for _ in 0..90 {
@@ -322,7 +319,7 @@ fn lumen_treats(skill: usize, own: f64, ratio: f64) -> (bool, usize) {
         step(&mut b);
     }
     (
-        !b.actors()[1].has_catalogue_status("sluggish"),
+        !b.actors()[1].has_catalogue_status("stun"),
         b.actors()[0].skill_rounds(),
     )
 }
@@ -344,4 +341,30 @@ fn lumen_s3_leaves_an_unhurt_ally_under_a_status() {
 fn lumen_s2_charge_up_adds_no_unhurt_patient() {
     assert!(!lumen_treats(1, 0.5, 1.).0);
     assert!(lumen_treats(1, 0.5, 0.5).0);
+}
+
+/// A HEAL_FREE ally takes no place among the patients: the heal goes to the next one.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_heal_free_ally_takes_no_heal_target() {
+    use simcore_engine::engine::Buff;
+    let mut b = build(
+        support::pack(),
+        &spec(json!([
+            unit(1, TARAXA, 10, 3, 1),
+            unit(2, "chess_char_1_06_a", 10, 4, 0),
+            unit(3, "chess_char_4_02_a", 10, 5, 0)
+        ])),
+    );
+    step(&mut b);
+    for (j, ratio) in [(1, 0.2), (2, 0.6)] {
+        let max = b.actors()[j].max_hp();
+        b.actor_mut(j).set_current_hp(max * ratio);
+    }
+    assert_eq!(b.injured_allies_in_range(0), [1, 2]);
+    let mut sickle = Buff::new("test:heal_free", Value::Null);
+    sickle.persist = true;
+    sickle.flags = json!({"healFree": true});
+    b.actor_mut(1).put(sickle);
+    assert_eq!(b.injured_allies_in_range(0), [2]);
 }

@@ -1,6 +1,6 @@
 use crate::damage_field::{check, field, hit, loss, start, step};
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, Buff, DamageEvent};
+use simcore_engine::engine::{Battle, Buff};
 use simcore_model::combat::DamageType;
 
 fn iberia(count: usize) -> (Battle, usize) {
@@ -104,7 +104,7 @@ fn iberia_external_pulses_respect_the_shells_skipped_modifier_filter() {
         b.actor_mut(t).put(counter);
         check(loss(&mut b, t, 31), if shell { 0. } else { 1. });
         check(
-            b.deal_damage(t, DamageEvent::new(Some(0), DamageType::True, 100.)),
+            b.deal_damage(t, crate::support::ordinary_damage(Some(0), DamageType::True, 100.)),
             1.,
         );
     }
@@ -150,7 +150,7 @@ fn iberia_counts_sourceless_damage_for_its_original_source() {
     for (original, stacks) in [(Some(0), 1.), (None, 0.)] {
         let (mut b, t) = iberia(3);
         let atk = b.actors()[0].attack();
-        b.deal_damage(t, DamageEvent::sourceless(DamageType::True, 1., original, original));
+        b.deal_damage(t, crate::support::sourceless_damage(DamageType::True, 1., original, original));
         check(loss(&mut b, t, 31), atk * 0.11 * stacks);
     }
 }

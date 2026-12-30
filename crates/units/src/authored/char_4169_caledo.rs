@@ -67,12 +67,16 @@ pub(super) fn configure(
 }
 
 fn rampage(b: &mut Battle, source: usize, target: usize, amount: f64) {
-    let mut hit = DamageEvent::new(Some(source), DamageType::Element, amount);
+    let mut hit = DamageEvent::classified(
+        Some(source), DamageType::Element, amount,
+        DamagePath::NotApplicable,
+        AttackType::None,
+    );
     hit.element = Some("rampage");
     b.deal_damage(target, hit);
 }
 
-fn convert(b: &mut Battle, i: usize, _: &DamageEvent, damage: &mut f64) -> Option<InjurySettled> {
+fn convert(b: &mut Battle, i: usize, _: Option<usize>, _: &DamageEvent, damage: &mut f64) -> Option<InjurySettled> {
     if *damage > 0. {
         let c = *b.actors()[i].unit_config::<Caleido>().unwrap();
         rampage(b, i, i, *damage * c.incoming_ratio);
@@ -150,7 +154,7 @@ fn install(b: &mut Battle, i: usize) {
             }
         });
     hooks
-        .on_main_attack_hit
+        .on_attack_buffs
         .on_owned(i, 0, false, |b, source, target, strike| {
             if b.hook_owner() == Some(source) && strike.is_skill() {
                 let actor = &b.actors()[source];

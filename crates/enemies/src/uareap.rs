@@ -2,9 +2,10 @@
 // has a 10 s cooldown between casts. Silence
 // prevents the volley. With no commander present
 // it fires three physical missiles 0.2 s apart,
-// each for 70% of launch ATK. At each shot,
-// choose a ground target within its range by
-// attack priority, excluding the targets already
+// each for 70% of ATK. At each shot,
+// choose the ground target within its range of
+// the highest taunt, then the latest deployed,
+// whoever blocks it, excluding the targets already
 // shot this volley until none is left. Each missile
 // falls 0.6 s after launch on every opposing ground
 // unit within 1.1 tiles of where its target stood.
@@ -35,23 +36,22 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
-fn ground_targets(battle: &Battle, source: usize, radius: f64, shot: &[usize]) -> Vec<usize> {
-    battle
-        .enemy_skill_targets(source, radius)
-        .into_iter()
-        .filter(|&j| !battle.actors()[j].is_flying() && !shot.contains(&j))
-        .collect()
+fn ground_target(battle: &Battle, source: usize, radius: f64, shot: &[usize]) -> Option<usize> {
+    let mut targets = battle.enemy_skill_targets(source, radius);
+    targets.retain(|&j| !battle.actors()[j].is_flying() && !shot.contains(&j));
+    helpers::by_hatred_alone(battle, &mut targets);
+    targets.first().copied()
 }
 
 /// Each missile of a volley picks a target not shot yet; once every candidate has been shot, the list
 /// is cleared and selection starts over.
 fn next_target(battle: &mut Battle, source: usize, radius: f64) -> Option<usize> {
     let shot = battle.actors()[source].content().get::<Shot>().map_or(vec![], |s| s.0.clone());
-    let next = match ground_targets(battle, source, radius, &shot).first() {
-        Some(&next) => next,
+    let next = match ground_target(battle, source, radius, &shot) {
+        Some(next) => next,
         None => {
             battle.actor_mut(source).content_mut().insert(Shot::default());
-            *ground_targets(battle, source, radius, &[]).first()?
+            ground_target(battle, source, radius, &[])?
         }
     };
     battle.actor_mut(source).content_mut().get_or_default::<Shot>().0.push(next);
@@ -64,27 +64,19 @@ const FALL: f64 = 0.6;
 
 fn missile(battle: &mut Battle, source: usize, target: usize, scale: f64) {
     let (x, y) = battle.actors()[target].position();
-    let amount = battle.actors()[source].attack() * scale;
-    battle.after_effect(FALL, false, move |battle| strike(battle, source, target, (x, y), amount));
-}
-
-fn strike(battle: &mut Battle, source: usize, target: usize, (x, y): (f64, f64), amount: f64) {
-    let mut hit: Vec<usize> = helpers::area_allies(battle, Some(source), x, y, BLAST)
-        .filter(|&j| !battle.actors()[j].is_flying())
-        .collect();
-    if battle.actors()[target].is_alive() && !hit.contains(&target) {
-        hit.insert(0, target);
-    }
-    for j in hit {
-        helpers::enemy_hit(
-            battle,
-            Some(source),
-            j,
-            amount,
-            DamageType::Phys,
-            &["skyProjectile"],
-        );
-    }
+    let shot = battle.payload(source);
+    let lock = battle.deployed_ref(target);
+    battle.after_effect(FALL, false, move |b| {
+        let mut hit: Vec<_> = helpers::area_allies(b, shot.source(b), x, y, BLAST)
+            .filter(|&j| !b.actors()[j].is_flying())
+            .collect();
+        if let Some(j) = lock.live(b).filter(|j| !hit.contains(j)) {
+            hit.insert(0, j);
+        }
+        for j in hit {
+            helpers::missile(b, shot, j, scale, DamageType::Phys);
+        }
+    });
 }
 
 fn tick(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
@@ -101,9 +93,7 @@ fn attack_turn(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bo
         return None;
     }
     let select = skill_select_radius(&p.skill, actor, SELECTOR, true);
-    if ground_targets(battle, source, select, &[]).is_empty() {
-        return None;
-    }
+    ground_target(battle, source, select, &[])?;
     // The volley begins LEAD after the skill: the first missile launches 0.833 seconds into it and the others follow
     // 0.2 seconds apart, each choosing its own target when fired. The shooter stands still until the volley ends at
     // 2.233 seconds, then starts its full cooldown.

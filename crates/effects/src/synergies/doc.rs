@@ -9,12 +9,15 @@
 // using the member's current ATK and the
 // player's layers. Healing restrictions
 // still allow this passive HP recovery.
+use simcore_engine::engine::Cadence;
 use super::*;
 use simcore_engine::engine::{Attr, Battle};
 use std::rc::Rc;
 
 const BOND: &str = "docShip";
-const SHELTER: &str = "bond:doc:res";
+/// Who gives the bond's shelter: nobody on the field, so that it stands in line beside the shelter a member gives of
+/// its own (遥, 风絮).
+const SHELTER_SOURCE: usize = u32::MAX as usize;
 /// Time between pulses from one member to one covered ally.
 pub(crate) const AURA_TRIGGER: f64 = 0.3;
 
@@ -109,10 +112,7 @@ fn trigger(b: &mut Battle, seat: usize, i: usize, j: usize) -> f64 {
         let key = b.field_effects_mut(seat).seat_state.get_mut::<Doc>().unwrap().regen_key(i);
         b.actor_mut(j).renew_stats(&key, Some(i), false, [(Attr::HpRegen, rate)]);
     }
-    if shelter > 0. {
-        let taken = (1. - shelter).max(0.);
-        b.actor_mut(j).renew_stats(SHELTER, None, true, [(Attr::DmgTakenMul, taken)]);
-    }
+    b.lease_protect([j], SHELTER_SOURCE, |_, _| (shelter > 0.).then_some(shelter.min(1.)));
     (element * power).max(0.)
 }
 
@@ -221,7 +221,7 @@ fn aura_tick(b: &mut Battle, seat: usize, start: usize) -> bool {
     }
     for &(_, j, _, _) in &held {
         if !targets[j] {
-            b.actor_mut(j).remove(SHELTER);
+            b.lease_protect([j], SHELTER_SOURCE, |_, _| None);
         }
     }
     for &k in &due {
@@ -249,7 +249,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
             .collect();
         for (seat, start) in members {
             // A per-frame timer: timers run at the start of each frame, before the passive recovery.
-            b.every_effect(dt, true, move |b| aura_tick(b, seat, start));
+            b.schedule_periodic(Cadence::immediate(dt), None, move |b| aura_tick(b, seat, start));
         }
     });
 }

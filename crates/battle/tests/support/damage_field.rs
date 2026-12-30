@@ -1,7 +1,6 @@
 use crate::support;
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, Buff, DamageEvent};
-use simcore_model::combat::DamageType;
+use simcore_engine::engine::{Battle, Buff, SkillActivation};
 
 pub(crate) fn field(ids: &[&str]) -> Value {
     let mut spec =
@@ -47,8 +46,7 @@ pub(crate) fn step(b: &mut Battle, frames: usize) {
 }
 
 pub(crate) fn hit(b: &mut Battle, source: usize, target: usize) {
-    let mut hit = DamageEvent::new(Some(source), DamageType::True, 1.);
-    hit.is_attack = true;
+    let hit = crate::support::true_strike(b, source);
     b.deal_damage(target, hit);
 }
 
@@ -92,4 +90,18 @@ pub(crate) fn overflow_shield(amount: f64) -> Buff {
     shield.seq = 0;
     shield.ticker = None;
     shield
+}
+
+/// Rosesa, the first unit, with her S2 up and on whoever stands in her range.
+pub(crate) fn open_salt(b: &mut Battle) {
+    b.stop_skill(0);
+    b.add_skill_charge(0);
+    assert!(b.activate_ready_skill(0, SkillActivation::StoredCharge));
+    for _ in 0..60 {
+        step(b, 1);
+        if b.actors()[0].active {
+            return step(b, 1);
+        }
+    }
+    panic!("her skill never opened");
 }

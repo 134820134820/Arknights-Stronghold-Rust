@@ -1,12 +1,15 @@
-use super::helpers::{elem_ignoring_select, taunt};
+use super::helpers::elem_ignoring_select;
 use super::*;
-use simcore_engine::engine::BuffTicker;
 use simcore_model::math::hypot;
 
 const PARASITE: &str = "ab:parasite";
 const ATTACHED: &str = "ab:parasiteAttached";
-const INTERVAL: f64 = 0.2; // seconds between attachment checks
-const SPREAD: f64 = 1000.; // element injury spread to each neighbour
+const INTERVAL: f64 = 0.2;
+const SETTLE: &str = "Parasitic";
+const SETTLE_CLIP: f64 = 1.2;
+const REBORN: &str = "Reborn";
+const REBORN_CLIP: f64 = 1.;
+const SPREAD: f64 = 1000.;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Params {
@@ -24,7 +27,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 #[derive(Debug, Default)]
 struct Parasite {
     host: Option<usize>,
-    elapsed: f64,
+    elapsed: Beat,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -52,12 +55,13 @@ fn pulse(battle: &mut Battle, target: usize, _: &Buff) {
     };
     let actor = &battle.actors()[mark.source];
     if actor.is_alive() {
-        let mut hit = DamageEvent::new(
+        let mut hit = DamageEvent::classified(
             Some(mark.source),
             DamageType::Arts,
             actor.attack() * mark.params.attack,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
         );
-        hit.can_dodge = false;
         hit.ignore_select = true;
         hit.tags = vec!["enemyAbility", "parasite"];
         battle.deal_damage(target, hit);
@@ -69,7 +73,7 @@ fn spread(battle: &mut Battle, target: usize, element: &str) {
     let Some(mark) = infection(&battle.actors()[target]) else {
         return;
     };
-    let Some(element) = ["burn", "erosion", "neural", "apoptosis", "necrosis"]
+    let Some(element) = ["burn", "erosion", "neural", "apoptosis"]
         .into_iter()
         .find(|&name| name == element)
     else {
@@ -136,26 +140,20 @@ fn attach(battle: &mut Battle, source: usize, target: usize, params: Params) {
     let (x, y) = actor.position();
     actor.step_toward(center, hypot(center.0 - x, center.1 - y));
     actor.clear_route();
-    actor.content_mut().get_or_default::<Parasite>().host = Some(target);
+    *actor.content_mut().get_or_default::<Parasite>() = Parasite { host: Some(target), elapsed: Beat::default() };
     let mut bound = Buff::new(ATTACHED, Value::Null);
     bound.flags = json!({"noMove": true, "selfBound": true});
     actor.put(bound);
     let host = battle.actor_mut(target);
     host.content_mut().insert(Infection { source, params });
     let mut buff = Buff::new(PARASITE, Value::Null);
-    buff.ticker = Some(BuffTicker {
-        interval: 1., // seconds between hits on the host
-        acc: 0.,
-        data: 0.,
-        tick: pulse,
-    });
+    buff.ticker = Some(Cadence::delayed(1.).ticker(0., pulse));
     host.put(buff);
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
     // The parasite is a low-priority target and releases its host when it dies.
     spawn: Some(|battle, source, _| {
-        taunt(battle.actor_mut(source), -1.);
         battle
             .hooks_mut()
             .on_death_context
@@ -166,28 +164,48 @@ pub(super) const HOOKS: Hooks = Hooks {
             });
     }),
     tick_hidden: true,
-    // It checks for a living blocker every 0.2 s.
-    tick: Some(|battle, source, ability| {
+    tick: Some(|battle, source, _| {
         let dt = battle.dt();
-        let Some(&params) = ability.config::<Params>() else {
+        let actor = battle.actor_mut(source);
+        tick_skill(actor, SETTLE, 0.);
+        tick_skill(actor, REBORN, 0.);
+        let blocker = actor.blocker();
+        let state = actor.content_mut().get_or_default::<Parasite>();
+        let Some(host) = state.host else {
             return;
         };
-        let actor = battle.actor_mut(source);
-        let state = actor.content_mut().get_or_default::<Parasite>();
-        state.elapsed += dt;
-        if state.elapsed < INTERVAL - 1e-9 {
+        if !state.elapsed.advance(dt, Cadence::delayed(INTERVAL)) {
             return;
         }
-        state.elapsed -= INTERVAL;
-        let previous = state.host;
-        let blocker = (!actor.is_born()).then(|| actor.blocker()).flatten();
-        let host = blocker.filter(|&i| battle.actors()[i].is_alive());
-        if host != previous {
+        if blocker != Some(host) || !battle.actors()[host].is_alive() {
             detach(battle, source);
-            if let Some(host) = host {
+            let actor = battle.actor_mut(source);
+            let seconds = Cast::Clip(REBORN_CLIP).seconds(actor);
+            begin_skill(actor, REBORN, 0., seconds);
+        }
+    }),
+    attack_turn: Some(|battle, source, ability, _| {
+        let &params = ability.config::<Params>()?;
+        let actor = &battle.actors()[source];
+        let host = actor.blocker()?;
+        if actor.content().get::<Parasite>().is_some_and(|p| p.host.is_some())
+            || !skill_ready(actor, SETTLE)
+            || skill_casting(actor, REBORN)
+            || !actor.can_cast_enemy_skill(battle.time(), false)
+        {
+            return None;
+        }
+        let deployment = battle.actors()[host].deployment();
+        let actor = battle.actor_mut(source);
+        let seconds = Cast::Clip(SETTLE_CLIP).seconds(actor);
+        begin_skill(actor, SETTLE, 0., seconds);
+        on_skill_event(battle, source, SETTLE, seconds, move |battle| {
+            let target = &battle.actors()[host];
+            if target.is_alive() && target.deployment() == deployment {
                 attach(battle, source, host, params);
             }
-        }
+        });
+        Some(seconds)
     }),
     ..Hooks::EMPTY
 };

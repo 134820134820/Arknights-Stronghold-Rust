@@ -1,4 +1,5 @@
-// 突袭 (raidShip): the bond's buffs and the jump that moves a unit to an enemy.
+use simcore_engine::engine::{First, Schedule};
+use simcore_engine::engine::Cadence;
 use super::*;
 use simcore_engine::engine::{Battle, Buff, Flag};
 use simcore_model::{combat::DeathReason, grid::rotate_offset, unit_content::SkillKind};
@@ -15,9 +16,6 @@ struct Raid {
 
 #[derive(Debug, Default)]
 struct RaidLayerRefresh(bool);
-
-#[derive(Debug, Default)]
-struct EarlyRevive(Option<u32>);
 
 fn mods(bb: &Value, layers: f64) -> Map<String, Value> {
     let mut out = modifiers(
@@ -187,6 +185,7 @@ fn landing(b: &Battle, unit: usize, ranged: bool, enemy: usize) -> Option<Tile> 
             b.on_field_board(tile, true)
                 && (grid.can_stand(tile) || ranged && grid.can_stand_ranged(tile))
                 && !b.reserved(tile, None)
+                && !b.board_tile_taken(tile)
         })
 }
 
@@ -204,9 +203,9 @@ fn enemy_ahead(b: &Battle, i: usize) -> bool {
 struct RaidState {
     deployment: u32,
     spawned: bool,
-    next_poll: f64,
-    next_skill: f64,
-    trig_at: Option<f64>,
+    next_poll: Schedule,
+    next_skill: Schedule,
+    retry: Option<Schedule>,
 }
 
 // The main and attack checks run every 0.5 s after a first 2 s, the skill check every 0.3 s from the start.
@@ -224,9 +223,9 @@ fn state(b: &mut Battle, i: usize) -> &mut RaidState {
         a.content_mut().insert(RaidState {
             deployment,
             spawned: false,
-            next_poll: at + FIRST_POLL,
-            next_skill: at,
-            trig_at: None,
+            next_poll: Cadence::new(0.5, First::After(FIRST_POLL)).starting(at),
+            next_skill: Cadence::immediate(SKILL_POLL).starting(at),
+            retry: None,
         });
     }
     a.content_mut().get_mut::<RaidState>().unwrap()
@@ -248,8 +247,11 @@ fn jump(b: &mut Battle, i: usize, ranged: bool, sp: Sp) -> bool {
         let Some(tile) = landing(b, i, ranged, j) else {
             continue;
         };
+        let from = b.actors()[i].tile();
         b.retreat(i, DeathReason::Raid, false, false);
+        b.move_board_piece(i, from, tile);
         if !b.redeploy_operator(i, Some(tile), Some(ratio)) {
+            b.move_board_piece(i, tile, from);
             b.redeploy_operator(i, None, Some(ratio));
             return false;
         }
@@ -286,33 +288,19 @@ fn poll_seat(b: &mut Battle, start: usize, members: Vec<(usize, bool)>, delay: f
         if !actor.alive || actor.is_hidden() {
             continue;
         }
-        let revived =
-            actor.content().get::<EarlyRevive>().and_then(|s| s.0) == Some(actor.deployment());
-        if revived {
-            b.actor_mut(i).content_mut().insert(EarlyRevive(None));
-            b.search_blockees(i);
-            if !b.actors()[i].is_blocking() {
-                jump(b, i, ranged, Sp::Keep);
-            }
-            continue;
-        }
         skill_bonus(b, i, now, &buff);
         // [trig]: an AUTO skill that started unblocked before any jump retries every 0.3 s while it lasts.
-        if let Some(at) = state(b, i).trig_at
-            && now + 1e-9 >= at
-        {
-            let active = b.actors()[i].active;
-            let s = state(b, i);
-            s.trig_at = (active && !s.spawned).then_some(at + TRIG_POLL);
-            if active && !s.spawned && jump(b, i, ranged, Sp::Full) {
+        if state(b, i).retry.as_mut().is_some_and(|timer| timer.due(now)) {
+            if !b.actors()[i].active || state(b, i).spawned {
+                state(b, i).retry = None;
+            } else if jump(b, i, ranged, Sp::Full) {
                 continue;
             }
         }
         let s = state(b, i);
-        if now + 1e-9 < s.next_poll {
+        if !s.next_poll.due(now) {
             continue;
         }
-        s.next_poll += 0.5;
         let spawned = s.spawned;
         if b.actors()[i].flag(Flag::Stun) {
             continue;
@@ -344,10 +332,9 @@ fn poll_seat(b: &mut Battle, start: usize, members: Vec<(usize, bool)>, delay: f
 // drop to 0 when the skill ends. Polled every 0.3 s from deployment.
 fn skill_bonus(b: &mut Battle, i: usize, now: f64, buff: &Value) {
     let s = state(b, i);
-    if now + 1e-9 < s.next_skill {
+    if !s.next_skill.due(now) {
         return;
     }
-    s.next_skill += SKILL_POLL;
     let affecting = b.actors()[i].active
         || b.actors()[i].skill_definition().is_some_and(|k| k.kind == SkillKind::Passive);
     let has = b.actors()[i].buffs().iter().any(|x| x.key == JUMP);
@@ -377,12 +364,13 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                 .get::<Raid>()
                 .is_some_and(|r| !r.members.is_empty())
         }) {
-            b.every_effect(dt, false, poll);
+            b.schedule_periodic(Cadence::delayed(dt), None, poll);
         }
     });
     // An automatic skill that starts before any jump, with the unit not blocking, adds [trig].
     h.on_skill_start.on(0, false, |b, i, skill| {
         if skill.manual
+            || skill.cast_event_only
             || skill.kind == SkillKind::Passive
             || b.actors()[i].is_blocking()
             || !b.owner_effects(i).is_some_and(|(effects, local)| {
@@ -394,7 +382,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
         let now = b.time();
         let s = state(b, i);
         if !s.spawned {
-            s.trig_at = Some(now + TRIG_POLL);
+            s.retry = Some(Cadence::delayed(TRIG_POLL).starting(now));
         }
     });
     h.on_skill_end.on(0, false, |b, i, _| skill_finished(b, i));
@@ -406,26 +394,6 @@ pub(super) fn install_hooks(h: &mut Hooks) {
         {
             pending.0 = true;
             b.after_effect(0., false, move |b| refresh(b, seat));
-        }
-    });
-    // A revive: back from a knock-out before its redeploy timer, or through a revive card that zeroed the timer.
-    h.on_deploy.on(0, false, |b, i, initial| {
-        let actor = &b.actors()[i];
-        if !initial
-            && !actor.is_move_deployment()
-            && actor.last_exit_reason() == Some(DeathReason::Killed)
-            && (actor.redeployment_at() > b.time() + 1e-9 || actor.revived_by_card())
-            && b.owner_effects(i).is_some_and(|(effects, local)| {
-                effects
-                    .seat_state
-                    .get::<Raid>()
-                    .is_some_and(|raid| raid.members.iter().any(|&(j, _)| j == local))
-            })
-        {
-            let deployment = actor.deployment();
-            b.actor_mut(i)
-                .content_mut()
-                .insert(EarlyRevive(Some(deployment)));
         }
     });
 }

@@ -49,6 +49,7 @@ pub struct UnitContent {
     pub immune: Vec<StatusImmunity>,
     pub kit_config: Option<Arc<dyn Any + Send + Sync>>,
     pub init_actor_state: Option<fn(&mut ContentState)>,
+    pub on_landing: Option<fn(&mut Battle, crate::engine::Landing)>,
     /// Register listeners when this actor's kit is set up, once per actor identity.
     pub install_owned_hooks: Option<fn(&mut Battle, usize)>,
     pub initial_token_flags: TokenSpawnFlags,
@@ -59,11 +60,14 @@ pub struct UnitContent {
         Option<fn(&UnitContent, &mut UnitContent, &serde_json::Value) -> Result<bool, String>>,
     /// A temporary attack mode on a passive skill can expire before the skill does.
     pub skill_attack_mode: Option<fn(&crate::engine::Actor) -> bool>,
+    pub mode_auras: &'static [&'static str],
     pub after_reload: Option<fn(&ContentState) -> bool>,
     pub attack_condition: Option<fn(&Battle, usize, AttackCheck) -> bool>,
     /// The part of the skill's cast trigger over state the kit holds (simcore_model::skill_cast_trigger
     /// CastTarget::Kit, KitAnd): whether it finds its targets now.
     pub kit_trigger: Option<fn(&Battle, usize) -> bool>,
+    pub skill_attachment: Option<fn(&mut Battle, usize, usize)>,
+    pub funnel_attachment: Option<fn(&mut Battle, usize, usize)>,
     /// A base attack profile can read source state when the hits resolve.
     pub attack_hit_count: Option<fn(&ContentState, usize) -> usize>,
     /// The chance, read as an attack starts, that a talent replaces it by a double attack whose second strike the
@@ -81,6 +85,13 @@ pub struct UnitContent {
     pub attack_windup: Option<Arc<AttackWindup>>,
 }
 
+impl UnitContent {
+    /// Whether a deck talent's selector takes this piece.
+    pub fn is_covered(&self, covers: fn(&str, Option<&str>, &str) -> bool) -> bool {
+        covers(&self.character_id, Some(&self.nation), &self.profession)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum WindupAction {
     Strike(PreparedAttack),
@@ -96,12 +107,15 @@ pub struct Windup {
     pub action: WindupAction,
     /// When true, end the pre-cast wait early if every locked target dies.
     pub interrupt: bool,
+    /// How to resolve the attack if the target is gone at the hit frame.
+    pub no_target: bool,
     /// The actor's deployment (`seq`) the cast belongs to.
     pub seq: u32,
     /// When this attack selects its targets.
     pub select: u8,
-    /// Playback of a three-part attack (begin, loop, end): its timing record, the cast's tick and interval,
-    /// the begin's frames, the strike clip's speed and the animation time reached by `anim_tick`.
+    pub aim: simcore_model::wave_content::Retarget,
+    /// A three-part attack's playback: the record, the cast's tick and interval, the begin's frames, the
+    /// oneshot's speed and the animation time it had reached by `anim_tick`.
     pub three: Option<ThreePlayback>,
 }
 
@@ -129,6 +143,9 @@ pub struct PreparedAttack {
     pub skill_live: bool,
     /// The attack strikes twice by the unit's talent.
     pub double: bool,
+    /// Where an attack whose input target is gone goes off all the same (Retarget::Around, Retarget::Point).
+    pub point: Option<(f64, f64)>,
+    pub(crate) reselect: Option<(simcore_model::wave_content::Retarget, Option<(usize, u32)>)>,
 }
 
 /// Definition `attackWindup`: the default mode's attack and, per skill that
@@ -138,6 +155,11 @@ pub struct AttackWindup {
     pub melee: Option<simcore_model::wave_content::AttackTiming>,
     pub default: Option<simcore_model::wave_content::AttackTiming>,
     pub skills: Vec<(String, Option<simcore_model::wave_content::AttackTiming>)>,
+    /// The attack of each other mode the unit can stand in, by mode index.
+    pub modes: Vec<(usize, simcore_model::wave_content::AttackTiming)>,
+    pub combat: Option<simcore_model::wave_content::AttackTiming>,
+    pub skill_combat: Option<simcore_model::wave_content::AttackTiming>,
+    pub mode_combat: Vec<(usize, simcore_model::wave_content::AttackTiming)>,
     /// The carried skill plays another clip for its attack on an ally, and for its action on the unit itself.
     pub skill_heal: Option<simcore_model::wave_content::AttackTiming>,
     pub skill_owner: Option<simcore_model::wave_content::AttackTiming>,

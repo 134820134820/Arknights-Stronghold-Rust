@@ -142,10 +142,12 @@ fn skill_definition(d: &Value) -> Result<SkillContent, String> {
             .collect::<Result<_, _>>()?,
         trigger_skill_range: grid(&trigger["skillRangeGrid"]),
         trigger_custom_range: grid(&trigger["customRangeGrid"]),
+        begin_anim_back: None,
         begin_anim: d["beginAnim"]
             .as_f64()
             .filter(|v| *v > 0. && switches)
             .unwrap_or(0.),
+        gains_at_start: false,
         heal_flight: None,
         replacement: simcore_model::replacement_skill::replacement(id),
         cast,
@@ -167,20 +169,20 @@ fn skill_definition(d: &Value) -> Result<SkillContent, String> {
         charge_up: simcore_model::skill_cast_state::charge_up(id),
         ammo: 0,
         ends_with_last_round: false,
+        usable_in_abnormal_state: false,
         attack_finished_at: None,
         ends_on_landing: false,
         uses_cartridges: uses_cartridges(string(d, "description", "")),
         manual: string(d, "skillType", "MANUAL") == "MANUAL",
         activate_on_deploy: false,
         no_heal: false,
-        no_events: false,
+        cast_event_only: false,
         mods: Vec::new(),
         attack: SkillAttack::default(),
         start: Vec::new(),
         spell: Vec::new(),
         attack_allies_and_ignore_abnormal: false,
         release_funnel: None,
-        periodic_damage_to_bound: None,
     })
 }
 
@@ -281,6 +283,10 @@ fn attack_windup(v: &Value, skill: &Value) -> Option<std::sync::Arc<AttackWindup
         .collect();
     let own = &v["skills"][string(skill, "id", "")];
     let default = record(&v["default"]);
+    let modes = |part: fn(&Value) -> &Value| {
+        let rows = v["modes"].as_object().into_iter().flatten();
+        rows.filter_map(|(mode, r)| Some((mode.parse().ok()?, record(part(r))?))).collect()
+    };
     Some(std::sync::Arc::new(AttackWindup {
         melee: record(&v["default"]["melee"]),
         some_state_idle: default.is_none() || skills.iter().any(|(_, timing)| timing.is_none()),
@@ -290,6 +296,10 @@ fn attack_windup(v: &Value, skill: &Value) -> Option<std::sync::Arc<AttackWindup
         skill_owner: record(&own["owner"]),
         double: record(&v["default"]["double"]),
         skill_double: record(&own["double"]),
+        modes: modes(|r| r),
+        combat: record(&v["default"]["combat"]),
+        skill_combat: record(&own["combat"]),
+        mode_combat: modes(|r| &r["combat"]),
     }))
 }
 
@@ -384,11 +394,15 @@ pub fn load(record: &UnitRecord, mode: &str) -> Result<UnitContent, String> {
         talents: Vec::new(),
         kit_config: None,
         init_actor_state: None,
+        on_landing: None,
         install_owned_hooks: None,
         skill_attack_mode: None,
+        mode_auras: &[],
         after_reload: None,
         attack_condition: None,
         kit_trigger: None,
+        skill_attachment: None,
+        funnel_attachment: None,
         attack_hit_count: None,
         double_attack_chance: None,
         store_energy: None,
@@ -729,7 +743,6 @@ mod tests {
         let unit = from_data(&record, "full").unwrap();
         assert!(unit.install_owned_hooks.is_some());
         assert_eq!(unit.profile.splash_radius, 1.);
-        assert_eq!(unit.profile.projectile.speed(), Some(12.));
         assert!(matches!(&unit.talents[0], Talent::Permanent { mods, .. }
             if mods == &[("defIgnoreFlat".into(), 100.)]));
         assert_eq!(
@@ -739,9 +752,9 @@ mod tests {
     }
 
     #[test]
-    fn profession_config_preserves_character_override_and_mode_gates() {
-        let mut splash = json!({"subProf": "splashcaster", "charId": "char_253_greyy"});
-        assert_eq!(attack_profile(&splash, "none").unwrap().splash_radius, 1.0);
+    fn profession_config_applies_radius_override_and_mode_gates() {
+        let mut splash = json!({"subProf": "splashcaster"});
+        assert_eq!(attack_profile(&splash, "none").unwrap().splash_radius, 1.1);
         splash["splashRadius"] = json!(1.2);
         assert_eq!(attack_profile(&splash, "none").unwrap().splash_radius, 1.2);
 
@@ -770,17 +783,22 @@ mod tests {
             ratio: 0.7,
             resistance: 0.1,
         };
-        assert!(protect.protect_aura(0.7).is_none());
+        assert!(protect.protect_aura(0.69).is_none());
+        assert!(protect.protect_aura(0.7).is_some());
         assert_eq!(
             protect.protect_aura(0.71).unwrap().1,
             [("physTakenMul".into(), 0.9), ("artsTakenMul".into(), 0.9),]
         );
         assert_eq!(
-            Talent::nation_attack_multiplier(1.09, "minos", 0.75, 0.75),
+            Talent::nation_attack_multiplier(|| 1.09, "minos", 0.75, 0.75),
             1.09
         );
         assert_eq!(
-            Talent::nation_attack_multiplier(1.09, "minos", 0.76, 0.75),
+            Talent::nation_attack_multiplier(|| unreachable!(), "minos", 0.76, 0.75),
+            1.0
+        );
+        assert_eq!(
+            Talent::nation_attack_multiplier(|| unreachable!(), "other", 0.5, 0.75),
             1.0
         );
     }

@@ -7,15 +7,14 @@ impl Battle {
         if !self.actors[target].alive {
             return 0.;
         }
-        if hit.source.is_some() && hit.calculation == Calculation::Base {
+        if let Some(i) = hit.calculation_source() {
+            self.apply_unit_trait(i, target, &mut hit);
             self.on_damage_calculate(target, &mut hit);
         }
         if hit.cancel {
             return 0.;
         }
-        if hit.calculation != Calculation::Resolved {
-            hit.amount = self.mitigated_hit_amount(target, &hit);
-        }
+        hit.amount = self.mitigated_hit_amount(target, &hit);
         hit.amount *= hit.multiplier;
         self.apply_skipped_damage(target, &hit)
     }
@@ -31,22 +30,15 @@ impl Battle {
         }
     }
 
-    /// Weakness compares the attack's unmodified input at the time of the hit.
-    pub fn retype_weakness_hit(&self, target: usize, hit: &mut DamageEvent) {
-        self.retype_weakness(target, hit, false);
-    }
-
-    pub(in crate::engine) fn retype_weakness(
-        &self,
-        target: usize,
-        hit: &mut DamageEvent,
-        include_target_arts: bool,
-    ) {
-        if matches!(hit.kind, DamageType::Phys | DamageType::Arts) {
+    /// Use the stronger of physical and Arts damage before applying the target’s Arts bonus.
+    pub fn retype_weakness(&self, target: usize, hit: &mut DamageEvent) {
+        if hit.calculation_source().is_some()
+            && matches!(hit.kind, DamageType::Phys | DamageType::Arts)
+        {
             let source = hit.source.map(|i| &self.actors[i]);
             let target = &self.actors[target];
             let physical = hit.physical_damage(source, target, hit.amount);
-            let arts = hit.arts_damage(source, target, hit.amount, include_target_arts);
+            let arts = hit.arts_damage(source, target, hit.amount, false);
             if arts > physical + 1e-9 {
                 hit.kind = DamageType::Arts;
             } else if physical > arts + 1e-9 {
@@ -78,8 +70,7 @@ impl DamageEvent {
         amount: f64,
         include_target_arts: bool,
     ) -> f64 {
-        // The target's flat arts addition applies before resistance.
-        let arts_input = if include_target_arts && self.calculation != Calculation::Resolved {
+        let arts_input = if include_target_arts {
             amount + target.add(Attr::ArtsAttackAddition)
         } else {
             amount

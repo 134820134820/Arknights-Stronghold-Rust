@@ -55,22 +55,7 @@ fn fire(b: &mut Battle, unit: usize, reason: DeathReason, late: bool) {
     }
 }
 
-/// The deployment (deployed_at) whose first switch into the 傀儡 already fired this unit's selfdead garrisons.
-#[derive(Debug, Default)]
-struct DollRebornAt(Option<f64>);
-
-/// A dollkeeper's defeat-triggered garrison also activates the first time in each deployment that the
-/// operator switches to its doll while alive.
-fn doll_swapped(b: &mut Battle, unit: usize, doll: bool) {
-    if !doll {
-        return;
-    }
-    let deployed = b.actors()[unit].deployed_at();
-    let marker = b.actor_mut(unit).content_mut().get_or_default::<DollRebornAt>();
-    if marker.0 == Some(deployed) {
-        return;
-    }
-    marker.0 = Some(deployed);
+fn doll_swapped(b: &mut Battle, unit: usize, _doll: bool) {
     let Some((effects, local)) = b.owner_effects(unit) else {
         return;
     };

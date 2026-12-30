@@ -1,5 +1,6 @@
 use super::super::*;
 use super::helpers::DamageOrigin;
+use crate::engine::hooks::Fatal;
 
 impl Battle {
     /// A direct HP loss: it keeps its own type and skips the hit pipeline.
@@ -12,10 +13,10 @@ impl Battle {
         credit: Option<usize>,
         tags: &[&'static str],
     ) -> f64 {
-        if !self.actors[target].alive || !amount.is_finite() || amount <= 0. {
+        if !self.has_hp(target) || !amount.is_finite() || amount <= 0. {
             return 0.;
         }
-        let mut event = DamageEvent::new(source, kind, amount);
+        let mut event = DamageEvent::classified(source, kind, amount, DamagePath::NotApplicable, AttackType::None);
         let loss = match kind {
             DamageType::Phys => event.physical_damage(None, &self.actors[target], amount),
             DamageType::Arts => event.arts_damage(None, &self.actors[target], amount, true),
@@ -29,7 +30,6 @@ impl Battle {
             return 0.;
         }
         event.attribute_to(credit);
-        event.attack_type = AttackType::None;
         event.no_sp = true;
         event.tags.push("hpLoss");
         for tag in tags {
@@ -37,65 +37,37 @@ impl Battle {
                 event.tags.push(tag);
             }
         }
-        self.apply_hp_decrease(None, target, &event, loss)
-    }
-
-    // The energy shield applies after the on-damage events and damage transfers. It changes the actual HP
-    // loss, not the damage value of the hit.
-    fn after_energy_shield(&mut self, target: usize, damage: f64) -> f64 {
-        let actor = &mut self.actors[target];
-        if damage <= 0. {
-            return damage;
-        }
-        let Some(es) = actor
-            .fields
-            .buffs
-            .iter_mut()
-            .find(|b| b.injury.energy_shield)
-        else {
-            return damage;
-        };
-        let remaining = es.absorption() - damage;
-        if remaining <= 1e-9 {
-            let seq = es.seq;
-            actor.remove_by_seq(seq);
-        } else {
-            es.set_absorption(remaining);
-        }
-        (-remaining).max(0.)
+        self.apply_hp_decrease(None, target, &mut event, loss)
     }
 
     pub(super) fn apply_hp_decrease(
         &mut self,
         origin: Option<DamageOrigin>,
         j: usize,
-        event: &DamageEvent,
+        event: &mut DamageEvent,
         damage: f64,
     ) -> f64 {
         let t = &self.actors[j];
         let counter = origin.and_then(|_| self.counter_damage(j, event.kind, damage));
         let hp_damage = counter.unwrap_or(damage);
         let counted = counter.is_some();
-        // A hit counter may cancel the hit and deal its own fixed damage instead. The attacker's hit then
+        // A hit counter may cancel the hit and deal its own fixed damage. The attacker's hit then
         // counts as cancelled: nothing that follows applied damage runs, but the count itself is unchanged. A
         // counter that takes only some damage types (青瓷茶器: arts or true only) rejects any other hit, which is
         // treated as cancelled in the same way.
         let rejected = counted && hp_damage == 0.;
-        let cancelled = (counted && (t.flag(Flag::HitCancel) || rejected)).then(|| {
-            let mut event = event.clone();
+        let cancelled = counted && (t.flag(Flag::HitCancel) || rejected);
+        let dealt = self.deduct_hp(j, event, hp_damage, damage);
+        self.actors[j].last_hit_at = self.time();
+        let damage = if cancelled {
             if !event.tags.contains(&CANCELLED) {
                 event.tags.push(CANCELLED);
             }
-            event
-        });
-        let dealt = self.deduct_hp(j, event, hp_damage, damage);
-        self.actors[j].last_hit_at = self.time();
-
-        let (event, damage) = match &cancelled {
-            Some(event) => (event, 0.),
-            None => (event, damage),
+            0.
+        } else {
+            damage
         };
-        // Reported for HP damage only, not for HP loss.
+        // Reported only for damage to HP.
         if origin.is_some() && damage > 0. {
             self.on_modifier_applied(
                 event.source,
@@ -110,14 +82,6 @@ impl Battle {
             self.on_damage_applied(j, event, damage, dealt);
         }
         self.on_damage_taken(j, event, damage);
-        if let Some(origin) = origin {
-            self.after_injury(origin, j, damage);
-        } else {
-            self.defensive_status(event.source, event.credit, j, damage, true);
-        }
-        if origin.is_some() {
-            self.hit_taken(j, Some(event));
-        }
         self.finish_hp_decrease(j, event.killer);
         if origin.is_some()
             && damage > 0.
@@ -136,7 +100,11 @@ impl Battle {
         source: Option<usize>,
         tags: &[&'static str],
     ) -> f64 {
-        let mut event = DamageEvent::new(source, DamageType::True, amount);
+        let mut event = DamageEvent::classified(
+            source, DamageType::True, amount,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
+        );
         event.no_sp = true;
         event.tags.push("hpLoss");
         event.tags.extend_from_slice(tags);
@@ -145,7 +113,11 @@ impl Battle {
 
     /// HP cost that cannot kill the unit and does not notify damage-taken listeners.
     pub fn pay_nonlethal_hp_cost(&mut self, target: usize, amount: f64) -> f64 {
-        let mut event = DamageEvent::new(Some(target), DamageType::True, amount);
+        let mut event = DamageEvent::classified(
+            Some(target), DamageType::True, amount,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
+        );
         event.no_sp = true;
         event.nonlethal = true;
         self.apply_skipped_damage(target, &event)
@@ -156,7 +128,7 @@ impl Battle {
     pub fn apply_skipped_damage(&mut self, j: usize, event: &DamageEvent) -> f64 {
         let target = &self.actors[j];
         let damage = event.amount;
-        if !target.alive
+        if !self.has_hp(j)
             || !damage.is_finite()
             || damage <= 0.
             || self.boss_hit_cancelled(j, damage)
@@ -201,24 +173,23 @@ impl Battle {
 
     fn deduct_hp(&mut self, j: usize, event: &DamageEvent, hp_damage: f64, damage: f64) -> f64 {
         let before = self.actors[j].hp.get();
-        let hp_damage = self.after_energy_shield(j, hp_damage);
-        let dealt = if let Some(dealt) = self.apply_boss_hp_decrease(j, hp_damage, event.killer) {
+        let dealt = if let Some(dealt) = self.apply_boss_hp_decrease(j, hp_damage, event) {
             dealt
         } else {
-            // Ordinary damage and HP loss leave an
-            // undying unit with at least one HP.
-            let floor = if event.nonlethal || self.actors[j].flag(Flag::Undeadable) {
-                before.min(1.)
+            let floor = if event.nonlethal { before.min(1.) } else { 0. };
+            let mut delta = if event.nonlethal { -hp_damage.min(before - floor) } else { -hp_damage };
+            self.on_hp_delta(j, &mut delta);
+            self.actors[j].put_hp((before + delta).max(floor));
+            let mut outcome = if self.actors[j].flag(Flag::Undeadable) {
+                Fatal::Held
             } else {
-                0.
+                Fatal::Lethal
             };
-            self.actors[j].put_hp((before - hp_damage).max(floor));
             if self.actors[j].hp.get() <= 0.0 {
-                let mut prevented = false;
-                self.on_fatal(j, event, damage, &mut prevented);
-                if prevented && self.actors[j].alive && self.actors[j].hp.get() < 1. {
-                    self.actors[j].put_hp(self.actors[j].s.hp.min(1.));
-                }
+                self.on_fatal(j, event, damage, &mut outcome);
+            }
+            if !outcome.is_lethal() && self.actors[j].alive && self.actors[j].hp.get() < 1. {
+                self.actors[j].put_hp(self.actors[j].s.hp.min(1.));
             }
             (before - self.actors[j].hp.get()).max(0.)
         };
@@ -257,7 +228,7 @@ impl Battle {
     /// The periodic casting delay stays unchanged. Earlier immunity checks pass no event. On a dodge the
     /// on-hit skill trigger still runs, after SP is handled.
     pub(super) fn hit_taken(&mut self, j: usize, event: Option<&DamageEvent>) {
-        let Some(c) = self.actors[j].op.clone() else {
+        let Some(c) = &self.actors[j].op else {
             return;
         };
         let Some(k) = &c.skill else { return };
@@ -268,18 +239,22 @@ impl Battle {
         let rule = t.skill_trigger(k).0;
         if rule == SkillTrigger::TakeDamage
             && event.is_some_and(|hit| !hit.no_sp)
-            && t.ready(k, self.time(), false)
+            && t.ready(k, self.time())
         {
-            self.activate(j, k);
+            let c = Rc::clone(c);
+            self.activate(j, c.skill.as_ref().unwrap());
         } else if rule == SkillTrigger::Official
             && k.trigger_conditions
                 .contains(&TriggerCondition::OnTakeDamage)
-            && t.ready(k, f64::INFINITY, false)
-            && self.cast_trigger_allows(j, k)
+            && t.ready(k, f64::INFINITY)
         {
-            let block = self.actors[j].op_ready;
-            if self.activate(j, k) {
-                self.actors[j].op_ready = block;
+            let c = Rc::clone(c);
+            let k = c.skill.as_ref().unwrap();
+            if self.cast_trigger_allows(j, k) {
+                let block = self.actors[j].op_ready;
+                if self.activate(j, k) {
+                    self.actors[j].op_ready = block;
+                }
             }
         }
     }
@@ -289,7 +264,7 @@ impl Battle {
         f64::from((amount as f32).ceil())
     }
 
-    /// Final fields cancel the whole hit using the post-calculation, pre-injury estimate.
+    /// Final fields cancel a hit that would still take this much.
     pub(super) fn boss_hit_cancelled(&self, target: usize, amount: f64) -> bool {
         self.final_phase.is_some()
             && self.actors[target].is_boss()
@@ -301,32 +276,24 @@ impl Battle {
         &mut self,
         target: usize,
         hp_damage: f64,
-        killer: Option<usize>,
+        event: &DamageEvent,
     ) -> Option<f64> {
         if !self.actors[target].is_boss() {
             return None;
         }
-        let phase = self.final_phase.as_mut()?;
-        let pool = phase.pool.as_mut()?;
+        let pool = self.final_phase.as_mut()?.pool.as_mut()?;
+        let attacker = event.killer.filter(|&i| !self.actors[i].is_enemy());
+        let seat = self.field.boss_owner(attacker.map(|i| &self.actors[i]), self.actors[target].tile());
         let before = pool.hp();
         let hp_damage = pool.share(Self::boss_hit_amount(hp_damage), self.actors[target].s.hp);
         let dealt = pool.damage(hp_damage);
         pool.sync_actor(&mut self.actors[target]);
-        if let Some(i) = killer.filter(|&i| !self.actors[i].is_enemy()) {
-            if self.field.players.len() > 1 {
-                if let Some(slot) = self.actors[i].field_owner {
-                    let settlement = &mut self.field.players[slot].settlement;
-                    settlement.boss_damage += dealt;
-                }
-            } else if !self.actors[i].device {
-                phase.credited_damage += dealt;
-            }
+        if let Some(slot) = seat {
+            self.field.players[slot].settlement.boss_damage += dealt;
         }
         if self.match_events.is_some() && before > 0. && hp_damage.is_finite() && hp_damage > 0. {
-            let credit = killer
-                .filter(|&i| !self.actors[i].is_enemy())
-                .map(|i| self.match_credit(i, 0));
-            if let Some(events) = &mut self.match_events {
+            let credit = self.match_credit(attacker, seat, 0);
+            if let Some(events) = self.match_events.as_mut() {
                 events.push(json!(["hit", hp_damage, credit]));
             }
         }

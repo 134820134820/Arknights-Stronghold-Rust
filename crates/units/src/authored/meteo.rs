@@ -1,7 +1,9 @@
 use super::*;
+use simcore_engine::engine::Payload;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff};
 use simcore_model::projectile_flight::flight;
+use std::{cell::Cell, rc::Rc};
 
 pub(super) const SKILLS: &[&str] = &["skchr_meteo_1", "skchr_meteo_2"];
 const S2: &str = "skchr_meteo_2";
@@ -70,40 +72,57 @@ fn throw_bomb(battle: &mut Battle, i: usize) {
     let Some(primary) = battle.spell_targets(i).first().copied().filter(|&j| battle.actors()[j].alive) else {
         return;
     };
-    let from = battle.actors()[i].position();
-    let speed = flight("projectile_meteo_s2").speed;
-    battle.projectile_from(i, from, primary, speed, true, move |battle, _, x, y| burst(battle, i, (x, y)));
-}
-
-// Where the bomb lands: every foe within its radius, one talent roll for the whole burst (the burst is not an
-// attack), then the DEF cut.
-fn burst(battle: &mut Battle, i: usize, at: (f64, f64)) {
     let Some(config) = battle.actors()[i].unit_config::<BlastContent>().copied() else {
         return;
     };
     let Some(b) = config.burst else { return };
-    let victims = battle.foes_overlapping_circle(at, b.radius);
     let proc = config.probability > 0.0 && battle.rng_draw() < config.probability;
-    let amount = battle.actors()[i].s.atk
-        * b.scale
-        * if proc {
-            bonus_scale(battle, i, config)
-        } else {
-            1.0
-        };
-    for &j in &victims {
-        battle.damage_non_attack(i, j, DamageType::Phys, amount);
-    }
-    if b.def != 0.0 && b.duration > 0.0 {
-        for &j in &victims {
-            if battle.actors()[j].alive {
-                // one for each source
-                let mut buff = Buff::new(&format!("meteo:def:{}", i + 1), json!({"defFlat": b.def}));
-                buff.left = b.duration;
-                buff.source = Some(i);
-                battle.actor_mut(j).put(buff);
-            }
+    let from = battle.actors()[i].position();
+    let speed = flight("projectile_meteo_s2").speed;
+    let shell = battle.payload(i);
+    let bonus = proc.then(|| bonus_scale(battle, i, config));
+    let stopped = Rc::new(Cell::new(false));
+    let landed = stopped.clone();
+    let shot = battle.projectile_from(i, from, primary, speed, true, move |battle, _, x, y| {
+        if !landed.replace(true) {
+            let victims = battle.foes_overlapping_circle((x, y), b.radius);
+            blast(battle, shell, config, b, &victims, bonus);
         }
+    });
+    battle.cast_waits_for_shot(i, shot);
+    hold_bomb(battle, shell, stopped, move |battle| blast(battle, shell, config, b, &[primary], bonus));
+}
+
+fn hold_bomb(battle: &mut Battle, shell: Payload, stopped: Rc<Cell<bool>>, hit: impl FnOnce(&mut Battle) + 'static) {
+    battle.after_effect(battle.dt(), false, move |battle| {
+        if stopped.get() {
+            return;
+        }
+        if shell.source(battle).is_some_and(|i| battle.actors()[i].can_act()) {
+            hold_bomb(battle, shell, stopped, hit);
+        } else {
+            stopped.set(true);
+            hit(battle);
+        }
+    });
+}
+
+fn blast(battle: &mut Battle, shell: Payload, config: BlastContent, b: Burst, victims: &[usize], bonus: Option<f64>) {
+    let factor = bonus.map_or(1., |cached| {
+        shell.source(battle).map_or(cached, |i| bonus_scale(battle, i, config))
+    });
+    let amount = shell.attack(battle) * b.scale * factor;
+    for &j in victims {
+        let mut hit = shell.hit(battle, DamageType::Phys, amount, DamagePath::Ranged, AttackType::Normal);
+        hit.is_skill = true;
+        if b.def != 0.0 && b.duration > 0.0 && battle.actors()[j].alive {
+            let i = hit.credit.unwrap();
+            let mut buff = Buff::new(&format!("meteo:def:{}", i + 1), json!({"defFlat": b.def}));
+            buff.left = b.duration;
+            buff.source = hit.source;
+            battle.actor_mut(j).put(buff);
+        }
+        battle.deal_damage(j, hit);
     }
 }
 
@@ -167,12 +186,8 @@ fn install_owned(b: &mut Battle, i: usize) {
         });
         hooks
             .on_damage_hit
-            .on_owned(i, 0, false, |b, target, damage| {
-                if let Some(source) = damage.source.filter(|&source| {
-                    b.hook_owner() == Some(source)
-                        && damage.is_attack
-                        && b.actors()[target].is_enemy()
-                }) {
+            .from_unit(i, 0, false, |b, source, target, damage| {
+                if damage.is_attack() && b.actors()[target].is_enemy() {
                     scale_attack(b, source, &mut damage.amount);
                 }
             });

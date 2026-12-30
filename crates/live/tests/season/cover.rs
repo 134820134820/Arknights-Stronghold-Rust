@@ -154,7 +154,7 @@ impl Policy<'_> {
         if let Some(rewards) = kinds.get("pickReward") {
             return self.pick(frame, rewards);
         }
-        // Not the rest: a choice. (A reward that does not fit the bench hides `freeze` as well.)
+        // A choice can hide `freeze`, as can a reward that does not fit the bench.
         if !kinds.contains_key("freeze") && frame["observation"]["self"]["shop"]["offer"].is_null() {
             return self.pick(frame, &legal);
         }
@@ -392,6 +392,11 @@ pub fn enemies(season: &Season) -> Names {
     let (raw, mut out) = (season.raw(), Names::new());
     for table in ["waves", "factions", "bosses", "choices", "effects"] {
         walk(&raw[table], &raw["enemies"], &mut out);
+    }
+    for (id, _) in entries(&raw["waves"]) {
+        if let Some(branches) = season.pack.boss_branches(id) {
+            walk(branches, &raw["enemies"], &mut out);
+        }
     }
     out
 }

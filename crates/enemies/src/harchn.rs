@@ -41,7 +41,7 @@ fn summon(b: &mut Battle, i: usize, p: &Params) -> Option<f64> {
     begin_skill(e, "SummonToken", num(&p.skill, "cooldown", 0.), seconds);
     let count = p.summon_count;
     on_skill_event(b, i, "SummonToken", cast.at(&b.actors()[i], SUMMON), move |b| {
-        let (x, y) = b.passable_center(i);
+        let (x, y) = b.passable_center(i, true);
         for _ in 0..count {
             let options = b.walking_child();
             b.spawn_child_at(i, x, y, options);

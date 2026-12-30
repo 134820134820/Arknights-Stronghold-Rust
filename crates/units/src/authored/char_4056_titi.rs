@@ -1,12 +1,11 @@
-use super::{
-    tier5::in_faction,
-    *,
-};
+use simcore_engine::engine::First;
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
+use super::{group_tag::has_group_tag, *};
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, AttackType, Battle, Buff, BuffTicker, DamageEvent, Flag, HealFilter, StatusEvent, stage::COLS,
+    Actor, AttackType, Battle, Buff, DamageEvent, Flag, HealFilter, StatusEvent, TileCoverage, stage::COLS,
 };
-use simcore_model::math::hypot;
 
 const S1: &str = "skchr_titi_1";
 const S2: &str = "skchr_titi_2";
@@ -14,7 +13,6 @@ const S3: &str = "skchr_titi_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const WARD: &str = "titi:ward";
 const ALLY_SLEEP: &str = "titi:allySleep";
-const RING1: f64 = 1.5; // S2's reach around a ward, in tiles
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
@@ -44,7 +42,7 @@ struct Titi {
 #[derive(Debug, Default)]
 struct Ward {
     targets: Vec<(usize, u64)>,
-    acc: f64,
+    acc: Beat,
 }
 
 /// S3: each sleeping enemy and the time it fell asleep, kept across redeployments. Entries are numbered so
@@ -133,7 +131,11 @@ fn still(a: &Actor) -> bool {
 }
 
 fn talent_damage(b: &mut Battle, i: usize, j: usize, amount: f64, tag: &'static str) {
-    let mut damage = DamageEvent::new(Some(i), DamageType::Arts, amount);
+    let mut damage = DamageEvent::classified(
+        Some(i), DamageType::Arts, amount,
+        DamagePath::Ranged,
+        AttackType::Buff,
+    );
     damage.tags = vec!["talent", tag];
     b.deal_damage(j, damage);
 }
@@ -141,10 +143,12 @@ fn talent_damage(b: &mut Battle, i: usize, j: usize, amount: f64, tag: &'static 
 fn dream(b: &mut Battle, i: usize, c: Titi) {
     let a = &b.actors()[i];
     let amount = a.attack() * c.dream_scale * talent_scale(a, c);
-    for j in b.operator_count().. {
-        let Some(e) = b.actors().get(j) else { break };
-        // The talent applies sleep only to enemies.
-        if e.is_field_enemy() && e.is_alive() && !e.is_hidden() && e.flag(Flag::Sleep) {
+    let targets: Vec<_> = b.actors().iter().enumerate()
+        .filter(|(_, e)| e.is_field_enemy() && e.is_alive() && !e.is_hidden())
+        .map(|(j, _)| j).collect();
+    let cadence = Cadence::new(1., First::After(0.5));
+    for j in b.pulse_targets(i, "titi:dream", b.time(), &targets, cadence) {
+        if b.actors()[j].flag(Flag::Sleep) {
             talent_damage(b, i, j, amount, "titiDream");
         }
     }
@@ -164,7 +168,7 @@ fn vigor(b: &mut Battle, i: usize, c: Titi) {
             on && a.is_operator()
                 && a.is_alive()
                 && a.hp_ratio() > c.vigor_threshold
-                && in_faction(a, "sargonShip", &["sargon", "minos"])
+                && ["sargon", "minos"].iter().any(|tag| has_group_tag(a, tag))
         },
         |_, _| json!({"aspd": c.vigor_aspd}),
     );
@@ -174,6 +178,7 @@ fn vigor(b: &mut Battle, i: usize, c: Titi) {
 fn ward(b: &mut Battle, i: usize, a: usize) -> u64 {
     let entered = !holds_sleep(&b.actors()[a]);
     let mut buff = Buff::new_status_as(WARD, "sleep", Value::Null);
+    buff.resistible = true;
     buff.flags = json!({"sleep": true});
     b.actor_mut(a).put(buff);
     let seq = b.actors()[a]
@@ -182,7 +187,8 @@ fn ward(b: &mut Battle, i: usize, a: usize) -> u64 {
         .find(|x| x.key == WARD)
         .map_or(0, |x| x.seq);
     b.release_held(a);
-    let event = StatusEvent::new(Status::Sleep, f64::INFINITY);
+    let mut event = StatusEvent::new(Status::Sleep, f64::INFINITY);
+    event.resistible = true;
     b.notify_status_applied(Some(i), a, &event, entered);
     seq
 }
@@ -199,13 +205,12 @@ fn start_ward(b: &mut Battle, i: usize) {
     let targets = wards.into_iter().map(|a| (a, ward(b, i, a))).collect();
     b.actor_mut(i).content_mut().insert(Ward {
         targets,
-        acc: AURA_IV,
+        acc: Beat::default(),
     });
 }
 
-/// S2's ward: seconds between pulses, and the length of the sleep each pulse gives.
-const AURA_IV: f64 = 0.25;
-const AURA_DUR: f64 = 0.5;
+const AURA_IV: f64 = 0.1;
+const AURA_DUR: f64 = 0.3;
 
 // S2: every AURA_IV the enemies around a ward sleep AURA_DUR. Each pulse counts as falling asleep
 // anew, once per enemy and pulse, unless a longer sleep from elsewhere holds it.
@@ -214,32 +219,22 @@ fn pulse_ward(b: &mut Battle, i: usize) {
     let Some(state) = b.actor_mut(i).content_mut().get_mut::<Ward>() else {
         return;
     };
-    state.acc += dt;
-    if state.acc < AURA_IV - 1e-9 {
+    if !state.acc.at_frame_start(dt, Cadence::immediate(AURA_IV)) {
         return;
     }
-    state.acc = 0.;
     let targets = state.targets.clone();
-    let mut pulsed = Vec::new();
     for (a, _) in targets {
         let ward = &b.actors()[a];
         if !ward.is_alive() || !ward.buffs.iter().any(|x| x.key == WARD) {
             continue;
         }
-        for e in b.foes_in_radius(ward.position(), RING1) {
-            let enemy = &b.actors()[e];
-            if !enemy.is_alive() {
-                continue;
+        let (r, c) = ward.tile();
+        let around: Vec<_> = (r - 1..=r + 1).flat_map(|y| (c - 1..=c + 1).map(move |x| (y, x))).collect();
+        let near = |a: &Actor| a.is_area_target() && a.overlaps_tiles(&around, TileCoverage::Occupied);
+        for e in b.field_foes().filter(|(_, a)| near(a)).map(|(e, _)| e).collect::<Vec<_>>() {
+            if b.actors()[e].is_alive() {
+                b.status(i, e, Status::Sleep, AURA_DUR);
             }
-            let reenter = !pulsed.contains(&e)
-                && !enemy
-                    .buffs
-                    .iter()
-                    .any(|x| x.status_key() == "sleep" && x.left > AURA_DUR + 1e-9);
-            pulsed.push(e);
-            let mut event = StatusEvent::new(Status::Sleep, AURA_DUR);
-            event.reenter = reenter;
-            b.apply_status(Some(i), e, event);
         }
     }
 }
@@ -291,26 +286,13 @@ fn ally_sleep_tick(b: &mut Battle, j: usize, buff: &Buff) {
 // S3: sleeps enemies around `from`, highest taunt first, then the nearest, then spawn order.
 fn sleep_others(b: &mut Battle, i: usize, from: usize, c: Titi) {
     let (x, y) = b.actors()[from].position();
-    let distance = |a: &Actor| hypot(a.x - x, a.y - y);
     let mut candidates: Vec<usize> = b
-        .foes_in_radius((x, y), c.radius)
+        .centre_foes_in_radius((x, y), c.radius)
         .into_iter()
-        .filter(|&o| {
-            o != from && !b.actors()[o].flag(Flag::Sleep) && !super::entlechia::is_candle(b, o)
-        })
+        .filter(|&o| o != from && !super::entlechia::is_candle(b, o))
         .collect();
-    candidates.sort_by(|&p, &q| {
-        let (pa, qa) = (&b.actors()[p], &b.actors()[q]);
-        qa.s.taunt
-            .partial_cmp(&pa.s.taunt)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(
-                distance(pa)
-                    .partial_cmp(&distance(qa))
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
-            .then(p.cmp(&q))
-    });
+    b.sort_enemy_targets(i, &mut candidates, None);
+    candidates.sort_by_key(|&j| b.actors()[j].flag(Flag::Sleep));
     let mut slept = 0;
     for o in candidates {
         if slept >= c.chain_count {
@@ -355,13 +337,49 @@ fn wake(b: &mut Battle, i: usize) {
             continue;
         }
         let c = config(b, i);
-        let scale = c.min_scale
-            + (c.max_scale - c.min_scale) * ((b.time() - since) / c.chain_sleep.max(0.1)).min(1.);
-        let mut damage = DamageEvent::new(Some(i), DamageType::Arts, a.attack() * scale);
-        damage.is_skill = true;
-        damage.tags = vec!["skill", "titiWake"];
-        b.deal_damage(e, damage);
+        wake_damage(b, i, e, since, c);
         sleep_others(b, i, e, c);
+    }
+}
+
+fn wake_damage(b: &mut Battle, i: usize, e: usize, since: f64, c: Titi) {
+    let scale = c.min_scale
+        + (c.max_scale - c.min_scale) * ((b.time() - since) / c.chain_sleep.max(0.1)).min(1.);
+    let mut damage = DamageEvent::classified(
+        Some(i), DamageType::Arts, b.actors()[i].attack() * scale,
+        DamagePath::Ranged,
+        AttackType::Buff,
+    );
+    damage.is_skill = true;
+    damage.tags = vec!["skill", "titiWake"];
+    b.deal_damage(e, damage);
+}
+
+// Count sleep from the start of this skill. Damage enemies still asleep when it ends.
+fn count_sleepers(b: &mut Battle, i: usize) {
+    let now = b.time();
+    let mut state = Asleep::default();
+    for (e, a) in b.actors().iter().enumerate() {
+        if a.is_field_enemy() && a.is_alive() && a.flag(Flag::Sleep) {
+            state.entries.push((state.next, e, now));
+            state.next += 1;
+        }
+    }
+    b.actor_mut(i).content_mut().insert(state);
+}
+
+fn settle_sleepers(b: &mut Battle, i: usize) {
+    let Some(state) = b.actor_mut(i).content_mut().get_mut::<Asleep>().map(std::mem::take) else {
+        return;
+    };
+    if !on(&b.actors()[i]) {
+        return;
+    }
+    let c = config(b, i);
+    for (_, e, since) in state.entries {
+        if b.actors()[e].is_alive() {
+            wake_damage(b, i, e, since, c);
+        }
     }
 }
 
@@ -369,14 +387,10 @@ fn install_titi(b: &mut Battle, i: usize) {
     let c = config(b, i);
     b.hooks_mut()
         .on_damage_taken
-        .on_owned(i, 0, false, |b, j, damage, _| {
-            let i = b.hook_owner().unwrap();
-            if damage.source != Some(i) {
-                return;
-            }
+        .from_unit(i, 0, false, |b, i, j, damage, _| {
             let a = &b.actors()[i];
             let e = &b.actors()[j];
-            if damage.is_attack
+            if damage.is_attack()
                 && damage.attack_type == AttackType::Normal
                 && damage.kind != DamageType::Element
                 && e.is_enemy()
@@ -388,9 +402,11 @@ fn install_titi(b: &mut Battle, i: usize) {
                 talent_damage(b, i, j, amount, "titiStill");
             }
         });
-    b.every_owned_effect(i, 1., false, move |b| {
+    b.schedule_periodic(Cadence::immediate(0.1), Some(i), move |b| {
         if b.actors()[i].is_alive() && !b.actors()[i].is_hidden() {
             dream(b, i, c);
+        } else {
+            b.stop_pulses(i, "titi:dream");
         }
         true
     });
@@ -412,11 +428,7 @@ fn install_ward(b: &mut Battle, i: usize) {
             start_ward(b, i);
         }
     });
-    h.on_skill_tick.on_owned(i, 0, false, |b, i, _| {
-        if b.hook_owner() == Some(i) {
-            pulse_ward(b, i);
-        }
-    });
+    h.on_skill_tick.for_unit(i, |b, i, _| pulse_ward(b, i));
     h.on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {
         if b.hook_owner() == Some(i) {
             end_ward(b, i);
@@ -437,11 +449,24 @@ fn install_ally_sleep_cleanup(b: &mut Battle, i: usize) {
 // S3 listeners, in order: status applied, tick, kill, fatal hit (priority 5).
 fn install_bloom(b: &mut Battle, i: usize) {
     let h = b.hooks_mut();
+    h.on_skill_open.on_owned(i, 0, false, |b, i, _| {
+        if b.hook_owner() == Some(i) {
+            count_sleepers(b, i);
+        }
+    });
+    h.on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {
+        if b.hook_owner() == Some(i) {
+            settle_sleepers(b, i);
+        }
+    });
     // sleep applied by anyone counts
     h.on_status_applied
         .on_owned(i, 0, false, |b, _, target, event, _| {
             let i = b.hook_owner().unwrap();
-            if event.status != Status::Sleep || !b.actors()[target].is_enemy() {
+            if event.status != Status::Sleep
+                || !b.actors()[target].is_enemy()
+                || !b.actors()[i].active
+            {
                 return;
             }
             let now = b.time();
@@ -480,17 +505,11 @@ fn install_bloom(b: &mut Battle, i: usize) {
             sleep_others(b, i, victim, c);
         }
     });
-    // other allies in range fall asleep instead of dying, until healed to full or the skill ends
-    h.on_fatal.on_owned(i, 5, false, |b, j, _, _, prevented| {
+    // A lethal hit puts other allies in range to sleep until fully healed or the skill ends.
+    h.on_fatal.on_owned(i, fatal_order::TITI_DOZE, false, |b, j, _, _, outcome| {
         let i = b.hook_owner().unwrap();
         let a = &b.actors()[j];
-        if *prevented || a.is_enemy() || j == i {
-            return;
-        }
-        if let Some(guard) = a.buffs.iter().find(|x| x.key == ALLY_SLEEP) {
-            if sleep_source(guard) == Some(i) {
-                *prevented = true;
-            }
+        if !outcome.is_lethal() || a.is_enemy() || j == i {
             return;
         }
         let unit = &b.actors()[i];
@@ -499,27 +518,24 @@ fn install_bloom(b: &mut Battle, i: usize) {
         if !a.is_operator() || !unit.active || !on(unit) || !in_range {
             return;
         }
-        *prevented = true;
+        outcome.hold();
         let entered = !holds_sleep(a);
         let mut buff = Buff::new_status_as(ALLY_SLEEP, "sleep", Value::Null);
-        buff.flags = json!({"sleep": true});
-        buff.ticker = Some(BuffTicker {
-            interval: 0.2,
-            acc: 0.,
-            data: i as f64,
-            tick: ally_sleep_tick,
-        });
+        buff.resistible = true;
+        buff.flags = json!({"sleep": true, "undeadable": true});
+        buff.ticker = Some(Cadence::delayed(0.2).ticker(i as f64, ally_sleep_tick));
         b.actor_mut(j).put(buff);
-        let event = StatusEvent::new(Status::Sleep, f64::INFINITY);
+        let mut event = StatusEvent::new(Status::Sleep, f64::INFINITY);
+        event.resistible = true;
         b.notify_status_applied(Some(i), j, &event, entered);
     });
 }
 
 // On a skill attack's hit: S1 rolls attack@prob, S3 always sleeps a target that is not asleep.
 pub(super) fn install(h: &mut Hooks) {
-    h.on_attack_hit.on(0, false, |b, i, j, impact| {
+    h.on_attack_buffs.on(0, false, |b, i, j, impact| {
         let e = &b.actors()[j];
-        if !impact.is_skill() || !e.is_alive() || e.flag(Flag::Sleep) {
+        if !impact.is_skill() || !e.is_alive() {
             return;
         }
         let Some(c) = b.actors()[i].unit_config::<Titi>().copied() else {
@@ -530,7 +546,7 @@ pub(super) fn install(h: &mut Hooks) {
                 b.status(i, j, Status::Sleep, c.hit_sleep);
             }
             // S3's attack can inflict sleep only on an enemy.
-            Mode::S3 if b.actors()[j].is_field_enemy() => {
+            Mode::S3 if b.actors()[j].is_field_enemy() && !b.actors()[j].flag(Flag::Sleep) => {
                 b.status(i, j, Status::Sleep, c.hit_sleep);
             }
             _ => {}

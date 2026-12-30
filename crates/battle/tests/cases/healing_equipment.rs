@@ -1,6 +1,6 @@
 use crate::damage_field::{check, field, hit, start, step, ursus};
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 #[test]
@@ -14,7 +14,7 @@ fn aid_is_applied_between_two_hits_in_the_same_frame() {
         let (mut b, enemy) = start(&spec);
         assert!(b.in_current_range(0, 1));
         let max = b.actors()[1].max_hp();
-        let hit = |amount| DamageEvent::new(Some(enemy), DamageType::True, amount);
+        let hit = |amount| crate::support::ordinary_damage(Some(enemy), DamageType::True, amount);
         b.deal_damage(1, hit(max * 0.5));
         check(b.actors()[1].hp(), max * 0.5);
         b.deal_damage(1, hit(max * 0.3));
@@ -37,7 +37,7 @@ fn aid_marks_each_kit_before_its_own_heal_event() {
         let max = b.actors()[1].max_hp();
         b.deal_damage(
             1,
-            DamageEvent::new(Some(enemy), DamageType::True, max * 0.9),
+            crate::support::ordinary_damage(Some(enemy), DamageType::True, max * 0.9),
         );
         check(b.actors()[1].hp(), max * (0.1 + 0.35 * copies as f64));
     }

@@ -1,5 +1,6 @@
+use simcore_engine::engine::Cadence;
 use super::*;
-use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent};
+use simcore_engine::engine::{DamagePath, AttackType, Battle, Buff, DamageEvent};
 use simcore_model::combat::DamageType;
 use std::collections::HashMap;
 
@@ -89,7 +90,7 @@ pub(super) fn install_hooks(hooks: &mut Hooks) {
         // target available during splash selection.
         b.hooks_mut()
             .on_damage_landing
-            .on(0, false, |b, target, damage, _| damaged(b, target, damage));
+            .to_actor(|b, i| b.actors()[i].is_enemy(), 0, false, |b, target, damage, _| damaged(b, target, damage));
     });
 }
 
@@ -192,17 +193,17 @@ fn damaged(battle: &mut Battle, target: usize, damage: &DamageEvent) {
             })
             .map(|(i, _)| i)
             .collect();
-        if let Some(i) = pick_splash_target(&candidates, target) {
+        let draw = battle.rng_draw();
+        if let Some(i) = pick_splash_target(&candidates, target, draw) {
             // The splash deals Arts damage and cannot trigger another splash roll.
-            let mut splash = DamageEvent::new(Some(owner), DamageType::Arts, amount);
-            splash.attack_type = AttackType::Splash;
+            let mut splash = ship_splash(owner, amount);
             splash.off_target = true;
             splash.tags.extend([TAG, SPLASH_KEY]);
             battle.deal_damage(i, splash);
         }
     }
     if start {
-        battle.every_owned_effect(target, 1., false, move |battle| {
+        battle.schedule_periodic(Cadence::delayed(1.), Some(target), move |battle| {
             dot_tick(battle, target, owner, now)
         });
     }
@@ -237,10 +238,9 @@ fn riders(
     }
 }
 
-/// The splash goes to the earliest spawned eligible enemy in the radius, the enemy at the centre
-/// included. The centre is excluded only after selection: if it was picked, the splash hits nobody.
-fn pick_splash_target(candidates: &[usize], center: usize) -> Option<usize> {
-    candidates.first().copied().filter(|&picked| picked != center)
+fn pick_splash_target(candidates: &[usize], center: usize, draw: f64) -> Option<usize> {
+    let picked = *candidates.get((draw * candidates.len() as f64) as usize)?;
+    (picked != center).then_some(picked)
 }
 
 fn dot_tick(battle: &mut Battle, target: usize, owner: usize, started: f64) -> bool {
@@ -285,14 +285,15 @@ fn dot_tick(battle: &mut Battle, target: usize, owner: usize, started: f64) -> b
         } else if dot.cached_attack <= 0. {
             return true;
         }
-        let mut hit = DamageEvent::new(
+        let mut hit = DamageEvent::classified(
             live_attack.map(|_| owner),
             DamageType::Arts,
             scale * dot.cached_attack,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
         );
         hit.attribute_to(Some(owner));
         hit.no_sp = true;
-        hit.attack_type = AttackType::Buff;
         hit.tags.extend([TAG, "dot", "periodic"]);
         if live_attack.is_some() {
             battle.deal_skipped_damage(target, hit);
@@ -343,10 +344,29 @@ mod tests {
     }
 
     #[test]
-    fn splash_keeps_the_earliest_candidate() {
-        assert_eq!(pick_splash_target(&[4, 7, 9], 7), Some(4));
-        assert_eq!(pick_splash_target(&[7, 9], 7), None, "the hit enemy is the earliest");
-        assert_eq!(pick_splash_target(&[7], 7), None);
-        assert_eq!(pick_splash_target(&[], 7), None);
+    fn splash_is_drawn_from_every_enemy_in_the_radius() {
+        let pick = |draw| pick_splash_target(&[4, 7, 9], 7, draw);
+        assert_eq!([pick(0.), pick(0.5), pick(0.99)], [Some(4), None, Some(9)]);
+        assert_eq!(pick_splash_target(&[7], 7, 0.5), None);
+        assert_eq!(pick_splash_target(&[], 7, 0.5), None);
     }
+}
+
+fn ship_splash(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::Arts,
+        amount,
+        DamagePath::Ranged,
+        AttackType::Splash,
+    )
+}
+
+#[test]
+fn ship_splash_classification() {
+    let hit = ship_splash(1, 10.);
+    assert_eq!(
+        (hit.path, hit.attack_type),
+        (DamagePath::Ranged, AttackType::Splash),
+    );
 }

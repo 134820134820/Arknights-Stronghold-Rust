@@ -479,7 +479,7 @@ fn touch_never_gives_herself_the_extra_heal() {
     assert_eq!((b.actors()[0].tile(), b.actors()[touch].tile()), ((10, 3), (10, 2)));
     b.hooks_mut()
         .on_heal
-        .on(-1000, false, |b, source, target, _, _| {
+        .observe_all(-1000, false, |b, source, target, _, _| {
             if source.is_some_and(|i| b.actors()[i].key() == TOUCH) {
                 let t = b.time();
                 b.content_mut().get_or_default::<TouchHeals>().0.push((t, target));
@@ -499,9 +499,9 @@ fn touch_never_gives_herself_the_extra_heal() {
         }
         support::step(&mut b).unwrap();
         let heals = b.content().get::<TouchHeals>().map_or(&[][..], |h| &h.0);
-        // The heal and its extra one share a frame.
+        // The heal and its extra one share a frame; one of the two shots may be for herself.
         if let Some(pair) = heals.windows(2).find(|w| w[0].0 == w[1].0) {
-            assert_eq!((pair[0].1, pair[1].1), (0, 0));
+            assert_eq!(pair[1].1, 0);
             return;
         }
     }

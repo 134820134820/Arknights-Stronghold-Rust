@@ -107,6 +107,58 @@ fn skill(
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
+fn account_validation_identifies_the_operator_and_the_bad_choice() {
+    let gd = season();
+    let start = |account: &Value| {
+        let seat = Seat::from_account(0, account)?;
+        Match::new(gd.clone(), MatchOptions { seed: 17 }, vec![seat])
+    };
+    let reject = |account: &Value, parts: &[&str]| {
+        let err = start(account).err().expect("invalid account accepted");
+        for part in parts {
+            assert!(err.contains(part), "{err} lacks {part}");
+        }
+    };
+    for (slot, id, module) in [
+        ("chess_char_5_diy1_a", "char_4152_morphs", "uniequip_002_morphs"),
+        ("chess_char_5_diy2_a", "char_1050_chen3", "uniequip_002_chen3"),
+    ] {
+        let account = json!({
+            "ops": {id: {"potential":1,"cultivate":3}},
+            "diy": {slot: {"charId":id,"skillIndex":2,"uniEquipId":module}}
+        });
+        for potential in [1, 6] {
+            let mut valid = account.clone();
+            valid["ops"][id]["potential"] = json!(potential);
+            let game = start(&valid).unwrap();
+            let ps = &game.players[0];
+            for key in [slot.to_owned(), slot.replace("_a", "_b")] {
+                let rec = ps.chess(&gd, &key).unwrap();
+                assert_eq!(ps.cultivation_for(&gd, rec), Some((potential, 3)));
+                let unit = json!({"chessId":key,"potential":potential,"cultivate":3,"diy":account["diy"][slot]});
+                let row = release().pack.chess_row(&unit).unwrap();
+                assert_eq!(row.definition["charId"], id);
+            }
+        }
+        for (field, bad, range) in [("potential", 7, "1..=6"), ("cultivate", 4, "0..=3")] {
+            let mut invalid = account.clone();
+            invalid["ops"][id][field] = json!(bad);
+            reject(&invalid, &[id, field, &bad.to_string(), range]);
+        }
+        let mut bad = account.clone();
+        bad["diy"][slot]["skillIndex"] = json!(9);
+        reject(&bad, &[slot, id, "skillIndex", "9", "2"]);
+        let mut bad = account.clone();
+        bad["diy"][slot]["uniEquipId"] = json!("bad_mod");
+        reject(&bad, &[slot, id, "uniEquipId", "bad_mod", module]);
+    }
+    let id = "chess_char_3_18_a";
+    reject(&json!({"loadout":{id:{"skill":9}}}), &[id, "skill", "9", "0"]);
+    reject(&json!({"loadout":{id:{"module":"bad_mod"}}}), &[id, "module", "bad_mod", "expected"]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
 fn five_tier_custom_picks_use_the_owners_cultivation_on_both_forms() {
     let gd = season();
     for (slot, char_id, module, potential, cultivate) in [

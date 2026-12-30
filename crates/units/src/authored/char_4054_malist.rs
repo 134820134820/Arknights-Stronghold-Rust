@@ -1,5 +1,4 @@
 use super::*;
-use std::num::NonZeroUsize;
 
 const S2: &str = "skchr_malist_2";
 pub(super) const SKILLS: &[&str] = &["skcom_quickattack[3]", S2];
@@ -26,8 +25,6 @@ pub(super) fn configure(
         skill.attack.damage = Some(DamageType::Arts);
         skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
         skill.attack.hits = Some(HITS);
-        skill.attack.funnel_attack =
-            NonZeroUsize::new(HITS).map_or(FunnelAttack::Standard, FunnelAttack::BodyHits);
     } else {
         // S1 keeps the normal drone attack.
         skill.kind = SkillKind::Duration;
@@ -47,9 +44,8 @@ fn install_owned(b: &mut Battle, unit: usize) {
     super::tier3::install_funnel_prune(b.hooks_mut(), unit);
     b.hooks_mut()
         .on_damage_hit
-        .on_owned(unit, 0, false, |b, j, hit| {
-            let i = b.hook_owner().unwrap();
-            if hit.source != Some(i) || !b.actors()[j].is_enemy() || !b.actors()[j].alive {
+        .from_unit(unit, 0, false, |b, i, j, hit| {
+            if !b.actors()[j].is_enemy() || !b.actors()[j].alive {
                 return;
             }
             let Some(c) = b.actors()[i].unit_config::<Insight>().copied() else {

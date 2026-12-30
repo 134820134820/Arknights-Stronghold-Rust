@@ -1,6 +1,5 @@
 use super::*;
 use simcore_engine::engine::{Battle, DamageEvent};
-use std::collections::{BTreeMap, BTreeSet};
 
 const S1: &str = "skchr_acnipe_1";
 const S2: &str = "skchr_acnipe_2";
@@ -16,12 +15,6 @@ struct Stormeye {
     idle_sp: f64,
     extra_ratio: f64,
     extra_scale: f64,
-}
-
-#[derive(Default, Debug)]
-struct FirstHits {
-    seen: BTreeMap<usize, u32>,
-    pending: BTreeSet<usize>,
 }
 
 pub(super) fn configure(
@@ -69,44 +62,39 @@ pub(super) fn configure(
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_main_attack_hit
-        .on(0, false, |b: &mut Battle, i, target, impact| {
-            if !impact.is_skill() {
-                return;
-            }
-            let u = b.actor_mut(i);
-            let Some(c) = u.unit_config::<Stormeye>().copied() else {
-                return;
-            };
-            let amount = u.s.atk * c.extra_scale;
-            if u.content_mut()
-                .get_mut::<FirstHits>()
-                .is_some_and(|hits| hits.pending.remove(&target))
-                && b.actors()[target].is_alive()
-            {
-                let mut extra = DamageEvent::new(Some(i), DamageType::Phys, amount);
-                extra.is_skill = true;
-                extra.tags = vec!["skill", "acnipe:extra"];
-                b.deal_damage(target, extra);
-            }
-        });
+    h.on_attack_buffs.on(0, false, |b: &mut Battle, i, target, impact| {
+        if !impact.is_skill() || impact.strike > 0 {
+            return;
+        }
+        let u = &b.actors()[i];
+        let Some(c) = u.unit_config::<Stormeye>().filter(|_| u.skill_definition().is_some_and(|s| s.id == S3)) else {
+            return;
+        };
+        if b.actors()[target].hp_ratio() < c.extra_ratio - 1e-9 {
+            return;
+        }
+        let mut extra = DamageEvent::classified(
+            Some(i), DamageType::Phys, u.s.atk * c.extra_scale,
+            DamagePath::Ranged,
+            AttackType::Normal,
+        );
+        extra.is_skill = true;
+        extra.tags = vec!["skill", "acnipe:extra"];
+        b.deal_damage(target, extra);
+    });
 }
 
 fn install_stormeye(b: &mut Battle, unit: usize) {
     let c = *b.actors()[unit].unit_config::<Stormeye>().unwrap();
     if c.wind_scale > 0. && c.wind_scale != 1. {
         b.hooks_mut()
-            .on_damage_hit
-            .on_owned(unit, 0, false, |b, target, d| {
-                let i = b.hook_owner().unwrap();
-                if d.source != Some(i) {
-                    return;
-                }
+            .on_damage_calculate
+            .from_unit(unit, 0, false, |b, i, target, d| {
                 let u = &b.actors()[i];
                 let Some(c) = u.unit_config::<Stormeye>().copied() else {
                     return;
                 };
-                if !d.is_attack || !b.actors()[target].is_enemy() {
+                if !b.actors()[target].is_enemy() {
                     return;
                 }
                 let s3 = u.active && u.skill_definition().is_some_and(|s| s.id == S3);
@@ -121,33 +109,4 @@ fn install_stormeye(b: &mut Battle, unit: usize) {
         let delay = u.unit_config::<Stormeye>().unwrap().idle_delay;
         b.time() - u.last_attack_time().max(u.deployed_at()) >= delay - 1e-9
     });
-    if b.actors()[unit]
-        .skill_definition()
-        .is_some_and(|s| s.id == S3)
-    {
-        b.hooks_mut()
-            .on_damage_hit
-            .on_owned(unit, 0, false, |b, target, d| {
-                let i = b.hook_owner().unwrap();
-                if d.source != Some(i)
-                    || !d.is_attack
-                    || d.off_target
-                    || !b.actors()[target].is_enemy()
-                    || !b.actors()[i].active
-                {
-                    return;
-                }
-                let c = *b.actors()[i].unit_config::<Stormeye>().unwrap();
-                let qualifies = b.actors()[target].hp_ratio() >= c.extra_ratio - 1e-9;
-                let hits = b.actor_mut(i).content_mut().get_or_default::<FirstHits>();
-                if let Some(id) = d.source_attack
-                    && hits.seen.insert(target, id) == Some(id)
-                {
-                    return;
-                }
-                if qualifies {
-                    hits.pending.insert(target);
-                }
-            });
-    }
 }

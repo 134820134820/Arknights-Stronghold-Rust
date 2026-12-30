@@ -71,7 +71,7 @@ fn enemy_hatred(taunt: f64, distance: f64) -> f64 {
 }
 
 impl Battle {
-    pub(crate) fn enemy_hatred(&self, j: usize) -> f64 {
+    pub fn enemy_hatred(&self, j: usize) -> f64 {
         enemy_hatred(self.actors[j].s.taunt, self.remaining(j))
     }
 }

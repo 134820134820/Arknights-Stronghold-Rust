@@ -31,6 +31,7 @@ fn sp_waits_for_the_end_of_the_attack_spell() {
         }
         assert!(b.actors()[0].active, "{chess}");
         let before = b.actors()[0].skill_points();
+        crate::spell_field::probe_sp_unlock(&mut b);
         let mut seen = None;
         let mut end = None;
         for tick in 1..=55 {
@@ -112,6 +113,7 @@ fn aphris_last_bullet_does_not_end_the_skill_on_contact() {
     let mut end = None;
     let mut recovered = None;
     let mut rounds = b.actors()[0].skill_rounds();
+    crate::spell_field::probe_sp_unlock(&mut b);
     for f in 1..=1182 {
         step(&mut b, 1);
         let a = &b.actors()[0];
@@ -146,6 +148,7 @@ fn morphs_s1_recovers_sp_after_the_clip() {
     assert!(b.actors()[0].active);
     let before = b.actors()[0].skill_points();
     let (mut hit, mut sp) = (None, None);
+    crate::spell_field::probe_sp_unlock(&mut b);
     for tick in 1..=60 {
         let hp = b.actors()[j].hp();
         step(&mut b, 1);

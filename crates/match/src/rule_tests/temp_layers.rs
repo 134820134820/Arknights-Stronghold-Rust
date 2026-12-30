@@ -78,6 +78,47 @@ fn temp_layer_class_settlement_per_member_conversion_is_capped_by_the_temp_layer
     assert_eq!(m.players[0].layers["ursusShip"], 12.);
 }
 
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn leader_battles_convert_temporary_layers() {
+    for (converter, expected) in [("chess_char_1_01_a", 12.), ("chess_char_3_03_a", 13.)] {
+        let board = [converter, "chess_char_1_16_a", "chess_char_2_20_a"];
+        let mut m = game(season(), &board, 10.);
+        m.settle_boss_seat(0, &json!({"tempLayerGains": {"ursusShip": 5}}), true);
+        assert_eq!(m.players[0].layers["ursusShip"], expected, "{converter}");
+        assert!(m.players[0].deferred.get("tempLayers").is_none());
+    }
+}
+
+// Carry the elapsed percentage of the redeployment timer into joint defence.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn joint_defence_takes_over_health_and_redeployment_progress() {
+    let mut m = game(season(), &["chess_char_1_16_a", "chess_char_2_20_a"], 0.);
+    m.state.round = 5;
+    let [down, up] = [0, 1].map(|i| m.players[0].board[i].1.uid);
+    m.state.last_results = vec![(
+        "p".into(),
+        json!({"unitsEnd":[
+            {"uid":down,"alive":false,"hpPct":0,"sp":3,"respawnProgress":0.834},
+            {"uid":up,"alive":true,"hpPct":0.001,"sp":4},
+        ]}),
+    )];
+    let plan = crate::unite::UnitePlan {
+        helpers: vec!["p".into()],
+        leakers: vec![],
+        leaked: vec![],
+        not_reentered: Default::default(),
+    };
+    let field = m.unite_opts(&plan);
+    let carried = |uid: u64| {
+        let units = crate::array(&field.players()[0]["units"]);
+        units.iter().find(|u| u["uid"] == uid).unwrap()["carryState"].clone()
+    };
+    assert_eq!(carried(down), json!({"down":true,"respawnProgress":0.83}));
+    assert_eq!(carried(up), json!({"hpPct":0.01,"sp":4.}));
+}
+
 // Joint defence starts with the temporary layers left at
 // the end of the player's own battle. They remain
 // available until joint defence ends.

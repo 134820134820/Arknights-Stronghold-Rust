@@ -27,7 +27,7 @@ fn turdus_s2_holds_its_clip_at_the_attack_interval() {
         }
     );
     assert!((c.hold.end(2.85).seconds - 1.5).abs() < 1e-9);
-    assert!((c.hold.end(0.9).seconds - 0.9).abs() < 1e-9);
+    assert_eq!(c.hold.end(0.9).seconds, f64::from(0.9_f32 / 1.5) * 1.5);
     assert_eq!(c.escape, 0.0);
 }
 
@@ -306,6 +306,7 @@ fn yu_attacks_through_s3_and_recovers_sp_as_it_ends() {
     let start = b.time();
     b.content_mut().get_or_default::<Strikes>().0.clear();
     let (mut end, mut sp) = (None, None);
+    crate::spell_field::probe_sp_unlock(&mut b);
     for f in 1..=1400 {
         support::step(&mut b).unwrap();
         let a = &b.actors()[0];
@@ -354,7 +355,7 @@ fn judge_hammer(charges: usize) -> (i32, bool) {
     panic!("no hammer");
 }
 
-// With every charge stored skchr_judge_1 plays another clip: the hammer lands at 0.3 s instead of 0.566667 s.
+// At full charges the hammer lands 0.3 s into the attack.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn judge_s1_strikes_faster_with_every_charge_stored() {

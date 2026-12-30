@@ -1,10 +1,6 @@
-// KillOthers takes the place of a ready attack and holds the cloud still for 4 s. Its targets are chosen at the
-// start and grabbed 0.633333 s in; a stun, freeze, push or death before that interrupts the cast and grabs
-// nothing. A grabbed enemy cannot move, and dies `duration` seconds after the grab whatever happens to the
-// cloud. The cloud gains `sp` when the grab ends, including when the target dies earlier.
-// FireWeapon goes before KillOthers when both are ready.
+use super::helpers::missile;
 use super::*;
-use simcore_model::math::hypot;
+use simcore_engine::engine::EnemyShotTarget;
 
 /// Seconds from the start of the KillOthers cast to the grab.
 const GRAB_AT: f64 = 19. / 30.;
@@ -26,7 +22,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 
 #[derive(Debug)]
 struct Cloud {
-    fire_left: f64,
     ammo: f64,
     /// The targets this cloud has grabbed, whose buff has yet to finish.
     grabbed: Vec<usize>,
@@ -60,62 +55,63 @@ fn prey(battle: &Battle, i: usize, grab: &Value) -> Vec<usize> {
         .actors()
         .iter()
         .enumerate()
-        .filter_map(|(j, target)| {
-            let def = target.enemy_definition()?;
-            (i != j
+        .filter(|&(j, target)| {
+            i != j
                 && target.is_alive()
                 && !target.is_hidden()
                 && target.is_flying()
-                && def.rank == "NORMAL"
+                && target.enemy_definition().is_some_and(|def| def.rank == "NORMAL")
                 && target.spawn_tag() != Some("boss")
                 && target.overlaps_circle(x, y, radius)
-                && !target.buffs().iter().any(|buff| buff.key == "ab:devoured"))
-            .then(|| {
-                let (tx, ty) = target.position();
-                (j, hypot(tx - x, ty - y))
-            })
+                && !target.buffs().iter().any(|buff| buff.key == "ab:devoured")
         })
+        .map(|(j, _)| j)
         .collect();
-    prey.sort_by(|a, b| a.1.total_cmp(&b.1));
+    prey.sort_by(|&p, &q| helpers::by_hatred(battle, p, q));
     prey.truncate(3);
-    prey.into_iter().map(|(j, _)| j).collect()
+    prey
 }
 
+/// Fire one shot plus one per remaining SP. Each shot picks a new random target and clears SP.
 fn fire(battle: &mut Battle, i: usize, p: &Params) -> Option<f64> {
-    const CLIP: f64 = 2.;
+    const CAST: Cast = Cast::AttackSpeed { clip: 2., max_scale: Some(1.) };
+    const RELEASE: f64 = 28. / 30.;
+    const DELTA: f64 = 0.3;
+    const SPEED: f64 = 10.;
     let actor = &battle.actors()[i];
-    let state = actor.content().get::<Cloud>().unwrap();
+    let cost = num(&p.fire, "spCost", 1.).max(1.);
     if p.fire.is_null()
-        || state.fire_left > 1e-9
-        || state.ammo < num(&p.fire, "spCost", 1.).max(1.)
+        || actor.content().get::<Cloud>().unwrap().ammo < cost
         || !can_cast_skill(actor, battle.time(), "FireWeapon")
+        || skill_timer(actor, "FireWeapon").is_none_or(|left| left > 1e-9)
         || targets(battle, i).is_empty()
     {
         return None;
     }
-    let state = battle
-        .actor_mut(i)
-        .content_mut()
-        .get_mut::<Cloud>()
-        .unwrap();
-    let hits = std::mem::take(&mut state.ammo).floor() as usize;
-    state.fire_left = (num(&p.fire, "cooldown", 0.) + CLIP).max(CLIP_FRAME);
-    let scale = num(&p.fire["bb"], "atk_scale", 1.);
-    for _ in 0..hits {
-        let choices = targets(battle, i);
-        if choices.is_empty() {
-            break;
-        }
-        let j = choices[(battle.rng_draw() * choices.len() as f64) as usize];
-        helpers::hurt(
-            battle,
-            Some(i),
-            j,
-            battle.actors()[i].attack() * scale,
-            DamageType::Phys,
-        );
+    let actor = battle.actor_mut(i);
+    let ammo = &mut actor.content_mut().get_mut::<Cloud>().unwrap().ammo;
+    *ammo -= cost;
+    let shots = 1 + *ammo as usize;
+    let (seconds, release, scale) = (CAST.seconds(actor), CAST.at(actor, RELEASE), CAST.scale(actor));
+    begin_skill(actor, "FireWeapon", num(&p.fire, "cooldown", 0.), seconds);
+    let atk_scale = num(&p.fire["bb"], "atk_scale", 1.);
+    for shot in 0..shots {
+        on_skill_event(battle, i, "FireWeapon", release + shot as f64 * DELTA * scale, move |b| {
+            let choices = targets(b, i);
+            if choices.is_empty() {
+                return;
+            }
+            let target = choices[(b.rng_draw() * choices.len() as f64) as usize];
+            b.actor_mut(i).content_mut().get_mut::<Cloud>().unwrap().ammo = 0.;
+            let shot = b.payload(i);
+            b.enemy_projectile(i, EnemyShotTarget::Homing(target), SPEED, false, move |b, hit, _, _| {
+                if let Some(target) = hit.filter(|&j| b.actors()[j].is_alive()) {
+                    missile(b, shot, target, atk_scale, DamageType::Phys);
+                }
+            });
+        });
     }
-    Some(CLIP)
+    Some(seconds)
 }
 
 fn kill_others(battle: &mut Battle, i: usize, p: &Params) -> Option<f64> {
@@ -157,21 +153,20 @@ fn kill_others(battle: &mut Battle, i: usize, p: &Params) -> Option<f64> {
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    spawn: Some(|battle, i, ability| {
+    spawn: Some(|battle, i, _| {
         let actor = battle.actor_mut(i);
-        let p = ability.config::<Params>().unwrap();
         actor.content_mut().insert(Cloud {
-            fire_left: num(&p.fire, "initCooldown", 0.),
             ammo: 0.,
             grabbed: Vec::new(),
         });
     }),
     tick_hidden: true,
     tick: Some(|battle, i, ability| {
-        let dt = battle.dt();
         let p = ability.config::<Params>().unwrap();
         let actor = battle.actor_mut(i);
-        actor.content_mut().get_mut::<Cloud>().unwrap().fire_left -= dt;
+        if !p.fire.is_null() {
+            tick_skill(actor, "FireWeapon", num(&p.fire, "initCooldown", 0.));
+        }
         if !p.grab.is_null() {
             tick_skill(actor, "KillOthers", num(&p.grab, "initCooldown", 0.));
         }

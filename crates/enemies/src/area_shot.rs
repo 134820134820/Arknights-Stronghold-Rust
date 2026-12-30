@@ -74,8 +74,8 @@ fn hit_out(
     event: &mut DamageEvent,
 ) {
     let actor = &battle.actors()[i];
-    if event.is_attack
-        && event.path == Some(AttackPath::Melee)
+    if event.is_attack()
+        && event.path == DamagePath::Melee
         && let Some(&Params { melee, max, .. }) = ability.config::<Params>()
         && actor.content().get::<Charge>().map_or(0., |sp| sp.0) < max
         && actor.blocker() == Some(target)
@@ -85,7 +85,7 @@ fn hit_out(
 }
 
 /// Losing the target refunds the charged shot.
-fn after_attack(battle: &mut Battle, i: usize, ability: &EnemyAbility, target: &[(usize, u32)]) {
+fn after_attack(battle: &mut Battle, i: usize, ability: &EnemyAbility, target: &[(usize, u32)], _: AttackCast) {
     let Some(&Params {
         max,
         life,
@@ -109,17 +109,13 @@ fn after_attack(battle: &mut Battle, i: usize, ability: &EnemyAbility, target: &
     };
     *sp = 0.;
     let (x, y) = battle.actors()[j].position();
-    battle.schedule_wave(
-        1.,
-        Zone {
-            source: i,
-            x,
-            y,
-            radius: 1.7,
-            left: life,
-            low,
-            high,
-        },
-        false,
-    );
+    Zone {
+        source: i,
+        x,
+        y,
+        radius: 1.7,
+        left: life,
+        low,
+        high,
+    }.start(battle);
 }

@@ -47,13 +47,13 @@ fn attract(battle: &mut Battle, effect: GuardSystem) {
         .enumerate()
         .filter(|(_, actor)| {
             // Both ground and airborne enemies are eligible, subject to normal targetability.
-            crate::foe_aoe_candidate(actor) && actor.body_near(x, y, effect.radius)
+            crate::foe_aoe_candidate(actor) && actor.centre_in_circle(x, y, effect.radius)
         })
         .map(|(i, _)| i)
         .collect();
     let mut event = StatusEvent::new(Status::Attract, effect.duration);
-    event.point = Some(battle.actors()[effect.unit].tile());
     for target in targets {
+        event.point = Some(battle.attract_tile(effect.unit, target));
         battle.apply_status(Some(effect.unit), target, event);
     }
 }

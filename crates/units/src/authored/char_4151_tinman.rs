@@ -1,7 +1,10 @@
+use simcore_engine::engine::First;
+use simcore_engine::engine::Schedule;
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Buff, Calculation, DamageEvent, EnemyShotTarget,
+    AttackType, Battle, Buff, DamageEvent, EnemyShotTarget,
 };
 use simcore_model::math::hypot;
 use std::collections::BTreeMap;
@@ -37,7 +40,6 @@ struct Zones(Vec<Option<Zone>>);
 #[derive(Debug, Default)]
 struct Count {
     serial: usize,
-    running: usize,
 }
 
 pub(super) fn configure(
@@ -151,8 +153,8 @@ fn weaken(b: &mut Battle, i: usize, c: Tinman) {
 fn zone_damage(b: &mut Battle, i: usize, x: f64, y: f64, c: Tinman, attack: f64) {
     let dt = b.dt();
     let until = b.time() + c.duration;
-    let mut timers: Vec<(usize, f64)> = Vec::new();
-    b.every_effect(dt, true, move |b| {
+    let mut timers: Vec<(usize, Schedule)> = Vec::new();
+    b.schedule_periodic(Cadence::immediate(dt), None, move |b| {
         let now = b.time();
         if now > until + 1e-9 {
             return false;
@@ -169,17 +171,18 @@ fn zone_damage(b: &mut Battle, i: usize, x: f64, y: f64, c: Tinman, attack: f64)
         for &j in inside.iter().filter(|_| open) {
             if !timers.iter().any(|(t, _)| *t == j) {
                 let first = b.rng_draw();
-                timers.push((j, now + first));
+                timers.push((j, Cadence::new(1., First::After(first)).starting(now)));
             }
         }
         for (target, next) in timers.iter_mut() {
-            if now + 1e-9 < *next || !b.actors()[*target].alive {
+            if !next.due(now) || !b.actors()[*target].alive {
                 continue;
             }
-            *next += 1.;
-            let mut hit = DamageEvent::sourceless(DamageType::Arts, attack * c.damage, Some(i), Some(i));
-            hit.attack_type = AttackType::Buff;
-            hit.calculation = Calculation::Precomputed;
+            let mut hit = DamageEvent::classified_sourceless(
+                DamageType::Arts, attack * c.damage, Some(i), Some(i),
+                DamagePath::NotApplicable,
+                AttackType::Buff,
+            );
             hit.is_skill = true;
             hit.tags = vec!["dot", "zone"];
             b.deal_damage(*target, hit);
@@ -190,25 +193,13 @@ fn zone_damage(b: &mut Battle, i: usize, x: f64, y: f64, c: Tinman, attack: f64)
 
 fn install_tinman(b: &mut Battle, i: usize) {
     let sp = b.actors()[i].unit_config::<Tinman>().unwrap().sp;
-    super::tier1::sp_time_bonus(b, i, sp, |b, i| {
-        b.actors()[i]
-            .content()
-            .get::<Count>()
-            .is_some_and(|s| s.running > 0)
-    });
-    // The aim is chosen as the skill opens: a ground enemy in range, else a tile (S2 only; S1 cannot
-    // open without an enemy).
+    super::tier1::sp_time_bonus(b, i, sp, |b, _| super::tier1::alchemy_unit_out(b));
     b.hooks_mut()
         .on_skill_open
         .on_owned(i, 0, false, |b, i, _| {
-            if b.hook_owner() != Some(i) {
-                return;
+            if b.hook_owner() == Some(i) {
+                aim_flask(b, i);
             }
-            let aim = match b.current_range_targets(i, true, true, None, 1).first() {
-                Some(&j) => Aim::Enemy(j),
-                None => Aim::Tile(front_first_tile(b, i)),
-            };
-            b.actor_mut(i).content_mut().insert(Input(Some(aim)));
         });
     // The bottle leaves when the cast fires. The enemy-aimed skill picks its ground target at that moment, or with
     // none throws where the opening target is; the tile-aimed skill throws at its tile.
@@ -218,34 +209,16 @@ fn install_tinman(b: &mut Battle, i: usize) {
             if b.hook_owner() != Some(i) {
                 return;
             }
-            let aim = b
-                .actor_mut(i)
-                .content_mut()
-                .get_or_default::<Input>()
-                .0
-                .take();
+            let (x, y) = flask_target(b, i);
             let a = &b.actors()[i];
             let c = *a.unit_config::<Tinman>().unwrap();
             let attack = a.attack();
             let from = a.position();
-            let (x, y) = match aim {
-                Some(Aim::Tile(point)) => point,
-                Some(Aim::Enemy(input)) => {
-                    let target = b
-                        .current_range_targets(i, true, true, None, 1)
-                        .first()
-                        .copied();
-                    b.actors()[target.unwrap_or(input)].position()
-                }
-                None => front_first_tile(b, i),
-            };
-            // The bottle counts as running from the throw. It flies to where the target stood, at BOTTLE_SPEED
-            // over the
-            // ground distance, does nothing on the way, and its zone lasts projectile_delay_time from the landing.
+            // Throw at the initial position. The effect starts on landing.
             let count = b.actor_mut(i).content_mut().get_or_default::<Count>();
             count.serial += 1;
-            count.running += 1;
             let id = count.serial;
+            super::tier1::throw_alchemy_unit(b);
             b.projectile_from(
                 i,
                 from,
@@ -267,8 +240,27 @@ enum Aim {
 #[derive(Debug, Default)]
 struct Input(Option<Aim>);
 
-/// Target tile of S2: of the tiles in range, the least turned from Tin Man's facing, then the farthest,
-/// then range order. Returns the tile's centre.
+pub(super) fn aim_flask(b: &mut Battle, i: usize) {
+    let aim = match b.current_range_targets(i, true, true, None, 1).first() {
+        Some(&j) => Aim::Enemy(j),
+        None => Aim::Tile(front_first_tile(b, i)),
+    };
+    b.actor_mut(i).content_mut().insert(Input(Some(aim)));
+}
+
+/// Where that cast throws on its spell.
+pub(super) fn flask_target(b: &mut Battle, i: usize) -> (f64, f64) {
+    match b.actor_mut(i).content_mut().get_or_default::<Input>().0.take() {
+        Some(Aim::Tile(point)) => point,
+        Some(Aim::Enemy(input)) => {
+            let target = b.current_range_targets(i, true, true, None, 1).first().copied();
+            b.actors()[target.unwrap_or(input)].position()
+        }
+        None => front_first_tile(b, i),
+    }
+}
+
+/// Prefer tiles closest to the facing direction, then the farthest of those, then range order.
 fn front_first_tile(b: &Battle, i: usize) -> (f64, f64) {
     let a = &b.actors()[i];
     let (x, y) = a.position();
@@ -340,10 +332,7 @@ fn land(b: &mut Battle, i: usize, id: usize, (x, y): (f64, f64), c: Tinman, atta
             for (j, seq) in zone.held {
                 b.actor_mut(j).remove_by_seq(seq);
             }
-            b.actor_mut(i)
-                .content_mut()
-                .get_or_default::<Count>()
-                .running -= 1;
+            super::tier1::end_alchemy_unit(b);
         }
         if c.weak > 0. {
             weaken(b, i, c);

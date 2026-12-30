@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, DamageEvent};
 
 const S1: &str = "skchr_cerber_1";
 const S2: &str = "skchr_cerber_2";
@@ -199,7 +199,7 @@ fn shell(b: &mut Battle, i: usize, j: usize, base: f64, delta: f64, max: f64) {
     let target = &b.actors()[j];
     let (def, _) = target.defenses();
     if def > 0. && target.alive && target.hp() > 0. {
-        let mut event = DamageEvent::new(Some(i), DamageType::Arts, def * scale);
+        let mut event = shell_hit(i, def * scale);
         event.tags.push("cerber:shell");
         b.deal_damage(j, event);
     }
@@ -240,20 +240,24 @@ pub(super) fn install(h: &mut Hooks) {
                 .last_shell = None;
         }
     });
-    h.on_damage_taken.on(0, false, |b, j, event, _| {
+    h.on_damage_calculate.from_kit::<Cerber>(0, false, |b, j, event| {
+        if let Some(i) = event.source
+            && let Some(sp) = b.actors()[i].unit_config::<Cerber>().map(|c| c.elite_sp)
+        {
+            super::char_180_amgoat::add_elite_sp(b, i, j, sp);
+        }
+    });
+    h.on_damage_output.from_kit::<Cerber>(0, false, |b, j, event, _| {
         let Some(i) = event.source else { return };
-        if !event.is_attack || event.off_target || !b.actors()[j].is_enemy()
+        if !event.is_attack() || event.off_target || !b.actors()[j].is_enemy()
         {
             return;
         }
         let Some(c) = b.actors()[i].unit_config::<Cerber>() else {
             return;
         };
-        let (base, delta, max, sp) = (c.shell_base, c.shell_delta, c.shell_max, c.elite_sp);
+        let (base, delta, max) = (c.shell_base, c.shell_delta, c.shell_max);
         shell(b, i, j, base, delta, max);
-        if sp > 0. && b.actors()[j].elite_or_boss() {
-            b.gain_skill_points(i, sp, SpSource::Trait, SpGainOptions::default());
-        }
     });
     h.on_before_attack
         .on(0, false, |b, i, targets, skill, profile| {
@@ -272,4 +276,23 @@ pub(super) fn install(h: &mut Hooks) {
                 *targets = vec![*j];
             }
         });
+}
+
+fn shell_hit(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::from_value(
+        source,
+        DamageType::Arts,
+        amount,
+        DamagePath::Ranged,
+        AttackType::Normal,
+    )
+}
+
+#[test]
+fn shell_hit_classification() {
+    let hit = shell_hit(1, 10.);
+    assert_eq!(
+        (hit.kind, hit.path, hit.attack_type),
+        (DamageType::Arts, DamagePath::Ranged, AttackType::Normal),
+    );
 }

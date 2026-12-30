@@ -9,7 +9,6 @@ pub(super) enum Action {
         device: usize,
         enemy: usize,
     },
-    Spirit(unit_runtime::SpiritPulse),
     Recovery(area::HealingTimer),
     Wave {
         timer: Box<dyn WaveTimer>,
@@ -127,7 +126,6 @@ impl Battle {
                         }
                         None
                     }
-                    Action::Spirit(pulse) => self.spirit_pulse(pulse),
                     Action::Recovery(timer) => self.recovery_pulse(timer),
                     Action::Wave { timer, .. } => timer.fire(self),
                     Action::Talent {
@@ -188,5 +186,24 @@ impl Timer {
                 ..
             }
         )
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct HitMemory(Vec<(usize, u32, f64)>);
+
+impl HitMemory {
+    /// Remember each deployment hit for `keep` seconds, including time outside the area.
+    pub fn hit(&mut self, b: &Battle, targets: &mut Vec<usize>, keep: f64) {
+        let now = b.time();
+        self.0.retain(|&(_, _, until)| until > now + 1e-9);
+        targets.retain(|&j| {
+            let seq = b.actors[j].seq;
+            if self.0.iter().any(|&(k, s, _)| (j, seq) == (k, s)) {
+                return false;
+            }
+            self.0.push((j, seq, now + keep));
+            true
+        });
     }
 }

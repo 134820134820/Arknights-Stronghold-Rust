@@ -1,8 +1,10 @@
-// The operator's kit and those of the call and cage summons.
+use simcore_engine::engine::Schedule;
+use simcore_engine::engine::{Cadence, First};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, DamageEvent, Flag, StatusEvent, Grant};
+    AttackType, Battle, Buff, DamageEvent, Flag, Grant, StatusEvent,
+};
 use simcore_model::math::hypot;
 
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
@@ -168,7 +170,11 @@ fn neural(
     gone: bool,
 ) {
     if amount > 0. {
-        let mut hit = DamageEvent::new((!gone).then_some(source), DamageType::Element, amount);
+        let mut hit = DamageEvent::classified(
+            (!gone).then_some(source), DamageType::Element, amount,
+            DamagePath::NotApplicable,
+            AttackType::None,
+        );
         hit.attribute_to(Some(source));
         hit.element = Some("neural");
         hit.tags.extend_from_slice(tags);
@@ -269,10 +275,7 @@ fn call_tick(b: &mut Battle, i: usize, cfg: Call) {
 
 fn attracted_by(b: &Battle, i: usize, j: usize) -> bool {
     let a = &b.actors()[j];
-    a.alive
-        && a.buffs()
-            .iter()
-            .any(|f| f.key == "attract" && f.source == Some(i))
+    a.alive && a.has_status_of(Status::Attract, i)
 }
 
 #[derive(Debug)]
@@ -280,7 +283,7 @@ struct Delirium {
     source: usize,
     config: Call,
     attack: f64,
-    next: f64,
+    next: Schedule,
 }
 
 #[derive(Debug, Default)]
@@ -294,11 +297,10 @@ fn delirium_tick(b: &mut Battle, target: usize, buff: &Buff) {
         .get_or_default::<Deliriums>()
         .0
         .get_mut(&buff.seq)
-        .filter(|d| now + 1e-9 >= d.next)
     else {
         return;
     };
-    dot.next += dot.config.interval;
+    if !dot.next.due(now) { return; }
     let (i, cfg, atk) = (dot.source, dot.config, dot.attack);
     let gone = !b.actors()[i].alive;
     // This neural damage is fixed: the target's resistance is divided out before the elemental hit applies
@@ -317,14 +319,13 @@ fn delirium_tick(b: &mut Battle, target: usize, buff: &Buff) {
         gone,
     );
     if b.actors()[target].alive {
-        let mut hit = DamageEvent::from_tags(
-            (!gone).then_some(i),
-            DamageType::Arts,
-            atk * cfg.arts,
-            vec!["skill", "dot", "phatm2:delirium"],
+        let mut hit = DamageEvent::classified(
+            (!gone).then_some(i), DamageType::Arts, atk * cfg.arts,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
         );
+        hit.tags = vec!["skill", "dot", "phatm2:delirium"];
         hit.attribute_to(Some(i));
-        hit.can_dodge = false;
         hit.is_skill = true;
         b.deal_damage(target, hit);
     }
@@ -349,11 +350,11 @@ fn call_left(b: &mut Battle, token: usize, cfg: Call, owner: usize) {
     };
     for j in lure.enemies {
         if attracted_by(b, token, j) {
-            b.actor_mut(j).remove("attract");
+            b.end_status(j, Status::Attract, token);
         }
     }
     let key = format!("phatm2:delirium#{}", owner + 1);
-    let next = b.time() + PULSE;
+    let next = Cadence::new(cfg.interval, First::After(PULSE)).starting(b.time());
     for j in b.range_targets_in_index_order(token, false) {
         if cfg.slow > 0. {
             b.status(owner, j, Status::Sluggish, cfg.slow);
@@ -361,12 +362,7 @@ fn call_left(b: &mut Battle, token: usize, cfg: Call, owner: usize) {
         let mut buff = Buff::new(&key, Value::Null);
         buff.source = Some(owner);
         buff.left = cfg.duration;
-        buff.ticker = Some(BuffTicker {
-            interval: 0.,
-            acc: 0.,
-            data: 0.,
-            tick: delirium_tick,
-        });
+        buff.ticker = Some(Cadence::each_frame().ticker(0., delirium_tick));
         buff.on_expire = Some(forget_delirium);
         let seq = b.actors()[j].assign_buff_seq(&mut buff);
         let dots = &mut b.actor_mut(j).content_mut().get_or_default::<Deliriums>().0;
@@ -447,33 +443,19 @@ fn cage_block(b: &mut Battle, i: usize) {
     }
 }
 
-fn theatre_key(i: usize) -> String {
-    format!("phatm2:s3dot#{}", i + 1)
-}
+const TRIGGER: &str = "phatm2:trigger";
 
 fn theatre_tick(b: &mut Battle, j: usize, buff: &Buff) {
     let Some(i) = buff.source else { return };
-    if b.actors()[j].flag(Flag::BurstLock) {
-        b.actor_mut(j).remove(&buff.key);
-        return;
-    }
-    let Some(mut ticker) = buff.ticker else {
-        return;
-    };
-    if b.time() + 1e-9 < ticker.data {
-        return;
-    }
     let Some(c) = b.actors()[i].unit_config::<Bacchus>() else {
         return;
     };
-    let amount = c.theatre_fill * b.actors()[i].attack();
-    ticker.data += c.theatre_interval;
-    let mut updated = buff.clone();
-    updated.ticker = Some(ticker);
-    b.actor_mut(j).put(updated);
-    neural(b, i, j, amount, &["skill", "dot", "phatm2:theatre"], false);
-    if b.actors()[j].alive && b.actors()[j].flag(Flag::BurstLock) {
-        b.actor_mut(j).remove(&buff.key);
+    if !b.actors()[j].flag(Flag::BurstLock) {
+        let amount = c.theatre_fill * b.actors()[i].attack();
+        neural(b, i, j, amount, &["skill", "dot", "phatm2:theatre"], false);
+    }
+    if b.actors()[j].flag(Flag::BurstLock) {
+        b.withdraw_strongest(j, TRIGGER, i);
     }
 }
 
@@ -483,11 +465,13 @@ fn install_call_tick(b: &mut Battle, unit: usize) {
         let a = &b.actors()[i];
         if let Some(cfg) = a.unit_config::<Call>()
             && live(b, i)
-            && a.content.get::<Lure>().is_some_and(|lure| {
-                lure.enemies.iter().any(|&j| {
-                    attracted_by(b, i, j)
-                        && hypot(a.x - b.actors()[j].x, a.y - b.actors()[j].y) <= cfg.arrive + 1e-9
-                })
+            && b.actors().iter().any(|enemy| {
+                enemy.is_enemy() && enemy.alive && enemy.flag(Flag::Attract)
+                    && hypot(a.x - enemy.x, a.y - enemy.y) <= cfg.arrive + 1e-9
+                    && b.actors().iter().enumerate().any(|(k, token)| {
+                        token.alive && token.unit_config::<Call>().is_some()
+                            && enemy.has_status_of(Status::Attract, k)
+                    })
             })
         {
             b.withdraw_token(i);
@@ -496,6 +480,20 @@ fn install_call_tick(b: &mut Battle, unit: usize) {
 }
 
 fn install_cage_tick(b: &mut Battle, unit: usize) {
+    b.hooks_mut().on_block_stand.on_owned(unit, 0, false, |b, i, j, to| {
+        if b.hook_owner() != Some(i) {
+            return;
+        }
+        let (x, y) = b.actors()[i].position();
+        let (ex, ey) = b.actors()[j].position();
+        let distance = (ex - x).hypot(ey - y);
+        *to = if distance <= 0.2 {
+            (ex, ey)
+        } else {
+            let factor = b.rng_draw() * 0.2 / distance;
+            (x + (ex - x) * factor, y + (ey - y) * factor)
+        };
+    });
     b.hooks_mut().on_tick.on_owned(unit, 0, false, |b, now| {
         let i = b.hook_owner().unwrap();
         let actor = &b.actors()[i];
@@ -513,12 +511,26 @@ pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
         if let Some(c) = b.actors()[i].unit_config::<Bacchus>() {
             let speed = c.dream_speed;
+            let fill = c.dream_fill;
+            let recovery = c.burst_recovery;
+            b.hold_aura_on(i, Watch::ANYONE, move |b| {
+                let inside = |b: &Battle, j: usize| {
+                    let a = &b.actors()[j];
+                    live(b, i) && a.is_enemy() && a.alive && !a.hidden && b.body_in_current_range(i, j)
+                };
+                let all = 0..b.actors().len();
+                b.lease_strongest(all.clone(), "phatm2:fill", i, fill, inside, |_, _| Value::Null);
+                if recovery > 0. {
+                    b.lease_strongest(all, "phatm2:recovery", i, recovery,
+                        |b, j| skill_on(b, i, S3) && inside(b, j), |_, _| Value::Null);
+                }
+            });
             if speed > 0. {
                 b.hold_aura_on(i, Watch::ANYONE, move |b| hold_dreams(b, i, speed));
             }
         }
         if let Some(cfg) = b.actors()[i].unit_config::<Call>().copied() {
-            b.every_owned_effect(i, PULSE, false, move |b| {
+            b.schedule_periodic(Cadence::delayed(PULSE), Some(i), move |b| {
                 call_tick(b, i, cfg);
                 true
             });
@@ -567,13 +579,13 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
 
-    h.on_damage_hit.on(-1000, false, |b, j, d| {
+    h.on_damage_hit.from_kit::<Bacchus>(-1000, false, |b, j, d| {
         let Some(i) = d.source else { return };
         let Some(c) = b.actors()[i].unit_config::<Bacchus>() else {
             return;
         };
         if d.cancel
-            || !d.is_attack
+            || !d.is_attack()
             || d.off_target
             || !b.actors()[j].is_enemy()
             || b.actors()[j].hp() <= 0.
@@ -590,13 +602,11 @@ pub(super) fn install(h: &mut Hooks) {
         splash(b, i, j, splash_ratio, radius);
     });
     h.on_enemy_attack_start.on(0, false, |b, j, _| {
-        for i in b.ally_indices().collect::<Vec<_>>() {
-            let Some(c) = b.actors()[i].unit_config::<Bacchus>() else {
-                continue;
-            };
-            if live(b, i) && b.actors()[j].hp() > 0. && b.body_in_current_range(i, j) {
-                neural(b, i, j, c.dream_fill, &["talent"], false);
-            }
+        if let Some(i) = b.actors()[j].buff("phatm2:fill").and_then(|f| f.source)
+            && let Some(c) = b.actors()[i].unit_config::<Bacchus>()
+            && b.actors()[j].hp() > 0.
+        {
+            neural(b, i, j, c.dream_fill, &["talent"], false);
         }
     });
     h.on_element_hit.on(0, false, |b, j, d| {
@@ -641,7 +651,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_attack_hit.on(0, false, |b, i, j, hit| {
+    h.on_attack_buffs.on(0, false, |b, i, j, hit| {
         if !hit.is_skill() || !b.actors()[i].skill_definition().is_some_and(|s| s.id == S1) {
             return;
         }
@@ -709,7 +719,7 @@ pub(super) fn install(h: &mut Hooks) {
             if a.alive
                 && a.is_enemy()
                 && !a.hidden
-                && b.body_in_current_range(i, j)
+                && a.buff("phatm2:recovery").is_some_and(|f| f.source == Some(i))
                 && let Some(mut f) = a
                     .buffs()
                     .iter()
@@ -729,10 +739,9 @@ pub(super) fn install(h: &mut Hooks) {
             withdraw_calls(b, i);
         } else if b.actors()[i].skill_definition().is_some_and(|s| s.id == S3) {
             let until = b.time() + c.cage_after;
-            let key = theatre_key(i);
             for j in 0..b.actors().len() {
                 if b.in_enemy_list(j) {
-                    b.actor_mut(j).remove(&key);
+                    b.withdraw_strongest(j, TRIGGER, i);
                 }
             }
             for j in tokens(b, i, CAGE) {
@@ -740,7 +749,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_damage_taken.on(0, false, |b, j, d, amount| {
+    h.on_damage_taken.from_actor(|b, i| b.actors()[i].skill_definition().is_some_and(|k| k.id == S3), 0, false, |b, j, d, amount| {
         let Some(i) = d.source else { return };
         let a = &b.actors()[j];
         if amount <= 0.
@@ -753,19 +762,13 @@ pub(super) fn install(h: &mut Hooks) {
         {
             return;
         }
-        let key = theatre_key(i);
-        if a.buffs().iter().any(|f| f.key == key) {
+        if a.buff(TRIGGER).is_some_and(|f| f.grants_from(i)) {
             return;
         }
-        let mut buff = Buff::new(&key, Value::Null);
-        buff.source = Some(i);
-        buff.ticker = Some(BuffTicker {
-            interval: 0.,
-            acc: 0.,
-            data: b.time() + PULSE,
-            tick: theatre_tick,
-        });
-        b.actor_mut(j).put(buff);
+        let c = b.actors()[i].unit_config::<Bacchus>().unwrap();
+        let (fill, interval) = (c.theatre_fill, c.theatre_interval);
+        let clock = Cadence::new(interval, First::After(PULSE)).ticker(0., theatre_tick);
+        b.apply_strongest_ticking(j, TRIGGER, f64::INFINITY, fill, Value::Null, Some(i), Some(clock));
     });
     h.on_damage_hit.on(1000, false, |b, j, d| {
         if b.actors()[j].content.get::<Cage>().is_some()

@@ -1,7 +1,7 @@
 // 琳琅诗怀雅 and her champagne trap.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag, HealFilter};
+use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag, HealFilter, HealOptions};
 const BOMB: &str = "token_10031_swire2_gdtrap";
 const GRID: [[i32; 2]; 9] = [
     [2, 0],
@@ -28,11 +28,19 @@ struct Swire {
     module_stacks: usize,
     revive: f64,
     factor: f64,
+    adds: Option<f64>,
     hp: f64,
     scale: f64,
     sluggish: f64,
     heal: f64,
 }
+const HOLD: &str = "swire2:hold";
+const HOLD_TIME: f64 = 0.01;
+const REVIVE: HealOptions = HealOptions {
+    ignore_heal_free: true,
+    ..HealOptions::SELF
+};
+
 #[derive(Default, Debug)]
 struct Wallet {
     coins: f64,
@@ -71,6 +79,7 @@ pub(super) fn configure(
                 })
         });
     }
+    u.init_actor_state = Some(|state| state.insert(Wallet::default()));
     u.install_owned_hooks = Some(install_swire);
     u.kit_config = Some(std::sync::Arc::new(Swire {
         mode,
@@ -87,6 +96,7 @@ pub(super) fn configure(
         module_stacks: n(m, "max_stack_cnt", 5.).max(1.) as usize,
         revive: n(t1, "cost", -5.).abs(),
         factor: n(t1, "cost_multi", 2.),
+        adds: t1["cost_addition"].as_f64().map(f64::abs),
         hp: n(t1, "hp_ratio", 0.7),
         scale: n(bb, "atk_scale", 1.),
         sluggish: n(bb, "sluggish", 2.),
@@ -211,8 +221,15 @@ fn place(b: &mut Battle, i: usize, c: &Swire) {
             .bomb_hold = hold;
     }
 }
+#[derive(Debug)]
+struct Armed(u32);
+
 fn detonate(b: &mut Battle, i: usize, c: Bomb) {
     let a = &b.actors()[i];
+    let seq = a.deployment();
+    if a.content().get::<Armed>().is_some_and(|armed| armed.0 == seq) {
+        return;
+    }
     let owner = a.summon_owner().unwrap_or(i);
     let (r, col) = a.tile();
     let target = b.actors().iter().position(|e| {
@@ -228,29 +245,34 @@ fn detonate(b: &mut Battle, i: usize, c: Bomb) {
     });
     let Some(j) = target else { return };
     let source = if c.custom { owner } else { i };
-    let hits = if b.time() - a.deployed_at() >= c.extra - 1e-9 {
-        2
-    } else {
-        1
-    };
-    for _ in 0..hits {
-        if !b.actors()[j].alive {
-            break;
-        }
-        let mut e = DamageEvent::new(
-            Some(source),
-            DamageType::Phys,
-            b.actors()[owner].s.atk * c.scale,
-        );
-        e.is_skill = true;
-        e.can_dodge = !c.custom;
-        e.tags = vec![if c.custom { "skill" } else { "summon" }, "trap"];
-        b.deal_damage(j, e);
+    let double = b.time() - a.deployed_at() >= c.extra - 1e-9;
+    let target = b.actors()[j].deployment();
+    b.actor_mut(i).content_mut().insert(Armed(seq));
+    for k in 0..=usize::from(double) {
+        b.after_effect(0.2 + k as f64 * 0.1, false, move |b| {
+            if !b.actors()[i].alive || b.actors()[i].deployment() != seq {
+                return;
+            }
+            if b.actors()[j].alive && b.actors()[j].deployment() == target {
+                if k == 0 && c.slow > 0. {
+                    b.status(source, j, Status::Sluggish, c.slow);
+                }
+                let mut e = DamageEvent::classified(
+                    Some(source),
+                    DamageType::Phys,
+                    b.actors()[owner].s.atk * c.scale,
+                    DamagePath::Melee,
+                    AttackType::Normal,
+                );
+                e.is_skill = true;
+                e.tags = vec![if c.custom { "skill" } else { "summon" }, "trap"];
+                b.deal_damage(j, e);
+            }
+            if !double || k == 1 {
+                b.withdraw_token(i);
+            }
+        });
     }
-    if b.actors()[j].alive && c.slow > 0. {
-        b.status(source, j, Status::Sluggish, c.slow);
-    }
-    b.withdraw_token(i);
 }
 // A trap created in battle gets this hold before its own flags; one deployed from the hand runs its
 // kit after setup.
@@ -284,7 +306,7 @@ fn install_swire(b: &mut Battle, unit: usize) {
             let Some(c) = b.actors()[i].unit_config::<Swire>().cloned() else {
                 return;
             };
-            if *cancel || b.available_dp(i) < *cost {
+            if *cancel || !b.can_afford(i, *cost, 0.) {
                 return;
             }
             if c.module > 0. {
@@ -331,23 +353,48 @@ fn install_swire(b: &mut Battle, unit: usize) {
         }
     });
     h.on_fatal
-        .on_owned(unit, 0, false, |b, i, _, _, prevented| {
-            if b.hook_owner() != Some(i) || *prevented {
+        .on_owned(unit, fatal_order::TALENT, false, |b, i, _, _, outcome| {
+            if b.hook_owner() != Some(i) {
                 return;
             }
             let Some(c) = b.actors()[i].unit_config::<Swire>() else {
                 return;
             };
+            let spared = match c.adds {
+                Some(_) => b.actors()[i].buffs().iter().any(|buff| buff.key == HOLD),
+                None => !outcome.is_lethal(),
+            };
+            if spared {
+                return;
+            }
             let n = b.actors()[i].content.get::<Wallet>().unwrap().saves;
-            let hp = (b.actors()[i].max_hp() * c.hp).max(1.);
-            let cost = c.revive * simcore_engine::math::powi(c.factor, n);
+            let hp = b.actors()[i].max_hp() * c.hp;
+            let adds = c.adds;
+            let cost = match adds {
+                Some(more) => c.revive + more * f64::from(n),
+                None => c.revive * simcore_engine::math::powi(c.factor, n),
+            };
             if b.spend_dp(i, cost, 1e-9) {
                 b.actor_mut(i)
                     .content_mut()
                     .get_or_default::<Wallet>()
                     .saves += 1;
-                b.actor_mut(i).set_current_hp(hp);
-                *prevented = true;
+                outcome.hold();
+                b.actor_mut(i).set_current_hp(1.);
+                if adds.is_some() {
+                    let mut hold = Buff::new(HOLD, serde_json::Value::Null);
+                    hold.flags = json!({"undeadable": true});
+                    hold.left = HOLD_TIME;
+                    b.actor_mut(i).put(hold);
+                    let deployment = b.actors()[i].deployment();
+                    b.after_effect(HOLD_TIME, false, move |b| {
+                        if b.actors()[i].deployment() == deployment {
+                            b.heal_with_options(i, i, hp, REVIVE);
+                        }
+                    });
+                } else {
+                    b.heal_with_options(i, i, hp, REVIVE);
+                }
             }
         });
     if mode == 3 {
@@ -400,12 +447,12 @@ fn install_bomb(b: &mut Battle, unit: usize) {
     let summoner = bomb.summon_owner();
     let summoner_gone = summoner.is_some_and(|i| !b.actors()[i].alive);
     let h = b.hooks_mut();
-    h.on_damage_hit.on_owned(unit, 1000, false, |b, i, hit| {
+    h.on_damage_hit.to_unit(unit, 1000, false, |b, i, hit| {
         if b.hook_owner() == Some(i) {
             hit.cancel = true;
         }
     });
-    h.on_damage_taken.on_owned(unit, 1000, false, |b, i, _, _| {
+    h.on_damage_taken.to_unit(unit, 1000, false, |b, i, _, _| {
         if b.hook_owner() == Some(i) && b.actors()[i].alive {
             b.actor_mut(i).set_full();
         }
@@ -434,11 +481,9 @@ fn install_bomb(b: &mut Battle, unit: usize) {
             }
         });
     } else {
-        h.on_skill_tick.on_owned(unit, 0, false, |b, i, _| {
-            if b.hook_owner() == Some(i) {
-                let c = *b.actors()[i].unit_config::<Bomb>().unwrap();
-                detonate(b, i, c);
-            }
+        h.on_skill_tick.for_unit(unit, |b, i, _| {
+            let c = *b.actors()[i].unit_config::<Bomb>().unwrap();
+            detonate(b, i, c);
         });
     }
 }

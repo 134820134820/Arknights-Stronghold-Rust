@@ -1,7 +1,6 @@
 use super::*;
 
 const AXE_STACK: &str = "ab:axeStack";
-const CHECK_PERIOD: f64 = 0.5; // seconds between idle checks
 
 #[derive(Clone, Debug)]
 pub(super) struct Params {
@@ -20,21 +19,16 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
-#[derive(Debug, Default)]
-struct Axe {
-    elapsed: f64,
-    last: Option<f64>,
-}
+/// When the stacks go, unless it fights again first.
+#[derive(Debug)]
+struct IdleAt(f64);
 
 pub(super) const HOOKS: Hooks = Hooks {
-    // Each attack restarts the idle countdown and adds one stack, up to the cap.
-    after_attack: Some(|battle, source, ability, _| {
+    attached: Some(|battle, source, _, ability| {
         let Some(p) = ability.config::<Params>() else {
             return;
         };
-        let now = battle.time();
         let actor = battle.actor_mut(source);
-        actor.content_mut().get_or_default::<Axe>().last = Some(now);
         let stacks = actor
             .buffs()
             .iter()
@@ -48,20 +42,15 @@ pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     // Idleness is checked only every 0.5 s.
     tick: Some(|battle, source, ability| {
-        let dt = battle.dt();
         let Some(p) = ability.config::<Params>() else {
             return;
         };
         let now = battle.time();
         let actor = battle.actor_mut(source);
-        let axe = actor.content_mut().get_or_default::<Axe>();
-        axe.elapsed += dt;
-        if axe.elapsed >= CHECK_PERIOD - 1e-9 {
-            axe.elapsed -= CHECK_PERIOD;
-            if axe.last.is_some_and(|last| now - last >= p.idle) {
-                axe.last = None;
-                actor.remove(AXE_STACK);
-            }
+        if actor.blocker().is_some() || actor.in_attack_state(now) {
+            actor.content_mut().insert(IdleAt(now + p.idle));
+        } else if actor.content().get::<IdleAt>().is_some_and(|at| now >= at.0 - 1e-9) {
+            actor.remove(AXE_STACK);
         }
     }),
     ..Hooks::EMPTY

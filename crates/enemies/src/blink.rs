@@ -2,6 +2,21 @@ use super::*;
 pub(super) fn read(a: AbilityInput<'_>) -> family::EnemySkill {
     a.enemy_skill("blink")
 }
+
+pub(super) fn ready(b: &Battle, i: usize, key: &'static str, skill: &family::EnemySkill) -> bool {
+    let e = &b.actors()[i];
+    skill.pickable(e)
+        && skill_turn::ready(e, key, num(&skill.record, "initCooldown", 0.))
+        && can_cast_skill(e, b.time(), key)
+}
+
+pub(super) fn cast(b: &mut Battle, i: usize, key: &'static str, s: &Value) {
+    begin_skill(b.actor_mut(i), key, num(s, "cooldown", 0.), 0.);
+    if let Some((to, leg)) = b.blink_forward_target(i, num(&s["bb"], "dist", 1.5)) {
+        blink_state::blink(b, i, move |b| b.land_blink(i, to, leg));
+    }
+}
+
 pub(super) const HOOKS: Hooks = Hooks {
     tick_hidden: true,
     tick: Some(|b, i, a| {
@@ -13,20 +28,10 @@ pub(super) const HOOKS: Hooks = Hooks {
     // Blink is only used in melee: it is cast on the blocker in place of a ready attack.
     attack_turn: Some(|b, i, a, _| {
         let skill = a.config::<family::EnemySkill>().unwrap();
-        let s = &skill.record;
-        let e = &b.actors()[i];
-        if s.is_null()
-            || !skill_turn::ready(e, "blink", num(s, "initCooldown", 0.))
-            || !skill.pickable(e)
-            || !can_cast_skill(e, b.time(), "blink")
-        {
+        if !ready(b, i, "blink", skill) {
             return None;
         }
-        // The cast is counted as instant. It blinks forward by `dist`, unless the spot ahead is not passable.
-        begin_skill(b.actor_mut(i), "blink", num(s, "cooldown", 0.), 0.);
-        if let Some(to) = b.blink_forward_target(i, num(&s["bb"], "dist", 1.5)) {
-            blink_state::blink(b, i, to);
-        }
+        cast(b, i, "blink", &skill.record);
         Some(0.)
     }),
     ..Hooks::EMPTY

@@ -27,6 +27,7 @@ pub(crate) fn watch_impacts(b: &mut Battle) {
             && b.actors()[j].is_enemy()
             && d.is_skill
             && !d.tags.contains(&"cloudbeast")
+            && !d.tags.contains(&"airstrike")
         {
             let now = b.time();
             b.content_mut().get_or_default::<Impacts>().0.push(now);

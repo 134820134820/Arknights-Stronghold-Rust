@@ -1,6 +1,7 @@
+use simcore_engine::engine::{Cadence, Schedule};
 use super::*;
 use serde_json::Value;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag};
+use simcore_engine::engine::{AttackType, Battle, Buff, DamageEvent, Flag, Payload};
 use simcore_model::{combat::StatusImmunity, grid::Tile, math::hypot};
 
 const S1: &str = "skchr_mantra_1";
@@ -14,6 +15,7 @@ const GRANT_DELAY: f64 = 0.1;
 const JUMP_RADIUS: f64 = 2.;
 const JUMP_SPEED: f64 = 3.2;
 const S3_CAP: usize = 2;
+const STEP: f64 = 0.1;
 
 #[derive(Debug, Clone, Copy)]
 struct Mantra {
@@ -46,8 +48,11 @@ struct Field {
 
 #[derive(Debug)]
 struct Overflow {
+    /// `remain`: the overflows still to strike.
     count: usize,
-    next: f64,
+    next: Schedule,
+    /// `time` in steps since the last strike, while `in_trigger`.
+    waited: Option<u32>,
 }
 
 pub(super) fn configure(
@@ -72,6 +77,13 @@ pub(super) fn configure(
         ("atk_scale", "ep_damage_ratio", "element_atk_scale")
     };
     let field_skill = skill.id == S3;
+    if !field_skill {
+        unit.on_landing = Some(|b, landing| {
+            let Some(c) = landing.config::<Mantra>(b).copied().filter(|_| landing.is_skill()) else { return };
+            let seen = landing.main_target().into_iter().collect();
+            chain(b, landing.payload(), landing.point, seen, c.jumps, landing.attack(), c);
+        });
+    }
     skill.attack.enabled = true;
     if field_skill {
         attack_bonus(skill, bb);
@@ -106,16 +118,18 @@ fn element(
     target: usize,
     amount: f64,
     kind: DamageType,
+    attack_type: AttackType,
     skill: bool,
     tags: &[&'static str],
+    path: DamagePath,
 ) {
     if amount <= 0. || !b.actors()[target].alive || b.actors()[target].hp() <= 0. {
         return;
     }
-    let mut hit = DamageEvent::from_tags(Some(i), kind, amount, tags.to_vec());
+    let mut hit = DamageEvent::classified(Some(i), kind, amount, path, attack_type);
+    hit.tags = tags.to_vec();
     hit.element = Some("neural");
     hit.is_skill = skill;
-    hit.can_dodge = false;
     b.deal_damage(target, hit);
 }
 
@@ -126,8 +140,10 @@ fn riders(b: &mut Battle, i: usize, target: usize, dealt: f64, c: Mantra) {
         target,
         dealt * c.gauge_ratio,
         DamageType::Element,
+        AttackType::None,
         false,
         &["skill", "mantra"],
+        DamagePath::NotApplicable,
     );
     if b.actors()[target]
         .buffs()
@@ -141,8 +157,10 @@ fn riders(b: &mut Battle, i: usize, target: usize, dealt: f64, c: Mantra) {
             target,
             amount,
             DamageType::Elemental,
+            AttackType::Normal,
             true,
             &["skill", "mantra"],
+            DamagePath::Ranged,
         );
     }
 }
@@ -175,29 +193,31 @@ fn nearest(b: &Battle, from: (f64, f64), seen: &[usize]) -> Option<usize> {
 
 fn chain(
     b: &mut Battle,
-    i: usize,
+    shot: Payload,
     from: (f64, f64),
     mut seen: Vec<usize>,
     left: usize,
-    attack: Option<u32>,
+    attack: simcore_engine::engine::AttackCast,
     c: Mantra,
 ) {
     let Some(target) = (left > 0).then(|| nearest(b, from, &seen)).flatten() else {
         return;
     };
     seen.push(target);
-    b.projectile_from(i, from, target, JUMP_SPEED, true, move |b, target, x, y| {
+    shot.fly_from(b, from, target, JUMP_SPEED, true, move |b, target, x, y| {
         if let Some(target) = target {
-            let amount = b.actors()[i].attack() * c.chain_scale;
-            let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
-            hit.is_attack = true;
+            let mut hit = attack.bind(shot.hit(
+                b, DamageType::Arts, shot.attack(b) * c.chain_scale,
+                DamagePath::Ranged, AttackType::Normal,
+            ));
             hit.is_skill = true;
-            hit.source_attack = attack;
             hit.tags.push("chain");
             let dealt = b.deal_damage(target, hit);
-            riders(b, i, target, dealt, c);
+            if let Some(i) = shot.source(b) {
+                riders(b, i, target, dealt, c);
+            }
         }
-        chain(b, i, (x, y), seen.clone(), left - 1, attack, c);
+        chain(b, shot, (x, y), seen.clone(), left - 1, attack, c);
     });
 }
 
@@ -206,6 +226,7 @@ fn bounce(b: &mut Battle, i: usize, holder: usize, c: Mantra) {
     if amount <= 0. {
         return;
     }
+    let shot = b.payload(i);
     let held = b.actors()[holder].alive && b.actors()[holder].hp() > 0.;
     let from = b.actors()[holder].position();
     element(
@@ -214,62 +235,80 @@ fn bounce(b: &mut Battle, i: usize, holder: usize, c: Mantra) {
         holder,
         amount,
         DamageType::Elemental,
+        AttackType::Normal,
         true,
         &["skill", "mantraOverflow"],
+        DamagePath::Ranged,
     );
     bounce_jump(
         b,
-        i,
+        shot,
         from,
         vec![holder],
         c.jumps.min(c.max_targets - usize::from(held)),
-        amount,
+        c.elemental_scale,
     );
 }
 
 fn bounce_jump(
     b: &mut Battle,
-    i: usize,
+    shot: Payload,
     from: (f64, f64),
     mut seen: Vec<usize>,
     left: usize,
-    amount: f64,
+    scale: f64,
 ) {
     let Some(target) = (left > 0).then(|| nearest(b, from, &seen)).flatten() else {
         return;
     };
     seen.push(target);
-    b.projectile_from(
-        i,
+    shot.fly_from(
+        b,
         from,
         target,
         JUMP_SPEED,
         false,
         move |b, target, x, y| {
-            if let Some(target) = target {
+            if let (Some(target), Some(i)) = (target, shot.source(b)) {
                 element(
                     b,
                     i,
                     target,
-                    amount,
+                    b.actors()[i].attack() * scale,
                     DamageType::Elemental,
+                    AttackType::Normal,
                     true,
                     &["skill", "mantraOverflow"],
+                    DamagePath::Ranged,
                 );
-                bounce_jump(b, i, (x, y), seen.clone(), left - 1, amount);
+                bounce_jump(b, shot, (x, y), seen.clone(), left - 1, scale);
             }
         },
     );
 }
 
-fn overflow(b: &mut Battle, i: usize, enemy: usize, count: usize, c: Mantra) {
-    let next = b.time() + c.overflow_interval;
+fn overflow(b: &mut Battle, i: usize, enemy: usize, count: usize) {
     let field = b.actor_mut(i).content_mut().get_or_default::<Field>();
     if let Some((_, rec)) = field.tracked.iter_mut().find(|(j, _)| *j == enemy) {
-        rec.next = next;
-        rec.count += count - 1;
+        rec.count += count;
     }
-    bounce(b, i, enemy, c);
+}
+
+impl Overflow {
+    fn trigger(&mut self, interval: f64) -> bool {
+        match &mut self.waited {
+            Some(steps) if f64::from(*steps) * STEP <= interval + 1e-9 => {
+                *steps += 1;
+                false
+            }
+            _ => {
+                let strikes = self.count > 0;
+                self.waited = strikes.then_some(0);
+                self.count -= usize::from(strikes);
+                strikes
+            }
+        }
+    }
 }
 
 fn palsy_of(actor: &simcore_engine::engine::Actor) -> usize {
@@ -298,8 +337,7 @@ fn give_palsy(b: &mut Battle, i: usize, enemy: usize, count: usize) {
                 .content()
                 .get::<Field>()
                 .is_some_and(|f| f.tracked.iter().any(|(k, _)| *k == enemy)))
-        .then(|| actor.unit_config::<Mantra>().copied().map(|c| (j, c)))
-        .flatten()
+        .then_some(j)
     });
     let cur = palsy_of(&b.actors()[enemy]);
     let cap: usize = if owner.is_some() { S3_CAP } else { 3 }; // 3 is the general palsy stack cap
@@ -307,10 +345,10 @@ fn give_palsy(b: &mut Battle, i: usize, enemy: usize, count: usize) {
     b.actor_mut(enemy)
         .content_mut()
         .insert(ImmunePalsy(cur + added));
-    if let Some((j, c)) = owner
+    if let Some(j) = owner
         && count > added
     {
-        overflow(b, j, enemy, count - added, c);
+        overflow(b, j, enemy, count - added);
     }
 }
 
@@ -361,17 +399,18 @@ fn sync_field(b: &mut Battle, i: usize, c: Mantra) {
         }
         let field = b.actor_mut(i).content_mut().get_or_default::<Field>();
         if let Some((_, rec)) = field.tracked.iter_mut().find(|(enemy, _)| *enemy == j) {
-            if rec.count > 0 && now >= rec.next - 1e-9 {
-                rec.count -= 1;
-                rec.next = now + c.overflow_interval;
-                bounce(b, i, j, c);
+            if rec.next.due(now) {
+                if rec.trigger(c.overflow_interval) {
+                    bounce(b, i, j, c);
+                }
             }
         } else {
             field.tracked.push((
                 j,
                 Overflow {
                     count: 0,
-                    next: f64::INFINITY,
+                    next: Cadence::delayed(STEP).starting(now),
+                    waited: None,
                 },
             ));
             let actor = &b.actors()[j];
@@ -385,7 +424,7 @@ fn sync_field(b: &mut Battle, i: usize, c: Mantra) {
                     buff.stacks = S3_CAP;
                     b.actor_mut(j).put(buff);
                 }
-                overflow(b, i, j, cur - S3_CAP, c);
+                overflow(b, i, j, cur - S3_CAP);
             }
         }
     }
@@ -467,8 +506,10 @@ pub(super) fn install(h: &mut Hooks) {
                     j,
                     amount,
                     DamageType::Elemental,
+                    AttackType::Buff,
                     false,
                     &["talent", "dot", "mantraHush"],
+                    DamagePath::NotApplicable,
                 );
                 chance = chance.max(c.keep);
                 if !b.actors()[j].alive {
@@ -486,7 +527,18 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let (r, c) = a.tile();
-        let dist = |&(y, x): &Tile| (r - y).abs() + (c - x).abs();
+        // Break distance ties by facing, then by distance from the center line.
+        let dir = a.direction().to_owned();
+        let dist = |&(y, x): &Tile| {
+            let (up, right) = (y - r, x - c);
+            let (ahead, aside) = match dir.as_str() {
+                "UP" => (up, right),
+                "DOWN" => (-up, right),
+                "LEFT" => (-right, up),
+                _ => (right, up),
+            };
+            (up.abs() + right.abs(), ahead < 0, aside.abs())
+        };
         let mut best = Vec::new();
         for tile in b.enemy_start_tiles() {
             if best.first().is_some_and(|old| dist(old) > dist(&tile)) {
@@ -515,7 +567,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_damage_hit.on(0, false, |b, j, hit| {
+    h.on_damage_hit.from_kit::<Mantra>(0, false, |b, j, hit| {
         if let Some(source) = hit.source
             && let Some(c) = b.actors()[source].unit_config::<Mantra>()
             && hit.kind != DamageType::Element
@@ -531,9 +583,7 @@ pub(super) fn install(h: &mut Hooks) {
             .copied()
             .filter(|c| !c.field_skill && hit.is_skill())
         {
-            let from = b.actors()[j].position();
             riders(b, i, j, hit.main_damage_dealt, c);
-            chain(b, i, from, vec![j], c.jumps, hit.source_attack(), c);
         }
     });
     h.on_skill_open.on(0, false, |b, i, s| {
@@ -575,11 +625,13 @@ pub(super) fn install(h: &mut Hooks) {
             let field = b.actor_mut(i).content_mut().get_or_default::<Field>();
             field.grants = 0;
             let records = std::mem::take(&mut field.tracked);
-            flush(b, i, records, c);
+            if b.actors()[i].is_alive() {
+                flush(b, i, records, c);
+            }
         }
     });
-    h.on_skill_start.on(0, false, |b, user, _| {
-        if !b.actors()[user].is_operator() {
+    h.on_skill_start.on(0, false, |b, user, skill| {
+        if skill.cast_event_only || !b.actors()[user].is_operator() {
             return;
         }
         let tile = b.actors()[user].tile();
@@ -595,10 +647,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
         for i in b.ally_indices().collect::<Vec<_>>() {
             let actor = &b.actors()[i];
-            if let Some(c) = actor
-                .unit_config::<Mantra>()
-                .copied()
-                .filter(|c| c.field_skill && actor.active)
+            if actor.unit_config::<Mantra>().is_some_and(|c| c.field_skill && actor.active)
                 && actor
                     .content()
                     .get::<Field>()
@@ -612,7 +661,7 @@ pub(super) fn install(h: &mut Hooks) {
                     } else {
                         event.cancel = true;
                     }
-                    overflow(b, i, target, count - room, c);
+                    overflow(b, i, target, count - room);
                 }
             }
         }

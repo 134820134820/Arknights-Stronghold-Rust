@@ -154,7 +154,14 @@ impl Match {
                 return Err(MoveError("BAD_TARGET", Some("command choice pending")));
             }
         }
-        let uid = |i: usize| action[i].as_u64().ok_or(BAD_TARGET);
+        // Pieces hidden behind the equipment bar are out of the player's reach.
+        let hidden = &ps.temp[ps.visible_temp().len()..];
+        let uid = |i: usize| {
+            action[i]
+                .as_u64()
+                .filter(|&uid| !hidden.iter().flatten().any(|p| p.uid == uid))
+                .ok_or(BAD_TARGET)
+        };
         let text = |i: usize| action[i].as_str().ok_or(BAD_TARGET);
         let index = |i: usize| action_index(&action[i]);
         match (command, args.len()) {

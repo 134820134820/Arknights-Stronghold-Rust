@@ -40,6 +40,7 @@ impl SummonCard {
             Some(_) => CardPolicy::Default,
             None => match id {
                 "token_10002_kalts_mon3tr"
+                | "token_10017_skadi2_dedant"
                 | "token_10009_weedy_cannon"
                 | "token_10026_bgsnow_subbow"
                 | "token_10034_ray_sndbst"
@@ -153,6 +154,11 @@ impl SummonCard {
                 self.state = CardState::QueueCooling(until);
             }
         }
+    }
+
+    /// Nothing is drawn from the card before the piece on the board has recovered.
+    fn hold(&mut self, now: f64, seconds: f64) {
+        self.state = CardState::Cooling(now + seconds.max(0.));
     }
 
     fn set_period(&mut self, now: f64, period: f64) {
@@ -277,21 +283,29 @@ impl Battle {
         })
     }
 
-    pub(super) fn add_board_piece(&mut self, i: usize) {
-        let seat = self.field_slot(i);
-        let piece = board_piece(i, &self.actors[i]);
-        let key = board_order(&self.field, seat, &piece, self.actors[i].is_summon());
+    /// Replacements join the end of the hand. Sort only the opening roster.
+    pub(super) fn replace_board_piece(&mut self, replaced: usize, arrived: usize) {
+        let seat = self.field_slot(replaced);
         let pieces = &mut self.seat_deployments[seat].pieces;
-        let at = pieces.partition_point(|p| {
-            board_order(&self.field, seat, p, self.actors[p.actor].is_summon()) <= key
-        });
-        pieces.insert(at, piece);
+        pieces.retain(|p| p.actor != replaced);
+        pieces.push(board_piece(arrived, &self.actors[arrived]));
     }
 
-    /// A chess that went to the hand is no longer one of the board's cards.
-    pub(super) fn remove_board_piece(&mut self, i: usize) {
+    pub fn board_tile_taken(&self, tile: Tile) -> bool {
+        self.seat_deployments
+            .iter()
+            .flat_map(|seat| &seat.pieces)
+            .any(|p| p.tile == tile && !self.actors[p.actor].removed)
+    }
+
+    /// Move the board position for future redeployments and replacements.
+    pub fn move_board_piece(&mut self, i: usize, from: Tile, to: Tile) {
         let seat = self.field_slot(i);
-        self.seat_deployments[seat].pieces.retain(|p| p.actor != i);
+        let pieces = &mut self.seat_deployments[seat].pieces;
+        if let Some(piece) = pieces.iter_mut().find(|p| p.actor == i && p.tile == from) {
+            piece.tile = to;
+            self.actors[i].home = to;
+        }
     }
 
     /// Whether the tile takes the piece; a melee piece placeable on ranged tiles fits both kinds.
@@ -336,6 +350,7 @@ impl Battle {
         }
         let now = self.time();
         let payment = if let Some(token) = a.token {
+            let payment = if a.recovering { RedeployCost::Free } else { a.return_payment };
             let Some(card) = a.summon_card else {
                 return false;
             };
@@ -345,7 +360,7 @@ impl Battle {
             {
                 return false;
             }
-            a.return_payment
+            payment
         } else if a.respawn <= now + 1e-9 {
             RedeployCost::Effective
         } else {
@@ -388,6 +403,7 @@ impl Battle {
     pub(super) fn draw_summon_card(&mut self, i: usize, reduce: bool) {
         let now = self.time();
         let a = &mut self.actors[i];
+        a.recovering = false;
         if let Some(index) = a.summon_card {
             a.summon_counted = true;
             self.summon_cards[index].draw(
@@ -406,6 +422,17 @@ impl Battle {
             && std::mem::take(&mut a.summon_counted)
         {
             self.summon_cards[index].recycle(now, !a.summon_no_occupy);
+        }
+    }
+
+    /// The rally point revives on its tile after `seconds` at no cost.
+    pub fn recover_token_after(&mut self, i: usize, seconds: f64) {
+        self.keep_token_tile(i);
+        let now = self.time();
+        let a = &mut self.actors[i];
+        if let Some(index) = a.summon_card {
+            a.recovering = true;
+            self.summon_cards[index].hold(now, seconds);
         }
     }
 

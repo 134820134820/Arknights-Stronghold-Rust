@@ -2,7 +2,7 @@ use crate::healing_field::{Heals, build, heals, spec, step, unit};
 use crate::support;
 use serde_json::json;
 use simcore::pack::Pack;
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 /// Bring unit `j` down to `ratio` of its maximum HP with sourceless true damage.
@@ -10,7 +10,7 @@ fn wound(b: &mut Battle, j: usize, ratio: f64) {
     let a = &b.actors()[j];
     let loss = a.hp() - a.max_hp() * ratio;
     if loss > 0. {
-        b.deal_damage(j, DamageEvent::new(None, DamageType::True, loss));
+        b.deal_damage(j, crate::support::ordinary_damage(None, DamageType::True, loss));
     }
 }
 
@@ -18,7 +18,7 @@ fn wound(b: &mut Battle, j: usize, ratio: f64) {
 fn record_heals(b: &mut Battle) {
     b.hooks_mut()
         .on_heal
-        .on(1000, false, |b, source, target, amount, _| {
+        .observe_all(1000, false, |b, source, target, amount, _| {
             if source == Some(0) {
                 let t = b.time();
                 b.content_mut()
@@ -102,7 +102,7 @@ fn turdus_picks_the_whole_chain_before_the_first_heal() {
     // Move B into A’s range and wound her as the first heal resolves.
     b.hooks_mut()
         .on_heal
-        .on(500, false, |b, source, target, _, _| {
+        .observe_all(500, false, |b, source, target, _, _| {
             if source == Some(0) && target == 1 {
                 b.actor_mut(2).set_position((5., 9.));
                 b.actor_mut(2).set_current_hp(1.);
@@ -322,7 +322,7 @@ fn turdus_s2_chain_lands_when_its_projectile_reaches_the_first_target() {
     }
     let land = chain_landing(&b, cast, atk);
     assert!(
-        (land - cast - 3. / 30.).abs() < 1e-6,
+        (land - cast - 4. / 30.).abs() < 1e-6,
         "spell {cast}, landing {land}"
     );
     let links: Vec<_> = heals(&b)

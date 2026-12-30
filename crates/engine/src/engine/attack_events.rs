@@ -32,8 +32,10 @@ pub(in crate::engine) fn install(h: &mut Hooks) {
             }
         });
     h.on_attack.on(50, false, |b, i, _, _, deployments| {
-        if let Some(ability) = b.actors[i].enemy_ability().cloned() {
-            (b.registry.waves.after_attack)(b, i, &ability, deployments.unwrap_or(&[]));
+        if let Some((cast, targets)) = deployments
+            && let Some(ability) = b.actors[i].enemy_ability().cloned()
+        {
+            (b.registry.waves.after_attack)(b, i, &ability, targets, cast);
         }
     });
     h.on_before_attack.on(0, false, |b, i, targets, _, p| {

@@ -1,7 +1,6 @@
 use super::*;
 
-#[derive(Debug, Default)]
-struct Seen(Vec<usize>);
+const MARK: &str = "reg:critMark";
 
 pub(super) fn read(input: AbilityInput<'_>) -> (f64, f64) {
     (
@@ -12,11 +11,11 @@ pub(super) fn read(input: AbilityInput<'_>) -> (f64, f64) {
 
 pub(super) const HOOKS: Hooks = Hooks {
     hit_out: Some(|battle, i, target, ability, hit| {
-        let seen = &mut battle.actor_mut(i).content_mut().get_or_default::<Seen>().0;
-        if seen.contains(&target) {
+        let key = format!("{MARK}:{i}");
+        if battle.actors()[target].buff(&key).is_some() {
             return;
         }
-        seen.push(target);
+        battle.actor_mut(target).put(Buff::new(&key, Value::Null));
         let &(scale, duration) = ability.config::<(f64, f64)>().unwrap();
         hit.multiplier *= scale;
         if duration > 0. {

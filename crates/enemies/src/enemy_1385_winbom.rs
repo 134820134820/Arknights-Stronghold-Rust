@@ -1,82 +1,111 @@
 use super::*;
-use simcore_model::combat::Status;
 
 #[derive(Clone, Debug)]
 pub(super) struct Params {
-    shots: f64,
-    gap: f64,
+    shots: u32,
+    cooldown: f64,
     pause: f64,
     blast: f64,
     cold: f64,
 }
 
+const FLAME: &str = "Flame";
 const BEGIN: f64 = 0.6;
 const LOOP: f64 = 1.0;
-const END: f64 = 8. / 30.;
 
 pub(super) fn read(input: AbilityInput<'_>) -> Params {
-    let shots = input.talent_or("Boom.attack@times", 3.).max(1.);
     Params {
-        shots,
-        // The three sprays land 0.6, 1.6 and 2.6 seconds
-        // after casting starts. The ending animation
-        // follows the last spray at once.
-        // The cast ends around 2.87
-        // seconds, then the attacker is disarmed for
-        // three seconds before it can begin another cast.
-        gap: LOOP,
-        pause: END + input.talent_or("Boom.attack@attack_cd", 3.) + BEGIN - LOOP,
+        shots: input.talent_or("Boom.attack@times", 3.).max(1.) as u32,
+        cooldown: input.talent_or("Boom.attack@cooldown", 4.),
+        pause: input.talent_or("Boom.attack@attack_cd", 3.),
         blast: input.talent_or("Boom.atk_scale", 1.),
         cold: input.talent_or("Boom.freeze", 0.),
     }
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    after_attack: Some(after_attack),
+    attack_profile: Some(|_, _| EnemyAttackProfile {
+        suppress: true,
+        ..Default::default()
+    }),
+    attack_turn: Some(channel),
+    status_applied: Some(|battle, i, _, status| {
+        let actor = battle.actor_mut(i);
+        if status == Status::Tremble && actor.blocker().is_some() {
+            detach_skill(actor, FLAME);
+        }
+    }),
     tick: Some(tick),
+    tick_hidden: true,
     death: Some(death),
     ..Hooks::EMPTY
 };
 
-#[derive(Debug, Default)]
-struct Spray {
-    shot: f64,
-    fired: bool,
+/// When the last channel began and, while it runs, its serial.
+#[derive(Debug)]
+struct Channel {
+    began: f64,
+    serial: Option<u64>,
 }
 
-fn after_attack(battle: &mut Battle, i: usize, ability: &EnemyAbility, _: &[(usize, u32)]) {
-    let spray = battle.actor_mut(i).content_mut().get_or_default::<Spray>();
-    spray.shot = (spray.shot + 1.) % ability.config::<Params>().unwrap().shots;
-    spray.fired = true;
-}
-
-fn tick(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
-    let &Params { gap, pause, .. } = ability.config().unwrap();
+fn channel(battle: &mut Battle, i: usize, ability: &EnemyAbility, _: bool) -> Option<f64> {
+    let &Params { shots, cooldown, .. } = ability.config().unwrap();
     let now = battle.time();
-    let actor = battle.actor_mut(i);
-    let spray = actor.content_mut().get_or_default::<Spray>();
-    if std::mem::take(&mut spray.fired) {
-        let between_shots = spray.shot != 0.;
-        actor.set_attack_timing(
-            if between_shots { gap } else { pause + gap },
-            between_shots.then_some(now + gap),
-        );
+    let actor = &battle.actors()[i];
+    if actor.content().get::<Channel>().is_some_and(|c| c.serial.is_some() || now < c.began + cooldown - 1e-9)
+        || actor.is_born()
+        || (actor.blocker().is_some() && actor.flag(Flag::Tremble))
+        || actor.attack() <= 0.
+    {
+        return None;
     }
+    let radius = actor.enemy_definition()?.range_radius;
+    let target = match battle.enemy_skill_targets(i, radius).first() {
+        Some(&target) => target,
+        None => actor.blocker()?,
+    };
+    let deployment = battle.actors()[target].deployment();
+    let actor = battle.actor_mut(i);
+    begin_skill(actor, FLAME, 0., cooldown);
+    let serial = Some(cast_serial(actor, FLAME));
+    actor.content_mut().insert(Channel { began: now, serial });
+    let attack = battle.begin_enemy_attack(i, DamageType::Arts);
+    for shot in 0..shots {
+        on_skill_event(battle, i, FLAME, BEGIN + LOOP * f64::from(shot), move |battle| {
+            let struck = &battle.actors()[target];
+            if !struck.is_alive() || struck.deployment() != deployment {
+                detach_skill(battle.actor_mut(i), FLAME);
+                return;
+            }
+            let hit = attack.damage(
+                DamageType::Arts, battle.actors()[i].attack(),
+                DamagePath::Melee,
+                AttackType::Normal,
+            );
+            battle.deal_damage(target, hit);
+        });
+    }
+    Some(cooldown)
+}
+
+/// Finishing or interrupting the channel disarms the caster for the attack cooldown.
+fn tick(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
+    let actor = battle.actor_mut(i);
+    tick_skill(actor, FLAME, 0.);
+    let Some(serial) = actor.content().get::<Channel>().and_then(|c| c.serial) else {
+        return;
+    };
+    if cast_running(actor, FLAME, serial) {
+        return;
+    }
+    actor.content_mut().get_mut::<Channel>().unwrap().serial = None;
+    let mut disarm = Buff::new("ab:winbomAttackCd", Value::Null);
+    disarm.left = ability.config::<Params>().unwrap().pause;
+    disarm.flags = json!({"disarm": true});
+    actor.put(disarm);
 }
 
 fn death(battle: &mut Battle, i: usize, ability: &EnemyAbility, _: Option<usize>) {
     let &Params { blast, cold, .. } = ability.config().unwrap();
-    let source = &battle.actors()[i];
-    if source.flag(Flag::Silence) {
-        return;
-    }
-    let (x, y) = source.position();
-    let amount = source.attack() * blast;
-    let targets: Vec<_> = helpers::area_allies(battle, i, x, y, 1.55).collect();
-    for j in targets {
-        helpers::hurt(battle, Some(i), j, amount, DamageType::Arts);
-        if cold > 0. {
-            battle.status(i, j, Status::Cold, cold);
-        }
-    }
+    death_blast::blast(battle, i, 1., 1.55, DamageType::Arts, blast, cold, false);
 }

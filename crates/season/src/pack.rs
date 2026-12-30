@@ -54,8 +54,7 @@ fn address(record: &Value) -> usize {
     std::ptr::from_ref(record).addr()
 }
 
-/// Timing records of `battle.json`: where they sit, whether the battle can use a value found there, and
-/// what goes wrong without them.
+/// Table, field, validity check and name of a required timing record.
 type Timing = (&'static str, &'static str, fn(&Value) -> bool, &'static str);
 
 fn filled(v: &Value, usable: fn(&Value) -> bool) -> bool {
@@ -68,8 +67,7 @@ fn layered(entry: &Value) -> bool {
         && (entry["key"].is_string() || entry["value"].is_number())
 }
 
-/// Battles fail or play out completely differently without these.
-const REQUIRED_TIMINGS: [Timing; 2] = [
+const REQUIRED_TIMINGS: [Timing; 8] = [
     (
         "defs",
         "/attackWindup/default",
@@ -86,45 +84,48 @@ const REQUIRED_TIMINGS: [Timing; 2] = [
         },
         "skill cast conditions",
     ),
-];
-
-/// Battles still run without these, with the stated error.
-const OPTIONAL_TIMINGS: [Timing; 5] = [
+    (
+        "defs",
+        "/attackWindup/default/projectile",
+        |v| v.is_string(),
+        "projectile",
+    ),
     (
         "defs",
         "/attackWindup/default/group",
         |v| *v == 1,
-        "some operators whose attack clip fills the attack interval strike again a frame early",
+        "attack group",
     ),
     (
         "defs",
         "/skill/beginAnim",
         |v| v.as_f64().is_some_and(|seconds| seconds > 0.),
-        "skills start without their opening animation, so their first hit comes early",
+        "skill opening",
     ),
     (
         "defs",
         "/skill/layers",
         |v| filled(v, |e| e["component"].is_string() && layered(e)),
-        "skill bonuses all use the default stacking layer of their attribute",
+        "skill layer",
     ),
     (
         "defs",
         "/passiveLayers",
         |v| filled(v, |e| e["part"].is_string() && layered(e)),
-        "talent bonuses all use the default stacking layer of their attribute",
+        "talent layer",
     ),
     (
         "wave",
         "/attackTiming",
         |v| attack_timing_record(v).is_some(),
-        "enemy wind-ups are estimated from the length of their attack animation, so their hits land at other times",
+        "enemy attack timing",
     ),
 ];
 
 /// An operator's or a summon's definition records its default attack and, for an operator, the attack during its
 /// skill. A null record means that nothing attacks then, so a missing one is an error.
 fn check_attack_records(d: &Value) -> Result<(), String> {
+    timing::check_supplied(d)?;
     let Some(unit) = d["charId"]
         .as_str()
         .filter(|id| id.starts_with("char_") || id.starts_with("token_"))
@@ -156,24 +157,13 @@ fn lacks(table: &Value, (rows, path, usable, _): &Timing) -> bool {
 fn check_timings(table: &Value) -> Result<(), String> {
     match REQUIRED_TIMINGS.iter().find(|t| lacks(table, t)) {
         Some((_, path, _, what)) => Err(format!(
-            "no usable {what} records ({path}): this data package is damaged or older than the program"
+            "no usable {what} records ({path}). Use data pack r8."
         )),
         None => list(&table["defs"]).iter().try_for_each(check_attack_records),
     }
 }
 
-/// One line per optional kind of timing record a package was built without.
-fn gaps(table: &Value) -> Vec<String> {
-    OPTIONAL_TIMINGS
-        .iter()
-        .filter(|t| lacks(table, t))
-        .map(|(_, path, _, effect)| format!("no usable {path} records: {effect}"))
-        .collect()
-}
-
 impl Pack {
-    /// Read `battle.json`. Records a battle cannot do without are an error; missing optional ones are
-    /// reported on standard error.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let p: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if p["format"] != 2
@@ -184,10 +174,9 @@ impl Pack {
         {
             return Err("invalid season pack".into());
         }
+        check_enemy_stats(&p)?;
+        check_identities(&p)?;
         check_timings(&p)?;
-        for gap in gaps(&p) {
-            eprintln!("warning: battle.json: {gap}");
-        }
         Ok(Self::from_table(p))
     }
     fn from_table(mut table: Value) -> Self {
@@ -252,6 +241,34 @@ impl Pack {
                 return Err(format!("pack.{key} has unknown {id} for {table}.json"));
             }
         }
+        let gear = self.effects["equipment"].as_object().into_iter().flatten();
+        if let Some((id, _)) = gear
+            .into_iter()
+            .find(|(_, row)| !row["isGolden"].is_boolean())
+        {
+            return Err(format!("pack.effect.equipment has no isGolden for {id}. Use data pack r8."));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_waves(&self, raw: &Value) -> Result<(), String> {
+        const BEAST: &str = "enemy_2124_dyjsfg";
+        for (id, wave) in raw["waves"].as_object().into_iter().flatten() {
+            let branches = |rows: &Value| {
+                rows.as_object().into_iter().flatten()
+                    .flat_map(|(_, groups)| list(groups)).flat_map(list)
+                    .any(|spawn| spawn["key"] == BEAST || spawn["enemyKey"] == BEAST)
+            };
+            let uses_beast = list(&wave["spawns"]).iter().any(|spawn| spawn["key"] == BEAST)
+                || branches(&wave["branches"])
+                || self.boss_branches(id).is_some_and(branches);
+            let volume = &wave["overrides"][BEAST]["stats"]["blockCnt"];
+            if uses_beast && !volume.as_f64().is_some_and(|x| x >= 0. && x.fract() == 0.) {
+                return Err(format!(
+                    "waves.json: {id}.overrides.{BEAST}.stats.blockCnt: expected a nonnegative integer, got {volume}"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -274,18 +291,50 @@ impl Pack {
         if !entry.is_object() {
             return Err(format!("unavailable DIY character {character} for {group}"));
         }
+        let id = unit["chessId"].as_str().unwrap();
+        let invalid = |field: &str, value: &Value, choices: &Value| {
+            let keys = choices.as_object().into_iter().flat_map(|m| m.keys());
+            let allowed = if field.ends_with("skillIndex") {
+                let mut indices: Vec<_> = keys.filter_map(|key| key.parse::<u64>().ok()).collect();
+                indices.sort_unstable();
+                format!("{indices:?}")
+            } else {
+                format!("{:?}", keys.collect::<Vec<_>>())
+            };
+            format!("invalid {field} {value} for {id} ({character}): expected one of {allowed}")
+        };
         let locked = entry["lockedSkill"].as_u64();
-        let selected = pick["skillIndex"].as_u64();
-        let skill = selected
-            .or(locked)
-            .ok_or_else(|| format!("missing DIY skill for {character}"))?;
-        let explicit_module = pick["uniEquipId"].as_str();
-        let locked_module = entry["lockedModule"].as_str();
-        let module = explicit_module.or(locked_module).unwrap_or("none");
-        if locked.is_some_and(|s| s != skill) || locked_module.is_some_and(|m| m != module) {
-            return Err(format!("locked DIY selection for {character}"));
+        let choices = &entry["choices"];
+        let valid_skill =
+            |&s: &u64| locked.is_none_or(|n| n == s) && choices[s.to_string()].is_object();
+        let skill = if pick["skillIndex"].is_null() {
+            locked
+        } else {
+            pick["skillIndex"].as_u64()
         }
-        let potentials = &entry["choices"][skill.to_string()][module];
+        .filter(valid_skill)
+        .ok_or_else(|| invalid("diy.skillIndex", &pick["skillIndex"], choices))?;
+        let modules = &choices[skill.to_string()];
+        let locked_module = entry["lockedModule"].as_str();
+        let valid_module =
+            |&m: &&str| locked_module.is_none_or(|v| v == m) && modules[m].is_array();
+        let module = if pick["uniEquipId"].is_null() {
+            Some(locked_module.unwrap_or("none"))
+        } else {
+            pick["uniEquipId"].as_str()
+        }
+        .filter(valid_module)
+        .ok_or_else(|| invalid("diy.uniEquipId", &pick["uniEquipId"], modules))?;
+        // The inner choice selects the loadout. Explicit outer choices must also be valid.
+        if !unit["skillIndex"].is_null()
+            && unit["skillIndex"].as_u64().filter(valid_skill).is_none()
+        {
+            return Err(invalid("skillIndex", &unit["skillIndex"], choices));
+        }
+        if !unit["moduleId"].is_null() && unit["moduleId"].as_str().filter(valid_module).is_none() {
+            return Err(invalid("moduleId", &unit["moduleId"], modules));
+        }
+        let potentials = &modules[module];
         let potential = if locked.is_some() || unit["standIn"] == true {
             6
         } else {
@@ -306,9 +355,17 @@ impl Pack {
     fn row(&self, u: &Value) -> Result<&Value, String> {
         let id = u["chessId"].as_str().ok_or("missing chess id")?;
         if !u["potential"].is_null() && !matches!(u["potential"].as_u64(), Some(1..=6)) {
-            return Err(format!("invalid potential for {id}: expected 1..=6"));
+            return Err(format!("invalid potential {} for {id}: expected integer 1..=6", u["potential"]));
         }
         let table = &self.table["units"][id];
+        let index = |key: &str, default: &str, field: &str| {
+            let selection = u.get(field).filter(|v| !v.is_null()).or_else(|| table.get(default))
+                .ok_or_else(|| format!("missing {default} for {id}"))?;
+            list(&table[key])
+                .iter()
+                .position(|x| x == selection)
+                .ok_or_else(|| format!("invalid {field} {selection} for {id}: expected one of {}", table[key]))
+        };
         if u["diy"].is_object() {
             let group = table["diyGroup"]
                 .as_str()
@@ -316,21 +373,20 @@ impl Pack {
             return self.diy_row(u, group);
         }
         if u["standIn"] == true {
+            if !u["skillIndex"].is_null() {
+                index("skills", "defaultSkill", "skillIndex")?;
+            }
+            if !u["moduleId"].is_null() {
+                index("modules", "defaultModule", "moduleId")?;
+            }
             match table.get("standIn") {
                 Some(row) if row.is_object() => return Ok(row),
                 Some(Value::Null) => {} // no stand-in: the normal body is used
                 _ => return Err(format!("unavailable stand-in table {id}")),
             }
         }
-        let index = |key, default, selection: &Value| {
-            list(&table[key])
-                .iter()
-                .position(|x| x == selection && !x.is_null())
-                .or_else(|| list(&table[key]).iter().position(|x| x == &table[default]))
-                .ok_or_else(|| format!("missing loadout {id}"))
-        };
-        let skill = index("skills", "defaultSkill", &u["skillIndex"])?;
-        let module = index("modules", "defaultModule", &u["moduleId"])?;
+        let skill = index("skills", "defaultSkill", "skillIndex")?;
+        let module = index("modules", "defaultModule", "moduleId")?;
         let pot = if u["standIn"] == true {
             6
         } else {
@@ -372,9 +428,21 @@ impl Pack {
     /// The loadout a chess piece's input selects.
     pub fn chess_row(&self, input: &Value) -> Result<Arc<UnitRow>, String> {
         let loadout = self.row(input)?;
-        let level = input["cultivate"]
-            .as_u64()
-            .filter(|_| loadout["noCultivate"] != true);
+        let level = match input.get("cultivate") {
+            Some(value) if !value.is_null() && loadout["noCultivate"] != true => {
+                let id = input["chessId"].as_str().unwrap();
+                let n = value.as_u64().filter(|&n| n <= 3)
+                    .ok_or_else(|| format!("invalid cultivate {value} for {id}: expected integer 0..=3"))?;
+                let row = &self.table["cultivate"][n as usize];
+                for field in ["hp", "atk", "def"] {
+                    if !row[field].as_f64().is_some_and(|v| v > 0.) {
+                        return Err(format!("pack.cultivate[{n}].{field} for {id}: expected a positive multiplier"));
+                    }
+                }
+                Some(n)
+            }
+            _ => None,
+        };
         let slot = if input["diy"].is_object() {
             let id = input["chessId"].as_str().ok_or("missing DIY slot id")?;
             Some((id, &self.table["units"][id]))
@@ -389,9 +457,7 @@ impl Pack {
                 d["id"] = json!(id);
             }
             let cultivate = level
-                .and_then(|n| self.table["cultivate"].get(n as usize))
-                .cloned()
-                .unwrap_or_default();
+                .map_or(Value::Null, |n| self.table["cultivate"][n as usize].clone());
             let summons = loadout["summons"]
                 .as_object()
                 .into_iter()
@@ -428,13 +494,15 @@ impl Pack {
         }
         let mut units = Vec::with_capacity(input.players().len());
         let mut bench = Vec::with_capacity(input.players().len());
-        for player in input.players() {
-            units.push(self.board_rows(player)?);
+        for (index, player) in input.players().iter().enumerate() {
+            let context = |err| spec_check::seat_error(player, index, err);
+            units.push(self.board_rows(player).map_err(context)?);
             bench.push(
                 list(&player["bench"])
                     .iter()
                     .map(|u| self.chess_row(u))
-                    .collect::<Result<_, _>>()?,
+                    .collect::<Result<_, _>>()
+                    .map_err(context)?,
             );
         }
         Ok(FieldRows {
@@ -549,12 +617,9 @@ impl Pack {
     }
 
     fn board_rows(&self, player: &Value) -> Result<Vec<Arc<UnitRow>>, String> {
-        let inputs = || {
-            list(&player["units"])
-                .iter()
-                .chain(list(&player["commandReserves"]))
-        };
-        inputs()
+        let units = list(&player["units"]);
+        units
+            .iter()
             .map(|u| {
                 if u["kind"] != "token" {
                     return self.chess_row(u);
@@ -562,7 +627,7 @@ impl Pack {
                 let id = field(u, &["tokenId", "chessId"])
                     .as_str()
                     .ok_or("missing token id")?;
-                let owner = inputs().find(|v| {
+                let owner = units.iter().find(|v| {
                     !u["ownerUid"].is_null() && v["uid"] == u["ownerUid"] && v["kind"] == "chess"
                 });
                 self.token_row(match owner {
@@ -619,17 +684,431 @@ impl Pack {
     }
 }
 
+fn check_enemy_stats(p: &Value) -> Result<(), String> {
+    for (id, row) in p["wave"].as_object().into_iter().flatten() {
+        if row["ability"].is_null()
+            && matches!(list(&row["hooks"]), [hook] if hook == id)
+        {
+            continue;
+        }
+        if row["maxHp"].as_f64().is_some_and(|hp| hp <= 0.) {
+            return Err(format!(
+                "pack.wave.{id}.maxHp: expected a positive number, got {}",
+                row["maxHp"]
+            ));
+        }
+        if !row["attackTiming"].is_null() {
+            timing::record(&row["attackTiming"])
+                .map_err(|e| format!("pack.wave.{id}.attackTiming: {e}"))?;
+        }
+        for field in [
+            "maxHp", "atk", "def", "res", "aspd", "bat", "rangeRadius", "moveSpeed",
+            "massLevel", "lpr", "tauntLevel", "epResistance", "epDamageResistance", "hpRecoveryPerSec",
+        ] {
+            if row[field].as_f64().is_none() {
+                return Err(format!("pack.wave.{id}.{field}: expected a number"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_identities(p: &Value) -> Result<(), String> {
+    for (index, d) in list(&p["defs"]).iter().enumerate() {
+        if d["charId"].as_str().is_none_or(|id| id.trim().is_empty()) {
+            return Err(format!(
+                "pack.defs[{index}] ({}).charId: expected a nonempty string",
+                d["id"]
+            ));
+        }
+    }
+    Ok(())
+}
+
+mod timing;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use simcore_model::grid::Grid;
 
     #[test]
+    fn beast_block_volume_accepts_nonnegative_integral_values() {
+        let pack = Pack::from_table(json!({"version":"test","defs":[{}],"effect":{"a":{}},
+            "units":{},"wave":{},"stages":{},"tokenDefaults":{},"bossBranches":{"level":{}}}));
+        let beast = "enemy_2124_dyjsfg";
+        let mut raw = json!({"config":{"version":{"id":"test"}},"chess":{},"enemies":{},
+            "stages":{},"tokens":{},"waves":{"level":{"spawns":[{"key":beast}]}}});
+        for (n, valid) in [
+            (json!(2.0), true),
+            (json!(-1), false),
+            (json!(0), true),
+            (json!(999), true),
+            (json!(0.5), false),
+            (json!("2"), false),
+        ] {
+            raw["waves"]["level"]["overrides"][beast]["stats"]["blockCnt"] = n.clone();
+            assert_eq!(pack.check_waves(&raw).is_ok(), valid, "{n}");
+        }
+    }
+
+    #[test]
+    fn missing_wave_override_names_the_wave_file() {
+        let pack = Pack::from_table(json!({"version":"test","defs":[{}],"effect":{"a":{}},
+            "units":{},"wave":{},"stages":{},"tokenDefaults":{},"bossBranches":{"level":{}}}));
+        let raw = json!({"config":{"version":{"id":"test"}},"chess":{},"enemies":{},
+            "stages":{},"tokens":{},"waves":{"level":{"spawns":[{"key":"enemy_2124_dyjsfg"}]}}});
+        let err = pack.check_waves(&raw).unwrap_err();
+        assert!(
+            err.contains("waves.json") && err.contains("level") && !err.contains("battle.json"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn field_selection_errors_name_the_seat_and_numeric_choices() {
+        let pack = Pack::from_table(json!({"version":"test","units":{"slot":{"diyGroup":"g"},
+            "normal":{"skills":[1,0],"modules":[null]}},
+            "diy":{"g":{"char_a":{"choices":{"0":{},"1":{},"2":{}}}}}}));
+        let mut spec = json!({"kind":"normal","version":"test","seed":1,"stageId":"test",
+            "rect":{"r0":9,"r1":12,"c0":0,"c1":10},"players":[{"playerId":"p","seat":2}]});
+        for field in ["units", "bench"] {
+            spec["players"][0][field] =
+                json!([{"kind":"chess","chessId":"normal","skillIndex":99}]);
+            let u = &mut spec["players"][0][field][0];
+            if field == "bench" {
+                u["idx"] = json!(0);
+            } else {
+                u["row"] = json!(9);
+                u["col"] = json!(1);
+            }
+            let err = pack.resolve(&spec).unwrap_err();
+            assert!(
+                err.contains("seat 2") && err.contains("skillIndex"),
+                "{err}"
+            );
+            let u = &mut spec["players"][0][field][0];
+            u["chessId"] = json!("slot");
+            u["skillIndex"] = Value::Null;
+            for bad in [json!(9), json!("2")] {
+                spec["players"][0][field][0]["diy"] = json!({"charId":"char_a","skillIndex":bad});
+                let err = pack.resolve(&spec).unwrap_err();
+                assert!(
+                    err.contains("seat 2") && err.contains("diy.skillIndex"),
+                    "{err}"
+                );
+                if bad == 9 {
+                    assert!(err.contains("[0, 1, 2]"), "{err}");
+                }
+            }
+            spec["players"][0][field] = json!([]);
+        }
+    }
+
+    #[test]
+    fn alternate_loadouts_check_explicit_outer_choices_before_reusing_rows() {
+        let pack = Pack::from_table(json!({"defs":[{"charId":"char_a"}],"units":{
+            "stand":{"skills":[2,0],"modules":[null],"standIn":{"index":0}},
+            "slot":{"skills":[null],"modules":[null],"diyGroup":"g"}},
+            "diy":{"g":{"char_a":{"choices":{"2":{"none":[{"index":0}]}}}}}}));
+        for mut unit in [
+            json!({"chessId":"stand","standIn":true}),
+            json!({"chessId":"slot","potential":1,"diy":{"charId":"char_a","skillIndex":2}}),
+        ] {
+            let row = pack.chess_row(&unit).unwrap();
+            unit["skillIndex"] = json!(2);
+            if unit["diy"].is_object() {
+                unit["moduleId"] = json!("none");
+            }
+            assert!(Arc::ptr_eq(&row, &pack.chess_row(&unit).unwrap()));
+            unit["skillIndex"] = Value::Null;
+            unit["moduleId"] = Value::Null;
+            assert!(Arc::ptr_eq(&row, &pack.chess_row(&unit).unwrap()));
+            for (key, bad) in [("skillIndex", json!(999)), ("moduleId", json!("missing"))] {
+                let mut invalid = unit.clone();
+                invalid[key] = bad;
+                let err = pack.chess_row(&invalid).unwrap_err();
+                assert!(
+                    err.contains(key) && err.contains(unit["chessId"].as_str().unwrap()),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enemy_health_must_be_positive_in_pack_and_overrides() {
+        let id = "enemy_1043_zomsbr";
+        let mut data = json!({"version":"test","format":2,"defs":[],"stages":{},"effect":{},
+            "wave":{id:enemy_stats()}});
+        let mut spec = json!({"kind":"normal","seed":1,"stageId":"test",
+            "rect":{"r0":9,"r1":12,"c0":0,"c1":10},"players":[{"playerId":"p"}]});
+        for hp in [-1, 0, 1] {
+            data["wave"][id]["maxHp"] = json!(hp);
+            let load = check_enemy_stats(&data);
+            for key in ["maxHp", "hp"] {
+                spec["enemyOverrides"][id]["stats"] = json!({key:hp});
+                for result in [load.clone(), spec_check::decode(&spec).map(drop)] {
+                    assert_eq!(result.is_ok(), hp > 0, "{key}={hp}: {result:?}");
+                    if let Err(err) = result {
+                        assert!(err.contains(id), "{err}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optional_timing_fields_accept_numbers_and_nullable_events() {
+        let mut d = json!({"id":"chess_x","charId":"char_a","skill":{"id":"s"}});
+        let t = json!({"T":1,"wait":0,"mas":1});
+        for event in [Value::Null, json!(0.8)] {
+            d["attackWindup"] = json!({"default":t,"skills":{"s":t}});
+            d["attackWindup"]["skills"]["s"]["event"] = event;
+            check_attack_records(&d).unwrap();
+        }
+        for (key, bad) in [
+            ("event", json!("bad")),
+            ("timeMode", json!("1")),
+            ("s", json!(false)),
+            ("preDelay", json!([])),
+            ("select", json!("1")),
+            ("followEvents", json!(["x"])),
+            ("back", json!({"T":1,"event":"bad"})),
+            ("loop", json!({"T":1,"begin":0})),
+            ("modeVolley", json!({"mode":1,"triggerDelta":0.1})),
+        ] {
+            d["attackWindup"] = json!({"default":t,"skills":{"s":t}});
+            d["attackWindup"]["skills"]["s"][key] = bad;
+            let err = check_attack_records(&d).unwrap_err();
+            assert!(err.contains(key) && err.contains("chess_x"), "{err}");
+        }
+    }
+
+    #[test]
+    fn each_definition_needs_a_nonempty_identity() {
+        let mut p =
+            json!({"format":2,"version":"test","defs":[{"id":"chess_x"}],"stages":{},"effect":{}});
+        let load = check_identities;
+        for id in [None, Some(json!("")), Some(json!(42)), Some(Value::Null)] {
+            if let Some(v) = id {
+                p["defs"][0]["charId"] = v;
+            }
+            let err = load(&p).unwrap_err();
+            assert!(
+                err.contains("defs[0]") && err.contains("chess_x") && err.contains("charId"),
+                "{err}"
+            );
+        }
+        p["defs"][0]["charId"] = json!("enemy_9012_acloon");
+        load(&p).unwrap();
+    }
+
+    #[test]
+    fn supplied_enemy_timing_must_be_complete() {
+        for id in ["enemy_1043_zomsbr", "enemy_1500_skulsr"] {
+            let mut data = json!({"version":"test","format":2,"defs":[],"stages":{},"effect":{},
+                "wave":{id:enemy_stats()}});
+            let load = check_enemy_stats;
+            load(&data).unwrap();
+            for timing in [Value::Null, json!({"T":1,"wait":0,"mas":1})] {
+                data["wave"][id]["attackTiming"] = timing;
+                load(&data).unwrap();
+            }
+            for timing in [
+                json!({"wait":1,"mas":1}),
+                json!("default"),
+                json!({"T":0,"wait":0,"mas":1}),
+            ] {
+                data["wave"][id]["attackTiming"] = timing;
+                let err = load(&data).unwrap_err();
+                assert!(err.contains(id) && err.contains("attackTiming"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_attacks_and_modes_require_complete_records() {
+        let t = json!({"T":1,"wait":0,"mas":1});
+        let unit = json!({"id":"chess_x","charId":"char_a","skill":{"id":"s"},"attackWindup":{"default":t,"skills":{"s":t}}});
+        for part in ["combat", "double", "owner", "melee", "heal"] {
+            for bad in [json!({"wait":1,"mas":1}), json!(1)] {
+                let mut d = unit.clone();
+                d["attackWindup"] = json!({"default":t,"skills":{"s":t}});
+                let attack = if matches!(part, "owner" | "heal") {
+                    &mut d["attackWindup"]["skills"]["s"]
+                } else {
+                    &mut d["attackWindup"]["default"]
+                };
+                attack[part] = bad;
+                let err = check_attack_records(&d).unwrap_err();
+                assert!(err.contains("chess_x") && err.contains(part), "{err}");
+            }
+        }
+        for bad in [json!([]), json!({"bad":t}), json!({"2":{"T":1}})] {
+            let mut d = unit.clone();
+            d["attackWindup"]["modes"] = bad;
+            assert!(check_attack_records(&d).unwrap_err().contains("modes"));
+        }
+        let mut d = unit;
+        d["attackWindup"]["modes"]["2"] = t;
+        d["attackWindup"]["modes"]["2"]["combat"] = json!({"T":1,"mas":1});
+        let err = check_attack_records(&d).unwrap_err();
+        assert!(
+            err.contains("modes.2") && err.contains("combat") && err.contains("wait"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn skill_attacks_accept_null_default_or_a_complete_timing() {
+        let complete = json!({"T":1.2,"wait":0,"mas":2});
+        let check = |timing: Value| {
+            check_attack_records(&json!({
+                "id":"chess_x","charId":"char_a","skill":{"id":"skchr_branch_2"},
+                "attackWindup":{"default":complete,"skills":{"skchr_branch_2":timing}}
+            }))
+        };
+        for valid in [Value::Null, json!("default"), complete.clone()] {
+            check(valid).unwrap();
+        }
+        for key in ["T", "wait", "mas"] {
+            let mut broken = complete.clone();
+            broken.as_object_mut().unwrap().remove(key);
+            let err = check(broken).unwrap_err();
+            assert!(err.contains("chess_x") && err.contains("skchr_branch_2") && err.contains(key), "{err}");
+        }
+        for bad in [json!("other"), json!(42), json!({"T":1,"wait":2,"mas":1})] {
+            assert!(check(bad).is_err());
+        }
+    }
+
+    fn enemy_stats() -> Value {
+        json!({"maxHp":2500,"atk":100,"def":0,"res":0,"aspd":100,"bat":2,
+            "rangeRadius":0,"moveSpeed":1,"massLevel":1,"lpr":1,"tauntLevel":0,
+            "epResistance":0,"epDamageResistance":0,"hpRecoveryPerSec":0})
+    }
+
+    #[test]
+    fn rejection_markers_survive_with_or_without_enemy_stats() {
+        for id in ["enemy_2016_csphtm", "enemy_2017_csphts", "enemy_2123_dyjsww"] {
+            for mut row in [json!({}), enemy_stats()] {
+                row["hooks"] = json!([id]);
+                let data = json!({"version":"test","format":2,"defs":[],"stages":{},"effect":{},
+                    "wave":{id:row}});
+                check_enemy_stats(&data).unwrap();
+                let pack = Pack::from_table(data);
+                let err = pack.enemies().enemy(id, &Value::Null, &Value::Null, |_, _, _| None).unwrap_err();
+                assert_eq!(err, format!("unsupported enemy hook {id}"));
+            }
+        }
+    }
+
+    #[test]
+    fn enemy_base_stats_must_be_numeric_before_loading() {
+        let enemy = enemy_stats();
+        let load = |row: Value| {
+            let data = json!({"version":"test","format":2,"defs":[],"stages":{},"effect":{},
+                "wave":{"enemy_1043_zomsbr":row}});
+            check_enemy_stats(&data)
+        };
+        load(enemy.clone()).unwrap();
+        assert!(load(json!({"hooks":["enemy_1043_zomsbr"],"ability":{"key":"enemy_1043_zomsbr"}})).is_err());
+        for key in enemy.as_object().unwrap().keys() {
+            let mut broken = enemy.clone();
+            broken.as_object_mut().unwrap().remove(key);
+            let err = load(broken.clone()).unwrap_err();
+            assert!(err.contains("enemy_1043_zomsbr") && err.contains(key), "{err}");
+            broken[key] = json!("2000");
+            assert!(load(broken).is_err());
+        }
+    }
+
+    #[test]
+    fn cultivation_is_checked_before_reusing_a_loadout() {
+        let mut table = json!({"defs":[{}],"units":{"x":{"skills":[0],"defaultSkill":0,
+            "modules":[null],"defaultModule":null,"rows":[{"index":0}]}}});
+        let input = json!({"chessId":"x","potential":1});
+        let mut unit = input.clone();
+        unit["cultivate"] = json!(3);
+        let missing = Pack::from_table(table.clone());
+        let default = missing.chess_row(&input).unwrap();
+        let null = missing.chess_row(&json!({"chessId":"x","potential":1,"cultivate":null})).unwrap();
+        assert!(Arc::ptr_eq(&default, &null));
+        let err = missing.chess_row(&unit).unwrap_err();
+        assert!(err.contains("cultivate") && err.contains("x") && err.contains("3"), "{err}");
+        table["cultivate"] = json!(vec![json!({"atk":1,"def":1,"hp":1}); 5]);
+        let pack = Pack::from_table(table.clone());
+        pack.chess_row(&unit).unwrap();
+        for bad in [json!(-1), json!(4), json!("3"), json!(1.5)] {
+            let mut invalid = unit.clone();
+            invalid["cultivate"] = bad;
+            assert!(pack.chess_row(&invalid).is_err());
+        }
+        for key in ["hp", "atk", "def"] {
+            let mut t = table.clone();
+            t["cultivate"][3][key] = json!(0);
+            assert!(Pack::from_table(t).chess_row(&unit).unwrap_err().contains(key));
+        }
+        table["units"]["x"]["rows"][0]["noCultivate"] = json!(true);
+        table["cultivate"] = Value::Null;
+        unit["cultivate"] = json!("unused");
+        Pack::from_table(table).chess_row(&unit).unwrap();
+    }
+
+    #[test]
+    fn each_wave_using_the_beast_needs_its_own_block_volume() {
+        let pack = Pack::from_table(json!({"version":"test","defs":[{}],"effect":{"a":{}},
+            "units":{},"wave":{},"stages":{},"tokenDefaults":{},
+            "bossBranches":{"normal":{},"solo":{},"other":{}}}));
+        let beast = "enemy_2124_dyjsfg";
+        let spawn = json!({"key":beast});
+        let mut raw = json!({"config":{"version":{"id":"test"}},"chess":{},"enemies":{},
+            "stages":{},"tokens":{},"waves":{"normal":{"spawns":[spawn]},"solo":{"spawns":[spawn]},
+            "other":{"spawns":[{"key":"enemy_other"}]}}});
+        raw["waves"]["normal"]["overrides"][beast]["stats"]["blockCnt"] = json!(2);
+        let err = pack.check_waves(&raw).unwrap_err();
+        assert!(err.contains("solo") && err.contains(beast) && err.contains("blockCnt"), "{err}");
+        raw["waves"]["solo"] = json!({"branches":{"phase":[[spawn]]}});
+        assert!(pack.check_waves(&raw).is_err());
+        raw["waves"]["solo"]["overrides"][beast]["stats"]["blockCnt"] = json!(2);
+        pack.check_waves(&raw).unwrap();
+    }
+
+    #[test]
+    fn null_and_omitted_selections_use_the_same_defaults() {
+        let pack = Pack::from_table(json!({"units":{"x":{"skills":[1,0],"defaultSkill":1,
+            "modules":["a","b"],"defaultModule":"a","rows":(0..24).map(|i| json!({"index":i})).collect::<Vec<_>>()}}}));
+        let mut u = json!({"chessId":"x"});
+        assert_eq!(pack.row(&u).unwrap()["index"], 5);
+        u["skillIndex"] = Value::Null;
+        u["moduleId"] = Value::Null;
+        assert_eq!(pack.row(&u).unwrap()["index"], 5);
+        u["skillIndex"] = json!(0);
+        assert_eq!(pack.row(&u).unwrap()["index"], 17);
+        u["moduleId"] = json!("b");
+        assert_eq!(pack.row(&u).unwrap()["index"], 23);
+        for (key, values) in [
+            ("skillIndex", vec![json!(9), json!(-1), json!("error")]),
+            ("moduleId", vec![json!("missing"), json!(1)]),
+        ] {
+            for bad in values {
+                let mut bad_unit = u.clone();
+                bad_unit[key] = bad;
+                let err = pack.row(&bad_unit).unwrap_err();
+                let choices = if key == "skillIndex" { "[1,0]" } else { r#"["a","b"]"# };
+                assert!(err.contains("x") && err.contains(key) && err.contains(choices)
+                    && err.contains(&bad_unit[key].to_string()), "{err}");
+            }
+        }
+    }
+
+    #[test]
     fn every_unit_needs_an_attack_record_for_its_default_mode_and_its_skill() {
         let check = |unit: &str, skill: Value, windup: Value| {
             check_attack_records(&json!({"charId": unit, "skill": {"id": skill}, "attackWindup": windup}))
         };
-        let records = json!({"default": {"T": 1}, "skills": {"s1": "default", "s2": null}});
+        let records = json!({"default": {"T": 1, "wait": 0, "mas": 1}, "skills": {"s1": "default", "s2": null}});
         check("char_a", json!("s1"), records.clone()).unwrap();
         check("char_a", json!("s2"), records.clone()).unwrap();
         assert!(check("char_a", json!("s3"), records).unwrap_err().contains("s3 of char_a"));
@@ -656,8 +1135,7 @@ mod tests {
             "stages":{}, "tokens":{}, "waves":{}
         });
         pack.check_tables(&tables).unwrap();
-        check_timings(&table).unwrap();
-        assert_eq!(gaps(&table).len(), OPTIONAL_TIMINGS.len());
+        assert!(check_timings(&table).unwrap_err().contains("projectile"));
         // A value of the wrong shape counts as missing, like the value itself.
         for (path, broken, what) in [
             ("/attackWindup", Value::Null, "wind-up"),
@@ -671,12 +1149,15 @@ mod tests {
         }
         let gaps_with = |group: Value, begin: Value, layers: Value, passive: Value, enemy: Value| {
             let mut data = table.clone();
+            if group == 1 {
+                data["defs"][0]["attackWindup"]["default"]["projectile"] = json!("bolt");
+            }
             data["defs"][0]["attackWindup"]["default"]["group"] = group;
             data["defs"][0]["skill"]["beginAnim"] = begin;
             data["defs"][0]["skill"]["layers"] = layers;
             data["defs"][0]["passiveLayers"] = passive;
             data["wave"]["e"] = json!({"attackTiming": enemy});
-            gaps(&data).len()
+            REQUIRED_TIMINGS.iter().filter(|t| lacks(&data, t)).count()
         };
         let layer =
             json!([{"attribute":"ATK","layer":"ADDITION","key":"atk","component":"A","part":"1"}]);
@@ -692,7 +1173,7 @@ mod tests {
         );
         assert_eq!(
             gaps_with(json!(0), json!({}), json!([{}]), json!(true), json!({})),
-            OPTIONAL_TIMINGS.len()
+            6
         );
         pack.table["units"]["x"] = Value::Null;
         assert!(
@@ -700,6 +1181,9 @@ mod tests {
                 .unwrap_err()
                 .contains("missing x")
         );
+        pack.table["units"]["x"] = json!({});
+        pack.effects = Arc::new(json!({"equipment": {"gear": {"isGolden": false}, "bare": {}}}));
+        assert!(pack.check_tables(&tables).unwrap_err().contains("isGolden for bare"));
         pack.table["version"] = json!("wrong");
         assert!(pack.check_tables(&tables).unwrap_err().contains("version"));
         for n in [0, 7] {

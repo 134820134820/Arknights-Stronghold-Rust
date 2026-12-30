@@ -1,12 +1,17 @@
+use super::helpers::{attack_event_pending, observe_attack_state};
 use super::*;
-use simcore_engine::engine::{DamageEvent};
+use simcore_engine::engine::{EnemyShotTarget, NoTarget};
+use simcore_model::{clip::playback_scale, projectile_flight::flight};
 use std::{cell::Cell, rc::Rc};
-#[derive(Clone, Debug)]
+
+const CLIP: f64 = 3.;
+const COLLIDER: f64 = 3.;
+
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Params {
     n: usize,
     interval: f64,
     radius: f64,
-    bound: f64,
 }
 pub(super) fn read(input: AbilityInput<'_>) -> Params {
     Params {
@@ -15,79 +20,83 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
             .floor()
             .clamp(1., 100.) as usize,
         interval: input.talent_or("Attack.attack@hit_interval", 0.3),
-        radius: input.talent_or("Attack.attack@projectile_range", 0.5),
-        bound: input.talent_or("Attack.attack@offset_bound", 3.).max(0.),
+        radius: COLLIDER * input.talent_or("Attack.attack@projectile_range", 0.5),
     }
 }
 #[derive(Debug, Clone)]
 struct Aim {
-    target: usize,
+    target: (usize, u32),
     last: Rc<Cell<(f64, f64)>>,
 }
 pub(super) const HOOKS: Hooks = Hooks {
     attack_profile: Some(|_, _| EnemyAttackProfile {
         block_free: true,
+        no_target: NoTarget::FireAtTile,
         ..Default::default()
     }),
-    prepare_strike: Some(|b, i, _, targets, p| {
-        p.defer_hit = true;
+    lock_targets: Some(|b, i, _, targets| {
         if let Some(&target) = targets.first() {
-            let last = Rc::new(Cell::new(b.actors()[target].position()));
-            b.actor_mut(i).content_mut().insert(Aim { target, last });
+            let t = &b.actors()[target];
+            let (row, col) = t.tile();
+            let aim = Aim { target: (target, t.deployment()), last: Rc::new(Cell::new((col as f64, row as f64))) };
+            b.actor_mut(i).content_mut().insert(aim);
         }
     }),
-    after_attack: Some(|b, i, a, _| {
+    prepare_strike: Some(|_, _, _, _, p| p.defer_hit = true),
+    after_attack: Some(|b, i, a, _, attack| {
         let Some(aim) = b.actors()[i].content().get::<Aim>().cloned() else {
             return;
         };
-        let p = a.config::<Params>().unwrap();
-        let in_play = b.actors()[i]
-            .buffs()
-            .iter()
-            .any(|f| f.key == "inPlay" || f.flags["inPlay"] == true);
-        for n in 0..p.n {
+        let Params { n, interval, radius } = *a.config::<Params>().unwrap();
+        let e = &b.actors()[i];
+        let started = b.time();
+        let gap = interval * playback_scale(CLIP, None, Some(1.), e.interval(), e.slow_down());
+        throw(b, i, &aim, radius, attack);
+        for k in 1..n {
             let aim = aim.clone();
-            let (r, bound) = (if in_play { p.radius } else { 1.5 }, p.bound);
-            let fire = move |b: &mut Battle| {
-                let target = aim.target;
-                if b.actors()[target].is_alive() {
-                    aim.last.set(b.actors()[target].position());
+            b.after_effect(k as f64 * gap, false, move |b| {
+                if attack_event_pending(&b.actors()[i], b.time(), started) {
+                    throw(b, i, &aim, radius, attack);
                 }
-                let (mut x, mut y) = aim.last.get();
-                let mut primary = None;
-                if in_play {
-                    x += (b.rng_draw() * 2. - 1.) * bound;
-                    y += (b.rng_draw() * 2. - 1.) * bound;
-                } else if b.enemy_can_target(i, target, true) {
-                    stone(b, i, target, false);
-                    primary = Some(target);
-                }
-                let area: Vec<_> = (0..b.actors().len())
-                    .filter(|&j| {
-                        Some(j) != primary
-                            && b.enemy_area_selectable(i, j)
-                            && b.actors()[j].overlaps_circle(x, y, r)
-                    })
-                    .collect();
-                for j in area {
-                    stone(b, i, j, true);
-                }
-            };
-            if n == 0 || p.interval <= 0. {
-                fire(b);
-            } else {
-                b.after_effect(n as f64 * p.interval, false, fire);
-            }
+            });
         }
+    }),
+    tick_hidden: true,
+    tick: Some(|b, i, _| {
+        let now = b.time();
+        observe_attack_state(b.actor_mut(i), now);
     }),
     ..Hooks::EMPTY
 };
-fn stone(b: &mut Battle, i: usize, j: usize, splash: bool) {
-    let mut dmg = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack());
-    dmg.is_attack = true;
-    if splash {
-        dmg.off_target = true;
-    }
+
+/// One stone at the target, or at the place it was last seen when it is gone. It strikes where it lands.
+fn throw(b: &mut Battle, i: usize, aim: &Aim, radius: f64, attack: AttackCast) {
+    let (target, deployment) = aim.target;
+    let t = &b.actors()[target];
+    let shot = if t.is_alive() && t.deployment() == deployment {
+        aim.last.set(t.position());
+        EnemyShotTarget::Homing(target)
+    } else {
+        let (x, y) = aim.last.get();
+        EnemyShotTarget::Point(x, y)
+    };
+    let bolt = b.payload(i);
+    b.enemy_projectile(i, shot, flight("projectile_enemy_mnctpt").speed, true, move |b, reached, x, y| {
+        let primary = reached.filter(|&j| b.enemy_can_target(i, j, true));
+        if let Some(j) = primary {
+            stone(b, bolt, j, attack, false);
+        }
+        let area: Vec<_> = (0..b.actors().len())
+            .filter(|&j| Some(j) != primary && b.enemy_area_selectable(i, j) && b.actors()[j].overlaps_circle(x, y, radius))
+            .collect();
+        for j in area {
+            stone(b, bolt, j, attack, true);
+        }
+    });
+}
+fn stone(b: &mut Battle, bolt: simcore_engine::engine::Payload, j: usize, attack: AttackCast, splash: bool) {
+    let mut dmg = attack.bind(bolt.hit(b, DamageType::Phys, bolt.attack(b), DamagePath::Ranged, AttackType::Normal));
+    dmg.off_target = splash;
     dmg.tags.push("catapult:stone");
     b.deal_damage(j, dmg);
 }

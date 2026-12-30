@@ -1,8 +1,11 @@
+use simcore_engine::engine::{First, Schedule};
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    AttackType, Battle, Calculation, DamageCancellation, DamageEvent,
+    AttackType, Battle, DamageEvent, EnemyShotTarget,
 };
+use simcore_model::projectile_flight::flight;
 use std::rc::Rc;
 
 pub(super) const SKILLS: &[&str] = &["skchr_hbound_1", "skchr_hbound_2"];
@@ -39,13 +42,6 @@ struct Zones(Vec<Zone>);
 #[derive(Debug, Default)]
 struct ZoneCount {
     serial: u32,
-    active: u32,
-}
-
-#[derive(Debug)]
-struct MissRoll {
-    volley: Option<u32>,
-    miss: bool,
 }
 
 pub(super) fn configure(
@@ -89,28 +85,24 @@ fn enemies(battle: &Battle, zone: Zone) -> Vec<usize> {
 }
 
 fn throw_zone(battle: &mut Battle, i: usize, config: Hbound) {
-    let dt = battle.dt();
+    let (x, y) = super::char_4151_tinman::flask_target(battle, i);
     let owner = &battle.actors()[i];
-    let attack = owner.attack();
-    let (x, y) = battle
-        .current_range_targets(i, false, true, None, 1)
-        .first()
-        .map_or_else(
-            || match owner.dir.as_str() {
-                "UP" => (owner.x, owner.y + 1.),
-                "DOWN" => (owner.x, owner.y - 1.),
-                "LEFT" => (owner.x - 1., owner.y),
-                _ => (owner.x + 1., owner.y),
-            },
-            |&target| battle.actors()[target].position(),
-        );
+    let (attack, from) = (owner.attack(), owner.position());
     let count = battle
         .actor_mut(i)
         .content_mut()
         .get_or_default::<ZoneCount>();
     count.serial += 1;
-    count.active += 1;
     let serial = count.serial;
+    super::tier1::throw_alchemy_unit(battle);
+    let speed = flight(if config.heavy_skill { "projectile_chr_hbound_s2" } else { "projectile_chr_hbound_s1" }).speed;
+    battle.projectile_from(i, from, EnemyShotTarget::Point(x, y), speed, true, move |battle, _, _, _| {
+        land(battle, i, serial, (x, y), config, attack);
+    });
+}
+
+fn land(battle: &mut Battle, i: usize, serial: u32, (x, y): (f64, f64), config: Hbound, attack: f64) {
+    let dt = battle.dt();
     let zone = Zone {
         owner: i,
         serial,
@@ -127,12 +119,12 @@ fn throw_zone(battle: &mut Battle, i: usize, config: Hbound) {
     let until = zone.until;
     struct Exposure {
         target: usize,
-        normal: f64,
-        heavy: Option<f64>,
-        check_mass: f64,
+        normal: Schedule,
+        heavy: Option<Schedule>,
+        check_mass: Schedule,
     }
     let mut timers: Vec<Exposure> = Vec::new();
-    battle.every_effect(dt, true, move |battle| {
+    battle.schedule_periodic(Cadence::immediate(dt), None, move |battle| {
         let now = battle.time();
         if now > until + 1e-9 {
             return false;
@@ -144,9 +136,9 @@ fn throw_zone(battle: &mut Battle, i: usize, config: Hbound) {
             if !timers.iter().any(|clock| clock.target == target) {
                 timers.push(Exposure {
                     target,
-                    normal: now + battle.rng_draw(),
+                    normal: Cadence::new(config.interval, First::After(battle.rng_draw())).starting(now),
                     heavy: None,
-                    check_mass: now,
+                    check_mass: Cadence::immediate(0.1).starting(now),
                 });
             }
         }
@@ -154,22 +146,22 @@ fn throw_zone(battle: &mut Battle, i: usize, config: Hbound) {
             let target = clock.target;
             // The weight is checked on entry and every 0.1 s. Dropping
             // below the threshold ends only the derived heavy_damage buff.
-            if config.heavy_skill && now + 1e-9 >= clock.check_mass {
-                clock.check_mass += 0.1;
+            if config.heavy_skill && clock.check_mass.due(now) {
                 if battle.actors()[target].mass() >= config.heavy_at {
-                    clock.heavy.get_or_insert_with(|| now + battle.rng_draw());
+                    clock.heavy.get_or_insert_with(|| Cadence::new(config.interval, First::After(battle.rng_draw())).starting(now));
                 } else {
                     clock.heavy = None;
                 }
             }
-            let mut pulse = |next: &mut f64, scale: f64| {
-                if now + 1e-9 < *next || !battle.actors()[target].alive {
+            let mut pulse = |next: &mut Schedule, scale: f64| {
+                if !next.due(now) || !battle.actors()[target].alive {
                     return;
                 }
-                *next += config.interval;
-                let mut hit = DamageEvent::sourceless(DamageType::Arts, attack * scale, Some(i), Some(i));
-                hit.attack_type = AttackType::Buff;
-                hit.calculation = Calculation::Precomputed;
+                let mut hit = DamageEvent::classified_sourceless(
+                    DamageType::Arts, attack * scale, Some(i), Some(i),
+                    DamagePath::NotApplicable,
+                    AttackType::Buff,
+                );
                 hit.is_skill = true;
                 hit.tags = vec!["dot", "zone"];
                 battle.deal_damage(target, hit);
@@ -203,29 +195,19 @@ fn throw_zone(battle: &mut Battle, i: usize, config: Hbound) {
             .get_or_default::<Zones>()
             .0
             .retain(|z| (z.owner, z.serial) != (i, serial));
-        battle
-            .actor_mut(i)
-            .content_mut()
-            .get_or_default::<ZoneCount>()
-            .active -= 1;
+        super::tier1::end_alchemy_unit(battle);
     });
 }
 
-fn zone_miss(battle: &mut Battle, _: usize, hit: &mut DamageEvent) {
-    let Some(source) = hit
-        .source
-        .filter(|_| hit.is_attack && matches!(hit.kind, DamageType::Phys | DamageType::Arts))
-    else {
-        return;
-    };
+fn zone_miss(battle: &Battle, source: usize, _: DamageType) -> f64 {
     let enemy = &battle.actors()[source];
-    if !enemy.is_enemy() || enemy.is_flying() {
-        return;
+    if enemy.is_flying() {
+        return 0.;
     }
     let Some(zones) = battle.content().get::<Zones>() else {
-        return;
+        return 0.;
     };
-    let cut = zones
+    zones
         .0
         .iter()
         .filter_map(|zone| {
@@ -240,29 +222,7 @@ fn zone_miss(battle: &mut Battle, _: usize, hit: &mut DamageEvent) {
                     }
                 })
         })
-        .fold(0., f64::max);
-    if cut <= 0. {
-        return;
-    }
-
-    // All targets of the same enemy attack share one roll.
-    let prior = enemy
-        .content()
-        .get::<MissRoll>()
-        .filter(|roll| roll.volley == hit.source_attack);
-    let miss = if let Some(roll) = prior {
-        roll.miss
-    } else {
-        let miss = battle.rng_draw() < cut;
-        battle.actor_mut(source).content_mut().insert(MissRoll {
-            volley: hit.source_attack,
-            miss,
-        });
-        miss
-    };
-    if miss {
-        hit.cancel_for(DamageCancellation::Miss);
-    }
+        .fold(0., f64::max)
 }
 
 fn install_hbound(battle: &mut Battle, unit: usize) {
@@ -270,16 +230,15 @@ fn install_hbound(battle: &mut Battle, unit: usize) {
     // One listener serves the whole field and remains after the caster leaves.
     if battle.content().get::<Zones>().is_none() {
         battle.content_mut().insert(Zones::default());
-        battle.hooks_mut().on_damage_hit.on(300, false, zone_miss);
+        battle.lower_accuracy(zone_miss);
     }
-    super::tier1::sp_time_bonus(battle, unit, config.sp, |b, i| {
-        b.actors()[i]
-            .content()
-            .get::<ZoneCount>()
-            .is_some_and(|count| count.active > 0)
-    });
+    super::tier1::sp_time_bonus(battle, unit, config.sp, |b, _| super::tier1::alchemy_unit_out(b));
     let h = battle.hooks_mut();
-    // The zone is aimed when the cast fires.
+    h.on_skill_open.on_owned(unit, 0, false, |battle, i, _| {
+        if battle.hook_owner() == Some(i) {
+            super::char_4151_tinman::aim_flask(battle, i);
+        }
+    });
     h.on_skill_spell.on_owned(unit, 0, false, |battle, i, _| {
         if battle.hook_owner() == Some(i) {
             let config = *battle.actors()[i].unit_config::<Hbound>().unwrap();

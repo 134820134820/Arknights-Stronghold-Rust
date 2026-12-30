@@ -77,6 +77,11 @@ fn unload(battle: &mut Battle, carrier: usize) {
     }
 }
 
+fn cannot_disappear(actor: &Actor, now: f64) -> bool {
+    [Flag::Stun, Flag::Freeze, Flag::Sleep, Flag::Levitate].into_iter().any(|flag| actor.flag(flag))
+        || actor.palsying_until() > now
+}
+
 fn tick(battle: &mut Battle, carrier: usize, config: Params) {
     let actor = battle.actor_mut(carrier);
     let Some(state) = actor.content_mut().get_mut::<Manifest>() else {
@@ -92,7 +97,12 @@ fn tick(battle: &mut Battle, carrier: usize, config: Params) {
         && !actor.flag(Flag::Sleep)
         && !actor.flag(Flag::Levitate);
     if can_pick_up {
-        for i in 0..battle.actors().len() {
+        let now = battle.time();
+        let mut candidates: Vec<usize> = (0..battle.actors().len()).filter(|&i| battle.actors()[i].is_enemy()).collect();
+        if config.camel {
+            candidates.sort_by(|&p, &q| super::helpers::by_hatred(battle, p, q));
+        }
+        for i in candidates {
             if passengers.len() >= config.seats {
                 break;
             }
@@ -103,6 +113,7 @@ fn tick(battle: &mut Battle, carrier: usize, config: Params) {
             let (px, py) = candidate.position();
             if !candidate.is_alive()
                 || candidate.is_hidden()
+                || cannot_disappear(candidate, now)
                 || candidate.is_boss()
                 || definition.rank == "BOSS"
                 || definition.flying

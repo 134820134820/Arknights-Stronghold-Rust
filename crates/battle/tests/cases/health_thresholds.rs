@@ -1,7 +1,7 @@
 use crate::health_field::{held, setup, silent_to, step, with_mon3tr};
 use crate::support;
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 #[test]
@@ -48,7 +48,7 @@ fn hp_fear_triggers_once_without_a_hit() {
         assert!(held(&b, e, "ab:fearRun"), "{foe}");
         step(&mut b, 155);
         assert!(!held(&b, e, "ab:fearRun"));
-        b.deal_damage(e, DamageEvent::new(None, DamageType::True, 1.));
+        b.deal_damage(e, crate::support::ordinary_damage(None, DamageType::True, 1.));
         step(&mut b, 2);
         assert!(!held(&b, e, "ab:fearRun"));
     }
@@ -91,7 +91,7 @@ fn mon3tr_half_hp_blast_only_once_without_hits() {
     silent_to(&mut b, m, 0.48);
     step(&mut b, 2);
     assert_eq!(b.content().get::<usize>(), Some(&1));
-    b.deal_damage(m, DamageEvent::new(None, DamageType::True, 1.));
+    b.deal_damage(m, crate::support::ordinary_damage(None, DamageType::True, 1.));
     step(&mut b, 2);
     assert_eq!(b.content().get::<usize>(), Some(&1));
 }
@@ -100,7 +100,7 @@ fn half_threshold(foe: &str, key: &str) {
     let (mut b, e) = setup("chess_char_1_16_a", 0, None, foe);
     if foe == "enemy_10081_mpplai" {
         for _ in 0..4 {
-            b.deal_damage(e, DamageEvent::new(Some(0), DamageType::Phys, 10.));
+            b.deal_damage(e, crate::support::ordinary_damage(Some(0), DamageType::Phys, 10.));
         }
         step(&mut b, 100);
         assert!(held(&b, e, "ab:form"));
@@ -245,7 +245,7 @@ fn beast_keeps_its_last_resistance_until_the_next_poll() {
     let (mut b, e) = setup("chess_char_1_16_a", 0, None, "enemy_2124_dyjsfg");
     let damage = |b: &mut Battle| {
         let before = b.actors()[e].hp();
-        b.deal_damage(e, DamageEvent::new(Some(0), DamageType::Arts, 1000.));
+        b.deal_damage(e, crate::support::ordinary_damage(Some(0), DamageType::Arts, 1000.));
         before - b.actors()[e].hp()
     };
     let moving = damage(&mut b);

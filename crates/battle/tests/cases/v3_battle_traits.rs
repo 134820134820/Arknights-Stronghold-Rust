@@ -3,7 +3,7 @@ use crate::support;
 use serde_json::{Value, json};
 use simcore::pack::Pack;
 use simcore_engine::engine::{
-    Attr, Battle, Buff, DamageEvent, DeathReason, RedeployCost, SkillActivation, StatusEvent,
+    Attr, Battle, Buff, DeathReason, RedeployCost, SkillActivation, StatusEvent,
 };
 use simcore_model::combat::{DamageType, Status};
 
@@ -97,7 +97,7 @@ fn regulation_v3_jack_and_aurora_resolve_damage_and_cold() {
         advance(&mut battle, 1.1);
         let target = enemies(&battle)[0];
         assert_eq!(battle.actors()[target].defense(), 500.);
-        let hit = DamageEvent::new(Some(0), DamageType::Phys, 700.);
+        let hit = crate::support::ordinary_damage(Some(0), DamageType::Phys, 700.);
         assert_eq!(battle.deal_damage(target, hit), 700.);
 
         let mut battle = build(pack, &spec(&format!("chess_char_3_07_{form}"), &[]), |_| {});
@@ -112,7 +112,7 @@ fn regulation_v3_jack_and_aurora_resolve_damage_and_cold() {
         };
         for &target in &targets[..2] {
             assert_eq!(cold(&battle, target), None);
-            let hit = DamageEvent::new(Some(0), DamageType::True, 100.);
+            let hit = crate::support::ordinary_damage(Some(0), DamageType::True, 100.);
             assert_eq!(battle.deal_damage(target, hit), 100.);
             assert_eq!(cold(&battle, target), Some(duration));
         }
@@ -121,7 +121,7 @@ fn regulation_v3_jack_and_aurora_resolve_damage_and_cold() {
         assert!(remaining < duration);
         battle.deal_damage(
             targets[0],
-            DamageEvent::new(Some(0), DamageType::True, 100.),
+            crate::support::ordinary_damage(Some(0), DamageType::True, 100.),
         );
         assert_eq!(cold(&battle, targets[0]), Some(remaining));
     }
@@ -425,4 +425,87 @@ fn regulation_v3_kjerag_storm_and_gnosis_cold_freeze_until_the_later_cold_ends()
     let left = status_left(&battle, enemy, "freeze").unwrap();
     assert!((left - storm).abs() < 0.2, "storm pair freeze {left}");
     assert_eq!(status_left(&battle, enemy, "cold"), None);
+}
+
+#[derive(Debug, Default)]
+struct Casts {
+    successes: usize,
+    ends: Vec<bool>,
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn frncat_scratch_announces_only_a_successful_cast() {
+    let pack = support::pack();
+    for skill in [0, 1] {
+        let mut spec = spec("chess_char_1_05_a", &[("sargonShip", 0, true)]);
+        spec["players"][0]["units"][0]["items"] = json!(["chess_item_3_03_e_a"]);
+        spec["players"][0]["units"][0]["skillIndex"] = json!(skill);
+        let mut data = pack.resolve(&spec).unwrap();
+        data["effect"] = pack.effects().clone();
+        data["unit"]["units"][0][0]["definition"]["bonds"] = json!(["sargonShip"]);
+        let mut battle = support::build(&spec, &data).unwrap();
+        battle.hooks_mut().on_skill_start.on(0, false, |b, _, _| {
+            b.content_mut().get_or_default::<Casts>().successes += 1;
+        });
+        battle.hooks_mut().on_skill_end.on(0, false, |b, _, emits| {
+            b.content_mut().get_or_default::<Casts>().ends.push(emits);
+        });
+        advance(&mut battle, 2.);
+        battle.add_skill_charge(0);
+        let until = battle.time() + 40.;
+        let mut sargon = 0;
+        while battle.time() < until {
+            support::step(&mut battle).unwrap();
+            let buffs = battle.actors()[0].buffs();
+            sargon = sargon.max(buffs.iter().filter(|b| b.key.starts_with("bond:sargon")).count());
+        }
+        if skill == 1 {
+            battle.stop_skill(0);
+        }
+        let casts = battle.content().get::<Casts>().unwrap();
+        assert!(casts.successes > 0 && !casts.ends.is_empty(), "skill {skill}: {casts:?}");
+        assert!(sargon > 0, "skill {skill}: no 萨尔贡 stack");
+        let ordinary = skill == 1;
+        assert!(casts.ends.iter().all(|&emits| emits == ordinary), "skill {skill}: {casts:?}");
+        let blade = battle.actors()[0].buffs().iter().any(|b| b.key.ends_with(":stacks"));
+        assert_eq!(blade, ordinary, "skill {skill}: 炎国短刀");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn gnosis_second_skill_chills_before_it_hits() {
+    let pack = support::pack();
+    for (charged, cold_before, scale) in [(false, false, 1.27), (true, false, 1.54), (true, true, 1.54)] {
+        let mut spec = spec("chess_char_4_09_b", &[]);
+        spec["players"][0]["units"][0]["potential"] = json!(6);
+        spec["spawns"][0]["count"] = json!(1);
+        let mut battle = build(pack, &spec, |_| {});
+        let mut hold = Buff::new("test:hold", Value::Null);
+        hold.persist = true;
+        hold.flags = json!({"disarm": true, "noSp": true});
+        battle.actor_mut(0).put(hold);
+        advance(&mut battle, 1.1);
+        let enemy = enemies(&battle)[0];
+        assert!(battle.apply_status(None, enemy, StatusEvent::new(Status::Stun, 999.)));
+        if cold_before {
+            assert!(battle.status(0, enemy, Status::Cold, 10.));
+        }
+        if charged {
+            battle.add_skill_charge(0);
+        }
+        let before = battle.actors()[enemy].hp();
+        cast(&mut battle, 0);
+        support::step(&mut battle).unwrap();
+        let hit = before - battle.actors()[enemy].hp();
+        let base = battle.actors()[0].attack() * 1.6;
+        assert!(
+            (hit / base - scale).abs() < 1e-6,
+            "charged={charged} cold_before={cold_before}: {}",
+            hit / base
+        );
+        assert_eq!(status_left(&battle, enemy, "freeze").is_some(), charged);
+        assert_eq!(status_left(&battle, enemy, "cold").is_some(), !charged);
+    }
 }

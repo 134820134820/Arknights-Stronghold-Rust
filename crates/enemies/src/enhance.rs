@@ -34,7 +34,7 @@ pub(super) fn read(a: AbilityInput<'_>) -> Params {
 
 #[derive(Debug, Default)]
 struct Charge {
-    elapsed: f64,
+    elapsed: Beat,
     spent: u32,
 }
 
@@ -60,11 +60,9 @@ fn tick(b: &mut Battle, i: usize, p: &Params) {
     let e = b.actor_mut(i);
     tick_skill(e, SKILL, 0.);
     let c = e.content_mut().get_or_default::<Charge>();
-    c.elapsed += dt;
-    if c.elapsed < p.interval - 1e-9 {
+    if !c.elapsed.advance(dt, Cadence::delayed(p.interval)) {
         return;
     }
-    c.elapsed -= p.interval;
     let spent = c.spent;
     if spent >= p.casts || !e.can_cast_enemy_skill(now, false) || !skill_ready(e, SKILL) {
         return;

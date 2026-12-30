@@ -28,7 +28,7 @@
 // passenger. Shells already in flight
 // can still land after the cannon dies.
 use super::*;
-use simcore_engine::engine::{AttackType, EnemyShotTarget};
+use simcore_engine::engine::{AttackType, EnemyShotTarget, Payload};
 use simcore_model::math::hypot;
 use std::{cell::Cell, rc::Rc};
 
@@ -116,7 +116,7 @@ fn spawn(b: &mut Battle, i: usize, ability: &EnemyAbility) {
     // at least one HP. A subsequent hit checks that
     // floor before changing HP and starts the death
     // sequence. Damage-sharing reservations take precedence.
-    b.hooks_mut().on_hp_damage.on_owned(i, -1000, false, |b, target, _, hp| {
+    b.hooks_mut().on_hp_damage.to_unit(i, -1000, false, |b, target, _, hp| {
         if b.hook_owner() != Some(target) || !(hp.amount > 0.) {
             return;
         }
@@ -172,12 +172,9 @@ fn tick(b: &mut Battle, i: usize, ability: &EnemyAbility) {
     }
     let cannon = &b.actors()[i];
     let dying = cannon.content().get::<Cannon>().is_some_and(|c| c.dying);
-    // Stun prevents firing but the cannon keeps
-    // loading passengers and charging SP. Freeze,
-    // cold, silence and levitation cannot affect
-    // it. During the death sequence the cannon stops
+    // During the death sequence the cannon stops
     // charging and searching for new passengers.
-    let stunned = cannon.flag(Flag::Stun) || cannon.is_born();
+    let born = cannon.is_born();
     if !dying {
         board(b, i);
         let full = {
@@ -185,7 +182,7 @@ fn tick(b: &mut Battle, i: usize, ability: &EnemyAbility) {
             cannon.sp = (cannon.sp + p.sp_recovery * dt).min(p.sp_cost);
             cannon.sp + 1e-9 >= p.sp_cost
         };
-        if full && !stunned {
+        if full && !born {
             state(b, i).sp = 0.;
             fire(b, i);
         }
@@ -237,7 +234,7 @@ fn board(b: &mut Battle, i: usize) {
 
 fn fire(b: &mut Battle, i: usize) {
     let Some(&p) = b.actors()[i].enemy_ability().and_then(|a| a.config::<Params>()) else { return };
-    let atk = b.actors()[i].attack();
+    let shell = b.payload(i);
     let passenger = state(b, i).aboard.take();
     let (lr, lc) = p.landing;
     let id = Rc::new(Cell::new(0));
@@ -247,7 +244,7 @@ fn fire(b: &mut Battle, i: usize) {
         EnemyShotTarget::Point(f64::from(lc), f64::from(lr)),
         SHOT_SPEED,
         true,
-        move |b, _, x, y| land(b, i, own.get(), atk, (x, y)),
+        move |b, _, x, y| land(b, i, own.get(), shell, (x, y)),
     );
     id.set(shot);
     state(b, i).flights.push(Flight { shot, passenger });
@@ -259,7 +256,7 @@ fn take_flight(b: &mut Battle, i: usize, shot: u64) -> Option<Flight> {
     Some(flights.remove(at))
 }
 
-fn land(b: &mut Battle, i: usize, shot: u64, atk: f64, (x, y): (f64, f64)) {
+fn land(b: &mut Battle, i: usize, shot: u64, shell: Payload, (x, y): (f64, f64)) {
     let flight = take_flight(b, i, shot);
     let (row, col) = (y.round() as i32, x.round() as i32);
     let targets: Vec<usize> = (0..b.actors().len())
@@ -278,8 +275,7 @@ fn land(b: &mut Battle, i: usize, shot: u64, atk: f64, (x, y): (f64, f64)) {
         })
         .collect();
     for j in targets {
-        let mut d = DamageEvent::new(Some(i), DamageType::Phys, atk);
-        d.attack_type = AttackType::Normal;
+        let mut d = shell.hit(b, DamageType::Phys, shell.attack(b), DamagePath::Ranged, AttackType::Normal);
         d.is_skill = true;
         d.tags = vec!["enemyAbility", "saltCannon"];
         b.deal_damage(j, d);

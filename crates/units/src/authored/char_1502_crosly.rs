@@ -1,16 +1,14 @@
+use simcore_engine::engine::Cadence;
 use super::char_250_phatom::no_operator_beside;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageCancellation, DamageEvent, Flag};
+use simcore_engine::engine::{Battle, Buff, CANCELLED, DamageEvent, Flag};
 use std::collections::BTreeMap;
 
 const S1: &str = "skchr_crosly_1";
 const S2: &str = "skchr_crosly_2";
 const S3: &str = "skchr_crosly_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
-// Runs after the miss rolls of Raidian (300) and Ascalon (290),
-// before the enemies' own on-hit effects (200).
-const MISS_PRIORITY: i32 = 280;
 const SMOKE: &[[i32; 2]] = &[
     [1, -1],
     [1, 0],
@@ -68,10 +66,7 @@ struct State {
 }
 
 #[derive(Debug)]
-struct SmokeRoll {
-    attack: u32,
-    miss: bool,
-}
+struct Smoking;
 
 pub(super) fn configure(
     unit: &mut UnitContent,
@@ -121,66 +116,32 @@ pub(super) fn configure(
     Ok(())
 }
 
-// Smoke: a miss chance and a damage cut. All hits of one enemy volley share a single miss roll.
-fn smoke_hit(b: &mut Battle, _: usize, d: &mut DamageEvent) {
-    let Some(enemy) = d.source.filter(|_| {
-        d.is_attack && !d.cancel && matches!(d.kind, DamageType::Phys | DamageType::Arts)
-    }) else {
-        return;
-    };
-    let e = &b.actors()[enemy];
-    if !e.is_enemy() || e.is_flying() {
-        return;
-    }
-    let previous = d.source_attack.and_then(|attack| {
-        e.content()
-            .get::<SmokeRoll>()
-            .filter(|roll| roll.attack == attack)
-    });
-    let miss = if let Some(roll) = previous {
-        roll.miss
-    } else {
-        let mut cut = 0.;
-        if !e.flag(Flag::Untargetable) && !e.flag(Flag::Sleep) && !e.stealthed() {
-            // Every 弑君者 on the field counts, including one that joined in mid-battle.
-            for i in 0..b.actors().len() {
-                let unit = &b.actors()[i];
-                let Some(c) = unit
-                    .unit_config::<Crosly>()
-                    .filter(|_| unit.alive && !unit.hidden && unit.active)
-                else {
-                    continue;
-                };
-                let id = unit.skill_definition().map(|s| s.id.as_str());
-                let mut chance = if d.kind == DamageType::Arts {
-                    c.arts_cut
-                } else {
-                    c.phys_cut
-                };
-                if id == Some(S2) {
-                    chance *= c.cut_scale;
-                }
-                let smoke = if id == Some(S3) {
-                    c.wide_smoke()
-                } else {
-                    SMOKE
-                };
-                if chance > cut && b.inside_range(i, enemy, smoke) {
-                    cut = chance;
-                }
+fn smoke(b: &Battle, enemy: usize, kind: DamageType) -> f64 {
+    combined_miss(b.actors().iter().enumerate().filter(|&(i, _)| b.in_aura(i, "smoke", enemy)).filter_map(|(_, unit)| {
+        let c = unit.unit_config::<Crosly>()?;
+        let chance = if kind == DamageType::Arts { c.arts_cut } else { c.phys_cut };
+        let doubled = unit.skill_definition().is_some_and(|s| s.id == S2);
+        Some(if doubled { chance * c.cut_scale } else { chance })
+    }))
+}
+
+/// The smoke of each skill, an aura of the ground around her.
+fn spread_smoke(b: &mut Battle, i: usize) {
+    let unit = &b.actors()[i];
+    let on = unit.alive && !unit.hidden && unit.active;
+    let wide = unit.skill_definition().is_some_and(|s| s.id == S3);
+    b.aura_members(
+        i,
+        "smoke",
+        |b, j| {
+            let e = &b.actors()[j];
+            on && e.is_enemy() && e.alive && !e.hidden && {
+                let c = b.actors()[i].unit_config::<Crosly>().unwrap();
+                b.inside_range(i, j, if wide { c.wide_smoke() } else { SMOKE })
             }
-        }
-        let miss = cut > 0. && b.rng_draw() < cut.min(1.);
-        if let Some(attack) = d.source_attack {
-            b.actor_mut(enemy)
-                .content_mut()
-                .insert(SmokeRoll { attack, miss });
-        }
-        miss
-    };
-    if miss && d.cancel_for(DamageCancellation::Miss) {
-        b.stop_propagation();
-    }
+        },
+        |b, j| !b.actors()[j].is_flying() && !b.actors()[j].is_target_free(),
+    );
 }
 
 // ATK bonus while no operator stands beside her.
@@ -208,9 +169,16 @@ fn can_strike(a: &simcore_engine::engine::Actor) -> bool {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    // The smoke can affect any hit in the battle.
-    h.on_damage_hit.on(MISS_PRIORITY, false, smoke_hit);
-    // A new deployment forgets which enemies have hurt her; a 【移动】 does not.
+    h.install_unit.on(0, false, |b, i| {
+        if b.actors()[i].unit_config::<Crosly>().is_none() {
+            return;
+        }
+        b.hold_aura_on(i, Watch::ANYONE, move |b| spread_smoke(b, i));
+        if b.content().get::<Smoking>().is_none() {
+            b.content_mut().insert(Smoking);
+            b.lower_accuracy(smoke);
+        }
+    });
     h.on_deploy.on(10, false, |b, i, _| {
         if b.actors()[i].unit_config::<Crosly>().is_some() && !b.actors()[i].is_move_deployment() {
             b.actor_mut(i)
@@ -232,12 +200,11 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             lonely(b, i);
         }
     });
-    // Talent 2 works on ground enemies that have not hurt her since she was deployed.
-    h.on_damage_hit.on(0, false, |b, target, hit| {
+    h.on_damage_hit.from_kit::<Crosly>(0, false, |b, target, hit| {
         let Some(i) = hit.source.filter(|_| {
             hit.kind == DamageType::Phys
                 && b.actors()[target].is_enemy()
@@ -263,32 +230,34 @@ pub(super) fn install(h: &mut Hooks) {
                 return;
             };
             let a = &b.actors()[i];
+            // The stun itself must still originate from the module owner.
             if let Some(c) = a.unit_config::<Crosly>().filter(|c| c.fresh_stun > 0.)
-                && !a
-                    .content()
-                    .get::<State>()
-                    .is_some_and(|s| s.hurt_by.contains(&target))
+                && !b.ally_indices().any(|j| {
+                    let owner = &b.actors()[j];
+                    owner.alive && owner.content().get::<State>()
+                        .is_some_and(|s| s.hurt_by.contains(&target))
+                })
             {
                 status.duration *= (1. + c.fresh_stun).abs();
             }
         });
-    // Record which enemies have hurt her, and the S3 marks.
-    h.on_damage_taken.on(0, false, |b, target, hit, _| {
-        let Some(i) = hit.source.filter(|_| hit.kind != DamageType::Element) else {
-            return;
-        };
+    h.on_damage_landing.to_kit::<Crosly>(-1000, false, |b, target, hit, _| {
+        let Some(i) = hit.source else { return };
         if b.actors()[target].unit_config::<Crosly>().is_some()
             && b.actors()[i].is_enemy()
             && !hit
                 .tags
                 .iter()
-                .any(|tag| matches!(*tag, "dot" | "periodic" | "hpLoss"))
+                .any(|tag| matches!(*tag, "dot" | "periodic" | CANCELLED))
         {
             let state = b.actor_mut(target).content_mut().get_or_default::<State>();
             if !state.hurt_by.contains(&i) {
                 state.hurt_by.push(i);
             }
         }
+    });
+    h.on_damage_output.from_kit::<Crosly>(0, false, |b, target, hit, _| {
+        let Some(i) = hit.source else { return };
         let a = &b.actors()[i];
         if let Some(c) = a.unit_config::<Crosly>()
             && a.active
@@ -355,8 +324,7 @@ pub(super) fn install(h: &mut Hooks) {
                 .next_strike = next;
         }
     });
-    // S3 hits stun.
-    h.on_main_attack_hit.on(0, false, |b, i, target, hit| {
+    h.on_attack_buffs.on(0, false, |b, i, target, hit| {
         let a = &b.actors()[i];
         if let Some(c) = a
             .unit_config::<Crosly>()
@@ -367,33 +335,47 @@ pub(super) fn install(h: &mut Hooks) {
             b.status(i, target, Status::Stun, c.stun);
         }
     });
-    // S2 ends with a blast only when it runs out its full duration.
-    h.on_before_skill_cleanup.on(0, false, |b, i| {
+    h.on_skill_end.on(0, false, |b, i, _| {
         let dt = b.dt();
         let a = &b.actors()[i];
-        let Some(c) = a.unit_config::<Crosly>() else {
-            return;
-        };
-        // Only when S2 ran out its full duration, and only if she can act and is not disarmed.
-        if !a.skill_definition().is_some_and(|s| s.id == S2)
-            || !a
-                .content()
-                .get::<State>()
-                .is_some_and(|state| b.time() + dt + 1e-9 >= state.skill_ends)
-            || !can_strike(a)
-        {
+        if a.unit_config::<Crosly>().is_none() || !a.skill_definition().is_some_and(|s| s.id == S2) {
             return;
         }
-        let scale = c.blast;
-        for target in b.grid_targets_unsorted(i, SMOKE, true) {
-            if b.actors()[target].alive && scale > 0. {
-                let a = &b.actors()[i];
-                let amount = a.attack() * scale;
-                let mut hit = DamageEvent::new(Some(i), DamageType::Phys, amount);
-                hit.is_skill = true;
-                hit.tags = vec!["skill", "crosly:blast"];
-                b.deal_damage(target, hit);
+        let ran_out = a.content().get::<State>().is_some_and(|state| b.time() + dt + 1e-9 >= state.skill_ends);
+        if !ran_out || !can_strike(a) {
+            b.switch_attack_mode(i, 0);
+            return;
+        }
+        b.begin_finishing_action(i, blast);
+        let deployment = b.actors()[i].deployment();
+        b.schedule_periodic(Cadence::delayed(dt), Some(i), move |b| {
+            let a = &b.actors()[i];
+            if !a.is_alive() || a.deployment() != deployment {
+                return false;
             }
-        }
+            if a.in_attack_state(b.time()) {
+                return true;
+            }
+            b.switch_attack_mode(i, 0);
+            false
+        });
     });
+}
+
+fn blast(b: &mut Battle, i: usize) {
+    let scale = b.actors()[i].unit_config::<Crosly>().unwrap().blast;
+    for target in b.grid_targets_unsorted(i, SMOKE, true) {
+        if b.actors()[target].alive && scale > 0. {
+            let a = &b.actors()[i];
+            let amount = a.attack() * scale;
+            let mut hit = DamageEvent::classified(
+                Some(i), DamageType::Phys, amount,
+                DamagePath::Melee,
+                AttackType::Normal,
+            );
+            hit.is_skill = true;
+            hit.tags = vec!["skill", "crosly:blast"];
+            b.deal_damage(target, hit);
+        }
+    }
 }

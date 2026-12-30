@@ -34,7 +34,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             actor.put(buff);
         }
     }),
-    after_attack: Some(|battle, source, ability, _| {
+    after_attack: Some(|battle, source, ability, _, _| {
         let actor = battle.actor_mut(source);
         let state = actor.content_mut().get_or_default::<BladeState>();
         let count = ability.config::<Blades>().unwrap().count;

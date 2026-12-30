@@ -1,5 +1,4 @@
-//! 傀儡师 trait: a fatal hit swaps in the substitute, with a 1 s switching animation each way.
-use super::hooks::Hooks;
+use super::hooks::{Fatal, Hooks, fatal_order};
 use super::*;
 
 pub(super) const SWITCH: &str = "trait:dollSwitching";
@@ -9,9 +8,9 @@ const WINDOW: f64 = 1.0;
 struct EnteringDoll(bool);
 
 pub(super) fn install(hooks: &mut Hooks) {
-    hooks.on_fatal.on(-100, false, |b, i, _, _, prevented| {
-        if !*prevented {
-            *prevented = b.actors[i].has_doll_buff(SWITCH) || b.enter_doll(i);
+    hooks.on_fatal.on(fatal_order::TALENT, false, |b, i, _, _, outcome| {
+        if outcome.is_lethal() && b.enter_doll(i) {
+            *outcome = Fatal::Averted;
         }
     });
     hooks.on_before_status.on(0, false, |b, _, i, event| {
@@ -39,6 +38,29 @@ impl Actor {
 }
 
 impl Battle {
+    /// Switching form clears temporary effects and reapplies global buffs.
+    pub fn shed_effects(&mut self, i: usize, keep: &[&str]) {
+        let gone: Vec<_> = self.actors[i]
+            .buffs
+            .iter()
+            .filter(|b| {
+                (b.catalogue_status || !b.persist && b.left.is_finite())
+                    && !keep.contains(&b.key.as_str())
+                    && !b.key.starts_with("terrain:")
+            })
+            .map(|b| b.seq)
+            .collect();
+        for seq in gone {
+            self.actors[i].remove_by_seq(seq);
+        }
+        self.renew_global_buffs(i);
+    }
+
+    pub fn renew_global_buffs(&mut self, i: usize) {
+        self.grant_exit_sp(i);
+        self.on_global_buffs_renewed(i);
+    }
+
     fn start_doll_window(&mut self, i: usize) {
         if self.actors[i].active
             && self.actors[i]
@@ -49,12 +71,13 @@ impl Battle {
         {
             self.end_skill(i);
         }
+        self.shed_effects(i, &[SUBSTITUTE]);
         let unit = &mut self.actors[i];
-        unit.fields.buffs.retain(|b| !b.catalogue_status);
         let mut window = Buff::new(SWITCH, Value::Null);
         window.left = WINDOW;
-        window.flags = json!({"invulnerable":true,"noSp":true,"noHeal":true,"healFree":true,"isolated":true,"disarm":true});
+        window.flags = json!({"invulnerable":true,"undeadable":true,"noSp":true,"noHeal":true,"healFree":true,"isolated":true,"disarm":true});
         unit.put(window);
+        unit.clear_skill_points();
     }
 
     /// Direct switches from authored skills share the fatal-hit implementation.
@@ -108,6 +131,9 @@ impl Battle {
         }
         if key == SUBSTITUTE {
             self.start_doll_window(i);
+        }
+        if key == SWITCH {
+            self.shed_effects(i, &[SUBSTITUTE]);
         }
         self.actors[i].set_full();
         if key == SUBSTITUTE {

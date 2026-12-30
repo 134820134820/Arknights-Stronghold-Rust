@@ -2,7 +2,7 @@
 use crate::attack_field::{board_spec, build_board, defender, step};
 use crate::summon_field::enemies;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent};
+use simcore_engine::engine::{Battle, Buff};
 use simcore_model::combat::DamageType;
 
 const PIPE: &str = "enemy_9021_acduml";
@@ -31,7 +31,7 @@ fn scene(boss: &str, echo: bool, xs: &[f64]) -> Scene {
         spec["spawns"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"time":0.1,"enemyKey":ECHO,"count":1,"interval":0.1,"routeIndex":0}));
+            .push(json!({"time":0.2,"enemyKey":ECHO,"count":1,"interval":0.1,"routeIndex":0}));
     }
     let mut b = build_board(spec);
     while enemies(&b).len() < 1 + usize::from(echo) {
@@ -78,7 +78,7 @@ impl Scene {
         if let Some(echo) = self.echo {
             self.b.actor_mut(echo).set_position(AT);
             while self.golden() != (self.b.actors()[self.boss].key() == STRING) {
-                self.b.deal_damage(echo, DamageEvent::new(Some(0), DamageType::Arts, 1.));
+                self.b.deal_damage(echo, crate::support::ordinary_damage(Some(0), DamageType::Arts, 1.));
             }
         }
     }
@@ -147,7 +147,7 @@ fn reached(boss: &str, skill: bool, xs: &[f64]) -> Vec<usize> {
     s.cast();
     s.hits().clear();
     for _ in 0..60 * 30 {
-        s.hits().retain(|h| h.2 == skill);
+        s.hits().retain(|h| h.2 == skill && h.1 < xs.len());
         if let Some(&(first, ..)) = s.hits().first() {
             let mut found: Vec<_> = s.hits().iter().filter(|h| h.0 == first).map(|h| h.1).collect();
             found.sort_unstable();
@@ -190,12 +190,141 @@ fn skill(boss: &str, slowed: bool) -> Vec<u32> {
     found
 }
 
-// The pipe's skill is a clip of its own length: three shots from 1.533333 s, 0.25 s apart, 1 / 0.6 times as long when
-// slowed. The string's leaves at 2.033333 s, slowed at 3.388889 s. Each flies two tiles, 6 frames; the frame
-// of the cast and the one a shot is thrown on both count.
+// The pipe fires three shots 0.25 s apart, starting at 1.533333 s.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn the_skills_shots_leave_on_the_events_of_their_clips() {
     let found = [skill(PIPE, false), skill(PIPE, true), skill(STRING, false), skill(STRING, true)];
-    assert_eq!(found, [vec![53, 60, 68], vec![83, 96, 108], vec![67], vec![107]]);
+    assert_eq!(found, [vec![54, 61, 69], vec![84, 97, 109], vec![68], vec![108]]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_pipe_plays_to_the_echo_nearest_the_exit() {
+    let target = |xs: [f64; 2]| {
+        let mut spec = board_spec(vec![defender(4), defender(8)], PIPE, 10, 1);
+        spec["enemyOverrides"][PIPE]["stats"]["atk"] = json!(1);
+        spec["enemyOverrides"][ECHO] = json!({"stats":{"atk":0,"maxHp":1000000,"moveSpeed":0.001}});
+        for time in [0.2, 0.4] {
+            let echo = json!({"time":time,"enemyKey":ECHO,"count":1,"interval":0.1,"routeIndex":0});
+            spec["spawns"].as_array_mut().unwrap().push(echo);
+        }
+        let mut b = build_board(spec);
+        while enemies(&b).len() < 3 {
+            step(&mut b, 1);
+        }
+        let ids = enemies(&b);
+        for (&echo, x) in ids[1..].iter().zip(xs) {
+            b.reposition_enemy(echo, (x, AT.1));
+            // the last of twelve blows turns a golden echo dark
+            while b.actors()[echo].buffs().iter().any(|f| f.key == "boss:echoForm" && f.mods()["aspd"].as_f64() == Some(50.)) {
+                b.deal_damage(echo, crate::support::ordinary_damage(Some(0), DamageType::Arts, 1.));
+            }
+        }
+        b.content_mut().insert(Hits(ids[0], Vec::new()));
+        b.hooks_mut().on_damage_hit.on(-1000, false, |b, target, d| {
+            let hits = b.content_mut().get_or_default::<Hits>();
+            if d.source == Some(hits.0) && !d.is_skill {
+                hits.1.push((0, target, false));
+            }
+        });
+        for (i, x) in [4., 8.].into_iter().enumerate() {
+            b.actor_mut(i).set_no_attack(true);
+            b.actor_mut(i).set_position((x, AT.1));
+        }
+        let mut speed = Buff::new("test:speed", json!({"aspd": 80}));
+        speed.persist = true;
+        b.actor_mut(ids[0]).put(speed);
+        // the attack it began with no echo about
+        step(&mut b, 60);
+        b.content_mut().get_or_default::<Hits>().1.clear();
+        for _ in 0..400 {
+            step(&mut b, 1);
+            if let Some(hit) = b.content().get::<Hits>().unwrap().1.first() {
+                return hit.1;
+            }
+        }
+        panic!("no hit");
+    };
+    // The exit is to the left: operator 0 stands by the echo further on.
+    assert_eq!([target([4., 8.]), target([8., 4.])], [0, 0]);
+}
+
+/// Run on to the boss's first skill.
+fn to_skill(s: &mut Scene) {
+    s.hits().clear();
+    for _ in 0..60 * 30 {
+        s.step();
+        if s.hits().iter().any(|h| h.2) {
+            return;
+        }
+    }
+    panic!("no skill");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn an_echo_loses_a_hit_to_every_shot_that_plays_it() {
+    for (boss, shots) in [(PIPE, 3), (STRING, 1)] {
+        let mut s = scene(boss, true, &[AT.0]);
+        let echo = s.echo.unwrap();
+        s.cast();
+        for _ in 0..30 {
+            s.step();
+        }
+        s.cast();
+        s.hits().clear();
+        let hp = s.b.actors()[echo].hp();
+        for _ in 0..60 {
+            s.step();
+        }
+        let blows = s.hits().iter().filter(|h| h.1 == echo).count();
+        assert_eq!((blows, hp - s.b.actors()[echo].hp()), (shots, shots as f64), "{boss}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_strings_skill_also_strikes_the_echo_it_darkens() {
+    let mut s = scene(STRING, true, &[AT.0]);
+    let echo = s.echo.unwrap();
+    to_skill(&mut s);
+    assert!(s.hits().iter().any(|h| h.1 == echo && h.2), "{:?}", s.hits());
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_pipes_skill_spreads_from_the_echo_too() {
+    let mut s = scene(PIPE, true, &[AT.0 - 0.3, AT.0 - 1.6]);
+    to_skill(&mut s);
+    let gauge = [0, 1].map(|i| s.b.actors()[i].element_gauge("apoptosis"));
+    assert!(gauge[1] > 0. && (gauge[0] / gauge[1] - 1.5).abs() < 1e-6, "{gauge:?}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn pipe_and_string_resolve_in_flight_notes_once() {
+    for key in [STRING, PIPE] {
+        let mut control = scene(key, true, &[AT.0]);
+        to_skill(&mut control);
+        let mut s = scene(key, true, &[AT.0]);
+        while s.b.tick + 1 < control.b.tick {
+            s.step();
+        }
+        let i = s.boss;
+        s.b.kill_wave_actor(i, None);
+        #[derive(Default, Debug)]
+        struct Detached(Vec<usize>);
+        s.b.content_mut().insert(Detached::default());
+        s.b.hooks_mut().on_damage_hit.on(0, false, move |b, j, hit| {
+            if hit.credit == Some(i) && hit.is_skill {
+                assert_eq!((hit.source, hit.killer), (None, None), "{key}");
+                b.content_mut().get_or_default::<Detached>().0.push(j);
+            }
+        });
+        step(&mut s.b, 40);
+        let struck = &s.b.content().get::<Detached>().unwrap().0;
+        assert_eq!(struck.iter().filter(|&&j| j == 0).count(), 1, "{key} {struck:?}");
+        assert_eq!(s.b.actors()[0].element_gauge("apoptosis"), 0., "{key}");
+    }
 }

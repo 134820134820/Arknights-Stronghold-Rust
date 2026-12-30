@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Debug, Default)]
-struct Elapsed(f64);
+struct Elapsed(Beat);
 
 pub(super) fn read(input: AbilityInput<'_>) -> f64 {
     input.talent_or("Passive.hp_ratio", 0.)
@@ -28,9 +28,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let ratio = *ability.config::<f64>().unwrap();
         let actor = battle.actor_mut(i);
         let elapsed = &mut actor.content_mut().get_or_default::<Elapsed>().0;
-        *elapsed += dt;
-        if *elapsed >= 1. - 1e-9 {
-            *elapsed -= 1.;
+        if elapsed.advance(dt, Cadence::delayed(1.)) {
             let loss = actor.effective_max_hp() * ratio;
             battle.apply_skipped_loss(i, loss, None, &[]);
         }

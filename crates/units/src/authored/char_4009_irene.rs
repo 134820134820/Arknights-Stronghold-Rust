@@ -1,4 +1,5 @@
 use super::*;
+use simcore_engine::engine::{Beat, Cadence};
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use serde_json::json;
 use simcore_engine::engine::{
@@ -49,7 +50,6 @@ struct Irene {
     probability: f64,
     penetration: f64,
     kill_sp: f64,
-    skill_mul: f64,
     sword: Mods,
     grid: Range,
     rising_wind: bool,
@@ -61,7 +61,7 @@ struct Deployment {
     air_kill: bool,
     /// The attack whose first strike was S1's.
     wind: Option<u32>,
-    cast_elapsed: f64,
+    barrage: Beat,
     bombards: usize,
 }
 
@@ -121,7 +121,6 @@ pub(super) fn configure(
         probability: n(t0, "prob", 0.),
         penetration: n(t0, "def_penetrate", 0.),
         kill_sp: n(t0, "sp", 0.),
-        skill_mul: n(tb, "damage_scale", 1.),
         sword,
         grid: grid(&d["skill"]["rangeGrid"]).unwrap_or_else(|| {
             if skill.id == S2 {
@@ -173,10 +172,14 @@ fn skill_damage(
     target: usize,
     amount: f64,
     splash: bool,
+    path: DamagePath,
 ) {
-    let mut damage = DamageEvent::new(Some(unit), DamageType::Phys, amount);
+    let mut damage = DamageEvent::classified(
+        Some(unit), DamageType::Phys, amount,
+        path,
+        AttackType::Normal,
+    );
     damage.is_skill = true;
-    damage.is_attack = false;
     damage.tags.push("skill");
     if splash {
         damage.off_target = true;
@@ -194,7 +197,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         }
     });
     hooks.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             sword_bonus(b, i);
         }
     });
@@ -203,8 +206,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             sword_bonus(b, i);
         }
     });
-    hooks.on_damage_hit.on(0, false, |b, target, damage| {
-        // Her attacks can also hit allies, but this effect works on enemies only.
+    hooks.on_damage_hit.from_kit::<Irene>(0, false, |b, target, damage| {
         if !b.actors()[target].is_enemy() {
             return;
         }
@@ -214,9 +216,6 @@ pub(super) fn install(hooks: &mut Hooks) {
             return;
         };
         let (probability, penetration) = (config.probability, config.penetration);
-        if damage.is_skill {
-            damage.multiplier *= config.skill_mul;
-        }
         if damage.kind != DamageType::Phys || penetration <= 0. {
             return;
         }
@@ -282,15 +281,15 @@ pub(super) fn install(hooks: &mut Hooks) {
             b.gain_skill_points(unit, sp, SpSource::Talent, SpGainOptions::default());
         }
     });
-    hooks.on_main_attack_hit.on(0, false, |b, unit, target, hit| {
+    hooks.on_attack_buffs.on(0, false, |b, unit, target, hit| {
         let actor = &b.actors()[unit];
         let Some(c) = actor.unit_config::<Irene>() else {
             return;
         };
         if !c.rising_wind
             || !hit.is_skill()
+            || hit.strike > 0
             || !b.actors()[target].is_enemy()
-            || !b.actors()[target].alive
         {
             return;
         }
@@ -332,7 +331,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                 .actor_mut(unit)
                 .content_mut()
                 .get_or_default::<Deployment>();
-            state.cast_elapsed = 0.;
+            state.barrage.reset();
             state.bombards = 0;
         }
     });
@@ -352,6 +351,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                     target,
                     b.actors()[unit].attack() * scale,
                     false,
+                    DamagePath::Melee,
                 );
                 if b.actors()[target].mass() <= max_mass {
                     b.status(unit, target, Status::Levitate, span);
@@ -376,6 +376,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                 target,
                 b.actors()[unit].attack() * scale,
                 false,
+                DamagePath::Melee,
             );
             b.status(unit, target, Status::Levitate, span);
         }
@@ -398,10 +399,8 @@ pub(super) fn install(hooks: &mut Hooks) {
             .actor_mut(unit)
             .content_mut()
             .get_or_default::<Deployment>();
-        state.cast_elapsed += dt;
-        let due = (((state.cast_elapsed + 1e-9) / interval).floor() as usize).min(count);
-        let pending = due.saturating_sub(state.bombards);
-        state.bombards = due;
+        let pending = state.barrage.advance_many(dt, Cadence::delayed(interval), count.saturating_sub(state.bombards));
+        state.bombards += pending;
         for _ in 0..pending {
             let mut candidates = b.grid_targets_unsorted(unit, &grid, false);
             if candidates.is_empty() {
@@ -421,6 +420,7 @@ pub(super) fn install(hooks: &mut Hooks) {
                     target,
                     b.actors()[unit].attack() * scale,
                     target != centre,
+                    DamagePath::Ranged,
                 );
             }
             if !b.actors()[unit].alive || !b.actors()[unit].active {

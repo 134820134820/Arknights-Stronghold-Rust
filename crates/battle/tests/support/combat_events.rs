@@ -47,7 +47,7 @@ pub(crate) fn field(
                     time: b.time(),
                     source,
                     target,
-                    attack: d.is_attack,
+                    attack: d.is_attack(),
                 };
                 b.content_mut().get_or_default::<Hits>().0.push(hit);
             }

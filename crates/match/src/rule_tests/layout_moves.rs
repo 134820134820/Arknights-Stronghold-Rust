@@ -250,6 +250,56 @@ impl Case {
 }
 
 #[test]
+fn operator_chains_preserve_reachability_and_stay_within_the_move_limit() {
+    let gd = data();
+    let mut rng = Rng(1);
+    let mut solved = 0;
+    let mut with_summons = 0;
+    let mut duplicates = 0;
+    let mut exchanges = 0;
+    for i in 0..2048 {
+        let c = case(&gd, &mut rng, i % 4 != 0, i % 2 == 0);
+        let reference = c.game.pair_bound_plan(0, &c.spots, &c.summons);
+        let plan = c.game.plan_moves_to(0, &c.spots, &c.summons);
+        let Ok(reference) = reference else {
+            assert!(plan.is_err(), "board {i}: expected an unreachable target");
+            continue;
+        };
+        let plan = plan.unwrap_or_else(|e| panic!("board {i}: {e}"));
+        assert!(
+            plan.len() <= reference.len(),
+            "board {i}: plan {plan:?} exceeds the move limit set by {reference:?}"
+        );
+        for steps in [&reference, &plan] {
+            let mut g = c.game.clone();
+            g.play_moves(0, steps).unwrap();
+            assert_eq!(c.layout(&g), c.target(), "board {i}");
+        }
+        solved += 1;
+        with_summons += usize::from(!c.summons.is_empty());
+        let board = &c.game.players[0].board;
+        let mut ids = HashSet::new();
+        duplicates += usize::from(
+            board
+                .iter()
+                .any(|(_, p)| p.owner_uid.is_none() && !ids.insert(&p.id)),
+        );
+        let at = |uid| board.iter().find(|(_, p)| p.uid == uid).map(|(key, _)| key);
+        exchanges += usize::from(c.spots.iter().any(|&(uid, to, _)| {
+            c.spots.iter().any(|&(other, back, _)| {
+                uid != other
+                    && at(uid) == Some(&board::tile_key(back))
+                    && at(other) == Some(&board::tile_key(to))
+            })
+        }));
+    }
+    assert!(
+        solved > 1000 && with_summons > 0 && duplicates > 0 && exchanges > 0,
+        "{solved} solved, {with_summons} summons, {duplicates} duplicates, {exchanges} swaps"
+    );
+}
+
+#[test]
 fn small_layouts_take_the_fewest_moves() {
     let gd = data();
     for (summons, full, boards) in [

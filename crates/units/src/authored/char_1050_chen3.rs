@@ -1,6 +1,7 @@
+use simcore_engine::engine::{Beat, Cadence};
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, HealOptions, InjuryDodge};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, HealOptions, InjuryDodge, StatusEvent};
 use simcore_model::grid::Tile;
 use std::{collections::HashSet, sync::Arc};
 
@@ -55,10 +56,12 @@ struct Chen {
 
 #[derive(Debug, Default)]
 struct State {
-    elapsed: f64,
+    elapsed: Beat,
     seconds: usize,
     silence_ends: f64,
     silenced: Vec<usize>,
+    marked: HashSet<usize>,
+    extra_slashes: usize,
 }
 
 #[derive(Debug)]
@@ -206,9 +209,7 @@ fn tick(b: &mut Battle, _: f64) {
     };
     if b.actors()[i].is_alive() && !b.actors()[i].is_hidden() {
         let state = b.actor_mut(i).content_mut().get_or_default::<State>();
-        state.elapsed += dt;
-        if state.elapsed >= 1. - 1e-9 {
-            state.elapsed -= 1.;
+        if state.elapsed.advance(dt, Cadence::delayed(1.)) {
             state.seconds += 1;
             if state.seconds >= c.dodge_interval {
                 state.seconds = 0;
@@ -232,7 +233,8 @@ fn nearest(
 ) -> Option<usize> {
     nearest_by_distance(candidates.into_iter().filter_map(|i| {
         let actor = &b.actors()[i];
-        (Some(i) != exclude && !actor.flag(Flag::Sleep)).then(|| (i, actor.body_distance(x, y)))
+        let distance = (actor.x - x).powi(2) + (actor.y - y).powi(2);
+        (Some(i) != exclude && !actor.flag(Flag::Sleep)).then(|| (i, (distance * 10.).floor()))
     }))
 }
 
@@ -265,12 +267,26 @@ fn finish_dash(b: &mut Battle, i: usize, dash: Dash, c: &DashProfile, duration: 
     }
 }
 
-fn handover(b: &Battle, i: usize, dash: &mut Dash, c: &DashProfile) -> bool {
+fn listen(b: &mut Battle, i: usize, target: usize) {
+    let taken = b.ally_indices().any(|k| {
+        let a = &b.actors()[k];
+        k != i && a.is_alive()
+            && a.content().get::<Dash>().is_some_and(|d| d.underway)
+            && a.content().get::<State>().is_some_and(|s| s.marked.contains(&target))
+    });
+    if !taken {
+        b.actor_mut(i).content_mut().get_or_default::<State>().marked.insert(target);
+    }
+}
+
+fn handover(b: &mut Battle, i: usize, dash: &mut Dash, c: &DashProfile) -> bool {
+    let state = b.actor_mut(i).content_mut().get_or_default::<State>();
+    dash.total += std::mem::take(&mut state.extra_slashes);
     let Some(target) = dash.target else {
         return false;
     };
     let a = &b.actors()[target];
-    if a.alive && !a.hidden {
+    if a.is_selectable_foe() {
         return true;
     }
     let point = a.position();
@@ -283,9 +299,6 @@ fn handover(b: &Battle, i: usize, dash: &mut Dash, c: &DashProfile) -> bool {
             point,
         )
     });
-    if dash.target.is_some() {
-        dash.total += 1;
-    }
     dash.target.is_some()
 }
 
@@ -312,9 +325,14 @@ fn dash_tick(b: &mut Battle, i: usize, c: &DashProfile, duration: f64) {
     while dash.done < dash.total && elapsed + 1e-9 >= SLASH_INTERVAL * dash.done as f64 {
         let Some(target) = dash.target else { break };
         dash.done += 1;
+        listen(b, i, target);
         let (x, y) = b.actors()[target].position();
         dash.landing = Some(((y + 0.5).floor() as i32, (x + 0.5).floor() as i32));
-        let mut hit = DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack() * c.scale);
+        let mut hit = DamageEvent::classified(
+            Some(i), DamageType::Arts, b.actors()[i].attack() * c.scale,
+            DamagePath::Melee,
+            AttackType::Normal,
+        );
         hit.is_skill = true;
         hit.tags = vec!["skill", "chen3:slash"];
         b.deal_damage(target, hit);
@@ -388,7 +406,11 @@ fn wave_tick(b: &mut Battle, i: usize, profile: WaveProfile) {
         if !wave.hit.insert(j) {
             continue;
         }
-        let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
+        let mut hit = DamageEvent::classified(
+            Some(i), DamageType::Arts, amount,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
+        );
         hit.is_skill = true;
         hit.tags = vec!["skill", "chen3:wave"];
         b.deal_damage(j, hit);
@@ -399,6 +421,19 @@ pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
         if b.actors()[i].unit_config::<Chen>().is_some() {
             b.hooks_mut().on_tick.on_owned(i, 0, false, tick);
+            if b.actors()[i].skill_definition().is_some_and(|s| s.id == S2) {
+                // Each marked victim can award one slash, whoever killed it.
+                b.hooks_mut().on_enemy_death.on_owned(i, 0, false, |b, j, _| {
+                    let i = b.hook_owner().unwrap();
+                    let a = b.actor_mut(i);
+                    if a.content().get::<Dash>().is_some_and(|dash| dash.underway) {
+                        let state = a.content_mut().get_or_default::<State>();
+                        if state.marked.remove(&j) {
+                            state.extra_slashes += 1;
+                        }
+                    }
+                });
+            }
         }
     });
     h.on_deploy.on(0, false, |b, i, _| {
@@ -416,20 +451,22 @@ pub(super) fn install(h: &mut Hooks) {
         }
         unblocked(b, i, &c);
     });
-    h.on_damage_hit.on(5, false, |b, target, hit| {
+    let weak_damage = |b: &mut Battle, target: usize, hit: &mut DamageEvent| {
         if b.actors()[target].is_enemy()
             && hit
                 .source
                 .is_some_and(|i| b.actors()[i].unit_config::<Chen>().is_some())
         {
-            b.retype_weakness_hit(target, hit);
+            b.retype_weakness(target, hit);
         }
-    });
-    h.on_damage_applied.on(0, false, |b, i, _, amount, _| {
+    };
+    h.on_damage_hit.from_kit::<Chen>(5, false, weak_damage);
+    h.on_damage_calculate.from_kit::<Chen>(-10, false, weak_damage);
+    h.on_damage_applied.to_kit::<Chen>(0, false, |b, i, _, amount, _| {
         if amount > 0.
             && let Some(state) = b.actor_mut(i).content_mut().get_mut::<State>()
         {
-            state.elapsed = 0.;
+            state.elapsed.reset();
             state.seconds = 0;
         }
     });
@@ -456,7 +493,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_skill_open.on(0, false, |b, i, skill| {
         if skill.id == S1 {
-            let end = b.time() + b.actors()[i].time_left;
+            let end = b.time() + b.actors()[i].time_left();
             let state = b.actor_mut(i).content_mut().get_or_default::<State>();
             state.silence_ends = end;
             state.silenced.clear();
@@ -475,6 +512,9 @@ pub(super) fn install(h: &mut Hooks) {
                 None,
                 b.actors()[i].position(),
             );
+            let state = b.actor_mut(i).content_mut().get_or_default::<State>();
+            state.marked.clear();
+            state.extra_slashes = 0;
             let dash = Dash {
                 underway: true,
                 first_slash: None,
@@ -518,7 +558,7 @@ pub(super) fn install(h: &mut Hooks) {
             event.cancel = true;
         }
     });
-    h.on_attack_hit.on(0, false, |b, i, target, hit| {
+    h.on_attack_buffs.on(0, false, |b, i, target, hit| {
         let source = &b.actors()[i];
         if hit.is_skill()
             && source.active
@@ -528,8 +568,8 @@ pub(super) fn install(h: &mut Hooks) {
             && b.actors()[target].is_alive()
             && b.actors()[target].is_enemy()
         {
-            let duration = source.time_left.max(0.01);
-            if b.status(i, target, Status::Silence, duration) {
+            let duration = source.time_left().max(0.01);
+            if b.apply_status(Some(i), target, StatusEvent::own(Status::Silence, duration)) {
                 let targets = &mut b
                     .actor_mut(i)
                     .content_mut()
@@ -559,20 +599,8 @@ pub(super) fn install(h: &mut Hooks) {
         if now + 1e-9 >= active_until {
             return;
         }
-        let left = active_until - now + 0.1;
         for target in affected {
-            let actor = b.actor_mut(target);
-            let expired: Vec<_> = actor
-                .buffs()
-                .iter()
-                .filter_map(|buff| {
-                    (buff.key == "silence" && buff.source == Some(i) && buff.left <= left)
-                        .then_some(buff.seq)
-                })
-                .collect();
-            for sequence in expired {
-                actor.remove_by_seq(sequence);
-            }
+            b.end_status(target, Status::Silence, i);
         }
     });
 }

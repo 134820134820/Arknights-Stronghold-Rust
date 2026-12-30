@@ -3,7 +3,6 @@ use crate::attack_field::{
 };
 use crate::summon_field::enemies;
 use serde_json::json;
-use simcore_engine::engine::DamageEvent;
 use simcore_engine::unit_content::DamageType;
 
 #[test]
@@ -67,10 +66,13 @@ fn acrbot_death_blast_overlaps_trigger() {
         let mut b = field(vec![op("chess_char_5_22_b", 0, 6)], 10, 1);
         let j = enemies(&b)[0];
         let (x, y) = b.actors()[0].position();
-        b.actor_mut(j).set_position((x, y + gap));
+        b.actor_mut(j).set_position((x, y + 1.));
         let hp = b.actors()[j].hp();
         exit(&mut b, 0, true);
-        step(&mut b, 2);
+        step(&mut b, 21);
+        assert_eq!(b.actors()[j].hp(), hp);
+        b.actor_mut(j).set_position((x, y + gap));
+        step(&mut b, 1);
         assert_eq!(b.actors()[j].hp() < hp, hit, "{gap}");
     }
 }
@@ -84,7 +86,7 @@ fn contact_capture_soul_uses_both_triggers() {
             let route = spec["routes"][0].clone();
             spec["routes"].as_array_mut().unwrap().push(route);
             spec["routes"][1]["start"] = json!([9, 7]);
-            spec["spawns"].as_array_mut().unwrap().push(json!({"time":0.1,"enemyKey":"enemy_1428_lrsoul","count":1,"interval":0.1,"routeIndex":1}));
+            spec["spawns"].as_array_mut().unwrap().push(json!({"time":0.2,"enemyKey":"enemy_1428_lrsoul","count":1,"interval":0.1,"routeIndex":1}));
             let mut b = build_board(spec);
             step(&mut b, 16);
             let [a, s]: [usize; 2] = enemies(&b).try_into().unwrap();
@@ -113,7 +115,32 @@ fn contact_healing_blast_catches_injured_enemy() {
         b.lose_hp(j, 5000., None, &[]);
         let hp = b.actors()[j].hp();
         exit(&mut b, ids[0], true);
+        step(&mut b, 23);
         assert_eq!(b.actors()[j].hp() > hp, hit, "{gap}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_priests_last_blessing_heals_who_is_there_as_it_ends() {
+    for leaves in [true, false] {
+        let mut spec = board_spec(vec![defender(5)], "enemy_10156_mncrer", 10, 2);
+        spec["enemyOverrides"]["enemy_10156_mncrer"]["stats"]["atk"] = json!(100);
+        let mut b = build_board(spec);
+        step(&mut b, 16);
+        let ids = enemies(&b);
+        let (x, y) = b.actors()[ids[0]].position();
+        let j = ids[1];
+        let (near, far) = ((x, y + 0.5), (x, y + 3.));
+        b.actor_mut(j).set_position(if leaves { near } else { far });
+        b.lose_hp(j, 5000., None, &[]);
+        let hp = b.actors()[j].hp();
+        exit(&mut b, ids[0], true);
+        step(&mut b, 18);
+        assert_eq!(b.actors()[j].hp(), hp);
+        b.actor_mut(j).set_position(if leaves { far } else { near });
+        step(&mut b, 5);
+        assert_eq!(b.actors()[j].hp() > hp, !leaves, "{leaves}");
     }
 }
 
@@ -190,7 +217,7 @@ fn pipe_echo_projectile_overlaps_but_element_spread_checks_centres() {
     spec["enemyOverrides"]["enemy_9023_acdums"] =
         json!({"stats":{"atk":0,"maxHp":10000,"moveSpeed":0.001}});
     spec["spawns"].as_array_mut().unwrap().push(
-        json!({"time":0.1,"enemyKey":"enemy_9023_acdums","count":1,"interval":0.1,"routeIndex":0}),
+        json!({"time":0.2,"enemyKey":"enemy_9023_acdums","count":1,"interval":0.1,"routeIndex":0}),
     );
     let mut b = build_board(spec);
     step(&mut b, 16);
@@ -201,7 +228,7 @@ fn pipe_echo_projectile_overlaps_but_element_spread_checks_centres() {
         b.actor_mut(i).set_no_attack(true);
     }
     for _ in 0..10 {
-        b.deal_damage(echo, DamageEvent::new(Some(0), DamageType::Arts, 1.));
+        b.deal_damage(echo, crate::support::ordinary_damage(Some(0), DamageType::Arts, 1.));
     }
     for _ in 0..2000 {
         b.actor_mut(echo).set_position((9., 9.));
@@ -300,9 +327,9 @@ fn dkmage_bounces_within_its_projectile_circle() {
         b.actor_mut(1).set_position((x + gap, y));
         let before = b.actors()[1].hp();
         assert!(b.actors()[1].alive);
-        let mut event = DamageEvent::new(Some(mage), DamageType::Arts, 500.);
-        event.is_attack = true;
-        event.path = Some(simcore_engine::engine::AttackPath::Ranged);
+        let mut event = crate::support::ordinary_damage(Some(mage), DamageType::Arts, 500.);
+        event = b.begin_enemy_attack(mage, event.kind).bind(event);
+        event.path = simcore_engine::engine::DamagePath::Ranged;
         assert!(b.deal_damage(0, event) > 0.);
         assert_eq!(b.actors()[1].hp() < before, expected, "gap {gap}");
     }

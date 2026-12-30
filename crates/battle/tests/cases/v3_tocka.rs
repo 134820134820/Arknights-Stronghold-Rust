@@ -5,11 +5,16 @@ use serde_json::{Value, json};
 use simcore_engine::engine::{Battle, SpGainOptions, SpSource};
 
 fn field(pack: &simcore::pack::Pack) -> Battle {
+    bonded_field(pack, "chess_char_1_06_a", json!({}))
+}
+
+fn bonded_field(pack: &simcore::pack::Pack, second: &str, bonds: Value) -> Battle {
     let mut spec = crate::base_spec();
+    spec["players"][0]["bonds"] = bonds;
     spec["players"][0]["units"] = json!([
         {"uid": 1, "kind": "chess", "chessId": "chess_char_5_25_a", "row": 9, "col": 3, "dir": "RIGHT",
          "items": [], "skillIndex": 1, "potential": 1},
-        {"uid": 2, "kind": "chess", "chessId": "chess_char_1_06_a", "row": 10, "col": 3, "dir": "RIGHT",
+        {"uid": 2, "kind": "chess", "chessId": second, "row": 10, "col": 3, "dir": "RIGHT",
          "items": [], "skillIndex": 1, "potential": 1},
         {"uid": 3, "kind": "chess", "chessId": "chess_char_4_02_a", "row": 11, "col": 3, "dir": "RIGHT",
          "items": [], "skillIndex": 2, "potential": 1}
@@ -20,6 +25,24 @@ fn field(pack: &simcore::pack::Pack) -> Battle {
     let mut data = pack.resolve(&spec).unwrap();
     data["effect"] = pack.effects().clone();
     support::build(&spec, &data).unwrap()
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_skill_starts_under_the_medical_bonds_shelter_beside_tocka() {
+    let medical = json!({"docShip": {"active": true, "tier": 2, "count": 3, "layers": 100}});
+    let mut b = bonded_field(support::pack(), "chess_char_1_15_a", medical);
+    // Her second skill marks this ally, whose own skill then starts by itself once it is full.
+    assert!((0..300).any(|_| {
+        support::step(&mut b).unwrap();
+        has(&b, 2, "tocka:s2:trigger")
+    }));
+    assert!(b.actors()[2].buffs().iter().any(|buff| buff.source.is_some_and(|i| i >= b.actors().len())));
+    b.gain_skill_points(2, 200., SpSource::Init, SpGainOptions::IGNORE_LOCK);
+    assert!((0..30).any(|_| {
+        support::step(&mut b).unwrap();
+        b.actors()[2].active
+    }));
 }
 
 fn has(b: &Battle, i: usize, key: &str) -> bool {

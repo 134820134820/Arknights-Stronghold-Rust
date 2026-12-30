@@ -35,18 +35,25 @@ pub(crate) fn player_battle_input(m: &Match, ps: &PlayerState) -> Value {
 pub(crate) fn chess_input(m: &Match, ps: &PlayerState, p: &Piece) -> Value {
     let mut unit = json!({"uid":p.uid,"kind":"chess","chessId":p.id,"dir":p.dir(),"items":p.items.iter().flatten().map(|i| &i.id).collect::<Vec<_>>()});
     let rec = ps.chess(&m.gd, &p.id).unwrap_or(&Value::Null);
-    let lo = ps.loadout_for(&m.gd, rec);
     if let Some(pick) = ps.diy_pick_of(&p.id) {
         unit["diy"] = json!(pick);
     } else if ps.fields_stand_in(&m.gd, rec) {
         unit["standIn"] = json!(true);
-    } else {
-        unit["skillIndex"] = lo["skillIndex"].clone();
-        unit["moduleId"] = lo["moduleId"].clone();
     }
+    apply_loadout(m, ps, rec, &mut unit);
     if let Some((potential, cultivate)) = ps.cultivation_for(&m.gd, rec) {
         unit["potential"] = json!(potential);
         unit["cultivate"] = json!(cultivate);
     }
     unit
+}
+
+/// Stand-ins use their fixed loadout. DIY units carry their choices in the nested pick.
+pub(crate) fn apply_loadout(m: &Match, ps: &PlayerState, rec: &Value, unit: &mut Value) {
+    if unit["standIn"] == true || unit["diy"].is_object() {
+        return;
+    }
+    let lo = ps.loadout_for(&m.gd, rec);
+    unit["skillIndex"] = lo["skillIndex"].clone();
+    unit["moduleId"] = lo["moduleId"].clone();
 }

@@ -1,13 +1,12 @@
 // 闪灵.
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, Flag};
+use simcore_engine::engine::Battle;
 
 pub(super) const SKILLS: &[&str] = &["skchr_shining_1", "skchr_shining_2", "skchr_shining_3"];
 const DEF: &str = "talent:shining:def";
 const SKILL_DEF: &str = "skill:shining:def";
 const BARRIER: &str = "shining:barrier";
-const BARRIER_DEF: &str = "shining:barrierDef";
 
 #[derive(Clone, Copy, Debug)]
 struct Shining {
@@ -98,23 +97,14 @@ pub(super) fn configure(
 fn range_aura(b: &mut Battle, i: usize, c: Shining, field: bool) {
     let source = &b.actors()[i];
     let on = source.alive && !source.hidden && (!field || source.active);
-    let tiles = source.range_keys().to_vec();
+    let allies = b.aura_allies(i, if field { SKILL_DEF } else { DEF }, on, |b, j| b.in_current_range(i, j));
     let all = 0..b.actors().len();
     b.lease_strongest_by(
         all,
         if field { SKILL_DEF } else { DEF },
         i,
         |b, j| {
-            let ally = &b.actors()[j];
-            let (r, col) = ally.tile();
-            let covered = on
-                && ally.alive
-                && !ally.hidden
-                && !ally.is_enemy()
-                && !ally.device
-                && (j == i || !ally.flag(Flag::Isolated))
-                && tiles.contains(&((r * 21 + col) as u16));
-            covered.then(|| match field {
+            allies.contains(&j).then(|| match field {
                 true => c.field_def,
                 false => c.def + if b.low_ground(j) { c.ground_def } else { 0. },
             })
@@ -123,34 +113,15 @@ fn range_aura(b: &mut Battle, i: usize, c: Shining, field: bool) {
     );
 }
 
-fn sync_barrier(b: &mut Battle, j: usize, _: &Buff) {
-    if !b.actors()[j].buffs().iter().any(|buff| buff.key == BARRIER) {
-        b.actor_mut(j).remove(BARRIER_DEF);
-    }
-}
-
 fn grant_barrier(b: &mut Battle, i: usize, j: usize, c: Shining) {
     let shield = b.actors()[i].attack() * c.barrier;
     let duration = c.barrier_duration;
     if !b.actors()[j].alive || shield <= 0. || duration <= 0. {
         return;
     }
-    let mut buff = Buff::new(BARRIER, Value::Null);
-    buff.set_absorption(shield);
-    buff.left = duration;
-    buff.source = Some(i);
-    buff.on_injury_remove = Some(sync_barrier);
-    buff.on_expire = Some(sync_barrier);
-    buff.independent_limit = Some(99); // separate barriers held at once
-    let a = b.actor_mut(j);
-    a.put(buff);
-    let mut def = Buff::new(BARRIER_DEF, json!({"defPct": c.barrier_def}));
-    // A refreshed DEF buff keeps its first source and the longer time: a second 闪灵's barrier on the same
-    // ally only extends the DEF buff of the first.
-    let held = a.buffs().iter().find(|buff| buff.key == BARRIER_DEF);
-    def.left = held.map_or(duration, |buff| duration.max(buff.left));
-    def.source = held.map_or(Some(i), |buff| buff.source);
-    a.put(def);
+    // When a stronger shield takes priority, preserve the remaining absorption and expiry of the waiting shield.
+    b.apply_strongest(j, BARRIER, duration, c.barrier_def,
+        json!({"shield":shield,"defPct":c.barrier_def}), Some(i));
 }
 
 pub(super) fn install(h: &mut Hooks) {
@@ -170,7 +141,7 @@ pub(super) fn install(h: &mut Hooks) {
             grant_barrier(b, i, j, c);
         }
     });
-    h.on_heal.on(0, false, |b, i, j, amount, opts| {
+    h.on_heal.modifier(None, 0, |b, i, j, amount, opts| {
         let Some(i) = i else { return };
         if !opts.regen
             && let Some(c) = b.actors()[i].unit_config::<Shining>()

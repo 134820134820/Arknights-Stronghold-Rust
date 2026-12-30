@@ -133,9 +133,6 @@ impl BoardCards {
 }
 
 #[derive(Debug)]
-pub(super) struct MapSlots(pub(super) Vec<Tile>);
-
-#[derive(Debug)]
 struct BoundToOwnerSkill(bool);
 
 #[derive(Debug, Default)]
@@ -252,19 +249,6 @@ impl Actor {
         self.content.get::<MoveDeployment>().is_some_and(|m| m.0)
     }
 
-    /// Moving a hover position leaves the deployment square occupied.
-    pub fn hover_to(&mut self, x: f64, y: f64) {
-        if self
-            .content
-            .get::<ReservedTile>()
-            .and_then(|p| p.0)
-            .is_none()
-        {
-            self.fields.content.insert(ReservedTile(Some(self.tile())));
-        }
-        self.set_position((x, y));
-    }
-
     pub fn rest_tile(&self) -> Tile {
         self.content
             .get::<ReservedTile>()
@@ -293,6 +277,10 @@ impl Actor {
         self.content
             .get::<HealThrough>()
             .is_some_and(|h| h.0.contains(&healer))
+    }
+
+    pub fn heal_free_for(&self, healer: usize) -> bool {
+        self.flag(Flag::HealFree) && !self.heals_through(healer)
     }
 
     pub fn summon_owner(&self) -> Option<usize> {
@@ -389,6 +377,12 @@ impl Battle {
             .filter(move |&p| self.grid.can_stand_ranged(p) && !reserved.contains_tile(p))
     }
 
+    pub fn free_melee_summon_tiles(&self, owner: usize) -> impl Iterator<Item = Tile> + '_ {
+        let reserved = self.automatic_reservations();
+        self.range_tiles_of(owner)
+            .filter(move |&p| self.grid.can_stand(p) && !reserved.contains_tile(p))
+    }
+
     pub fn free_ground_tiles_in_grid(
         &self,
         i: usize,
@@ -455,21 +449,13 @@ impl Battle {
         a.base.res = base.res * scale;
         a.base.block = base.block;
         a.base.bat = base.bat;
-        a.base.aspd = base.aspd;
         if !src.range.is_empty() {
             def.range.clone_from(&src.range);
         }
         let p = &mut def.profile;
         p.attack = if ranged { "ranged" } else { "melee" }.into();
-        p.projectile = if !ranged {
-            Projectile::None
-        } else {
-            match src.profile.projectile {
-                Projectile::None | Projectile::Orb | Projectile::Beam => Projectile::Bolt,
-                projectile => projectile,
-            }
-        };
-        p.can_hit_fly = ranged || src.profile.can_hit_fly;
+        p.projectile = Projectile::None;
+        p.can_hit_fly = true;
         if !matches!(src.profile.damage, DamageType::Heal | DamageType::None)
             && !src.profile.no_attack
             && !src.profile.no_attack_unless_skill
@@ -502,12 +488,19 @@ impl Battle {
         if !self.relocate_ally(i, p) {
             return false;
         }
+        self.grant_exit_sp(i);
         if !self.actors[i].is_summon() && !self.actors[i].is_device() {
             self.clear_deployment_overlap(p);
         }
         let time = self.time();
         let a = &mut self.actors[i];
-        a.fields.buffs.retain(|b| b.flags["burstLock"] != true);
+        // Moving starts a new deployment. The destination tile applies its own terrain effects.
+        a.fields.buffs.retain(|b| {
+            let timed = !b.persist && b.left.is_finite();
+            let foreign = timed && b.source.map_or(b.catalogue_status, |source| source != i);
+            !(foreign || b.key.starts_with("terrain:") || b.flags["burstLock"] == true)
+        });
+        self.stage_rules.reset(a);
         a.reset_element_gauges();
         a.recalc();
         self.seq += 1;
@@ -693,46 +686,6 @@ impl Battle {
         self.spawn_defined_token(Some(owner), &row, tile, SummonPlacement::Tile, configure)
     }
 
-    /// The nearest free tile in the best terrain class of the player's half.
-    pub fn air_tile(&self, player: usize, taken: &[Tile]) -> Option<Tile> {
-        let [r0, r1, mut c0, mut c1] = self.grid.rect;
-        if self.field.players.len() > 1 {
-            if self.field.owner_for_column(Some(11.)) == Some(player) {
-                c0 = c0.max(11);
-            } else {
-                c1 = c1.min(10);
-            }
-        }
-        let mid = (f64::from(r0 + r1) / 2., f64::from(c0 + c1) / 2.);
-        let held = &self.content.get::<MapSlots>()?.0;
-        let reserved = self.automatic_reservations();
-        (r0..=r1)
-            .flat_map(|r| (c0..=c1).map(move |c| (r, c)))
-            .filter(|p| {
-                self.grid.combat_tile(*p)
-                    && !taken.contains(p)
-                    && !held.contains(p)
-                    && !reserved.contains_tile(*p)
-            })
-            .min_by(|&a, &b| {
-                let rank = |p| {
-                    if self.grid.buildable(p) {
-                        2
-                    } else if self.grid.passable(p) {
-                        1
-                    } else {
-                        0
-                    }
-                };
-                let distance =
-                    |(r, c)| crate::math::hypot(f64::from(r) - mid.0, f64::from(c) - mid.1);
-                rank(a)
-                    .cmp(&rank(b))
-                    .then_with(|| distance(a).total_cmp(&distance(b)))
-                    .then(a.cmp(&b))
-            })
-    }
-
     pub fn spawn_defined_token(
         &mut self,
         owner: impl Into<Option<usize>>,
@@ -766,12 +719,8 @@ impl Battle {
         placement: SummonPlacement,
         configure: impl FnOnce(&mut UnitContent, &Value),
     ) -> Option<usize> {
-        let mode =
-            if owner.is_none() && seat.is_none() && matches!(placement, SummonPlacement::Tile) {
-                "map"
-            } else {
-                "none"
-            };
+        // A summon that is an enemy of the season on the player's side fights with the kit of that enemy.
+        let mode = if row.definition["enemyRecord"].is_object() { "map" } else { "none" };
         let mut content = match unit_content(self.registry.unit, row, mode) {
             Ok(unit) => unit,
             Err(reason) => {
@@ -816,26 +765,6 @@ impl Battle {
             added = true;
         }
         added
-    }
-
-    /// Spawn a fresh instance of the selected summon, paying its call cost only on success.
-    pub fn spawn_paid_kit_token(
-        &mut self,
-        owner: usize,
-        id: &str,
-        tile: Tile,
-        cost: f64,
-        configure: impl FnOnce(&mut UnitContent, &Value),
-    ) -> Option<usize> {
-        let paid = self.available_dp(owner).min(cost);
-        if !self.spend_dp(owner, cost, 1e-9) {
-            return None;
-        }
-        let spawned = self.spawn_kit_token(owner, id, tile, configure);
-        if spawned.is_none() {
-            self.add_dp(owner, paid);
-        }
-        spawned
     }
 
     pub fn withdraw_token(&mut self, i: usize) {
@@ -1290,13 +1219,6 @@ impl Battle {
         actor.recalc();
         self.release(index);
     }
-
-    pub(super) fn reinforcement_scale(&self, owner: usize, target: usize) -> f64 {
-        self.reinforcement(owner)
-            .filter(|&i| self.actors[target].blocker == Some(i))
-            .and_then(|_| self.actors[owner].op.as_ref()?.profile.reinforcement_scale)
-            .unwrap_or(1.)
-    }
 }
 
 #[cfg(test)]
@@ -1307,7 +1229,8 @@ mod tests {
     fn reservations_follow_rest_tile_mobility_and_overlap() {
         let mut a = Actor::new("token".into(), (3, 4), Stats::default());
         a.fields.presence.set_alive(true);
-        a.hover_to(8., 9.);
+        a.fields.content.insert(ReservedTile(Some((3, 4))));
+        a.set_position((8., 9.));
         assert_eq!(a.reservation(true, false), Some((3, 4)));
         a.clear_fallen_tile();
         assert_eq!(a.reservation(true, false), Some((9, 8)));

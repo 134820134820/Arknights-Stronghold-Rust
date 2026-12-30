@@ -1,5 +1,6 @@
 // Shells that splash on impact and leave a burning zone.
 use super::helpers::area_allies;
+use simcore_engine::engine::{AttackType, OnExit};
 use super::*;
 pub(super) fn read(a: AbilityInput<'_>) -> (f64, f64, f64) {
     (
@@ -8,7 +9,7 @@ pub(super) fn read(a: AbilityInput<'_>) -> (f64, f64, f64) {
         a.talent_or("ProjectileBoomRange.attack@value", 0.),
     )
 }
-fn area(b: &Battle, i: usize, x: f64, y: f64, r: f64) -> Vec<usize> {
+fn area(b: &Battle, i: impl Into<Option<usize>>, x: f64, y: f64, r: f64) -> Vec<usize> {
     area_allies(b, i, x, y, r)
         .filter(|&j| !b.actors()[j].is_flying())
         .collect()
@@ -18,27 +19,36 @@ pub(super) const HOOKS: Hooks = Hooks {
         no_air_targets: true,
         ..Default::default()
     }),
-    hit_out: Some(|b, i, j, _, event| {
-        if !event.is_attack {
-            return;
-        }
-        let (x, y) = b.actors()[j].position();
-        for t in area(b, i, x, y, 1.) {
-            if t != j {
-                helpers::enemy_hit(b, Some(i), t, b.actors()[i].attack(), event.kind, &["splash"]);
+    splash: Some(|b, shot, kind, _| {
+        let (x, y) = shot.point;
+        for j in area(b, shot.source(b), x, y, 1.) {
+            if Some(j) != shot.main_target() {
+                helpers::shell_hit(b, shot, j, kind, AttackType::Normal);
             }
         }
     }),
-    dealt: Some(|b, i, j, a, _, _| {
-        let (r, mut life, amount) = *a.config::<(f64, f64, f64)>().unwrap();
+    attached: Some(|b, i, j, a| {
+        if !b.actors()[i].is_alive() {
+            return;
+        }
+        let (r, life, amount) = *a.config::<(f64, f64, f64)>().unwrap();
         let (x, y) = b.actors()[j].position();
-        b.every_effect(1., false, move |b| {
-            for t in area(b, i, x, y, r) {
-                helpers::enemy_hit(b, Some(i), t, amount, DamageType::Arts, &["burning"]);
-            }
-            life -= 1.;
-            life > 1e-6
-        });
+        b.periodic_ground(
+            life,
+            Cadence::delayed(1.),
+            OnExit::Detach,
+            move |b| area(b, i, x, y, r),
+            move |b, t| {
+                let mut hit = DamageEvent::classified(
+                    Some(i), DamageType::Arts, amount,
+                    DamagePath::NotApplicable,
+                    AttackType::Buff,
+                );
+                hit.is_skill = true;
+                hit.tags.extend(["enemyAbility", "burning"]);
+                b.deal_damage(t, hit);
+            },
+        );
     }),
     ..Hooks::EMPTY
 };

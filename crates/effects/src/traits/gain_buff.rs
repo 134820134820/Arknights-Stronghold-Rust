@@ -39,12 +39,11 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
             effects.add_seat_hook(ErosionRecovery {
                 rate: n(&p["ep_break_recover_speed_base"]),
                 divisor: n(&p["denominator"]).max(1.),
-                active: enabled(&ctx.player["bonds"]["egirShip"]["active"]),
             });
             return true;
         }
         "act3autochess_gar_effect_ex_bond_cnt" => {
-            return register_layer_bonus(effects, ctx.i, ctx.id, p, false);
+            return register_layer_bonus(effects, ctx.i, p);
         }
         _ => {}
     }
@@ -206,7 +205,7 @@ const CROSS: &[[i32; 2]] = &[[0, 0], [0, 1], [0, -1], [1, 0], [-1, 0]];
 /// layers, including inactive bonds. Each complete
 /// group of denominator layers grants nearby allied
 /// operators a stat bonus for attr_duration (30 s).
-/// Opening units count as already present for this check.
+/// The opening pieces land one after another, so a piece still to land gets nothing.
 /// Summons are excluded. Each deployment snapshots its own
 /// recipients and strength. Later movement, layer gains and
 /// removal of the carrier do not alter an existing grant,
@@ -250,7 +249,7 @@ fn fire_layer_aura(b: &mut Battle, seat: usize, start: usize, index: usize) {
     let key = format!("{}:{}:{}", aura.key, carrier, aura.triggers);
     let duration = if aura.duration > 0. { aura.duration } else { f64::INFINITY };
     let targets: Vec<_> = b
-        .deployment_members(false)
+        .active_pieces()
         .filter(|&(i, _)| b.field_slot(i) == seat && b.inside_range(carrier, i, CROSS))
         .map(|(i, _)| i)
         .collect();
@@ -270,59 +269,40 @@ fn fire_layer_aura(b: &mut Battle, seat: usize, start: usize, index: usize) {
     }
 }
 
-/// The auras of the carrier `unit` (absolute index), or of every carrier when `unit` is None.
-fn fire_layer_auras(b: &mut Battle, unit: Option<usize>) {
-    let seats: Vec<_> = b
-        .player_effect_rosters()
+fn fire_layer_auras(b: &mut Battle, unit: usize) {
+    let Some((effects, local)) = b.owner_effects(unit) else {
+        return;
+    };
+    let picked: Vec<_> = effects
+        .seat_hooks::<LayerAura>()
+        .iter()
         .enumerate()
-        .filter_map(|(seat, (effects, roster))| {
-            let auras = effects.seat_state.get::<Vec<LayerAura>>()?;
-            let picked: Vec<_> = auras
-                .iter()
-                .enumerate()
-                .filter(|(_, aura)| unit.is_none_or(|u| u == roster.start + aura.unit))
-                .map(|(index, _)| index)
-                .collect();
-            Some((seat, roster.start, picked))
-        })
+        .filter(|(_, aura)| aura.unit == local)
+        .map(|(index, _)| index)
         .collect();
-    for (seat, start, picked) in seats {
-        for index in picked {
-            fire_layer_aura(b, seat, start, index);
-        }
+    let seat = b.field_slot(unit);
+    for index in picked {
+        fire_layer_aura(b, seat, unit - local, index);
     }
 }
 
 #[derive(Clone, Debug)]
 struct LayerBonus {
     unit: usize,
-    id: String,
     amount: f64,
-    /// The unit that carries the trait or grants the copy. Every granter gives its own copy.
-    from: usize,
 }
 
-#[derive(Clone, Debug)]
-struct FrontLayerBonus(LayerBonus);
+/// What a gain by `unit` adds on top.
+pub(super) fn layer_bonus(effects: &PlayerEffects, unit: usize) -> f64 {
+    effects.seat_hooks::<LayerBonus>().iter().filter(|bonus| bonus.unit == unit).map(|bonus| bonus.amount).sum()
+}
 
 pub(super) fn register_layer_bonus(
     effects: &mut PlayerEffects,
     unit: usize,
-    id: &str,
     p: &Value,
-    front: bool,
 ) -> bool {
-    let bonus = LayerBonus {
-        unit,
-        id: id.into(),
-        amount: n(&p["extra_cnt"]),
-        from: unit,
-    };
-    if front {
-        effects.add_seat_hook(FrontLayerBonus(bonus));
-    } else {
-        effects.add_seat_hook(bonus);
-    }
+    effects.add_seat_hook(LayerBonus { unit, amount: n(&p["extra_cnt"]) });
     true
 }
 
@@ -330,12 +310,11 @@ pub(super) fn register_layer_bonus(
 struct ErosionRecovery {
     rate: f64,
     divisor: f64,
-    active: bool,
 }
 
 /// The erosion-recovery rate each carrier's [attr] took at the start of an enemy's break, by (carrier, lock seq).
 #[derive(Debug, Default)]
-struct ErosionBreakRate(std::collections::HashMap<((usize, usize), u64), f64>);
+struct ErosionBreakRate(Option<(u64, f64)>);
 
 #[derive(Clone, Copy, Debug)]
 struct DollSp {
@@ -410,21 +389,18 @@ fn apply_bond_slow(ctx: &Context<'_>, effects: &mut PlayerEffects) -> bool {
     if s(&p["range_id"]) != "x-5" || s(&p["bond_id"]) != "egirShip" {
         return false;
     }
-    if positive_tier(&ctx.player["bonds"]["egirShip"]) > 0 {
-        effects.add_seat_hook(DamageGarrison::Slow(BondSlow {
-            unit: ctx.i,
-            key: format!("gar:{}:slow", ctx.id),
-            duration: n(&p["slow_duration"]),
-            divisor: n(&p["denominator"]).max(1.),
-            speed: n(&p["numerator"]),
-        }));
-    }
+    effects.add_seat_hook(DamageGarrison::Slow(BondSlow {
+        unit: ctx.i,
+        key: format!("gar:{}:slow", ctx.id),
+        duration: n(&p["slow_duration"]),
+        divisor: n(&p["denominator"]).max(1.),
+        speed: n(&p["numerator"]),
+    }));
     true
 }
 
 impl BondSlow {
-    /// Each damaging hit applies an independent
-    /// movement slow. Multiply the active speed
+    /// Multiply the active speed
     /// factors after the other movement bonuses.
     fn instance(&self, steps: f64) -> Buff {
         let mut buff = Buff::new(&self.key, json!({"moveMul": 1. + self.speed * steps}));
@@ -438,16 +414,15 @@ pub(super) fn register_slow(b: &mut Battle, rules: Vec<(usize, usize, BondSlow)>
     if rules.is_empty() {
         return;
     }
-    b.hooks_mut().on_damage_taken.on(0, false, move |b, target, hit: &DamageEvent, amount| {
-        if amount <= 0. || amount.is_nan() {
-            return;
-        }
+    b.hooks_mut().on_damage_output.on(0, false, move |b, target, hit: &mut DamageEvent, _| {
         for (seat, start, slow) in &rules {
             let live = b.field_effects(*seat).layers.live("egirShip");
             let steps = (live / slow.divisor).floor();
-            if steps > 0. && hit.source.into_iter().chain(hit.credit).any(|i| {
-                let a = &b.actors()[i];
-                b.field_slot(i) == *seat
+            if steps > 0. && hit.source.is_some_and(|i| {
+                let (a, carrier) = (&b.actors()[i], &b.actors()[start + slow.unit]);
+                carrier.alive
+                    && !carrier.hidden
+                    && b.field_slot(i) == *seat
                     && a.is_operator()
                     && a.alive
                     && !a.hidden
@@ -491,39 +466,27 @@ fn garrison_tick(b: &mut Battle, _: f64) {
     // enemies in seat order. The reduction uses the layers when the bonus
     // first applies to the broken enemy and lasts until that break ends.
     // Each new break can therefore use a different layer count.
-    let mut carriers = Vec::new();
-    for (seat, (effects, _)) in b.player_effect_rosters().enumerate() {
-        let hooks = effects.seat_hooks::<ErosionRecovery>();
-        // The layer read (two keyed lookups) only for a seat with an active carrier; it has no side effect.
-        if !hooks.iter().any(|effect| effect.active) {
+    let Some(rate_now) = b.player_effect_rosters().find_map(|(effects, _)| {
+        let effect = effects.seat_hooks::<ErosionRecovery>().first()?;
+        let layers = effects.layers.live("egirShip");
+        Some(effect.rate * (layers / effect.divisor).floor())
+    }) else { return };
+    for i in b.spawned_indices() {
+        let enemy = b.actor_mut(i);
+        if !enemy.is_enemy() || !enemy.alive {
             continue;
         }
-        let layers = effects.layers.live("egirShip");
-        for (k, effect) in hooks.iter().enumerate().filter(|(_, effect)| effect.active) {
-            carriers.push(((seat, k), effect.rate * (layers / effect.divisor).floor()));
+        let Some(mut lock) = enemy.buff("erosionBurst").filter(|f| f.left.is_finite()).cloned() else {
+            continue;
+        };
+        let held = &mut enemy.content_mut().get_or_default::<ErosionBreakRate>().0;
+        if held.is_none_or(|(seq, _)| seq != lock.seq) {
+            *held = Some((lock.seq, rate_now));
         }
-    }
-    for (carrier, rate_now) in carriers {
-        for i in b.operator_count()..b.actors().len() {
-            let enemy = b.actor_mut(i);
-            if !enemy.is_enemy() || !enemy.alive {
-                continue;
-            }
-            let Some(mut lock) = enemy
-                .buffs()
-                .iter()
-                .find(|buff| buff.key == "erosionBurst" && buff.left.is_finite())
-                .cloned()
-            else {
-                continue;
-            };
-            let rates = enemy.content_mut().get_or_default::<ErosionBreakRate>();
-            let rate = *rates.0.entry((carrier, lock.seq)).or_insert(rate_now);
-            let cut = dt * rate;
-            if cut > 0. {
-                lock.left -= cut;
-                enemy.put(lock);
-            }
+        let cut = dt * held.unwrap().1;
+        if cut > 0. {
+            lock.left -= cut;
+            enemy.put(lock);
         }
     }
 }
@@ -564,63 +527,18 @@ pub(super) fn install(h: &mut Hooks) {
         if battle.can_install_late_garrisons()
             || battle.player_effect_rosters().any(|(effects, _)| {
                 !effects.seat_hooks::<DollSp>().is_empty()
-                    || effects.seat_hooks::<ErosionRecovery>().iter().any(|e| e.active)
+                    || !effects.seat_hooks::<ErosionRecovery>().is_empty()
             })
         {
             battle.hooks_mut().on_tick.on(0, false, garrison_tick);
         }
-        battle.hooks_mut().on_battle_start.on(0, false, |b| b.at_auto_chess_mode_change(|b| fire_layer_auras(b, None)));
-        battle.hooks_mut().on_deploy.on(0, false, |b, unit, initial| {
-            if !initial {
-                fire_layer_auras(b, Some(unit));
-            }
-        });
+        battle.hooks_mut().on_deploy.on(0, false, |b, unit, _| fire_layer_auras(b, unit));
     });
-    h.on_effect_setup.on(0, false, |b| {
-        for seat in 0..b.player_effect_rosters().count() {
-            let (effects, roster) = b.player_effect_roster(seat);
-            let start = roster.start;
-            for FrontLayerBonus(mut bonus) in effects.seat_hooks::<FrontLayerBonus>().to_vec() {
-                let giver = &b.actors()[start + bonus.unit];
-                let (r, c) = giver.home_tile();
-                let tile = match giver.dir.as_str() {
-                    "UP" => (r + 1, c),
-                    "DOWN" => (r - 1, c),
-                    "LEFT" => (r, c - 1),
-                    _ => (r, c + 1),
-                };
-                let recipient = b.deployment_members(true)
-                    .find(|(i, actor)| roster.contains(i) && actor.home_tile() == tile)
-                    .map(|(i, _)| i - start);
-                if let Some(unit) = recipient {
-                    let effects = b.field_effects_mut(seat);
-                    if !effects
-                        .seat_hooks::<LayerBonus>()
-                        .iter()
-                        .any(|it| it.unit == unit && it.id == bonus.id && it.from == bonus.from)
-                    {
-                        bonus.unit = unit;
-                        effects.add_seat_hook(bonus);
-                    }
-                }
-            }
+    h.on_layer_gain.on(0, false, |b, _, source, _, amount| {
+        if let Some((effects, local)) = source.and_then(|i| b.owner_effects(i)) {
+            *amount += layer_bonus(effects, local);
         }
     });
-    // Registered after the core bonds settle their opening gains.
-    h.on_layer_gain
-        .on(0, false, |b, _, source, reason, amount| {
-            if matches!(reason, "garrison" | "item" | "temp")
-                && let Some(i) = source
-                && b.actors()[i].alive
-            {
-                let Some((effects, local)) = b.owner_effects(i) else { return };
-                for bonus in effects.seat_hooks::<LayerBonus>() {
-                    if bonus.unit == local {
-                        *amount += bonus.amount;
-                    }
-                }
-            }
-        });
 }
 
 #[cfg(test)]

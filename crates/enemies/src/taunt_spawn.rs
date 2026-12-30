@@ -28,7 +28,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         let p = a.config::<Params>().unwrap();
         taunt(e, p.taunt);
         if let Some((mul, aspd)) = p.shield {
-            // The shield reduces physical and arts damage; true damage passes in full.
+            install_status_rejection(battle, i, 100, |_, status| matches!(status, Status::Fear | Status::Sleep));
+            let e = battle.actor_mut(i);
             let mut f = Buff::new("ab:m0", json!({"physTakenMul":mul,"artsTakenMul":mul,"aspd":aspd}));
             f.persist = true;
             e.put(f);

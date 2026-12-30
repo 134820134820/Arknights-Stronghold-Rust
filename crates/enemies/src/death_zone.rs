@@ -31,19 +31,15 @@ pub(super) fn death(battle: &mut Battle, parent: usize, ability: &EnemyAbility, 
     let actor = &battle.actors()[parent];
     let (x, y) = actor.position();
     if !actor.flag(Flag::Silence) {
-        battle.schedule_wave(
-            1.,
-            Zone {
-                source: parent,
-                x,
-                y,
-                radius,
-                left: life,
-                low,
-                high,
-            },
-            false,
-        );
+        Zone {
+            source: parent,
+            x,
+            y,
+            radius,
+            left: life,
+            low,
+            high,
+        }.start(battle);
     }
 }
 

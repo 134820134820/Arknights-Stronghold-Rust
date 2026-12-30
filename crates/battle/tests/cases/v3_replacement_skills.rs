@@ -3,7 +3,7 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore::pack::Pack;
-use simcore_engine::engine::{Battle, DamageEvent, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, SpGainOptions, SpSource};
 use simcore_model::combat::DamageType;
 
 /// crate.json (one walk route along row 10 from col 9) with the given units and one harmless, unkillable slime.
@@ -51,7 +51,7 @@ fn wound(b: &mut Battle, j: usize, ratio: f64) {
     let a = &b.actors()[j];
     let loss = a.hp() - a.max_hp() * ratio;
     if loss > 0. {
-        b.deal_damage(j, DamageEvent::new(None, DamageType::True, loss));
+        b.deal_damage(j, crate::support::ordinary_damage(None, DamageType::True, loss));
     }
 }
 
@@ -96,7 +96,7 @@ fn frames_to_register(b: &mut Battle, frames: u32) -> Option<u32> {
 }
 
 // skchr_bldsk_1 looks for an ally in range at half HP or less every 3 ticks. With its SP full it registers
-// within one search period of such an ally appearing, not before, spending the SP and announcing its use.
+// within one search period of such an ally appearing, spending the SP and announcing its use.
 // The attack cooldown keeps running, and the skill takes the next attack when it is out.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]

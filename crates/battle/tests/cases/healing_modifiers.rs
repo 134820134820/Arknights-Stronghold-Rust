@@ -3,7 +3,7 @@ use crate::trait_field::{
     advance, build, cast, cast_when_able, slime_speed, spec, unit, wait_enemies,
 };
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 /// HP an enemy regains in `seconds` from below its maximum.
@@ -68,7 +68,107 @@ fn thorn2_s2_units_each_scale_heals_and_regeneration() {
     assert!((b.actors()[e].mul(Attr::HpRegenMul) - 0.25).abs() < 1e-9);
 }
 
-// hpRegenMul scales the flat and the by-max-HP regeneration together.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn recovery_ticks_in_whole_points_and_keeps_elapsed_time_at_full_health() {
+    use simcore_engine::engine::Buff;
+    let mut b = crate::operator_field::field("chess_char_1_10_a", 0, 1);
+    let e = crate::operator_field::enemy(&b);
+    let dt = b.dt();
+    let rate = |period: f64| Buff::new("test:rate", json!({"hpRegen": 1. / (period * dt)}));
+    b.actor_mut(e).put(rate(5.5));
+    crate::operator_field::advance(&mut b, 2);
+    let low = b.actors()[e].max_hp() - 100.;
+    b.actor_mut(e).set_current_hp(low);
+    b.actor_mut(e).put(rate(2.5));
+    b.hooks_mut().on_hp_delta.observe_all(0, false, |b, j, delta| {
+        if b.actors()[j].is_enemy() && *delta > 0. {
+            assert_eq!(*delta, 1.);
+        }
+    });
+    for points in [1., 1., 2., 2., 2., 3.] {
+        crate::operator_field::advance(&mut b, 1);
+        assert_eq!(b.actors()[e].hp(), low + points);
+    }
+    b.actor_mut(e).put(rate(0.4));
+    crate::operator_field::advance(&mut b, 1);
+    assert_eq!(b.actors()[e].hp(), low + 6.);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn recovery_spends_full_health_periods_and_credits_only_missing_hp() {
+    use simcore_engine::engine::Buff;
+    let mut b = crate::operator_field::field("chess_char_1_10_a", 0, 1);
+    let full = b.actors()[0].max_hp();
+    let rate = 2.5 / b.dt();
+    b.actor_mut(0)
+        .put(Buff::new("test:rate", json!({"hpRegen": rate})));
+    support::step(&mut b).unwrap();
+    b.actor_mut(0).set_current_hp(full - 10.);
+    support::step(&mut b).unwrap();
+    assert_eq!(b.actors()[0].hp(), full - 7.);
+    b.actor_mut(0).set_current_hp(full - 1.25);
+    support::step(&mut b).unwrap();
+    assert_eq!(b.actors()[0].hp(), full);
+    b.force_end("test");
+    assert_eq!(
+        b.result.as_ref().unwrap()["perPlayer"]["ai_0"]["healingDone"],
+        4.25
+    );
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn recovery_observers_see_each_point_and_can_stop_the_clock_mid_frame() {
+    use simcore_engine::engine::Buff;
+    #[derive(Default, Debug)]
+    struct Points(usize);
+
+    let mut b = crate::operator_field::field("chess_char_1_10_a", 0, 1);
+    let rate = 10. / b.dt();
+    b.actor_mut(0)
+        .put(Buff::new("test:rate", json!({"hpRegen": rate})));
+    b.hooks_mut()
+        .on_heal
+        .modifier(0, 100, |b, _, _, amount, _| {
+            assert_eq!(b.hook_owner(), Some(0));
+            *amount *= 3.;
+        });
+    b.hooks_mut()
+        .on_heal
+        .observe_all(0, false, |b, source, target, amount, opts| {
+            if opts.regen && target == 0 {
+                assert_eq!(source, Some(0));
+                assert_eq!(*amount, 3.);
+                let points = b.content_mut().get_or_default::<Points>();
+                points.0 += 1;
+                if points.0 == 2 {
+                    b.actor_mut(0).remove("test:rate");
+                }
+            }
+        });
+    support::step(&mut b).unwrap();
+    assert_eq!(b.content().get::<Points>().unwrap().0, 2);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn passive_recovery_pays_ego_debt_before_restoring_hp() {
+    use simcore_engine::engine::Buff;
+    let mut b = crate::operator_field::field("char_1044_hsgma2", 1, 1);
+    let full = b.actors()[0].max_hp();
+    b.apply_skipped_loss(0, full + 3., None, &[]);
+    assert_eq!(b.actors()[0].hp(), 1.);
+    let rate = 2. / b.dt();
+    b.actor_mut(0)
+        .put(Buff::new("test:rate", json!({"hpRegen": rate})));
+    support::step(&mut b).unwrap();
+    assert_eq!(b.actors()[0].hp(), 1.);
+    support::step(&mut b).unwrap();
+    assert_eq!(b.actors()[0].hp(), 2.);
+}
+
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn hp_regen_mul_scales_flat_and_ratio_recovery() {
@@ -116,7 +216,7 @@ fn rosesa_delays_ally_damage_only_with_s2() {
         assert!(b.actors()[0].active, "skill {skill} not active");
         let before = b.actors()[1].current_hp();
         let amount = 100. + b.actors()[1].defense();
-        b.deal_damage(1, DamageEvent::new(Some(e), DamageType::Phys, amount));
+        b.deal_damage(1, crate::support::ordinary_damage(Some(e), DamageType::Phys, amount));
         let lost = before - b.actors()[1].current_hp();
         let dot = b.actors()[1].buffs().iter().any(|x| x.key == "rosesa:dot");
         assert_eq!(dot, delayed, "skill {skill}");

@@ -1,10 +1,13 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use simcore_engine::engine::hooks::{ON_CHANGE, Watch};
-use simcore_engine::engine::{Actor, Battle, Buff, Flag, HeldClock, StatusEvent, SummonPlacement};
+use simcore_engine::engine::{Actor, Battle, Buff, Flag, StatusEvent, SummonPlacement};
 use simcore_engine::unit_content::{AttackWindup, UnitRow};
-use simcore_model::{enemy_attack::enemy_attacks, wave_content::attack_timing_record};
+use simcore_model::{
+    enemy_attack::enemy_attacks, projectile_flight::flight, wave_content::attack_timing_record,
+};
 use std::sync::{Arc, LazyLock};
-use simcore_model::{combat::{Projectile, Status}, grid::Tile};
+use simcore_model::{combat::{Projectile, Status}, grid::{Tile, rotate_offset}};
 
 const BOND: &str = "kjeragShip";
 const GIANT: &str = "enemy_9024_acsgnt";
@@ -39,10 +42,14 @@ struct Giant {
     parameters: GiantParameters,
     snowy: bool,
     sp: f64,
-    /// The frames her SP has been counted for.
-    clock: HeldClock,
+    /// One SP per second from spawn or the end of the last cast.
+    charging_since: f64,
     quiet_since: f64,
+    /// When the lure it is casting ends, and whom it holds.
+    luring_until: Option<f64>,
     lured: Vec<usize>,
+    /// Those that left a lure still drawn: that buff is in no aura's list any more and stays, back inside or not.
+    forgotten: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -151,13 +158,14 @@ pub(super) fn apply(ctx: &Context<'_>, effects: &mut PlayerEffects) -> Result<()
     Ok(())
 }
 
-fn nearest_open(b: &Battle, (row, col): Tile) -> Option<Tile> {
-    let grid = b.battlefield();
-    let [r0, r1, c0, c1] = grid.rect;
-    (r0..=r1)
-        .flat_map(|r| (c0..=c1).map(move |c| (r, c)))
-        .filter(|&p| grid.ground_passable(p) && !b.reserved(p, None))
-        .min_by_key(|&(r, c)| ((r - row).abs() + (c - col).abs(), r, c))
+fn passable_beside(b: &Battle, unit: usize) -> Option<Tile> {
+    const X5: [Tile; 5] = [(1, 0), (0, -1), (0, 0), (0, 1), (-1, 0)];
+    let member = &b.actors()[unit];
+    let (row, col) = member.tile();
+    X5.into_iter()
+        .map(|offset| rotate_offset(offset, &member.dir))
+        .map(|(dr, dc)| (row + dr, col + dc))
+        .find(|&tile| b.battlefield().ground_passable(tile))
 }
 
 fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
@@ -171,22 +179,23 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
     let Some(parameters) = kjerag.giant_parameters else {
         return;
     };
-    let Some(anchor) = kjerag
+    let mut standing: Vec<_> = kjerag
         .members
         .iter()
         .map(|&member| start + member)
         .filter(|&i| battle.actors()[i].alive)
-        .max_by_key(|&i| battle.actors()[i].deployment())
+        .collect();
+    standing.sort_by_key(|&i| std::cmp::Reverse(battle.actors()[i].deployment()));
+    let Some((anchor, tile)) = standing
+        .into_iter()
+        .find_map(|i| passable_beside(battle, i).map(|tile| (i, tile)))
     else {
-        return;
-    };
-    let Some(tile) = nearest_open(battle, battle.actors()[anchor].tile()) else {
         return;
     };
     let (attack, hp) = parameters.scaled_stats(battle.field_effects(seat).layers.live(BOND));
     // The giant's combat stats as a summoned token.
     static GIANT_ROW: LazyLock<UnitRow> = LazyLock::new(|| UnitRow::new(json!({
-        "id":GIANT, "charId":GIANT, "name":"“不眠雪山”", "type":"token",
+        "immune":["frozen"], "id":GIANT, "charId":GIANT, "name":"“不眠雪山”", "type":"token",
         "profession":"TOKEN", "attackKind":"ranged", "projectile":"orb",
         "rangeGrid":[[0,0],[0,1]], "dmgType":"arts", "canHitFly":true, "splashRadius":1.1,
         "stats":{"maxHp":0,"atk":0,"def":600,"res":30,"aspd":100,"bat":3,"blockCnt":0,
@@ -217,6 +226,7 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
     buff.flags = json!({"noHeal":true});
     buff.persist = true;
     battle.actor_mut(unit).put(buff);
+    let charging_since = battle.time();
     if let Some(kjerag) = battle
         .field_effects_mut(seat)
         .seat_state
@@ -228,12 +238,14 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
             parameters,
             snowy: false,
             sp: 10.,
-            clock: HeldClock::default(),
+            charging_since,
             quiet_since: 0.,
+            luring_until: None,
             lured: vec![],
+            forgotten: vec![],
         });
     }
-    battle.every_owned_effect(unit, 1., false, move |b| {
+    battle.schedule_periodic(Cadence::delayed(1.), Some(unit), move |b| {
         if !b.actors()[unit].alive {
             return false;
         }
@@ -263,19 +275,60 @@ fn spawn_giant(battle: &mut Battle, seat: usize, start: usize) {
         });
 }
 
-/// 神迹之声 pulls a lured enemy to the centre of the giant's tile, and the lure ends when the enemy stands there.
-fn on_tile_centre((x, y): (f64, f64), (row, col): Tile) -> bool {
-    (x - f64::from(col)).abs() < 1e-6 && (y - f64::from(row)).abs() < 1e-6
+const LURE_CAST: f64 = 5.;
+const LURING: &str = "bond:kjerag:luring";
+
+/// One frame of the lure, up to and including the one it ends in.
+fn lure(battle: &mut Battle, giant: &mut Giant, on: bool) {
+    let unit = giant.unit;
+    let (x, y) = battle.actors()[unit].position();
+    let inside = battle.aura_members(
+        unit,
+        LURING,
+        |b, j| {
+            let e = &b.actors()[j];
+            on && e.is_enemy() && e.alive && !e.is_hidden() && e.overlaps_circle(x, y, SNOW_RADIUS)
+        },
+        |b, j| !b.actors()[j].is_target_free(),
+    );
+    if !on {
+        for j in giant.lured.drain(..) {
+            if !giant.forgotten.contains(&j) {
+                battle.end_status(j, Status::Attract, unit);
+            }
+        }
+        return;
+    }
+    for &j in giant.lured.iter().filter(|j| !inside.contains(j)) {
+        if battle.actors()[j].has_status_of(Status::Attract, unit) && !giant.forgotten.contains(&j) {
+            giant.forgotten.push(j);
+        }
+    }
+    for &j in inside.iter().filter(|j| !giant.lured.contains(j)) {
+        if battle.actors()[j].has_status_of(Status::Attract, unit) {
+            continue;
+        }
+        let mut event = StatusEvent::new(Status::Attract, f64::INFINITY);
+        event.point = Some(battle.attract_tile(unit, j));
+        if battle.apply_status(Some(unit), j, event) {
+            battle.schedule_periodic(Cadence::delayed(0.5), Some(j), move |b| {
+                if !b.actors()[unit].alive {
+                    b.end_status(j, Status::Attract, unit);
+                    return false;
+                }
+                b.actors()[j].has_status_of(Status::Attract, unit)
+            });
+        }
+    }
+    giant.lured = inside;
 }
 
-#[cfg(test)]
-#[test]
-fn a_lure_ends_on_the_giants_tile_centre_wherever_the_giant_stands() {
-    // The giant sat down at (6.91, 9.0): its tile is row 9, column 7; the pull ends at (7.0, 9.0).
-    assert!(on_tile_centre((7.0, 9.0), (9, 7)));
-    assert!(!on_tile_centre((6.91, 9.0), (9, 7)));
-    assert!(!on_tile_centre((7.4, 9.0), (9, 7)));
-    assert!(!on_tile_centre((7.0, 8.5), (9, 7)));
+fn end_lure(battle: &mut Battle, giant: &mut Giant) {
+    if giant.luring_until.take().is_some() {
+        giant.charging_since = battle.time();
+        lure(battle, giant, false);
+        battle.actor_mut(giant.unit).remove(LURING);
+    }
 }
 
 /// The attack clips of the two forms.
@@ -311,7 +364,11 @@ fn set_form(battle: &mut Battle, giant: &mut Giant, snowy: bool) {
         let profile = &mut unit.profile;
         profile.ground_only = snowy;
         profile.splash_dynamic = snowy;
-        profile.projectile = if snowy { Projectile::None } else { Projectile::Orb };
+        profile.projectile = if snowy {
+            Projectile::None
+        } else {
+            Projectile::Thrown(flight("projectile_enemy_acsgnt").speed.into())
+        };
     });
 }
 
@@ -319,9 +376,9 @@ fn set_form(battle: &mut Battle, giant: &mut Giant, snowy: bool) {
 fn sits_down_for(enemy: &Actor) -> bool {
     !enemy.is_flying()
         && enemy.blocker().is_none()
-        && ![Flag::Unblockable, Flag::Levitate, Flag::Attract]
-            .into_iter()
-            .any(|flag| enemy.flag(flag))
+        && !enemy.is_block_free()
+        && !enemy.flag(Flag::Levitate)
+        && !enemy.flag(Flag::Attract)
 }
 
 /// The seated form's attack with a ground enemy within `POWER_RADIUS`: its splash takes frozen enemies alone. An
@@ -353,8 +410,6 @@ fn power_attack(battle: &Battle, giant: usize) -> Option<Vec<usize>> {
 
 /// Returns when its next form or lure can come if nobody moves.
 fn tick_giant(battle: &mut Battle, seat: usize, now: f64) -> f64 {
-    let dt = battle.dt();
-    let tick = battle.tick;
     let Some(mut giant) = battle
         .field_effects_mut(seat)
         .seat_state
@@ -365,31 +420,15 @@ fn tick_giant(battle: &mut Battle, seat: usize, now: f64) -> f64 {
     };
     let actor = &battle.actors()[giant.unit];
     let (x, y) = actor.position();
-    let tile = actor.tile();
     let alive = actor.alive;
     let can_act = alive && !actor.is_hidden() && !actor.flag(Flag::Stun);
-    giant.lured.retain(|&i| {
-        let e = &battle.actors()[i];
-        if !e.alive
-            || !e
-                .buffs()
-                .iter()
-                .any(|b| b.key == "attract" && b.source == Some(giant.unit))
-        {
-            return false;
-        }
-        if !alive || on_tile_centre(e.position(), tile) {
-            battle.actor_mut(i).remove("attract");
-            return false;
-        }
-        true
-    });
+    if !can_act || giant.luring_until.is_some_and(|end| now >= end - 1e-9) {
+        end_lure(battle, &mut giant);
+    }
     if !alive {
         return ON_CHANGE;
     }
-    let earned = -giant.clock.seconds + giant.clock.run(dt, tick, true);
-    giant.sp = (giant.sp + earned).min(18.);
-    let before = (giant.sp, giant.snowy);
+    let before = giant.snowy;
     if can_act {
         if !giant.snowy {
             if battle.actors().iter().enumerate().any(|(i, e)| {
@@ -399,31 +438,10 @@ fn tick_giant(battle: &mut Battle, seat: usize, now: f64) -> f64 {
             }) {
                 set_form(battle, &mut giant, true);
             }
-        } else if giant.sp >= giant.parameters.attract_cost - 1e-9 {
-            // The pull takes fliers and leaders too.
-            let near: Vec<_> = battle
-                .actors()
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| {
-                    e.is_area_target() && !e.flag(Flag::Sleep) && e.body_near(x, y, SNOW_RADIUS)
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if !near.is_empty() {
-                giant.sp = (giant.sp - giant.parameters.attract_cost).max(0.);
-                for i in near {
-                    let mut event = StatusEvent::new(Status::Attract, 999.);
-                    event.point = Some(tile);
-                    if battle.apply_status(Some(giant.unit), i, event)
-                        && !giant.lured.contains(&i)
-                    {
-                        giant.lured.push(i);
-                    }
-                }
-            }
         }
-        if giant.snowy && now - giant.quiet_since >= SNOW_DELAY - 1e-9 {
+        if giant.luring_until.is_some() {
+            lure(battle, &mut giant, true);
+        } else if giant.snowy && now - giant.quiet_since >= SNOW_DELAY - 1e-9 {
             set_form(battle, &mut giant, false);
         }
     }
@@ -432,12 +450,12 @@ fn tick_giant(battle: &mut Battle, seat: usize, now: f64) -> f64 {
         .seat_state
         .get_mut::<Kjerag>()
     {
-        let next = if (giant.sp, giant.snowy) != before {
+        let next = if giant.snowy != before {
             now
+        } else if let Some(end) = giant.luring_until {
+            end
         } else if giant.snowy && can_act {
-            let quiet = giant.quiet_since + SNOW_DELAY;
-            let missing = giant.parameters.attract_cost - giant.sp;
-            if missing > 1e-9 { quiet.min(now + missing) } else { quiet }
+            giant.quiet_since + SNOW_DELAY
         } else {
             ON_CHANGE
         };
@@ -464,7 +482,7 @@ pub(super) fn install_timer(b: &mut Battle, seat: usize) {
     if let Some((interval, base, per_layer)) = b.field_effects(seat).seat_state.get::<Kjerag>().and_then(|k| k.wind) {
         b.after_effect(interval, false, move |b| {
             gust(b, seat, base, per_layer);
-            b.every_effect(interval, false, move |b| {
+            b.schedule_periodic(Cadence::delayed(interval), None, move |b| {
                 gust(b, seat, base, per_layer);
                 true
             });
@@ -493,16 +511,32 @@ pub(super) fn install_hooks(h: &mut Hooks) {
         });
     }));
     h.on_before_attack.on(0, false, |battle, source, targets, _, profile| {
-        let seated = battle.owner_effects(source).is_some_and(|(effects, _)| {
-            let giant = effects.seat_state.get::<Kjerag>().and_then(|k| k.giant.as_ref());
-            giant.is_some_and(|g| g.unit == source && g.snowy)
-        });
-        if let Some(power) = seated.then(|| power_attack(battle, source)).flatten() {
+        let now = battle.time();
+        let Some(giant) = battle.owner_effects_mut(source)
+            .and_then(|(effects, _)| effects.seat_state.get_mut::<Kjerag>())
+            .and_then(|k| k.giant.as_mut())
+            .filter(|g| g.unit == source && g.snowy)
+        else {
+            return;
+        };
+        let sp = (giant.sp + (now - giant.charging_since)).min(18.);
+        if !targets.is_empty() && giant.luring_until.is_none() && sp >= giant.parameters.attract_cost - 1e-9 {
+            giant.sp = (sp - giant.parameters.attract_cost).max(0.);
+            giant.luring_until = Some(now + LURE_CAST);
+            let mut busy = Buff::new(LURING, json!({}));
+            busy.flags = json!({"disarm": true});
+            battle.actor_mut(source).put(busy);
+            targets.clear();
+            return;
+        }
+        if let Some(power) = power_attack(battle, source) {
             *targets = power;
             profile.splash_radius = 0.;
         }
     });
-    h.on_damage_hit.on(0, false, |battle, target, hit| {
+    h.on_damage_hit.from_actor(|b, i| b.owner_effects(i).is_some_and(|(effects, local)| {
+            effects.seat_state.get::<Kjerag>().is_some_and(|cfg| cfg.members.contains(&local) || cfg.giant.as_ref().is_some_and(|g| g.unit == i))
+        }), 0, false, |battle, target, hit| {
         let Some(source) = hit.source else { return };
         let enemy = &battle.actors()[target];
         if !enemy.is_enemy() || !enemy.alive {
@@ -519,11 +553,9 @@ pub(super) fn install_hooks(h: &mut Hooks) {
             return;
         };
         if let Some(giant) = kjerag.giant.as_ref().filter(|g| g.unit == source) {
-            // The seated form's attack breaks the ice of all it hits, main target or splash, before their resistance
-            // counts.
-            if giant.snowy && frozen && hit.is_attack {
+            if giant.snowy && frozen && hit.is_attack() {
                 hit.amount *= 3.5;
-                battle.actor_mut(target).remove("freeze");
+                battle.actor_mut(target).clear_status(Status::Freeze);
             }
         } else if kjerag.members.contains(&local) {
             let scale = kjerag.cold + kjerag.cold_per_layer * effects.layers.live(BOND);

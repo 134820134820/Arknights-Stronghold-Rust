@@ -1,3 +1,4 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use simcore_engine::engine::{Attr, Battle, Buff, SummonPlacement};
 use simcore_engine::unit_content::UnitRow;
@@ -243,7 +244,7 @@ fn summon_one(b: &mut Battle, seat: usize, victim: usize) {
         aura(b, seat, None);
     }
     if bleeding.interval > 0. && bleeding.ratio > 0. {
-        b.every_owned_effect(i, bleeding.interval, false, move |b| {
+        b.schedule_periodic(Cadence::delayed(bleeding.interval), Some(i), move |b| {
             if !b.actors()[i].alive {
                 return false;
             }
@@ -286,7 +287,7 @@ fn summon_definition(chorus: bool) -> UnitRow {
     };
     UnitRow::new(json!({
         "id":id, "charId":id, "name":name, "type":"token", "profession":profession,
-        "rangeGrid":[[0,0]], "attackKind":attack, "dmgType":"arts", "canHitFly":chorus,
+        "rangeGrid":[[0,0]], "attackKind":attack, "dmgType":"arts", "canHitFly":false,
         "stats":{"maxHp":hp,"atk":atk,"def":def,"res":res,"aspd":100,"bat":3,"blockCnt":block,
                  "cost":10,"respawnTime":70,"spRecovery":1,"tauntLevel":0,"massLevel":mass,"hpRecoveryPerSec":0}
     }))
@@ -306,11 +307,13 @@ fn on_death(b: &mut Battle, victim: usize, reason: DeathReason, _: Option<usize>
                 summon_one(b, seat, victim);
             }
         } else if operator
+            && b.owner_effects(victim).is_some_and(|(effects, local)| {
+                effects
+                    .seat_state
+                    .get::<Lethania>()
+                    .is_some_and(|bond| bond.power && bond.members.contains(&local))
+            })
             && let Some(seat) = owner
-            && b.field_effects(seat)
-                .seat_state
-                .get::<Lethania>()
-                .is_some_and(|bond| bond.power)
         {
             summon_one(b, seat, victim);
         }

@@ -22,11 +22,6 @@ pub(super) fn prepare(
     grid: &Grid,
 ) -> SimResult<()> {
     let stage_slots = list(&data.stage["mapChars"]);
-    let held = stage_slots
-        .iter()
-        .filter_map(|slot| tile(&slot["pos"]).ok())
-        .collect();
-    state.insert(token_content::MapSlots(held));
 
     let count_at = |source: &Value| source["goldenChess"].as_u64().unwrap_or_default();
     let mut commands = BTreeMap::new();

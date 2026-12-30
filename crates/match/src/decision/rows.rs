@@ -55,6 +55,10 @@ pub(super) fn write_slots(shop: &mut Value, slots: Vec<Option<Slot<'_>>>) {
     } else {
         &mut shop["offer"]
     };
+    // A covered shop has no slots to fill.
+    if page["slots"].is_null() {
+        return;
+    }
     page["slots"] = slots
         .into_iter()
         .map(|slot| {

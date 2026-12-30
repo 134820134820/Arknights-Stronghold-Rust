@@ -65,7 +65,7 @@ fn appear(b: &mut Battle, i: usize, p: &Params) -> Option<f64> {
                     }),
                 );
                 if let Some(t) = target {
-                    helpers::hurt(b, Some(i), t, b.actors()[i].attack(), DamageType::Phys);
+                    helpers::projectile_hit(b, i, t, b.actors()[i].attack(), DamageType::Phys);
                 }
             });
         }
@@ -96,7 +96,11 @@ fn multi_combat(b: &mut Battle, i: usize, p: &Params) -> Option<f64> {
         let at = cast.at(&b.actors()[i], 91. / 30. + 0.1 * f64::from(k));
         on_skill_event(b, i, "MultiCombat", at, move |b| {
             if b.actors()[target].is_alive() {
-                helpers::hurt(b, Some(i), target, b.actors()[i].attack(), DamageType::Phys);
+                helpers::hurt(
+                    b, Some(i), target, b.actors()[i].attack(), DamageType::Phys,
+                    DamagePath::Melee,
+                    AttackType::Normal,
+                );
             }
         });
     }
@@ -121,7 +125,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
     }),
     hit_out: Some(|b, i, j, ability, event| {
-        if event.is_attack
+        if event.is_attack()
             && b.actors()[i].blocker() != Some(j)
             && let Some(params) = ability.config::<Params>()
         {

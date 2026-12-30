@@ -34,10 +34,8 @@ fn install_owned(battle: &mut Battle, owner: usize) {
     battle
         .hooks_mut()
         .on_damage_hit
-        .on_owned(owner, 0, false, |b, target, hit| {
-            let source = b.hook_owner().unwrap();
-            if hit.source != Some(source)
-                || !hit.is_attack
+        .from_unit(owner, 0, false, |b, source, target, hit| {
+            if !hit.is_attack()
                 || hit
                     .tags
                     .iter()

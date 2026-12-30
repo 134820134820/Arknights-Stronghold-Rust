@@ -9,7 +9,7 @@ pub mod result;
 pub mod engine {
     use crate::registry::CONTENT;
     use serde_json::Value;
-    use simcore_engine::{engine::Battle as Core, spec_check::BattleInput};
+    use simcore_engine::{engine::{Battle as Core, Flag}, spec_check::BattleInput};
 
     /// A validated field and the season rows selected for it.
     pub struct PreparedBattle<'a> {
@@ -122,6 +122,12 @@ pub mod engine {
                 })
                 .collect()
         }
+        /// Whether something other than its route moves the unit: fear, an attraction, a push or a pull, or whoever holds
+        /// it, beside whom it is made to stand.
+        pub fn led_off_route(&self, unit: usize) -> bool {
+            let a = &self.0.actors()[unit];
+            a.flag(Flag::Fear) || a.flag(Flag::Attract) || a.is_unbalanced() || a.blocker().is_some()
+        }
         pub fn dump(&self) -> Value {
             self.0.dump()
         }
@@ -148,8 +154,13 @@ mod tests {
             "format": 2,
             "version": "act3autochess@V3_1_1",
             "defs": [{
-                "attackWindup": {"default": {"T": 1, "wait": 0, "mas": 1}},
-                "skill": {"trigger": {"conditions": ["ALWAYS"]}}
+                "charId": "char_test",
+                "attackWindup": {"default": {"T": 1, "wait": 0, "mas": 1, "group": 1, "projectile": "bolt"}},
+                "skill": {
+                    "trigger": {"conditions": ["ALWAYS"]}, "beginAnim": 0.5,
+                    "layers": [{"attribute": "ATK", "layer": "ADDITION", "key": "atk", "component": "A"}]
+                },
+                "passiveLayers": [{"attribute": "ATK", "layer": "ADDITION", "key": "atk", "part": "1"}]
             }],
             "effect": {},
             "stages": {
@@ -175,7 +186,12 @@ mod tests {
             "effects": {},
             "unit": {},
             "token": {},
-            "wave": {},
+            "wave": {"enemy": {
+                "maxHp": 2500, "atk": 100, "def": 0, "res": 0, "aspd": 100, "bat": 2,
+                "rangeRadius": 0, "moveSpeed": 1, "massLevel": 1, "lpr": 1, "tauntLevel": 0,
+                "epResistance": 0, "epDamageResistance": 0, "hpRecoveryPerSec": 0,
+                "attackTiming": {"T": 1, "wait": 0, "mas": 1}
+            }},
             "bossBranches": {},
             "children": {}
         });

@@ -114,7 +114,7 @@ fn a_skill_state_hold_takes_the_interval_after_the_skill_start() {
         }
     });
     until(&mut b, 1.);
-    let mut hit = simcore_engine::engine::DamageEvent::new(
+    let mut hit = crate::support::ordinary_damage(
         None,
         simcore_model::combat::DamageType::True,
         1e8,

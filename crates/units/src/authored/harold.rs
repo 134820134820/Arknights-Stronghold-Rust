@@ -8,8 +8,6 @@ struct Harold {
     ratio: f64,
     extra: f64,
 }
-#[derive(Debug, Default)]
-struct Patients(Vec<usize>);
 pub(super) fn configure(
     u: &mut UnitContent,
     d: &Value,
@@ -64,26 +62,16 @@ pub(super) fn install(h: &mut Hooks) {
             list.truncate(targets.len().max(1));
             *targets = list;
         }
-        let half = targets
-            .iter()
-            .copied()
-            .filter(|&j| b.actors()[j].largest_gauge() > 500.)
-            .collect();
-        b.actor_mut(i).content_mut().insert(Patients(half));
     });
     h.on_attack_heal.on(0, false, |b, i, j, _, _, _| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Harold>() else {
             return;
         };
-        if a.active
-            && c.second
-            && c.extra > 0.
-            && a.content
-                .get::<Patients>()
-                .is_some_and(|p| p.0.contains(&j))
-        {
-            b.heal_element(j, a.attack() * c.ratio * c.extra, None);
+        let left = b.actors()[j].largest_gauge();
+        let base = a.attack() * c.ratio;
+        if a.active && c.second && c.extra > 0. && left > 0. && left + base > 500. {
+            b.heal_element(j, base * c.extra, None);
         }
     });
 }

@@ -17,17 +17,7 @@ pub enum HealFlight {
     Projectile(f64),
 }
 
-impl HealFlight {
-    /// Seconds from the launch to the heal over `distance` tiles, in whole frames of `dt`.
-    pub fn seconds(self, distance: f64, dt: f64) -> f64 {
-        match self {
-            Self::Instant => 0.,
-            Self::Projectile(speed) => (distance / (speed * dt) - 1e-9).ceil().max(0.) * dt,
-        }
-    }
-}
-
-/// The heal ability `node` of `char_id`, named as in the pack's `attackWindup`.
+/// Healing attack for this character and attack node.
 pub fn node(char_id: &str, node: &str) -> Option<HealFlight> {
     table::NODES
         .iter()
@@ -68,15 +58,5 @@ mod tests {
             node("char_003_kalts", "Modes/Default/Body/Attack"),
             Some(HealFlight::Projectile(5.))
         );
-    }
-
-    #[test]
-    fn a_flight_takes_whole_frames() {
-        let dt = 1. / 30.;
-        let f = HealFlight::Projectile(10.);
-        assert!((f.seconds(1.0, dt) - 0.1).abs() < 1e-9);
-        assert!((f.seconds(1.05, dt) - 4. * dt).abs() < 1e-9);
-        assert_eq!(f.seconds(0., dt), 0.);
-        assert_eq!(HealFlight::Instant.seconds(3., dt), 0.);
     }
 }

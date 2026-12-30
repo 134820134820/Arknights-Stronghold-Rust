@@ -60,15 +60,14 @@ fn spike(b: &mut Battle, i: usize, _: &Buff, d: &DamageEvent, _: f64, _: bool) {
     }
     let mut mods = serde_json::Map::new();
     mods.insert(c.cut_mod.0.into(), c.cut_mod.1.into());
-    let mut buff = Buff::new("bubble:spike", serde_json::Value::Object(mods));
-    buff.left = c.duration;
-    buff.source = Some(i);
-    if let Some(prev) = e.buffs.iter().find(|v| v.key == buff.key) {
-        buff.left = buff.left.max(prev.left);
-        buff.seq = prev.seq;
-        buff.source = prev.source;
-    }
-    b.actor_mut(j).put(buff);
+    b.apply_strongest(
+        j,
+        "bubble:spike",
+        c.duration,
+        simcore_engine::engine::Grant::unranked(c.cut),
+        serde_json::Value::Object(mods),
+        Some(i),
+    );
 }
 fn guard(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
@@ -89,7 +88,7 @@ fn guard(b: &mut Battle, i: usize) {
 pub(super) fn install(h: &mut Hooks) {
     // Tick zero captures the roster before owner hooks are installed.
     h.on_roster_setup.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             install_spike(b, i);
         }
     });
@@ -136,9 +135,12 @@ fn install_bubble(b: &mut Battle, i: usize) {
                 return;
             }
             let amount = a.defense() * a.unit_config::<Bubble>().unwrap().counter;
-            let mut hit = DamageEvent::new(Some(i), DamageType::Phys, amount);
+            let mut hit = DamageEvent::from_value(
+                i, DamageType::Phys, amount,
+                DamagePath::NotApplicable,
+                AttackType::Normal,
+            );
             hit.is_skill = true;
-            hit.can_dodge = false;
             hit.ignore_select = true;
             hit.tags.push("counter");
             b.deal_damage(j, hit);

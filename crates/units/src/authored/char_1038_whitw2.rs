@@ -1,7 +1,9 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, Attr, Battle, Buff, DamageEvent, Flag, SpGainOptions, SpSource, TileCoverage, Grant};
+    Actor, AttackType, Attr, Battle, Buff, DamageEvent, Flag, SpGainOptions, SpSource,
+};
 use simcore_model::math::{atan2, cos, hypot, sin};
 use std::{cell::RefCell, rc::Rc};
 
@@ -47,15 +49,11 @@ struct Lappland {
     stage_interval: f64,
     ramp_cap: f64,
     silence: f64,
-    honor_sp: f64,
-    honor_aspd: f64,
 }
 
 #[derive(Debug, Default)]
 struct State {
     wolf_stage: usize,
-    lazy_lock: Option<usize>,
-    hunt: Vec<usize>,
     formation: Option<Rc<RefCell<Formation>>>,
 }
 
@@ -65,7 +63,6 @@ struct HonorDeployment(u32);
 #[derive(Debug, Default)]
 struct Formation {
     drones: Vec<Drone>,
-    pulse: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -88,6 +85,9 @@ struct Drone {
     orbit: Option<(f64, f64)>,
 }
 
+const HONOR_SP: &str = "whitw2:honorSp";
+const HONOR_ASPD: &str = "whitw2:honorAspd";
+
 pub(super) fn configure(
     unit: &mut UnitContent,
     d: &Value,
@@ -98,19 +98,21 @@ pub(super) fn configure(
     let honor = &d["namedTalents"][1]["bb"];
     skill.ally_targets = Some(false);
     attack_bonus(skill, bb);
+    // The body always owns one ranged attack. Only the funnels use their own selectors.
+    skill.attack.enabled = true;
+    skill.attack.hits = Some(1);
+    skill.attack.suppress_funnel = true;
     match skill.id.as_str() {
-        S1 => {
-            skill.kind = SkillKind::Toggle;
-            skill.range = Some(whole_field_grid());
-            unit.profile.hits = 2;
-        }
-        S2 => {
-            skill.range = grid(&d["skill"]["rangeGrid"]);
-            skill.attack.hits = Some(1);
-            skill.attack.funnel_attack = FunnelAttack::Released;
-            skill.attack.enabled = true;
-        }
-        _ => skill.attack.no_attack = true,
+        S1 => skill.kind = SkillKind::Toggle,
+        S2 => skill.range = grid(&d["skill"]["rangeGrid"]),
+        _ => {}
+    }
+    for (key, name) in [(HONOR_SP, "sp"), (HONOR_ASPD, "attack_speed")] {
+        unit.talents.push(Talent::RosterValue {
+            key,
+            value: n(honor, name, 0.),
+            covers: |id, nation, _| super::group_tag::in_group(id, nation, "siracusa"),
+        });
     }
     unit.kit_config = Some(std::sync::Arc::new(Lappland {
         extra_drones: n(bb, "attack@cnt", 0.).floor().max(0.) as usize,
@@ -123,10 +125,9 @@ pub(super) fn configure(
         stage_interval: n(wolf, "interval", 20.).max(1.),
         ramp_cap: n(wolf, "scale", 1.),
         silence: n(wolf, "attack@silence_duration", 0.),
-        honor_sp: n(honor, "sp", 0.),
-        honor_aspd: n(honor, "attack_speed", 0.),
     }));
     unit.install_owned_hooks = Some(install_lappland);
+    unit.funnel_attachment = Some(silence);
     unit.attack_hit_count = Some(|state, hits| {
         hits + usize::from(state.get::<State>().is_some_and(|s| s.wolf_stage == 3))
     });
@@ -158,7 +159,7 @@ fn release(a: &Actor, drones: &mut Vec<Drone>, count: usize) {
             age: 0.,
             leg: Leg::Spread,
             cooldown: 0.,
-            ramp: None,
+            ramp: if drones.is_empty() { a.funnel_target() } else { None },
             orbit: None,
         });
     }
@@ -253,14 +254,11 @@ fn fly(b: &mut Battle, i: usize, c: Lappland, d: &mut Drone) {
     let target = match d.leg {
         Leg::Chase(j) => {
             let distance = d.accelerate(dt, CHASE);
-            let a = &b.actors()[j];
-            if a.body_distance(d.position.0, d.position.1) > distance + 1e-9 {
-                let (x, y) = a.position();
-                let (dx, dy) = (x - d.position.0, y - d.position.1);
-                let norm = hypot(dx, dy);
-                if norm > 1e-9 {
-                    d.heading = (dx / norm, dy / norm);
-                }
+            let (x, y) = b.actors()[j].position();
+            let (dx, dy) = (x - d.position.0, y - d.position.1);
+            let norm = hypot(dx, dy);
+            if norm > distance + 1e-9 {
+                d.heading = (dx / norm, dy / norm);
                 d.advance(distance);
                 return;
             }
@@ -273,6 +271,19 @@ fn fly(b: &mut Battle, i: usize, c: Lappland, d: &mut Drone) {
         Leg::Lock(j) => j,
         _ => return,
     };
+    strike(b, i, c, d, target);
+}
+
+fn silence(b: &mut Battle, i: usize, target: usize) {
+    let a = &b.actors()[i];
+    if a.content().get::<State>().is_some_and(|s| s.wolf_stage >= 2)
+        && let Some(c) = a.unit_config::<Lappland>().filter(|c| c.silence > 0.)
+    {
+        b.status(i, target, Status::Silence, c.silence);
+    }
+}
+
+fn strike(b: &mut Battle, i: usize, c: Lappland, d: &mut Drone, target: usize) {
     d.position = b.actors()[target].position();
     if d.cooldown > 1e-9 || !selectable(&b.actors()[target]) || !b.actors()[i].is_alive() {
         return;
@@ -284,13 +295,18 @@ fn fly(b: &mut Battle, i: usize, c: Lappland, d: &mut Drone) {
     };
     let scale = funnel.next_scale(d.ramp.filter(|&(j, _)| j == target).map(|(_, v)| v));
     d.ramp = Some((target, scale));
-    let mut damage = DamageEvent::new(
+    let mut damage = DamageEvent::classified(
         Some(i),
         DamageType::Arts,
         a.attack() * a.mul(Attr::AtkScaleMul) * scale,
+        DamagePath::Ranged,
+        AttackType::Normal,
     );
     damage.tags = vec!["droneAttack"];
-    b.deal_damage(target, damage);
+    b.deal_funnel_damage(target, damage);
+    if c.fear_probability > 0. && b.actors()[target].is_alive() && b.rng_draw() < c.fear_probability {
+        b.status(i, target, Status::Fear, c.fear);
+    }
 }
 
 fn near_drones(b: &Battle, drones: &[Drone], radius: f64) -> Vec<usize> {
@@ -311,12 +327,31 @@ fn hold_slow(b: &mut Battle, i: usize, c: Lappland) {
     let formation =
         a.content().get::<State>().filter(|_| a.is_alive()).and_then(|s| s.formation.clone());
     let foes = formation.map_or_else(Vec::new, |f| near_drones(b, &f.borrow().drones, c.radius));
-    // the first one stays
-    b.lease_on(&foes, "whitw2:slow", i, Grant::unranked(c.slow), || json!({"moveMul":(1. + c.slow).max(0.)}));
+    const KEY: &str = "whitw2:slow";
+    b.lease_aura(0..b.actors().len(), KEY, Some(KEY), Some(i), |_, j| foes.contains(&j), || {
+        let mut buff = Buff::new(KEY, json!({"moveMul":(1. + c.slow).max(0.)}));
+        buff.source = Some(i);
+        buff.ticker = Some(Cadence::immediate(PULSE_INTERVAL).ticker(c.scale, drone_pulse));
+        buff
+    });
 }
 
-fn formation_tick(b: &mut Battle, i: usize, c: Lappland) {
-    let dt = b.dt();
+fn drone_pulse(b: &mut Battle, j: usize, buff: &Buff) {
+    let Some(i) = buff.source else { return };
+    if b.actors()[i].is_alive() && b.actors()[j].is_alive() {
+        let amount = b.actors()[i].attack() * buff.ticker.unwrap().data;
+        let mut damage = DamageEvent::classified(
+            Some(i), DamageType::Arts, amount,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
+        );
+        damage.tags = vec!["skill", "drone", "dot"];
+        damage.is_skill = true;
+        b.deal_damage(j, damage);
+    }
+}
+
+fn formation_tick(b: &mut Battle, i: usize, c: Lappland, skill: &str) {
     let Some(formation) = b.actors()[i]
         .content()
         .get::<State>()
@@ -339,36 +374,19 @@ fn formation_tick(b: &mut Battle, i: usize, c: Lappland) {
         if !on_field(b) {
             return;
         }
-        fly(b, i, c, d);
-    }
-    if !on_field(b) {
-        return;
-    }
-    let nearby = near_drones(b, &f.drones, c.radius);
-    f.pulse += dt;
-    if f.pulse + 1e-9 < PULSE_INTERVAL {
-        return;
-    }
-    f.pulse -= PULSE_INTERVAL;
-    for j in nearby {
-        if !on_field(b) {
-            return;
+        if skill == S3 {
+            fly(b, i, c, d);
+        } else {
+            remote(b, i, c, d, skill == S1);
         }
-        if b.actors()[j].is_alive() {
-            let mut damage = DamageEvent::from_tags(
-                Some(i),
-                DamageType::Arts,
-                b.actors()[i].attack() * c.scale,
-                vec!["skill", "drone", "dot"],
-            );
-            damage.is_skill = true;
-            b.deal_damage(j, damage);
-        }
+    }
+    if on_field(b) {
+        b.actor_mut(i).set_funnel_target(f.drones[0].ramp);
     }
 }
 
-// S1 holds a stationary foe and falls back to the ordinary base range.
-fn lazy_target(b: &mut Battle, i: usize, targets: &mut Vec<usize>) {
+fn remote(b: &mut Battle, i: usize, c: Lappland, d: &mut Drone, stationary: bool) {
+    d.cooldown = (d.cooldown - b.dt()).max(0.);
     let still = |a: &Actor| {
         selectable(a)
             && (a.blocker().is_some()
@@ -384,100 +402,46 @@ fn lazy_target(b: &mut Battle, i: usize, targets: &mut Vec<usize>) {
                 .into_iter()
                 .any(|f| a.flag(f)))
     };
-    let mut chosen = b.actors()[i]
-        .content()
-        .get::<State>()
-        .and_then(|s| s.lazy_lock)
-        .filter(|&j| still(&b.actors()[j]));
-    if chosen.is_none() {
-        let candidates: Vec<_> = b
-            .actors()
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| still(a))
-            .map(|(j, _)| j)
-            .collect();
-        if !candidates.is_empty() {
-            chosen = Some(candidates[(b.rng_draw() * candidates.len() as f64) as usize]);
+    if let Leg::Lock(j) = d.leg {
+        if selectable(&b.actors()[j]) && (!stationary || still(&b.actors()[j])) {
+            strike(b, i, c, d, j);
+            return;
         }
-        b.actor_mut(i)
-            .content_mut()
-            .get_or_default::<State>()
-            .lazy_lock = chosen;
+        d.leg = Leg::Seek;
     }
-    if let Some(j) = chosen {
-        targets.clear();
-        targets.push(j);
-    } else {
-        let tiles: Vec<_> = b.base_range_tiles_of(i).collect();
-        *targets = b.enemies_on_tiles(&tiles, TileCoverage::Collider, true);
-        b.sort_enemy_targets(i, targets, None);
-        targets.truncate(1);
-    }
-}
-
-// Preserve existing S2 locks and pick unused targets first.
-fn hunt_targets(b: &mut Battle, i: usize, c: Lappland, targets: &mut Vec<usize>) {
-    let candidates = b.attack_range_candidates(i);
-    if candidates.is_empty() {
-        targets.clear();
+    if d.cooldown > 1e-9 {
         return;
     }
-    let count = wave_size(b, i, c);
-    let mut locks =
-        std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<State>().hunt);
-    locks.retain(|j| candidates.contains(j));
-    locks.truncate(count);
-    while locks.len() < count {
-        let unused: Vec<_> = candidates
-            .iter()
-            .copied()
-            .filter(|j| !locks.contains(j))
-            .collect();
-        let choices = if unused.is_empty() {
-            &candidates
-        } else {
-            &unused
-        };
-        locks.push(choices[(b.rng_draw() * choices.len() as f64) as usize]);
-    }
-    targets.clone_from(&locks);
-    b.actor_mut(i).content_mut().get_or_default::<State>().hunt = locks;
-}
-
-fn honor(b: &Battle, i: usize, value: impl Fn(&Lappland) -> f64) -> f64 {
-    let a = &b.actors()[i];
-    if !a.is_operator() || !super::group_tag::has_group_tag(a, "siracusa") {
-        return 0.;
-    }
-    let Some((owner, _)) = b.owner_effects(i) else {
-        return 0.;
+    let candidates = if stationary {
+        b.actors().iter().enumerate()
+            .filter(|(_, a)| still(a))
+            .map(|(j, _)| j)
+            .collect()
+    } else {
+        b.attack_range_candidates(i)
     };
-    (0..b.actors().len())
-        .filter(|&j| {
-            b.owner_effects(j)
-                .is_some_and(|(seat, _)| std::ptr::eq(owner, seat))
-        })
-        .filter_map(|j| b.actors()[j].unit_config::<Lappland>())
-        .map(value)
-        .fold(0., f64::max)
+    if !candidates.is_empty() {
+        let j = candidates[(b.rng_draw() * candidates.len() as f64) as usize];
+        d.leg = Leg::Lock(j);
+        strike(b, i, c, d, j);
+    }
 }
 
 pub(super) fn install(h: &mut Hooks) {
     h.on_deploy.on(0, false, |b, i, initial| {
-        let a = b.actor_mut(i);
-        if !initial || !a.has_carried_skill_points() {
-            let sp = honor(b, i, |c| c.honor_sp);
-            if sp > 0. {
-                b.gain_skill_points(i, sp, SpSource::Talent, SpGainOptions::default());
-            }
+        if (!initial || !b.actors()[i].has_carried_skill_points())
+            && let Some(sp) = b.roster_value(i, HONOR_SP)
+        {
+            b.gain_skill_points(i, sp, SpSource::Talent, SpGainOptions::default());
         }
     });
-    h.on_skill_start.on(0, false, |b, i, _| {
-        let speed = honor(b, i, |c| c.honor_aspd);
-        if speed == 0. {
+    h.on_skill_start.on(0, false, |b, i, skill| {
+        if skill.cast_event_only {
             return;
         }
+        let Some(speed) = b.roster_value(i, HONOR_ASPD) else {
+            return;
+        };
         let a = b.actor_mut(i);
         let deployment = a.deployment();
         let state = a.content_mut().get_or_default::<HonorDeployment>();
@@ -500,10 +464,11 @@ fn install_lappland(b: &mut Battle, owner: usize) {
             }
         });
     let i = owner;
-    if c.slow != 0. {
+    // Only the third skill's drones carry the slowing aura.
+    if b.actors()[i].skill_definition().is_some_and(|k| k.id == S3) {
         b.hold_aura(i, move |b| hold_slow(b, i, c));
     }
-    b.every_owned_effect(owner, WOLF_INTERVAL, false, move |b| {
+    b.schedule_periodic(Cadence::delayed(WOLF_INTERVAL), Some(owner), move |b| {
         let now = b.time();
         let a = b.actor_mut(i);
         if !a.is_alive() || a.is_hidden() {
@@ -523,64 +488,7 @@ fn install_lappland(b: &mut Battle, owner: usize) {
         true
     });
     let h = b.hooks_mut();
-    if c.silence > 0. {
-        h.on_damaged
-            .on_owned(owner, 0, false, |b, source, target, kind, _, _, _| {
-                let i = b.hook_owner().unwrap();
-                if source != Some(i) {
-                    return;
-                }
-                let a = &b.actors()[i];
-                if let Some(c) = a.unit_config::<Lappland>()
-                    && c.silence > 0.
-                    && kind != DamageType::Element
-                    && a.content()
-                        .get::<State>()
-                        .is_some_and(|s| s.wolf_stage >= 2)
-                    && b.actors()[target].is_enemy()
-                    && b.actors()[target].is_alive()
-                {
-                    b.status(i, target, Status::Silence, c.silence);
-                }
-            });
-    }
-    h.on_before_attack
-        .on_owned(owner, 0, false, |b, i, targets, _, _| {
-            if b.hook_owner() != Some(i) {
-                return;
-            }
-            let a = &b.actors()[i];
-            let Some(c) = a.unit_config::<Lappland>().copied() else {
-                return;
-            };
-            let id = a
-                .active
-                .then(|| a.skill_definition())
-                .flatten()
-                .map(|k| k.id.as_str());
-            if id == Some(S2) {
-                hunt_targets(b, i, c, targets);
-            } else if id == Some(S1) {
-                lazy_target(b, i, targets);
-            }
-        });
-    h.on_main_attack_hit
-        .on_owned(owner, 0, false, |b, i, j, impact| {
-            if b.hook_owner() != Some(i) {
-                return;
-            }
-            let a = &b.actors()[i];
-            if impact.is_skill()
-                && b.actors()[j].is_alive()
-                && a.skill_definition().is_some_and(|s| s.id == S2)
-                && let Some(c) = a.unit_config::<Lappland>().copied()
-                && c.fear > 0.
-                && b.rng_draw() < c.fear_probability
-            {
-                b.status(i, j, Status::Fear, c.fear);
-            }
-        });
-    h.on_skill_open.on_owned(owner, 0, false, |b, i, skill| {
+    h.on_skill_open.on_owned(owner, 0, false, |b, i, _| {
         if b.hook_owner() != Some(i) {
             return;
         }
@@ -588,12 +496,6 @@ fn install_lappland(b: &mut Battle, owner: usize) {
         let Some(c) = a.unit_config::<Lappland>().copied() else {
             return;
         };
-        if skill.id != S3 {
-            let s = b.actor_mut(i).content_mut().get_or_default::<State>();
-            s.lazy_lock = None;
-            s.hunt.clear();
-            return;
-        }
         let mut f = Formation::default();
         release(a, &mut f.drones, wave_size(b, i, c));
         b.actor_mut(i)
@@ -601,14 +503,10 @@ fn install_lappland(b: &mut Battle, owner: usize) {
             .get_or_default::<State>()
             .formation = Some(Rc::new(RefCell::new(f)));
     });
-    h.on_skill_tick.on_owned(owner, 0, false, |b, i, skill| {
-        if b.hook_owner() != Some(i) {
-            return;
-        }
-        if skill.id == S3
-            && let Some(c) = b.actors()[i].unit_config::<Lappland>().copied()
+    h.on_skill_tick.for_unit(owner, |b, i, skill| {
+        if let Some(c) = b.actors()[i].unit_config::<Lappland>().copied()
         {
-            formation_tick(b, i, c);
+            formation_tick(b, i, c, &skill.id);
         }
     });
     h.on_before_skill_cleanup.on_owned(owner, 0, false, |b, i| {

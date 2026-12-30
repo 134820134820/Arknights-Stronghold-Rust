@@ -75,7 +75,7 @@ pub fn table(season: &Season, mode: &str) -> Result<Value, String> {
     Ok(data)
 }
 
-/// Every closed list a row draws from, in the order a one-hot takes.
+/// The allowed values of each trait in their fixed order.
 fn vocabulary() -> Value {
     let words: Vec<_> = VOCABULARY
         .iter()

@@ -40,7 +40,7 @@ pub(super) fn fire(b: &mut Battle, unit: usize, child: &str) {
     let sp = payload.sp;
     if payload.front {
         let targets: Vec<_> = b
-            .deployment_members(false)
+            .active_pieces()
             .filter(|(i, _)| {
                 b.field_slot(unit) == b.field_slot(*i) && b.inside_range(unit, *i, &[[0, 1]])
             })

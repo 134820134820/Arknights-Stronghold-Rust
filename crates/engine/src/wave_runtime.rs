@@ -3,64 +3,138 @@ use super::*;
 // Also bounds spawn counts.
 pub(super) const MAX_ALIVE_ENEMIES: usize = 600;
 
-/// Only the first run of a marked action shows a route preview. Bounties are appended to
-/// the input, so compare nominal times.
-/// An empty slot shows no preview.
-fn preview_times(spec: &BattleInput, queue: &[Spawn]) -> Vec<f32> {
-    let mut times: Vec<_> =
-        simcore_model::route_previews::preview_actions(spec.wave_id().unwrap_or_default())
-            .iter()
-            .filter_map(|&index| {
-                queue
-                    .iter()
-                    .filter(|s| s.input["actionIndex"].as_u64() == Some(index))
-                    .min_by(|a, b| num(&a.input, "time", 0.).total_cmp(&num(&b.input, "time", 0.)))
-            })
-            // Each marked action shows two route cursors, however many enemies it spawns.
-            .flat_map(|s| {
-                let start = s.at as f32 - 3.;
-                [start, start + 0.3]
-            })
-            .collect();
-    times.sort_by(f32::total_cmp);
-    times
+/// Group spawns by action in first-seen order, inserting bounties within each group. Append the leader and its parts.
+fn push_order(spec: &BattleInput, queue: &[Spawn]) -> Vec<(usize, f64)> {
+    let mut hosts: Vec<u64> = vec![];
+    let mut row = 0;
+    let mut keyed: Vec<_> = (0..queue.len())
+        .map(|i| {
+            let input = &queue[i].input;
+            if i == 0 || !Rc::ptr_eq(input, &queue[i - 1].input) {
+                row += 1;
+            }
+            let nominal = queue[i].at;
+            let local = matches!(input["tag"].as_str(), Some("boss" | "part"));
+            // Rows outside a level's action table keep their input order.
+            let host = input["actionIndex"]
+                .as_u64()
+                .filter(|_| !local)
+                .unwrap_or(u64::MAX - row);
+            let rank = hosts.iter().position(|&h| h == host).unwrap_or_else(|| {
+                hosts.push(host);
+                hosts.len() - 1
+            });
+            let place = if spec.kind == BattleKind::Unite {
+                0.
+            } else {
+                nominal
+            };
+            (local, rank, place, i, nominal)
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        (a.0, a.1)
+            .cmp(&(b.0, b.1))
+            .then(a.2.total_cmp(&b.2))
+            .then(a.3.cmp(&b.3))
+    });
+    keyed.into_iter().map(|k| (k.3, k.4)).collect()
 }
 
-/// Leader fights run on a longer frame, all but that of 入门协议.
-pub(super) fn battle_frame(spec: &BattleInput) -> Frame {
-    if spec.kind.is_final() && spec.mode != "mode_training_2" {
-        Frame::LEADER
-    } else {
-        Frame::FIELD
+/// Preview the first regular spawn and the first bounty separately.
+fn previewed(spec: &BattleInput, queue: &[Spawn], order: &[(usize, f64)]) -> Vec<usize> {
+    let mut out = vec![];
+    for &index in simcore_model::route_previews::preview_actions(spec.wave_id().unwrap_or_default()) {
+        for bounty in [false, true] {
+            out.extend(
+                order
+                    .iter()
+                    .filter(|&&(i, _)| {
+                        let input = &queue[i].input;
+                        let inserted =
+                            input["tag"] == "bounty" && spec.kind != BattleKind::Unite;
+                        input["actionIndex"].as_u64() == Some(index) && inserted == bounty
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|&(i, _)| i),
+            );
+        }
+    }
+    out
+}
+
+/// Equal times follow the partition order of the whole queue.
+fn legacy_sort<T: Copy>(items: &mut [T], time: impl Fn(&T) -> f32 + Copy) {
+    if items.len() < 2 {
+        return;
+    }
+    let last = items.len() as isize - 1;
+    let pivot = time(&items[(last / 2) as usize]);
+    let (mut low, mut high) = (0, last);
+    loop {
+        while low < last && time(&items[low as usize]) < pivot {
+            low += 1;
+        }
+        while high > 0 && pivot < time(&items[high as usize]) {
+            high -= 1;
+        }
+        if low > high {
+            break;
+        }
+        items.swap(low as usize, high as usize);
+        low += 1;
+        high -= 1;
+    }
+    if high > 0 {
+        legacy_sort(&mut items[..=high as usize], time);
+    }
+    if low < last {
+        legacy_sort(&mut items[low as usize..], time);
     }
 }
 
-/// The queue waits only for positive differences between offsets. A negative first preview
-/// runs immediately and moves the cursor back. Every preview or spawn then takes one step.
-pub(super) fn schedule_fragment(spec: &BattleInput, queue: &mut [Spawn]) {
-    let mut previews = preview_times(spec, queue).into_iter().peekable();
-    queue.sort_by(|a, b| a.at.total_cmp(&b.at));
+pub(super) fn battle_frame(spec: &BattleInput) -> Frame {
+    Frame::of(spec.kind.is_final(), spec.mode.as_str().unwrap_or_default())
+}
+
+/// A preview before time zero runs immediately and moves the queue clock back. Each entry yields one frame.
+pub(super) fn schedule_fragment(spec: &BattleInput, lead_in: f64, queue: &mut Vec<Spawn>) {
+    let order = push_order(spec, queue);
+    let previewed = previewed(spec, queue, &order);
+    let mut items: Vec<(f32, Option<usize>)> = Vec::with_capacity(queue.len() + 2 * previewed.len());
+    for &(i, _) in &order {
+        let at = (queue[i].at as f32 - queue[i].def.born_delay as f32).max(0.);
+        items.push((at, Some(i)));
+        if previewed.contains(&i) {
+            items.extend([(at - 3., None), (at - 3. + 0.3, None)]);
+        }
+    }
+    legacy_sort(&mut items, |item| item.0);
     let frame = battle_frame(spec);
     let mut cursor = 0.;
     let mut elapsed = 0.;
-    let mut execute = |offset: f32| {
+    let mut waiting: Vec<_> = queue.drain(..).map(Some).collect();
+    for (offset, spawn) in items {
         if offset > cursor {
             // Each gap is rounded to whole steps separately.
             elapsed += f64::from(frame.wait(offset - cursor));
         }
         cursor = offset;
-        let at = elapsed * frame.seconds;
-        elapsed += 1.;
-        at
-    };
-    for spawn in queue {
-        let offset = spawn.at as f32;
-        while let Some(preview) = previews.next_if(|&t| t <= offset) {
-            execute(preview);
+        if let Some(mut spawn) = spawn.and_then(|i| waiting[i].take()) {
+            // Battle::lead_in ends at scheduler start, independent of the first preview.
+            spawn.at = lead_in + elapsed * frame.seconds;
+            queue.push(spawn);
         }
-        // Battle::lead_in ends at scheduler start, independent of the first preview.
-        spawn.at = spec.lead_in.max(0.) + execute(offset);
+        elapsed += 1.;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn equal_times_follow_queue_partition_order() {
+    let mut five: Vec<_> = (0..5).map(|i| (3., i)).collect();
+    legacy_sort(&mut five, |item| item.0);
+    assert_eq!(five.iter().map(|item| item.1).collect::<Vec<_>>(), [3, 4, 2, 0, 1]);
 }
 
 pub(super) fn spawn_counts(input: &Value, excluded: bool) -> bool {
@@ -69,6 +143,10 @@ pub(super) fn spawn_counts(input: &Value, excluded: bool) -> bool {
         .unwrap_or(!excluded && !matches!(input["tag"].as_str(), Some("boss" | "part")))
 }
 
+/// The level's `branches`, on every field: Yan's summon enters along one of them outside leader battles too.
+#[derive(Debug)]
+pub(super) struct LevelBranches(pub(super) Arc<Value>);
+
 #[derive(Debug)]
 struct BossSpawns {
     branches: Arc<Value>,
@@ -76,7 +154,6 @@ struct BossSpawns {
     overrides: Value,
     scale: Value,
     goals: Vec<Tile>,
-    mirrors: std::collections::BTreeSet<String>,
 }
 
 pub(super) fn prepare_boss_spawns(
@@ -96,7 +173,6 @@ pub(super) fn prepare_boss_spawns(
         overrides: spec.enemy_overrides.clone(),
         scale: spec.enemy_scale.clone(),
         goals,
-        mirrors: Default::default(),
     });
 }
 
@@ -195,12 +271,15 @@ pub struct WaveChildSpawn {
     pub counted: bool,
     pub slot: usize,
     pub hp_ratio: Option<f64>,
+    pub offset: f64,
 }
 
-/// A static runtime enemy inheriting another enemy's position, field, and weight.
+/// A static runtime enemy inheriting another enemy's field and weight.
 #[derive(Clone, Copy, Debug)]
 pub struct StaticEnemy<'a> {
     pub key: &'a str,
+    /// Where it stands, (x, y).
+    pub at: (f64, f64),
     pub max_hp: f64,
     pub defense: f64,
     pub resistance: f64,
@@ -247,9 +326,7 @@ pub(super) fn salt_cannon(device: &Value, grid: &Grid) -> SimResult<Option<(Valu
         // The cannon has weight zero, taunt -1 and zero block. It neither walks nor makes normal attacks.
         "massLevel": 0., "moveSpeed": 0., "dmgType": "none", "applyWay": "NONE", "lpr": 0.,
         "tauntLevel": -1., "notCountInTotal": true,
-        // The cannon is immune to cold,
-        // freeze, silence and levitation.
-        "immune": ["frozen", "silence", "levitate"],
+        "immune": ["stun", "frozen", "silence", "levitate"],
         "hooks": ["saltCannon"],
         "ability": {
             "key": "saltCannon", "kind": "saltCannon",
@@ -282,7 +359,7 @@ pub type CompanionDeath = fn(&mut Battle, usize, usize, &EnemyAbility, DeathReas
 #[derive(Debug, Default)]
 struct DeathWatch(Vec<(usize, CompanionDeath)>);
 
-pub type WaveAttackHit = fn(&mut Battle, usize, &EnemyAbility, &[(usize, u32)]);
+pub type WaveAttackHit = fn(&mut Battle, usize, &EnemyAbility, &[(usize, u32)], AttackCast);
 
 #[derive(Clone, Copy, Default)]
 pub struct EnemyAttackProfile {
@@ -295,12 +372,32 @@ pub struct EnemyAttackProfile {
     pub radius: Option<f64>,
     pub melee_damage: bool,
     pub suppress: bool,
+    pub no_target: NoTarget,
+}
+
+/// How an enemy handles an attack that has lost its target.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum NoTarget {
+    /// Refund the attack when its target dies.
+    #[default]
+    Cancel,
+    /// Finish the attack and start its cooldown.
+    PlayOut,
+    /// Fire at the last known tile.
+    FireAtTile,
 }
 
 /// Resolve immutable kit bindings once, when the enemy enters the field.
 /// Profiles, visibility and skill eligibility remain live at every call.
 #[derive(Clone, Copy, Default)]
 pub struct WaveSchedule {
+    pub splash: Option<fn(&mut Battle, Landing, DamageType, &EnemyAbility)>,
+    pub on_landing: Option<fn(&mut Battle, Landing, DamageType, &EnemyAbility)>,
+    pub hit_out: Option<fn(&mut Battle, usize, usize, &EnemyAbility, &mut DamageEvent)>,
+    pub dealt: Option<fn(&mut Battle, usize, usize, &EnemyAbility, &DamageEvent, f64)>,
+    pub attached: Option<fn(&mut Battle, usize, usize, &EnemyAbility)>,
+    pub incoming: Option<fn(&mut Battle, usize, &EnemyAbility, &mut DamageEvent)>,
+    pub taken: Option<fn(&mut Battle, usize, &EnemyAbility, &DamageEvent, f64)>,
     pub before_tick: Option<fn(&mut Actor, &EnemyAbility)>,
     pub tick: Option<WaveAttack>,
     pub tick_hidden: bool,
@@ -329,24 +426,21 @@ pub struct WaveRegistry {
     pub read_ability: AbilityReader,
     pub requires_child: fn(&EnemyAbility) -> bool,
     pub supports_child: fn(&EnemyAbility) -> bool,
-    pub incoming: fn(&mut Battle, usize, &EnemyAbility, &mut DamageEvent),
     pub spawn: fn(&mut Battle, usize, &EnemyAbility),
     pub schedule: fn(&str, &EnemyAbility) -> WaveSchedule,
     pub death: fn(&mut Battle, usize, &EnemyAbility, Option<usize>),
     pub companion_death: fn(&EnemyAbility) -> Option<CompanionDeath>,
-    pub taken: fn(&mut Battle, usize, &EnemyAbility, &DamageEvent, f64),
-    pub dealt: fn(&mut Battle, usize, usize, &EnemyAbility, &DamageEvent, f64),
     pub blocked: fn(&mut Battle, usize, usize, &EnemyAbility),
     pub status_applied: fn(&mut Battle, usize, &EnemyAbility, Status),
     /// The enemy's own choice of attack targets, from the ones already chosen by the common priority.
     pub lock_targets: fn(&mut Battle, usize, &EnemyAbility, &mut Vec<usize>),
+    pub attack_begins: fn(&mut Battle, usize, &EnemyAbility),
     pub before_attack:
         fn(&mut Battle, usize, &EnemyAbility, &mut Vec<usize>, &mut hooks::StrikeProfile),
     pub after_attack: WaveAttackHit,
     pub has_buff_callbacks: fn(&EnemyAbility) -> bool,
     pub buff_tick: fn(&mut Battle, usize, &EnemyAbility, &str),
     pub buff_expired: fn(&mut Battle, usize, &EnemyAbility, &str),
-    pub hit_out: fn(&mut Battle, usize, usize, &EnemyAbility, &mut DamageEvent),
     pub prevent_death: fn(&mut Battle, usize, &EnemyAbility) -> bool,
 }
 
@@ -506,13 +600,13 @@ impl Actor {
             .iter()
             .any(|buff| buff.key == crate::engine::BORN_STATE)
     }
-    pub fn can_cast_enemy_skill(&self, now: f64, silenciable: bool) -> bool {
+    pub fn can_cast_enemy_skill(&self, _now: f64, silenciable: bool) -> bool {
         self.alive
             && !self.hidden
             && !self.flag(Flag::Stun)
             && !self.is_born()
             && !(silenciable && self.flag(Flag::Silence))
-            && now >= self.unbalance_until - 1e-9
+            && !self.is_unbalanced()
     }
     /// Ends the palsy stop now. The palsy stacks stay.
     pub fn clear_palsying(&mut self, now: f64) {
@@ -520,9 +614,6 @@ impl Actor {
             self.stand = now;
         }
         self.palsying_until = f64::NEG_INFINITY;
-    }
-    pub fn displacement_active(&self, now: f64) -> bool {
-        now < self.unbalance_until - 1e-9
     }
     pub fn is_moving(&self) -> bool {
         self.moving
@@ -571,12 +662,6 @@ impl Actor {
         self.route.wait
     }
 
-    pub fn set_enemy_block_weight(&mut self, weight: f64) {
-        if let Some(definition) = &mut self.enemy {
-            Rc::make_mut(definition).block_cnt = weight;
-        }
-    }
-
     /// Suppress contributions to the wave counters on the enemy's eventual departure.
     pub fn exclude_from_wave_counts(&mut self) {
         self.counted = false;
@@ -590,7 +675,14 @@ impl Actor {
             self.clear_route();
         }
     }
-    /// Tiles on the current path up to the next checkpoint, starting with the enemy's own.
+    pub fn insert_checkpoint(&mut self, tile: Tile) {
+        let route = &mut self.route;
+        route.legs.insert(route.leg, Leg::Move(MoveCheckpoint::centered(tile), false));
+        route.wait = None;
+        route.planned = None;
+        route.has_checkpoints = true;
+        route.path.clear();
+    }
     pub fn route_tiles_ahead(&self) -> Vec<Tile> {
         let round = |x: f64| crate::math::floor_to_i32(x + 0.5);
         let (mut x, mut y) = self.position();
@@ -691,7 +783,7 @@ impl Battle {
         let mut target = None;
         let mut best_ratio = f64::INFINITY;
         for (j, actor) in self.field_foes() {
-            if j == i || actor.hidden || !actor.body_near(x, y, radius.max(1.)) {
+            if j == i || actor.hidden || !actor.overlaps_circle(x, y, radius.max(1.)) {
                 continue;
             }
             if actor.hp.get() >= actor.s.hp || (uses_boss_pool && actor.is_boss()) {
@@ -739,7 +831,7 @@ impl Battle {
             if e.attack_cycle() {
                 e.cut_attack(now);
             } else {
-                e.cd = e.attack_period();
+                e.wait_for_attack(e.attack_period());
             }
             // `palsy[stack]` paralyses for 0.5 s: the enemy neither moves nor attacks, blocked or not.
             e.palsying_until = now + PALSYING;
@@ -761,17 +853,12 @@ impl Battle {
             (self.registry.waves.buff_expired)(self, i, &a, key);
         }
     }
+    /// Content marks durable buffs and the unit's retained effects with `persist`.
     pub fn cleanse_enemy_rebirth(&mut self, i: usize) {
         let remove: Vec<_> = self.actors[i]
             .buffs
             .iter()
-            .filter(|b| {
-                !b.persist
-                    && b.source
-                        .map_or(b.catalogue_status || b.key == "terrain:infection", |s| {
-                            !self.actors[s].is_enemy()
-                        })
-            })
+            .filter(|b| !b.persist)
             .map(|b| b.seq)
             .collect();
         for seq in remove {
@@ -789,7 +876,7 @@ impl Battle {
         let from = self.actors[source].position();
         self.enemy_projectile_from(source, from, target, speed, hit_dead, on_hit)
     }
-    /// `enemy_projectile` leaving from `(x, y)` instead of the source, such as a bouncing shot's next segment.
+    /// An enemy projectile launched from `(x, y)`, such as the next segment of a bouncing shot.
     pub fn enemy_projectile_from(
         &mut self,
         source: usize,
@@ -820,9 +907,10 @@ impl Battle {
             ty,
             age: 0.,
             max_age: DEFAULT_PROJECTILE_AGE,
-            return_progress: None,
+            linger: 0.,
+            landed: false,
             bound: None,
-            sweep: None,
+            launched: self.tick,
             hit_dead,
             speed: if speed.is_finite() && speed >= 0. {
                 speed
@@ -837,13 +925,22 @@ impl Battle {
             impact: ShotImpact::Skill {
                 id,
                 on_hit: Rc::new(on_hit),
+                sweep: None,
             },
         });
         id
     }
+    /// The enemy projectile `id` stays `seconds` where it lands, still a projectile, before its hit.
+    pub fn linger_projectile(&mut self, id: u64, seconds: f64) {
+        let shot = self.shots.iter_mut().rfind(|p| matches!(p.impact, ShotImpact::Skill { id: shot, .. } if shot == id));
+        if let Some(shot) = shot {
+            shot.linger = seconds;
+        }
+    }
     /// Fire a projectile through the aim point at the given speed for its
-    /// lifetime. Each frame, check the nearest ally within its radius that
-    /// it has yet to hit. Contact can end its flight. Effects that slow,
+    /// lifetime. Enemy shots check the nearest ally per frame. Allied shots
+    /// check all foes in the circle. Each target can be hit once per shot.
+    /// Contact can end its flight. Effects that slow,
     /// clear or intercept ordinary projectiles also affect this one.
     pub fn enemy_line_projectile(
         &mut self,
@@ -873,13 +970,10 @@ impl Battle {
             ty,
             age: 0.,
             max_age: life,
-            return_progress: None,
+            linger: 0.,
+            landed: false,
             bound: None,
-            sweep: Some(Sweep {
-                radius,
-                hit: Vec::new(),
-                on_meet: Rc::new(on_meet),
-            }),
+            launched: self.tick,
             hit_dead: true,
             speed,
             base_speed: speed,
@@ -887,6 +981,11 @@ impl Battle {
                 id,
                 // At the end of its life with nothing met it is gone (the end-point blast is not modelled).
                 on_hit: Rc::new(|_, _, _, _| {}),
+                sweep: Some(Sweep {
+                    radius,
+                    hit: Vec::new(),
+                    on_meet: Rc::new(on_meet),
+                }),
             },
         });
         id
@@ -918,67 +1017,89 @@ impl Battle {
         self.sort_enemy_attack_targets(i, &mut targets);
         targets
     }
-    pub fn enemy_area_selectable(&self, i: usize, j: usize) -> bool {
+    pub fn enemy_area_selectable(&self, source: impl Into<Option<usize>>, j: usize) -> bool {
         self.actors[j].is_ally_aura_target()
-            && !(self.actors[j].flag(Flag::Liftoff) && !self.actors[i].is_flying())
-    }
-    pub fn terrain_at_actor(&self, actor: usize) -> Option<&'static str> {
-        let (x, y) = self.actors[actor].position();
-        self.stage_rules.terrain_at(x, y)
+            && (!self.actors[j].flag(Flag::Liftoff) || source.into().is_some_and(|i| self.actors[i].is_flying()))
     }
 
-    /// Where a blink of `distance` along the enemy's route lands, or None when that spot is not passable.
-    pub fn blink_forward_target(&self, i: usize, distance: f64) -> Option<(f64, f64)> {
+    /// Follow the route across checkpoints, skipping waits. Stop before disappearance and reject impassable landings.
+    pub fn blink_forward_target(&self, i: usize, distance: f64) -> Option<((f64, f64), usize)> {
         let e = &self.actors[i];
-        let (mut x, mut y) = e.position();
-        let mut left = distance;
-        let next_leg = match e.route.legs.get(e.route.leg) {
-            Some(Leg::Move(checkpoint, _)) => Some(&checkpoint.tile),
-            Some(Leg::Appear(tile)) => Some(tile),
-            _ => None,
-        };
-        let remaining = e.route.path.get(e.route.point..).unwrap_or_default();
-        let path = if remaining.is_empty() {
-            next_leg.map(std::slice::from_ref).unwrap_or_default()
-        } else {
-            remaining
-        };
-        for &(r, c) in path {
-            if left <= 1e-9 {
-                break;
-            }
-            let (dx, dy) = (c as f64 - x, r as f64 - y);
+        let (ox, oy) = e.route.cursor_offset;
+        let (mut x, mut y) = (e.x + ox, e.y + oy);
+        let mut left = distance.max(0.01);
+        let mut run = |x: &mut f64, y: &mut f64, (tx, ty): (f64, f64)| {
+            let (dx, dy) = (tx - *x, ty - *y);
             let d = simcore_model::math::hypot(dx, dy);
-            if d <= left {
-                x = c as f64;
-                y = r as f64;
-                left -= d;
-            } else {
-                x += (dx / d) * left;
-                y += (dy / d) * left;
-                break;
+            let share = if d <= left { 1. } else { left / d };
+            *x += dx * share;
+            *y += dy * share;
+            left = (left - d).max(0.);
+            left > 1e-9
+        };
+        let tile_at = |x: f64, y: f64| (crate::math::floor_to_i32(y + 0.5), crate::math::floor_to_i32(x + 0.5));
+        let mut leg = e.route.leg;
+        while let Some(next) = e.route.legs.get(leg) {
+            match next {
+                Leg::Wait(_) => {}
+                Leg::Hide => break,
+                Leg::Appear(tile) => {
+                    if !run(&mut x, &mut y, (f64::from(tile.1), f64::from(tile.0))) {
+                        break;
+                    }
+                }
+                Leg::Move(point, false) => {
+                    if !run(&mut x, &mut y, point.target) {
+                        break;
+                    }
+                    if matches!(e.route.legs.get(leg + 1), Some(Leg::Hide)) {
+                        leg = e.route.leg;
+                        break;
+                    }
+                }
+                Leg::Move(point, true) => {
+                    let mut tile = tile_at(x, y);
+                    while tile != point.tile
+                        && let Some((_, Some(node))) = self.grid.flow_node(tile, point.tile, e.flies_route())
+                        && node != point.tile
+                    {
+                        if !run(&mut x, &mut y, (f64::from(node.1), f64::from(node.0))) {
+                            break;
+                        }
+                        tile = node;
+                    }
+                    run(&mut x, &mut y, point.target);
+                    break;
+                }
             }
+            leg += 1;
         }
-        if !e.is_flying()
-            && !self
-                .grid
-                .ground_passable((crate::math::floor_to_i32(y + 0.5), crate::math::floor_to_i32(x + 0.5)))
-        {
+        if !e.is_flying() && !self.grid.ground_passable(tile_at(x, y)) {
             return None;
         }
-        Some((x, y))
+        Some(((x - ox, y - oy), leg))
+    }
+
+    /// Put the enemy where a blink lands; its route goes on with `leg`.
+    pub fn land_blink(&mut self, i: usize, to: (f64, f64), leg: usize) {
+        let e = &mut self.actors[i];
+        e.set_position(to);
+        e.clear_route();
+        if e.route.leg != leg {
+            e.route.leg = leg;
+            e.route.wait = None;
+            e.route.planned = None;
+        }
     }
 
     pub fn blink_enemy_forward(&mut self, i: usize, distance: f64) -> Option<(f64, f64)> {
-        let to = self.blink_forward_target(i, distance)?;
-        let e = &mut self.actors[i];
-        let origin = e.position();
-        e.set_position(to);
+        let (to, leg) = self.blink_forward_target(i, distance)?;
+        let origin = self.actors[i].position();
+        self.land_blink(i, to, leg);
         let mut buff = Buff::new("ab:blink", Value::Null);
         buff.left = 1.;
         buff.flags = json!({"invulnerable":true,"unblockable":true});
-        e.put(buff);
-        e.clear_route();
+        self.actors[i].put(buff);
         Some(origin)
     }
     pub fn in_deep_water(&self, i: usize) -> bool {
@@ -1003,38 +1124,15 @@ impl Battle {
         );
     }
 
-    /// Runs `tick` every `interval` seconds, keeping its place in the timer order between runs.
-    /// Return false from the callback to stop the timer.
-    pub fn every_effect(
+    pub fn schedule_periodic(
         &mut self,
-        interval: f64,
-        immediate: bool,
-        tick: impl FnMut(&mut Battle) -> bool + 'static,
-    ) {
-        self.schedule_periodic(interval, immediate, None, tick);
-    }
-
-    /// Register a periodic effect that is cancelled when its owner permanently leaves.
-    pub fn every_owned_effect(
-        &mut self,
-        owner: usize,
-        interval: f64,
-        immediate: bool,
-        tick: impl FnMut(&mut Battle) -> bool + 'static,
-    ) {
-        self.schedule_periodic(interval, immediate, Some(owner), tick);
-    }
-
-    fn schedule_periodic(
-        &mut self,
-        interval: f64,
-        immediate: bool,
+        clock: Cadence,
         periodic_owner: Option<usize>,
         tick: impl FnMut(&mut Battle) -> bool + 'static,
     ) {
-        let period = interval.max(self.dt());
+        let period = clock.interval.max(self.dt());
         self.schedule(
-            if immediate { 0.0 } else { period },
+            Cadence { interval: period, ..clock }.delay(),
             Action::Wave {
                 timer: Box::new(Periodic { period, tick }),
                 holds_battle: false,
@@ -1057,7 +1155,7 @@ impl Battle {
     }
 
     fn wave_auras(&mut self) {
-        // Snapshot the end, not the live state: an earlier handler can spawn, load or unload enemies.
+        // Fix the loop bound at entry. Each handler sees the current enemies and their load state.
         let mut retired = false;
         for slot in 0..self.wave_tick_actors.len() {
             let i = self.wave_tick_actors[slot];
@@ -1128,9 +1226,7 @@ impl Battle {
         self.schedule_wave(delay, Once(Some(action)), holds_battle);
     }
 
-    /// What projectile `key` does `delay` seconds after `source` fired it. One that stops with its source does
-    /// nothing once that deployment is gone.
-    pub fn after_projectile(
+    pub fn after_bound_projectile(
         &mut self,
         key: &str,
         source: usize,
@@ -1138,32 +1234,60 @@ impl Battle {
         holds_battle: bool,
         action: impl FnOnce(&mut Battle) + 'static,
     ) {
-        let bound = simcore_model::projectile_source::stops_with_source(key)
-            .then(|| self.actors[source].seq);
+        assert!(simcore_model::projectile_source::stops_with_source(key), "{key}");
+        let owner = self.deployed_ref(source);
         self.after_effect(delay, holds_battle, move |b| {
-            let a = &b.actors[source];
-            if bound.is_none_or(|seq| a.alive && a.seq == seq) {
+            if owner.live(b).is_some() {
                 action(b);
             }
         });
     }
 
-    pub fn passable_center(&self, parent: usize) -> (f64, f64) {
-        let (x, y) = self.actors[parent].position();
-        let (c, r) = ((x + 0.5).floor(), (y + 0.5).floor());
-        if self.ground_at(c, r) { (c, r) } else { (x, y) }
+    pub fn independent_projectile(&self, key: &str, source: usize, point: (f64, f64), fixed_atk: bool) -> Landing {
+        assert!(!simcore_model::projectile_source::stops_with_source(key), "{key}");
+        Landing { point, impact: UnitImpact::projectile(self, source, fixed_atk) }
     }
-    /// Replaces the parent with `count` children around its tile after `delay`. The offsets are drawn when
-    /// the timer expires, row before column.
-    pub fn replace_on_tile(&mut self, parent: usize, delay: f64, count: usize, offset: f64) {
-        let (x, y) = self.passable_center(parent);
-        self.after_effect(delay, true, move |b| {
+
+    pub fn after_projectile(
+        &mut self,
+        key: &str,
+        source: usize,
+        delay: f64,
+        point: (f64, f64),
+        fixed_atk: bool,
+        action: impl FnOnce(&mut Battle, Landing) + 'static,
+    ) {
+        let shot = self.independent_projectile(key, source, point, fixed_atk);
+        self.after_effect(delay, false, move |b| action(b, shot));
+    }
+
+    pub fn passable_center(&self, parent: usize, clear: bool) -> (f64, f64) {
+        let (x, y) = self.actors[parent].position();
+        let [r0, r1, c0, c1] = self.grid.rect;
+        (r0..=r1)
+            .flat_map(|r| (c0..=c1).map(move |c| (r, c)))
+            .filter(|&tile| self.grid.passable(tile))
+            .map(|(r, c)| {
+                let (cx, cy) = (f64::from(c), f64::from(r));
+                let distance = (cx - x) * (cx - x) + (cy - y) * (cy - y);
+                (clear && self.grid.obstacle_like((r, c)), distance, (cx, cy))
+            })
+            .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+            .map_or((x, y), |(_, _, center)| center)
+    }
+    pub fn replace_on_tile(&mut self, parent: usize, delay: f64, count: usize, offset: f64, clear: bool) {
+        let (x, y) = self.passable_center(parent, clear);
+        let summon = move |b: &mut Battle| {
             for _ in 0..count {
-                let py = y + (b.rng_draw() * 2. - 1.) * offset;
-                let px = x + (b.rng_draw() * 2. - 1.) * offset;
-                b.spawn_deathrattle_child_at(parent, px, py);
+                let options = WaveChildSpawn { offset, ..b.walking_child() };
+                b.spawn_child_at(parent, x, y, options);
             }
-        });
+        };
+        if delay > 0. {
+            self.after_effect(delay, true, summon);
+        } else {
+            summon(self);
+        }
     }
     pub fn low_at(&self, x: f64, y: f64) -> bool {
         let tile = (crate::math::floor_to_i32(y + 0.5), crate::math::floor_to_i32(x + 0.5));
@@ -1175,6 +1299,21 @@ impl Battle {
     }
     pub fn kill_wave_actor(&mut self, i: usize, killer: Option<usize>) {
         self.kill(i, killer);
+    }
+
+    /// Absorption preserves the enemy’s HP and wave totals.
+    pub fn absorb_enemy(&mut self, i: usize) {
+        if !self.actors[i].alive || !self.actors[i].is_enemy() {
+            return;
+        }
+        self.actors[i].fields.presence.set_alive(false);
+        self.actors[i].enemy_list_exit = Some(self.tick);
+        self.unblock(i);
+        if let Some(ability) = self.actors[i].enemy_ability().cloned() {
+            (self.registry.waves.death)(self, i, &ability, None);
+        }
+        self.notify_enemy_departure(i, DeathReason::Absorbed);
+        self.dispatch_death(i, DeathReason::Absorbed, None, false);
     }
 
     pub fn enemy_start_tiles(&self) -> impl Iterator<Item = Tile> + '_ {
@@ -1267,8 +1406,8 @@ impl Battle {
             return None;
         }
         let key = request.key;
-        let position = original.position();
-        let start = original.tile();
+        let position = request.at;
+        let start = ((position.1 + 0.5).floor() as i32, (position.0 + 0.5).floor() as i32);
         let owner = original
             .field_owner
             .and_then(|index| self.field.players.get(index))
@@ -1316,8 +1455,8 @@ impl Battle {
         }
     }
 
-    /// A device of the enemy's side set down during the battle, described by its own `record`. Like
-    /// a map device it is no enemy of the wave: not counted, and the battle does not wait for it.
+    /// A device of the enemy's side set down during the battle, described by its own `record`.
+    /// Enemy devices stay outside the wave count and allow the battle to finish while present.
     pub fn spawn_enemy_device(&mut self, record: Value, tile: Tile) -> Option<usize> {
         if self.enemy_capacity_reached() {
             self.fault.get_or_insert_with(|| format!("enemy capacity reached while spawning {}", record["key"]));
@@ -1400,47 +1539,37 @@ impl Battle {
         }
     }
 
-    /// Schedules the second copy of the leader's spawns where a second leader comes, once per leader.
-    pub fn schedule_boss_mirror(&mut self, leader: usize, branch: &str) {
-        if !self.field.second_leader || !self.actors[leader].is_boss() {
+    /// The second leader has its own queue and can arrive ahead of tied spawns on the main route.
+    pub(super) fn schedule_second_leader(&mut self) {
+        if !self.field.second_leader {
             return;
         }
-        let key = self.actors[leader].key.clone();
-        let Some(spawns) = self.content.get_mut::<BossSpawns>() else {
+        let Some(spawns) = self.content.get::<BossSpawns>() else {
             return;
         };
-        if !spawns.mirrors.insert(key.clone()) {
-            return;
-        }
-        let requests = list(&spawns.branches[branch][0]).to_vec();
-        let mods = self.actors[leader].spawn_input()["mods"].clone();
-        for mut request in requests
-            .into_iter()
-            .filter(|request| request["enemyKey"] == key)
-        {
-            let delay = (self.lead_in() + num(&request, "time", 0.) - self.time()).max(0.);
+        let frame = Frame::LEADER;
+        for mut request in list(&spawns.branches["boss_battle_multi_player"][0]).to_vec() {
+            let Some(leader) = self
+                .queue
+                .iter()
+                .find(|spawn| spawn.input["tag"] == "boss" && spawn.input["enemyKey"] == request["enemyKey"])
+            else {
+                continue;
+            };
             request["tag"] = json!("boss");
-            request["mods"] = mods.clone();
-            self.after_effect(delay, false, move |battle| {
-                if battle
-                    .actors
-                    .iter()
-                    .filter(|actor| {
-                        actor.alive && actor.is_boss() && request["enemyKey"] == actor.key
-                    })
-                    .take(2)
-                    .count()
-                    < 2
-                {
-                    battle.spawn_boss_enemy(request, None);
-                }
+            request["mods"] = leader.input["mods"].clone();
+            // `lead_in` is the first frame after the scheduler started.
+            let time = num(&request, "time", 0.) as f32;
+            let frames = if time > 0. { frame.wait(time) - 1 } else { 0 };
+            self.after_effect(self.lead_in + f64::from(frames) * frame.seconds, false, move |battle| {
+                battle.spawn_boss_enemy(request, None);
             });
         }
     }
 
     /// The normalized route of a template branch's first action.
     pub fn boss_branch_route(&self, branch: &str) -> Option<&Value> {
-        let route = &self.content.get::<BossSpawns>()?.branches[branch][0][0]["route"];
+        let route = &self.content.get::<LevelBranches>()?.0[branch][0][0]["route"];
         route.is_object().then_some(route)
     }
 
@@ -1504,11 +1633,6 @@ impl Battle {
         }
     }
 
-    pub fn spawn_deathrattle_child_at(&mut self, parent: usize, x: f64, y: f64) {
-        let options = self.walking_child();
-        self.spawn_child_at(parent, x, y, options);
-    }
-
     pub fn spawn_child_at(
         &mut self,
         parent: usize,
@@ -1516,22 +1640,19 @@ impl Battle {
         y: f64,
         options: WaveChildSpawn,
     ) -> Option<usize> {
-        self.spawn_wave_child(parent, x, y, Some(parent), options)
-    }
-    pub fn spawn_stationary_child(&mut self, parent: usize, x: f64, y: f64) {
-        self.spawn_wave_child(parent, x, y, None, WaveChildSpawn::default());
+        self.spawn_wave_child(parent, x, y, parent, options)
     }
     pub fn replace_fallen_enemy(&mut self, parent: usize, fallen: usize) {
-        let (x, y) = self.actors[fallen].position();
+        let (x, y) = self.passable_center(fallen, true);
         let options = self.walking_child();
-        self.spawn_wave_child(parent, x, y, Some(fallen), options);
+        self.spawn_wave_child(parent, x, y, fallen, options);
     }
     fn spawn_wave_child(
         &mut self,
         parent: usize,
         x: f64,
         y: f64,
-        route_owner: Option<usize>,
+        route_owner: usize,
         options: WaveChildSpawn,
     ) -> Option<usize> {
         let a = &self.actors[parent];
@@ -1545,7 +1666,7 @@ impl Battle {
             obj.remove("bountyId");
             obj.remove("bountyCoins");
         }
-        let input = json!({"enemyKey":def.key,"mods":mods,"sourcePlayerId":a.spawn_input()["sourcePlayerId"],"ownerPlayerId":self.owner});
+        let input = json!({"enemyKey":def.key,"mods":mods,"sourcePlayerId":a.spawn_input()["sourcePlayerId"],"ownerPlayerId":self.owner,"isToken":true});
         let px = x.clamp(
             self.grid.rect[2] as f64 - 0.5,
             self.grid.rect[3] as f64 + 0.5,
@@ -1554,30 +1675,29 @@ impl Battle {
             self.grid.rect[0] as f64 - 0.5,
             self.grid.rect[1] as f64 + 0.5,
         );
-        let (start, has_checkpoints, legs) = if let Some(owner) = route_owner {
-            let route = &self.actors[owner].route;
-            let mut legs = route.legs[route.leg..].to_vec();
-            if let (Some(Leg::Wait(w)), Some(left)) = (legs.first_mut(), route.wait) {
-                *w = left;
+        let route = &self.actors[route_owner].route;
+        let (start, has_checkpoints) = (route.start, route.has_checkpoints);
+        let mut legs = route.legs[route.leg..].to_vec();
+        // Inherit the route position with a fresh wait timer.
+        if let Some(Leg::Wait(w)) = legs.first_mut()
+            && route.leg > 0
+        {
+            *w = 0.;
+        }
+        let (mut px, mut py) = (px, py);
+        if options.offset > 0. {
+            // Keep the random spawn offset when a path to the exit remains.
+            let x = px + (self.rng.draw() * 2. - 1.) * options.offset;
+            let y = py + (self.rng.draw() * 2. - 1.) * options.offset;
+            let end = legs.iter().rev().find_map(|leg| match leg {
+                Leg::Move(point, _) => Some(point.tile),
+                _ => None,
+            });
+            let flies = self.actors[route_owner].flies_route();
+            if end.is_some_and(|end| self.grid.flow_node(movement::position_tile((x, y)), end, flies).is_some()) {
+                (px, py) = (x, y);
             }
-            (route.start, route.has_checkpoints, legs)
-        } else {
-            // Every offset child stays at the parent's tile.
-            let [r0, r1, c0, c1] = self.grid.rect;
-            let end = (
-                (crate::math::floor_to_i32(a.y + 0.5)).clamp(r0, r1),
-                (crate::math::floor_to_i32(a.x + 0.5)).clamp(c0, c1),
-            );
-            let start = (py.round() as i32, px.round() as i32);
-            (
-                start,
-                true,
-                vec![
-                    Leg::Wait(99999.),
-                    Leg::Move(MoveCheckpoint::centered(end), true),
-                ],
-            )
-        };
+        }
         let index = self.actors.len();
         self.spawn(
             Spawn {
@@ -1617,37 +1737,42 @@ pub(super) fn install(h: &mut hooks::Hooks) {
             }
         }
     });
-    // Enemy damage handlers run at priority 50, before bonds: the target's first, then the source's.
-    h.on_damage_taken.on(50, false, |b, target, event, amount| {
-        if event.kind == DamageType::Element {
-            return;
-        }
-        if let Some(ability) = b.actors[target].enemy_ability().cloned() {
-            (b.registry.waves.taken)(b, target, &ability, event, amount);
-        }
-        if let Some(source) = event.source
-            && event.is_attack
-            && event.path.is_some()
-            && !b.actors[target].is_enemy()
-            && let Some(ability) = b.actors[source].enemy_ability().cloned()
-        {
-            (b.registry.waves.dealt)(b, source, target, &ability, event, amount);
+    h.on_damage_taken.on_target_definition(|a| a.wave.taken.is_some(), 50, false, |b, target, event, amount| {
+        if event.kind != DamageType::Element {
+            let a = &b.actors[target];
+            let enemy = a.enemy.clone().unwrap();
+            (a.wave.taken.unwrap())(b, target, enemy.ability.as_ref().unwrap(), event, amount);
         }
     });
-    // Runs after the priority-300 handlers that make a whole attack miss.
-    h.on_damage_hit.on(200, false, |b, target, damage| {
-        if !damage.cancel
-            && let Some(source) = damage.source
-            && let Some(ability) = b.actors[source].enemy_ability().cloned()
-        {
-            (b.registry.waves.hit_out)(b, source, target, &ability, damage);
+    h.on_damage_taken.on_source_definition(|a| a.wave.dealt.is_some(), 50, false, |b, target, event, amount| {
+        if event.kind != DamageType::Element && event.is_attack() && event.path != DamagePath::NotApplicable && !b.actors[target].is_enemy() {
+            let source = event.source.unwrap();
+            let a = &b.actors[source];
+            let enemy = a.enemy.clone().unwrap();
+            (a.wave.dealt.unwrap())(b, source, target, enemy.ability.as_ref().unwrap(), event, amount);
         }
     });
-    h.on_damage_hit.on(-500, false, |b, i, d| {
-        if !d.cancel
-            && let Some(a) = b.actors[i].enemy_ability().cloned()
-        {
-            (b.registry.waves.incoming)(b, i, &a, d);
+    h.on_damage_output.on_source_definition(|a| a.wave.attached.is_some(), 50, false, |b, target, event, _| {
+        if event.is_attack() && event.path != DamagePath::NotApplicable && !b.actors[target].is_enemy() {
+            let source = event.source.unwrap();
+            let a = &b.actors[source];
+            let enemy = a.enemy.clone().unwrap();
+            (a.wave.attached.unwrap())(b, source, target, enemy.ability.as_ref().unwrap());
+        }
+    });
+    h.on_damage_hit.on_source_definition(|a| a.wave.hit_out.is_some(), 200, false, |b, target, damage| {
+        if !damage.cancel {
+            let source = damage.source.unwrap();
+            let a = &b.actors[source];
+            let enemy = a.enemy.clone().unwrap();
+            (a.wave.hit_out.unwrap())(b, source, target, enemy.ability.as_ref().unwrap(), damage);
+        }
+    });
+    h.on_damage_hit.on_target_definition(|a| a.wave.incoming.is_some(), -500, false, |b, i, d| {
+        if !d.cancel {
+            let a = &b.actors[i];
+            let enemy = a.enemy.clone().unwrap();
+            (a.wave.incoming.unwrap())(b, i, enemy.ability.as_ref().unwrap(), d);
         }
     });
     // Leaders are immune to erosion gauge damage.
@@ -1691,7 +1816,7 @@ pub(super) fn install(h: &mut hooks::Hooks) {
             b.stop_propagation();
         }
     });
-    h.on_heal.on(-50, false, |b, _, target, amount, opts| {
+    h.on_heal.modifier(None, -50, |b, _, target, amount, opts| {
         if !opts.regen && *amount > 0. && !b.actors[target].is_enemy() {
             b.actor_mut(target).remove("ab:bleed");
         }

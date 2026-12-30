@@ -93,9 +93,10 @@ fn toggle(b: &mut Battle, i: usize) {
     let (sp, ratio, atk, def) = (c.block_sp, c.free_sp_ratio, c.block_atk, c.block_def);
     let blocking = a.alive && a.is_blocking();
     let free = a.alive && !a.is_blocking();
+    let up = a.alive;
     let a = b.actor_mut(i);
     for (key, wanted) in [
-        ("talent:zumama:fight", blocking && sp > 0.0),
+        ("talent:zumama:fight", up && sp > 0.0),
         ("trait:zumama:duel", free),
         ("trait:zumama:block", blocking && (atk != 0.0 || def != 0.0)),
     ] {

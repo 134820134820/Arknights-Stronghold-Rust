@@ -173,8 +173,11 @@ fn rattle(b: &mut Battle, m: usize) {
         if !b.actors()[e].alive {
             continue;
         }
-        let mut hit = DamageEvent::new(Some(m), DamageType::True, value);
-        hit.attack_type = AttackType::Splash;
+        let mut hit = DamageEvent::classified(
+            Some(m), DamageType::True, value,
+            DamagePath::NotApplicable,
+            AttackType::Splash,
+        );
         hit.off_target = true;
         hit.can_dodge = false;
         hit.tags.push("kalts:rattle");
@@ -188,6 +191,11 @@ fn rattle(b: &mut Battle, m: usize) {
 fn token_tick(b: &mut Battle, m: usize, o: usize, c: Medic) {
     let near = b.actors()[o].alive && b.in_current_range(o, m);
     let on = b.actors()[o].active;
+    b.switch_attack_mode(m, match c.order {
+        Orders::Cooperate if on => 1,
+        Orders::Meltdown { .. } if on => 2,
+        _ => 0,
+    });
     b.hold_stats(m, "kalts:mon3tr:defZero", (!near).then(|| [(Attr::DefMul, 0.)]));
     b.hold_stats(m, "kalts:mon3tr:near", (near && (c.near_def > 0. || c.near_speed > 0.)).then(|| [(Attr::Aspd, c.near_speed), (Attr::DefPct, c.near_def)]));
     b.hold_stats(m, "kalts:s1:mon3tr", (on && matches!(c.order, Orders::Reinforce { .. })).then(|| [(Attr::DefPct, c.token_def)]));
@@ -304,11 +312,10 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    // S3 changes the attack's damage type.
-    h.on_damage_hit.on(50, false, |b, _, d| {
+    h.on_damage_hit.from_kit::<Mon>(50, false, |b, _, d| {
         if let Some(m) = d
             .source
-            .filter(|&m| d.is_attack && b.actors()[m].unit_config::<Mon>().is_some())
+            .filter(|&m| d.is_attack() && b.actors()[m].unit_config::<Mon>().is_some())
         {
             if let Some(o) = b.actors()[m].summon_owner() {
                 if b.actors()[o].active
@@ -386,8 +393,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    // The selected module scales healing at output time.
-    h.on_heal.on(0, false, |b, o, j, n, opts| {
+    h.on_heal.modifier(None, 0, |b, o, j, n, opts| {
         let Some(o) = o else { return };
         if opts.regen {
             return;

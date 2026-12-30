@@ -85,10 +85,9 @@ fn apply_stack_max(b: &mut Battle, seat: usize, rule: &StackMax) {
     let source_id = start + rule.unit;
     let source = &b.actors()[source_id];
     let recipients: Vec<_> = b
-        .deployment_members(false)
+        .seat_pieces(Some(seat))
         .filter(|(i, a)| {
-            a.field_seat() == Some(seat)
-                && (!rule.shared_bond
+            (!rule.shared_bond
                     || (*i != source_id && a.bonds.iter().any(|bond| source.bonds.contains(bond))))
                 && bond_filter_passes(&rule.required, rule.harmony, &a.bonds)
                 && match rule.scope {

@@ -1,3 +1,4 @@
+use simcore_engine::engine::{Beat, Cadence, First};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, Flag, hooks::Hooks};
@@ -17,8 +18,7 @@ const SAW_EVERY: f64 = 1.0;
 
 #[derive(Debug, Default)]
 struct Saw {
-    elapsed: f64,
-    next: f64,
+    elapsed: Beat,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -112,17 +112,14 @@ fn install_injury(b: &mut Battle, i: usize) {
 
 pub(super) fn install(h: &mut Hooks) {
     h.on_roster_setup.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             install_injury(b, i);
         }
     });
     h.install_unit.on(0, false, install_injury);
     h.on_skill_open.on(0, false, |b, i, k| {
         if k.id == S3 && b.actors()[i].unit_config::<Hoshiguma>().is_some() {
-            *b.actor_mut(i).content_mut().get_or_default::<Saw>() = Saw {
-                elapsed: 0.,
-                next: SAW_FIRST,
-            };
+            *b.actor_mut(i).content_mut().get_or_default::<Saw>() = Saw::default();
         }
     });
     h.on_skill_tick.on_kit::<Hoshiguma>(|b, i, k| {
@@ -136,11 +133,9 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(saw) = a.content_mut().get_mut::<Saw>() else {
             return;
         };
-        saw.elapsed += dt;
-        if saw.elapsed + 1e-9 < saw.next {
-            return;
-        }
-        saw.next += SAW_EVERY;
+        if !saw.elapsed.advance(dt, Cadence::new(SAW_EVERY, First::After(SAW_FIRST))) {
+        return;
+    }
         if !ready {
             return;
         }
@@ -148,7 +143,11 @@ pub(super) fn install(h: &mut Hooks) {
         for j in b.attack_range_candidates(i) {
             let t = &b.actors()[j];
             if t.alive && !t.is_flying() {
-                let mut cut = DamageEvent::new(Some(i), DamageType::Phys, atk);
+                let mut cut = DamageEvent::classified(
+                    Some(i), DamageType::Phys, atk,
+                    DamagePath::Melee,
+                    AttackType::Normal,
+                );
                 cut.is_skill = true;
                 cut.tags.push("skill");
                 b.deal_damage(j, cut);
@@ -157,7 +156,7 @@ pub(super) fn install(h: &mut Hooks) {
     });
 }
 
-// Counters only damage from an enemy: not source-less damage, element gauge hits or HP loss.
+// Counters enemy damage. Element buildup and HP loss are excluded.
 fn counter(b: &mut Battle, i: usize, _: &Buff, hit: &DamageEvent, _: f64, _: bool) {
     let a = &b.actors()[i];
     let Some(scale) = a.unit_config::<Hoshiguma>().and_then(|c| c.thorns) else {
@@ -172,8 +171,11 @@ fn counter(b: &mut Battle, i: usize, _: &Buff, hit: &DamageEvent, _: f64, _: boo
     {
         return;
     }
-    let mut thorn = DamageEvent::new(Some(i), DamageType::Phys, a.s.atk * scale);
-    thorn.can_dodge = false;
+    let mut thorn = DamageEvent::classified(
+        Some(i), DamageType::Phys, a.s.atk * scale,
+        DamagePath::NotApplicable,
+        AttackType::Normal,
+    );
     thorn.ignore_select = true;
     thorn.is_skill = true;
     thorn.tags = vec!["counter"];
@@ -182,10 +184,10 @@ fn counter(b: &mut Battle, i: usize, _: &Buff, hit: &DamageEvent, _: f64, _: boo
 
 fn install_hoshiguma(b: &mut Battle, i: usize) {
     let c = *b.actors()[i].unit_config::<Hoshiguma>().unwrap();
-    // Talent 特种作战策略: the player's 重装 allies DEF +6 %.
+    // Talent 特种作战策略: the 重装 allies of every seat on the field, DEF +6 %.
     let tank_def = c.tank_def;
     b.hold_aura_on(i, Watch::ANYONE, move |b| {
-        let (up, seat) = (b.actors()[i].is_alive(), b.actors()[i].field_seat());
+        let up = b.actors()[i].is_alive();
         let all = 0..b.actors().len();
         b.lease_strongest(
             all,
@@ -194,8 +196,7 @@ fn install_hoshiguma(b: &mut Battle, i: usize) {
             tank_def,
             |b, j| {
                 let a = &b.actors()[j];
-                up && a.field_seat() == seat
-                    && a.is_alive()
+                up && a.is_alive()
                     && !a.is_enemy()
                     && !a.is_device()
                     && a.profession() == Some("TANK")
@@ -206,9 +207,6 @@ fn install_hoshiguma(b: &mut Battle, i: usize) {
     // Module: DEF +20 % while blocking (registered after the talents).
     let module_def = c.module_def;
     if module_def != 0. {
-        b.hold_block_aura_on(i, Watch::ANYONE, move |b| {
-            let on = b.actors()[i].is_alive() && b.actors()[i].is_blocking();
-            b.hold_stats(i, MODULE, on.then(|| [(Attr::DefPct, module_def)]));
-        });
+        b.block_stats(i, MODULE, move |holding| holding.then_some([(Attr::DefPct, module_def)]));
     }
 }

@@ -17,8 +17,13 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
     }
 }
 
+const MODE_CHECK: f64 = 0.3;
+
 #[derive(Debug)]
-struct NoAttack(bool);
+struct Mode {
+    hidden: bool,
+    next: Beat,
+}
 
 pub(super) const HOOKS: Hooks = Hooks {
     spawn: Some(|battle, i, _| {
@@ -28,17 +33,20 @@ pub(super) const HOOKS: Hooks = Hooks {
         buff.stealth_restore = 0.;
         buff.persist = true;
         actor.put(buff);
-        actor.content_mut().insert(NoAttack(true));
+        actor.content_mut().insert(Mode { hidden: true, next: Beat::default() });
     }),
     tick_hidden: true,
     tick: Some(|battle, i, ability| {
+        let dt = battle.dt();
         let skill = &ability.config::<Params>().unwrap().skill;
         let actor = battle.actor_mut(i);
-        // The normal attack profile retains this tick-end value through the next attack phase.
-        let stealthed = actor.stealthed();
-        actor.content_mut().insert(NoAttack(stealthed));
-        // Two modes: invisible, without an attack (`suppress` below), and seen, whose attack and `fire` are ready as
-        // it enters it.
+        // Check visibility every 0.3 s. Becoming visible readies both attacks.
+        let invisible = actor.stealthed();
+        let state = actor.content_mut().get_mut::<Mode>().unwrap();
+        if state.next.advance(dt, Cadence::immediate(MODE_CHECK)) {
+            state.hidden = invisible;
+        }
+        let stealthed = state.hidden;
         let mode = usize::from(!stealthed);
         if actor.enemy_mode() != mode {
             actor.switch_enemy_mode(mode);
@@ -52,8 +60,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         melee: true,
         suppress: actor
             .content()
-            .get::<NoAttack>()
-            .is_none_or(|state| state.0),
+            .get::<Mode>()
+            .is_none_or(|state| state.hidden),
         ..Default::default()
     }),
     attack_turn: Some(cast),
@@ -73,7 +81,7 @@ fn cast(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bool) -> 
     let now = battle.time();
     let actor = &battle.actors()[source];
     if p.skill.is_null()
-        || actor.stealthed()
+        || actor.content().get::<Mode>().is_none_or(|state| state.hidden)
         || !can_cast_skill(actor, now, "fire")
         || actor.buffs().iter().any(|buff| buff.key == CHANNEL)
         || actor.content().get::<AbilityReady>().is_some_and(|ready| now + 1e-9 < ready.0)
@@ -82,9 +90,8 @@ fn cast(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bool) -> 
     {
         return None;
     }
-    // A target in range is needed to start, but the lasso picks its own target when it is thrown.
-    battle.enemy_skill_targets(source, p.range).into_iter().next()?;
-    let range = p.range;
+    let input = battle.enemy_skill_targets(source, p.range).into_iter().next()?;
+    let locked = battle.deployed_ref(input);
     let bb = &p.skill["bb"];
     let duration = num(bb, "enemy_cnvsax[cd].duration", 0.);
     let interval = num(bb, "hit_interval", 0.5);
@@ -106,34 +113,16 @@ fn cast(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bool) -> 
     buff.flags = json!({"disarm": true});
     buff.persist = true;
     actor.put(buff);
-    // The cooldown lasts `duration` from the throw and interrupts the cast as it ends.
-    let (mut connect, mut cd_end, mut pulses) = (f64::INFINITY, f64::INFINITY, 0.);
-    let mut target = usize::MAX;
-    let mut missed = false;
-    battle.every_effect(dt, false, move |b| {
+    let mut cd_end = f64::INFINITY;
+    let mut pulses = None;
+    battle.schedule_periodic(Cadence::delayed(dt), None, move |b| {
         let now = b.time();
         let e = &b.actors()[source];
         let stopped = !cast_live(e, "fire", serial);
         // Silence and stun break the lasso, and the ability's cooldown then runs from that moment.
         let broken = e.flag(Flag::Silence) || e.flag(Flag::Stun);
-        if !stopped && !broken && cd_end.is_infinite() && now + 1e-9 >= throw {
-            match b.enemy_skill_targets(source, range).into_iter().next() {
-                Some(j) => {
-                    target = j;
-                    let from = b.actors()[source].position();
-                    let to = b.actors()[target].position();
-                    connect = now + hypot(to.0 - from.0, to.1 - from.1) / LASSO_SPEED;
-                    cd_end = now + duration;
-                }
-                // nobody to throw at: the ability ends before its spell, its cooldown untouched
-                None => missed = true,
-            }
-        }
-        let done = stopped
-            || missed
-            || broken
-            || (cd_end.is_finite() && !b.actors()[target].is_alive())
-            || now + 1e-9 >= cd_end;
+        let waiting = cd_end.is_infinite() && now + 1e-9 < throw;
+        let done = stopped || broken || now + 1e-9 >= cd_end || (!waiting && locked.live(b).is_none());
         if done {
             let ready = if cd_end.is_infinite() {
                 f64::NEG_INFINITY
@@ -150,16 +139,26 @@ fn cast(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: bool) -> 
             }
             return false;
         }
-        // The lasso strikes as it connects and every `hit_interval` after that.
-        if now + 1e-9 >= connect + pulses * interval {
-            pulses += 1.;
+        if waiting {
+            return true;
+        }
+        let target = input;
+        if cd_end.is_infinite() {
+            let (from, to) = (b.actors()[source].position(), b.actors()[target].position());
+            let connect = now + hypot(to.0 - from.0, to.1 - from.1) / LASSO_SPEED;
+            pulses = Some(Cadence::immediate(interval).starting(connect));
+            cd_end = now + duration;
+        }
+        if pulses.as_mut().is_some_and(|c| c.due(now)) {
             let atk = b.actors()[source].attack();
-            helpers::hurt(b, Some(source), target, atk * scale, DamageType::Arts);
-            if burn > 0. && b.actors()[target].is_alive() {
-                let mut event = DamageEvent::new(
+            helpers::projectile_hit(b, source, target, atk * scale, DamageType::Arts);
+            if burn > 0. && locked.live(b).is_some() {
+                let mut event = DamageEvent::classified(
                     Some(source),
                     DamageType::Element,
                     b.actors()[source].attack() * burn,
+                    DamagePath::NotApplicable,
+                    AttackType::None,
                 );
                 event.element = Some("burn");
                 event.tags.push("enemyAbility");

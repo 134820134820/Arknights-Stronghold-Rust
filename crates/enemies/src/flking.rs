@@ -13,21 +13,21 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 /// It takes its burning form at this share of its life or less.
 const IGNITE: f64 = 0.9;
 
-#[derive(Debug, Default)]
-pub(super) struct Splash(pub bool);
-pub(super) fn splash(b: &mut Battle, i: usize, j: usize, scale: f64, kind: DamageType) {
-    if !b.actors()[i].content().get::<Splash>().is_some_and(|v| v.0) {
-        return;
-    }
-    let (r, c) = b.actors()[j].tile();
-    let area: Vec<_> = (0..b.actors().len())
+pub(super) fn around(b: &Battle, shot: Landing) -> Vec<usize> {
+    let (x, y) = shot.point;
+    let (r, c) = ((y + 0.5).floor() as i32, (x + 0.5).floor() as i32);
+    (0..b.actors().len())
         .filter(|&k| {
             let (y, x) = b.actors()[k].tile();
-            k != j && b.enemy_area_selectable(i, k) && (r - y).abs().max((c - x).abs()) <= 1
+            Some(k) != shot.main_target() && b.enemy_area_selectable(shot.source(b), k)
+                && (r - y).abs().max((c - x).abs()) <= 1
         })
-        .collect();
-    for k in area {
-        helpers::enemy_hit(b, Some(i), k, b.actors()[i].attack() * scale, kind, &["splash"]);
+        .collect()
+}
+
+pub(super) fn splash(b: &mut Battle, shot: Landing, kind: DamageType, _: &EnemyAbility) {
+    for k in around(b, shot) {
+        helpers::shell_hit(b, shot, k, kind, AttackType::Splash);
     }
 }
 
@@ -36,22 +36,12 @@ pub(super) const HOOKS: Hooks = Hooks {
         no_air_targets: true,
         ..Default::default()
     }),
-    prepare_strike: Some(|b, i, a, _, p| {
-        let ranged = b.actors()[i].blocker().is_none();
-        b.actor_mut(i).content_mut().insert(Splash(ranged));
-        p.attack_scale = if ranged {
-            a.config::<Params>().unwrap().scale
-        } else {
-            1.
-        };
-    }),
-    hit_out: Some(|b, i, j, ability, event| {
-        if event.is_attack
-            && let Some(params) = ability.config::<Params>()
-        {
-            splash(b, i, j, params.scale, event.kind);
+    prepare_strike: Some(|_, _, a, _, p| {
+        if p.ranged {
+            p.attack_scale = a.config::<Params>().unwrap().scale;
         }
     }),
+    splash: Some(splash),
     spawn: Some(|b, i, _| {
         helpers::low_hp_mode(b, i, IGNITE);
     }),

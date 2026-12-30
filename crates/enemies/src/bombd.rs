@@ -13,6 +13,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Value {
 /// The cast does not wait for the bomb to land.
 const CAST: Cast = Cast::AttackSpeed { clip: 1., max_scale: Some(1.) };
 const RELEASE: f64 = 8. / 30.;
+const FALL: f64 = 0.3;
 
 /// As soon as the bomb's cast ends, finished or interrupted, the bomber's movement speed is multiplied by
 /// `move_speed` for the rest of the battle.
@@ -65,31 +66,37 @@ pub(super) const HOOKS: Hooks = Hooks {
         e.content_mut().get_or_default::<Bomb>().cast = true;
         let release = CAST.at(e, RELEASE);
         on_skill_event(b, i, "boomb", release, move |b| {
-            let atk = b.actors()[i].attack();
-            b.enemy_projectile(
-                i,
-                EnemyShotTarget::Homing(t),
-                5.,
-                true,
-                move |b, hit, x, y| {
-                    let (r, c) = hit
-                        .map_or(((y + 0.5).floor() as i32, (x + 0.5).floor() as i32), |t| {
-                            b.actors()[t].tile()
-                        });
-                    if let Some(j) = hit {
-                        helpers::hurt(b, Some(i), j, atk, DamageType::Phys);
-                    }
-                    for j in 0..b.actors().len() {
-                        let (y, x) = b.actors()[j].tile();
-                        if Some(j) != hit
-                            && (y - r).abs().max((x - c).abs()) <= 1
-                            && b.enemy_area_selectable(i, j)
-                        {
-                            helpers::enemy_hit(b, Some(i), j, atk, DamageType::Phys, &["splash"]);
+            let shot = b.payload(i);
+            let from = b.actors()[i].position();
+            let lock = b.deployed_ref(t);
+            let (x, y) = b.actors()[t].position();
+            b.after_effect(FALL, false, move |b| {
+                b.enemy_projectile_from(
+                    i,
+                    from,
+                    lock.live(b).map_or(EnemyShotTarget::Point(x, y), EnemyShotTarget::Homing),
+                    5.,
+                    true,
+                    move |b, hit, x, y| {
+                        let (r, c) = hit
+                            .map_or(((y + 0.5).floor() as i32, (x + 0.5).floor() as i32), |t| {
+                                b.actors()[t].tile()
+                            });
+                        if let Some(j) = hit {
+                            helpers::missile(b, shot, j, 1., DamageType::Phys);
                         }
-                    }
-                },
-            );
+                        for j in 0..b.actors().len() {
+                            let (y, x) = b.actors()[j].tile();
+                            if Some(j) != hit
+                                && (y - r).abs().max((x - c).abs()) <= 1
+                                && shot.source(b).map_or_else(|| b.actors()[j].is_ally_aura_target(), |s| b.enemy_area_selectable(s, j))
+                            {
+                                helpers::bomb(b, shot, j, 1., "splash");
+                            }
+                        }
+                    },
+                );
+            });
         });
         Some(seconds)
     }),

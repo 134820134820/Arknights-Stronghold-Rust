@@ -1,8 +1,10 @@
 use super::*;
+use simcore_engine::engine::Landing;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DamageEvent, RedeployCost, TileCoverage,
+    Battle, Buff, DamageEvent, RedeployCost, TileCoverage, stage::COLS,
 };
+use simcore_engine::unit_content::AttackCheck;
 use simcore_model::{combat::Status, grid::Tile};
 
 pub(super) const SKILLS: &[&str] = &["skchr_mcnist_1", "skchr_mcnist_2", "skchr_mcnist_3"];
@@ -78,6 +80,24 @@ struct BurstState {
     dodged: bool,
 }
 
+#[derive(Debug, Default)]
+struct BlockedOnly(Vec<Tile>);
+
+fn may_attack(b: &Battle, i: usize, check: AttackCheck) -> bool {
+    let (AttackCheck::Target(j) | AttackCheck::LockedTarget(j)) = check else {
+        return true;
+    };
+    let Some(extra) = b.actors()[i].content.get::<BlockedOnly>().filter(|e| !e.0.is_empty()) else {
+        return true;
+    };
+    if b.actors()[j].blocker().is_some_and(|a| grafs(b, i).contains(&a)) {
+        return true;
+    }
+    let keys: Vec<u16> =
+        b.range_tiles_of(i).filter(|p| !extra.0.contains(p)).map(|(r, c)| (r * COLS + c) as u16).collect();
+    b.body_in_keys(j, &keys)
+}
+
 struct HadBarrier;
 struct HadSkillBarrier;
 
@@ -130,6 +150,7 @@ pub(super) fn configure(
             s.attack.enabled = true;
             s.attack.damage = Some(DamageType::Arts);
             s.attack.hits = Some(0);
+            u.attack_condition = Some(may_attack);
             Mode::Cross {
                 scale: n(bb, "attack@atk_scale", 1.),
                 charge_scale: n(bb, "atk_scale", 3.),
@@ -139,6 +160,7 @@ pub(super) fn configure(
         _ => return Err("invalid Mechanist skill".into()),
     };
     let t2 = &d["namedTalents"][1]["bb"];
+    u.on_landing = Some(land);
     u.kit_config = Some(std::sync::Arc::new(Mechanist {
         mode,
         shield: n(t2, "hp_ratio", 0.),
@@ -226,7 +248,7 @@ fn barrier_left(b: &Battle, holder: usize, owner: usize, key: &'static str) -> b
 }
 
 fn damage(owner: usize, kind: DamageType, amount: f64, key: &'static str) -> DamageEvent {
-    let mut hit = DamageEvent::new(Some(owner), kind, amount);
+    let mut hit = DamageEvent::classified(Some(owner), kind, amount, DamagePath::NotApplicable, AttackType::Normal);
     hit.is_skill = true;
     hit.tags = vec!["skill", key];
     hit
@@ -442,31 +464,6 @@ pub(super) fn install(h: &mut Hooks) {
             *cost = 0;
         }
     });
-    h.on_attack_landed.on(0, false, |b, owner, point, hit| {
-        let Some(Mode::Cluster {
-            times,
-            interval,
-            radius,
-            scale,
-        }) = cfg(b, owner).map(|c| c.mode)
-        else {
-            return;
-        };
-        if !hit.is_skill() {
-            return;
-        }
-        let atk = b.actors()[owner].s.atk;
-        for k in 1..times {
-            b.after_effect(interval * k as f64, false, move |b| {
-                for enemy in b.foes_in_collider_radius(point, radius) {
-                    let mut event = damage(owner, DamageType::Phys, atk * scale, CLUSTER);
-                    event.is_attack = true;
-                    event.off_target = true;
-                    b.deal_damage(enemy, event);
-                }
-            });
-        }
-    });
     h.on_attack.on(0, false, |b, owner, targets, is_skill, _| {
         let Some(Mode::Cross { scale, .. }) = cfg(b, owner).map(|c| c.mode) else {
             return;
@@ -483,8 +480,7 @@ pub(super) fn install(h: &mut Hooks) {
         b.after_effect(X6_DELAY, false, move |b| {
             let tiles: Vec<_> = X6.iter().map(|&(dr, dc)| (r + dr, c + dc)).collect();
             for enemy in b.enemies_on_tiles(&tiles, TileCoverage::Collider, true) {
-                let mut event = damage(owner, DamageType::Arts, atk * scale, "mcnist:cross");
-                event.is_attack = true;
+                let event = b.unit_attack(owner).bind(damage(owner, DamageType::Arts, atk * scale, "mcnist:cross"));
                 b.deal_damage(enemy, event);
             }
         });
@@ -494,7 +490,7 @@ pub(super) fn install(h: &mut Hooks) {
             if b.actors()[owner].active
                 && cfg(b, owner).is_some_and(|c| matches!(c.mode, Mode::Cross { .. }))
             {
-                let tiles = grafs(b, owner)
+                let mut tiles: Vec<Tile> = grafs(b, owner)
                     .into_iter()
                     .filter(|&i| b.actors()[i].alive && !b.actors()[i].hidden)
                     .flat_map(|i| b.actors()[i].blocked_enemies().iter().copied())
@@ -504,6 +500,14 @@ pub(super) fn install(h: &mut Hooks) {
                         ((y + 0.5).floor() as i32, (x + 0.5).floor() as i32)
                     })
                     .collect();
+                let mut blocked = tiles.clone();
+                if !blocked.is_empty() {
+                    let own: Vec<_> = b.tiles_in_grid(owner, &b.unit_range(owner)).collect();
+                    blocked.retain(|p| !own.contains(p));
+                }
+                b.actor_mut(owner).content_mut().insert(BlockedOnly(blocked));
+                tiles.sort_unstable();
+                tiles.dedup();
                 b.set_extra_range(owner, tiles);
             }
         }
@@ -511,6 +515,7 @@ pub(super) fn install(h: &mut Hooks) {
     h.on_skill_end.on(0, false, |b, owner, _| {
         if cfg(b, owner).is_some_and(|c| matches!(c.mode, Mode::Cross { .. })) {
             b.set_extra_range(owner, Vec::new());
+            b.actor_mut(owner).content_mut().insert(BlockedOnly::default());
         }
     });
     h.on_damage_hit.on(-1000, false, |b, holder, event| {
@@ -546,7 +551,7 @@ pub(super) fn install(h: &mut Hooks) {
             hp.amount = 0.;
         }
     });
-    h.on_dodge.on(0, false, |b, target, event, _| {
+    h.on_dodge.on(0, false, |b, target, event| {
         if event.tags.contains(&BURST) {
             b.actor_mut(target)
                 .content_mut()
@@ -611,4 +616,20 @@ pub(super) fn install(h: &mut Hooks) {
             barrier(b, owner, holder, SKILL_BARRIER, hp);
         }
     });
+}
+
+fn land(b: &mut Battle, shot: Landing) {
+    let Some(Mode::Cluster { times, interval, radius, scale }) =
+        shot.config::<Mechanist>(b).filter(|_| shot.is_skill()).map(|c| c.mode)
+    else { return };
+    for k in 1..times {
+        b.after_effect(interval * k as f64, false, move |b| {
+            for enemy in b.foes_in_collider_radius(shot.point, radius) {
+                let mut event = shot.strike(b, DamageType::Phys, scale, DamagePath::NotApplicable, AttackType::Normal);
+                event.tags = vec!["skill", CLUSTER];
+                event.off_target = true;
+                b.deal_damage(enemy, event);
+            }
+        });
+    }
 }

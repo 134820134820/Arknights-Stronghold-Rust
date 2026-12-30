@@ -60,11 +60,13 @@ fn echo(battle: &Battle, i: usize) -> Option<EchoContent> {
     battle.actors()[i].unit_config::<EchoContent>().copied()
 }
 
-fn extra_arts(battle: &mut Battle, source: usize, target: usize, scale: f64, tag: &'static str) {
-    let mut hit = DamageEvent::new(
+fn extra_arts(battle: &mut Battle, source: usize, target: usize, scale: f64, tag: &'static str, attack_type: AttackType) {
+    let mut hit = DamageEvent::classified(
         Some(source),
         DamageType::Arts,
         battle.actors()[source].s.atk * scale,
+        DamagePath::NotApplicable,
+        attack_type,
     );
     hit.is_skill = true;
     hit.tags.push(tag);
@@ -86,7 +88,7 @@ fn echo_before_damage(battle: &mut Battle, target: usize, hit: &mut DamageEvent)
     let cfg = echo(battle, owner).unwrap();
     if target == owner && battle.actors()[source].is_enemy() && battle.actors()[source].alive {
         if hit.normal_or_splash() && hit.kind == DamageType::Arts && cfg.reflection > 0. {
-            extra_arts(battle, target, source, cfg.reflection, "pianst:echo");
+            extra_arts(battle, target, source, cfg.reflection, "pianst:echo", AttackType::Normal);
         }
         if hit.amount > 0.
             && hit.kind != DamageType::Element
@@ -94,31 +96,21 @@ fn echo_before_damage(battle: &mut Battle, target: usize, hit: &mut DamageEvent)
             && battle.actors()[target].active
             && battle.actors()[source].alive
         {
-            extra_arts(battle, target, source, cfg.skill_hit, "pianst:trait");
+            extra_arts(battle, target, source, cfg.skill_hit, "pianst:trait", AttackType::Normal);
         }
     }
     if source == owner
         && cfg.skill_hit > 0.
-        && hit.is_attack
+        && hit.is_attack()
         && battle.actors()[source].active
         && battle.actors()[target].alive
     {
-        extra_arts(battle, source, target, cfg.skill_hit, "pianst:trait");
+        extra_arts(battle, source, target, cfg.skill_hit, "pianst:trait", AttackType::Addition);
     }
 }
 
-fn echo_after_damage(
-    battle: &mut Battle,
-    source: Option<usize>,
-    target: usize,
-    kind: DamageType,
-    amount: f64,
-) {
-    if amount <= 0.0
-        || kind == DamageType::Element
-        || !battle.actors()[target].active
-        || !source.is_some_and(|i| battle.actors()[i].is_enemy())
-    {
+fn echo_on_damage(battle: &mut Battle, target: usize) {
+    if !battle.actors()[target].active {
         return;
     }
     let Some(echo) = echo(battle, target).filter(|e| e.stack > 0.0) else {
@@ -133,24 +125,36 @@ fn echo_after_damage(
     }
 }
 
-fn burst(battle: &mut Battle, source: usize) {
+const BURST_RANGE: [[i32; 2]; 13] = [
+    [-2, 0],
+    [0, -2],
+    [0, 2],
+    [2, 0],
+    [-1, -1],
+    [-1, 0],
+    [-1, 1],
+    [0, -1],
+    [0, 0],
+    [0, 1],
+    [1, -1],
+    [1, 0],
+    [1, 1],
+];
+
+fn burst(battle: &mut Battle, source: usize, targets: &[usize]) {
     let Some(echo) = echo(battle, source) else {
         return;
     };
-    let range = [
-        [-1, -1],
-        [-1, 0],
-        [-1, 1],
-        [0, -1],
-        [0, 0],
-        [0, 1],
-        [1, -1],
-        [1, 0],
-        [1, 1],
-    ];
     let amount = battle.actors()[source].s.atk * echo.burst;
-    for target in battle.grid_targets(source, &range, false) {
-        let mut hit = DamageEvent::new(Some(source), DamageType::Arts, amount);
+    for &target in targets {
+        if !battle.actors()[target].alive {
+            continue;
+        }
+        let mut hit = DamageEvent::classified(
+            Some(source), DamageType::Arts, amount,
+            DamagePath::Melee,
+            AttackType::Normal,
+        );
         hit.is_skill = true;
         hit.tags.push("skill");
         battle.deal_damage(target, hit);
@@ -174,10 +178,10 @@ pub(super) fn install(hooks: &mut Hooks) {
             .on_owned(i, 0, false, echo_before_damage);
         if cfg.stack > 0. {
             b.hooks_mut()
-                .on_damage_taken
-                .on_owned(i, 0, false, |b, t, hit, amount| {
+                .on_damage_landing
+                .to_unit(i, 0, false, |b, t, hit, _| {
                     if b.hook_owner() == Some(t) && hit.normal_or_splash() {
-                        echo_after_damage(b, hit.source, t, hit.kind, amount);
+                        echo_on_damage(b, t);
                     }
                 });
         }
@@ -189,7 +193,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         let Some(cfg) = echo(b, i) else {
             return;
         };
-        let delay = cfg.delay.min((b.actors()[i].time_left - 0.05).max(0.));
+        let delay = cfg.delay.min((b.actors()[i].time_left() - 0.05).max(0.));
         let seq = b.actor_mut(i).content_mut().get_or_default::<Activation>();
         seq.0 += 1;
         let seq = seq.0;
@@ -203,9 +207,10 @@ pub(super) fn install(hooks: &mut Hooks) {
             if cannot_attack(b, i) {
                 return;
             }
+            let targets = b.grid_targets(i, &BURST_RANGE, false);
             b.after_effect(FINAL_PRE_DELAY, false, move |b| {
                 if under_way(b, i, seq) {
-                    burst(b, i);
+                    burst(b, i, &targets);
                 }
             });
         });

@@ -15,7 +15,7 @@
 use crate::support;
 
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, DamageEvent, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, SpGainOptions, SpSource};
 use simcore_model::combat::DamageType;
 
 const UNIT: (i32, i32) = (10, 3);
@@ -168,7 +168,7 @@ fn v3_default_skills_use_their_exported_ordered_triggers() {
     assert_eq!(
         run(&mut hit, Some((12, 0)), 24, |battle, tick| {
             if tick == 3 {
-                battle.deal_damage(0, DamageEvent::new(None, DamageType::Phys, 100.));
+                battle.deal_damage(0, crate::support::ordinary_damage(None, DamageType::Phys, 100.));
             }
         }),
         Some(3)
@@ -216,7 +216,7 @@ fn v3_every_manual_skill_follows_its_record() {
     assert_eq!(run(&mut nurse, None, 18, |_, _| {}), None);
     let tick = run(&mut nurse, None, 24, |battle, tick| {
         if tick == 0 {
-            battle.deal_damage(0, DamageEvent::new(None, DamageType::True, 300.));
+            battle.deal_damage(0, crate::support::ordinary_damage(None, DamageType::True, 300.));
         }
     })
     .expect("Nightingale starts S3 with an injured ally");
@@ -310,5 +310,53 @@ fn v3_explicit_skill_grid_checks_root_and_subtiles() {
             }
         });
         assert_eq!(result.is_some(), casts, "root column {root_x}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn an_auto_skill_without_a_trigger_waits_for_no_target() {
+    let mut b = crate::spell_field::setup(
+        support::pack(), Some(("char_103_angel", 2)), &["enemy_1007_slime"], 11, |_| {},
+    );
+    crate::spell_field::step(&mut b, 60);
+    let j = enemy(&b).unwrap();
+    assert!(!b.in_current_range(0, j));
+    assert!(!b.actors()[0].active);
+    fill_sp(&mut b, 0);
+    crate::spell_field::step(&mut b, 2);
+    assert!(b.actors()[0].active);
+}
+
+/// 锏 S3 looks for its targets again when the begin animation ends: with nobody left it does not open, SP kept.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_target_gone_during_the_begin_animation_keeps_the_sp() {
+    for leaves in [false, true] {
+        let mut b = crate::spell_field::setup(
+            support::pack(), Some(("chess_char_6_14_a", 2)), &["enemy_1007_slime"], 4, |_| {},
+        );
+        crate::spell_field::step(&mut b, 14);
+        fill_sp(&mut b, 0);
+        assert!(b.actors()[0].skill_begin_left() <= 0.);
+        for _ in 0..60 {
+            if b.actors()[0].skill_begin_left() > 0. {
+                break;
+            }
+            crate::spell_field::step(&mut b, 1);
+        }
+        assert!(b.actors()[0].skill_begin_left() > 0.);
+        if leaves {
+            let j = enemy(&b).unwrap();
+            b.actor_mut(j).set_position((18., 9.));
+        }
+        for _ in 0..60 {
+            if b.actors()[0].skill_begin_left() <= 0. {
+                break;
+            }
+            crate::spell_field::step(&mut b, 1);
+        }
+        crate::spell_field::step(&mut b, 1);
+        assert_eq!((b.actors()[0].active, b.actors()[0].skill_casts()), (!leaves, u32::from(!leaves)));
     }
 }

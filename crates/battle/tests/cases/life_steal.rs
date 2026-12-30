@@ -1,7 +1,7 @@
 use crate::equipment_field::{enemy, setup, start};
 use crate::support;
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, Buff, DamageEvent, HealOptions, SkillActivation};
+use simcore_engine::engine::{Battle, Buff, HealOptions, SkillActivation};
 use simcore_model::combat::DamageType;
 
 const BEAK: &str = "chess_item_4_14_e_a";
@@ -24,7 +24,7 @@ fn drain_reads_applied_damage_even_on_a_killing_blow() {
             let excess = b.actors()[target].hp() - hp;
             b.lose_hp(target, excess, None, &[]);
             let before = b.actors()[0].hp();
-            let removed = b.deal_damage(target, DamageEvent::new(Some(0), DamageType::True, 1000.));
+            let removed = b.deal_damage(target, crate::support::ordinary_damage(Some(0), DamageType::True, 1000.));
             assert_eq!(removed, hp.min(1000.));
             assert_eq!(b.actors()[0].hp() - before, 50., "{item} target hp={hp}");
         }
@@ -38,12 +38,12 @@ fn drain_includes_bone_knife_riders_but_ignores_cancelled_hits() {
         let mut b = wounded(&[BEAK, knife]);
         let target = enemy(&b);
         let before = b.actors()[0].hp();
-        let mut hit = DamageEvent::new(Some(0), DamageType::True, 1000.);
+        let mut hit = crate::support::ordinary_damage(Some(0), DamageType::True, 1000.);
         hit.cancel = true;
         b.deal_damage(target, hit);
         assert_eq!(b.actors()[0].hp(), before);
         let hp = b.actors()[target].hp();
-        b.deal_damage(target, DamageEvent::new(Some(0), DamageType::True, 1000.));
+        b.deal_damage(target, crate::support::ordinary_damage(Some(0), DamageType::True, 1000.));
         let damage = hp - b.actors()[target].hp();
         assert!(damage > 1000.);
         assert!((b.actors()[0].hp() - before - damage * 0.05).abs() < 1e-6);
@@ -73,7 +73,7 @@ fn only_equipment_drain_bypasses_heal_free() {
             assert_eq!(b.heal_with_options(0, 0, 50., HealOptions::SELF), expected);
             let before = b.actors()[0].hp();
             let target = enemy(&b);
-            b.deal_damage(target, DamageEvent::new(Some(0), DamageType::True, 1000.));
+            b.deal_damage(target, crate::support::ordinary_damage(Some(0), DamageType::True, 1000.));
             assert_eq!(b.actors()[0].hp() - before, 50., "{item} {flag}");
         }
     }
@@ -104,7 +104,7 @@ fn scythe_blocks_ordinary_self_healing_only_during_the_skill() {
         );
         let before = b.actors()[0].hp();
         let target = enemy(&b);
-        b.deal_damage(target, DamageEvent::new(Some(0), DamageType::True, 1000.));
+        b.deal_damage(target, crate::support::ordinary_damage(Some(0), DamageType::True, 1000.));
         assert_eq!(b.actors()[0].hp() - before, drain);
         b.end_skill(0);
         assert!(!b.actors()[0].active);
@@ -185,4 +185,44 @@ fn heal_free_still_allows_passive_hp_recovery() {
         support::step(&mut b).unwrap();
     }
     assert_eq!(b.actors()[0].hp() - before, 30.);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_passive_skill_neither_doubles_the_scythe_nor_bans_healing() {
+    let mut spec = setup("chess_char_4_08_a", &[SCYTHE]);
+    spec["players"][0]["units"][0]["skillIndex"] = json!(0);
+    let mut b = start(&spec);
+    for _ in 0..35 {
+        support::step(&mut b).unwrap();
+    }
+    assert!(b.actors()[0].active);
+    let core = b.actors()[0].buffs().iter().find(|buff| buff.key.ends_with(":core")).unwrap();
+    assert_eq!(core.mods()["aspd"], json!(30.));
+    b.lose_hp(0, 500., None, &[]);
+    assert_eq!(b.heal_with_options(0, 0, 50., HealOptions::SELF), 50.);
+    let before = b.actors()[0].hp();
+    let target = enemy(&b);
+    b.deal_damage(target, crate::support::ordinary_damage(Some(0), DamageType::True, 1000.));
+    assert_eq!(b.actors()[0].hp() - before, 50.);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_scythe_doubles_its_stats_the_moment_the_skill_starts_and_ends() {
+    let mut spec = setup("chess_char_1_07_b", &[SCYTHE]);
+    spec["players"][0]["units"][0]["skillIndex"] = json!(1);
+    let mut b = start(&spec);
+    let speed = |b: &Battle| {
+        b.actors()[0].buffs().iter().find(|buff| buff.key.ends_with(":core")).unwrap().mods()["aspd"].clone()
+    };
+    assert_eq!(speed(&b), json!(30.));
+    b.add_skill_charge(0);
+    assert!(b.activate_ready_skill(0, SkillActivation::StoredCharge));
+    while !b.actors()[0].active {
+        support::step(&mut b).unwrap();
+    }
+    assert_eq!(speed(&b), json!(60.));
+    b.end_skill(0);
+    assert_eq!(speed(&b), json!(30.));
 }

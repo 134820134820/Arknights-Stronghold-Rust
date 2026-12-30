@@ -1,6 +1,6 @@
 use crate::{array, bonds::BondRules, entries, int, num, number, positive_int, truthy};
 use serde_json::{Map, Value, json};
-use simcore_model::wave_content::ROUND_EFFECT_EXCLUDED;
+use simcore_model::wave_content::{Frame, ROUND_EFFECT_EXCLUDED};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -13,6 +13,23 @@ const INCOME: [f64; 16] = [
 ];
 const CHESS_PRICE: [f64; 6] = [2., 3., 3., 3., 4., 4.];
 const POOL_COPIES: [i32; 6] = [12, 14, 18, 16, 8, 5];
+/// Stock exceptions by base ID, before co-op scaling. Explicit season limits take priority.
+const STOCK_EXCEPTIONS: &[(&str, i32)] = &[
+    ("chess_char_6_19_a", 4),
+    ("chess_item_3_15_e_a", 5),
+    ("chess_item_3_16_e_a", 6),
+    ("chess_item_5_05_e_a", 6),
+    ("chess_item_5_06_e_a", 5),
+    ("chess_item_5_09_e_a", 5),
+    ("chess_item_5_11_e_a", 5),
+    ("chess_item_5_12_e_a", 5),
+    ("chess_item_6_01_e_a", 5),
+    ("chess_item_6_07_e_a", 5),
+    ("chess_item_6_09_e_a", 5),
+];
+fn stock_exception(base_id: &str) -> Option<i32> {
+    STOCK_EXCEPTIONS.iter().find(|(id, _)| *id == base_id).map(|&(_, n)| n)
+}
 const UPGRADE_PRICES: [f64; 5] = [5., 8., 11., 12., 13.];
 const SHOP_CHESS_SLOTS: [i32; 6] = [3, 4, 4, 5, 5, 5];
 // The limits listed by the season tables are seconds of the on-screen countdown. The battle under it advances
@@ -21,8 +38,8 @@ const SHOP_CHESS_SLOTS: [i32; 6] = [3, 4, 4, 5, 5, 5];
 pub const COMBAT_TIME_SCALE: f64 = 2.;
 pub const LEADER_TIME_SCALE: f64 = 1.5;
 
-/// Countdown seconds a solo leader round spends on its entrance before the battle starts.
-const SOLO_LEADER_ENTRY_SECONDS: f64 = 5.;
+// Count five seconds of the leader countdown before field time begins.
+const LEADER_ENTRY_SECONDS: f64 = 5.;
 
 /// Rounds with their own countdown: (round, seconds in the season tables, countdown seconds).
 const ROUND_CLOCKS: [(i32, f64, f64); 1] = [(7, 85., 70.)];
@@ -45,28 +62,14 @@ const ABYSS: &str = "mode_multi_abyss";
 /// Round effects of the solo levels with a fixed schedule: the effects each round adds, from round 1,
 /// as the suffix of `aceffect_enemy_*`. Effects accumulate across rounds. Their values and exclusion
 /// lists come from the season's effects.json.
-///
-/// Every other level reads its rows from config.json; those of levels 9..19 are estimates.
-const SOLO_SERVER_SCHEDULES: &[(i32, &[&[&str]])] = &[(
-    20,
-    &[
-        &["7"],
-        &["7"],
-        &[],
-        &["7"],
-        &["2_3"],
-        &["7"],
-        &["11"],
-        &[],
-        &["16"],
-        &["38"],
-        &["7"],
-        &["2_3"],
-        &["27"],
-        &["27"],
-        &["2"],
-    ],
-)];
+const SOLO_SERVER_SCHEDULES: &[(i32, &[&[&str]])] = &[
+    (15, &[&["31"], &["7"], &[], &["7"], &["2"], &["2"], &["24"], &["11"], &["32"], &["2"], &["7"], &["7"], &["7"], &["18"], &["2"]]),
+    (16, &[&["23"], &["7"], &[], &["7"], &["2"], &["19"], &["2"], &["11"], &["11"], &["19"], &["7"], &["11"], &["27"], &["18"], &["2"]]),
+    (17, &[&["33"], &["7"], &[], &["7"], &["2_5"], &["19"], &["2_3"], &["30"], &["11"], &["39"], &["7"], &["11"], &["27"], &["35"], &["2"]]),
+    (18, &[&["36"], &["7"], &[], &["7"], &["2_3"], &["19"], &["11"], &["28"], &["16"], &["21"], &["7"], &["11"], &["21"], &["35"], &["2"]]),
+    (19, &[&["7"], &["7"], &[], &["7"], &["2_5"], &["19"], &["2"], &["30"], &["16"], &["7"], &["7"], &["2_3"], &["21"], &["21"], &["2"]]),
+    (20, &[&["7"], &["7"], &[], &["7"], &["2_3"], &["7"], &["11"], &[], &["16"], &["38"], &["7"], &["2_3"], &["27"], &["27"], &["2"]]),
+];
 
 /// The enemyScale rows a schedule gives, one per round, from the season's effects.json.
 ///
@@ -286,6 +289,7 @@ pub struct SeasonTables {
     pub shop_items_by_tier: BTreeMap<i32, Vec<String>>,
     pub bond_ids: Vec<String>,
     fixed_gift_items: BTreeSet<String>,
+    fusions: BTreeMap<String, [String; 2]>,
     commands: BTreeMap<String, (String, usize)>,
 }
 
@@ -324,6 +328,12 @@ impl SeasonTables {
             .filter(|id| own(&raw["items"], id).is_some())
             .map(str::to_owned)
             .collect();
+        let fusions = entries(&raw["items"])
+            .filter(|(_, item)| item["canFuse"] == true)
+            .filter_map(|(id, item)| {
+                Some((item["fuseResult"].as_str()?.to_owned(), [id.clone(), item["fuseWith"].as_str()?.to_owned()]))
+            })
+            .collect();
         // Preserve the first matching row in season order, including shared skill ids.
         let mut commands = BTreeMap::new();
         for (band, row) in entries(&raw["bands"]) {
@@ -342,6 +352,7 @@ impl SeasonTables {
             shop_items_by_tier,
             bond_ids,
             fixed_gift_items,
+            fusions,
         }
     }
 }
@@ -483,6 +494,9 @@ impl GameData {
     }
     pub fn chess(&self, id: &str) -> Option<&Value> {
         own(&self.raw["chess"], id)
+    }
+    pub fn items(&self) -> impl Iterator<Item = (&String, &Value)> {
+        entries(&self.raw["items"])
     }
     pub fn item(&self, id: &str) -> Option<&Value> {
         own(&self.raw["items"], id)
@@ -691,6 +705,9 @@ impl GameData {
             self.equip_per_chess(),
         )
     }
+    pub fn copies_in(&self, id: &str) -> i32 {
+        if self.is_golden(id) { self.golden_copies() } else { 1 }
+    }
     pub fn golden_copies(&self) -> i32 {
         positive_int(&self.economy()["goldenCopies"], 3)
     }
@@ -755,6 +772,7 @@ impl GameData {
         let tier = self.tier_of(base_id);
         let nonneg = |value| int(value).filter(|n| *n >= 0);
         let base = nonneg(&self.economy()["poolCopiesOverrides"][base_id])
+            .or_else(|| stock_exception(base_id))
             .or_else(|| nonneg(&self.economy()["poolCopies"][tier.to_string()]))
             .unwrap_or_else(|| tier_default(&POOL_COPIES, tier, 10));
         base * if self.is_solo() {
@@ -768,12 +786,17 @@ impl GameData {
         let rec = self.item(&base).filter(|r| is_shop_item(r))?;
         let e = self.economy();
         let ov = &e["itemPoolCopiesOverrides"][base.as_ref()];
-        let count = if ov.is_null() {
-            &e["itemPoolCopies"][int(&rec["tier"])?.to_string()]
+        let count = if !ov.is_null() {
+            int(ov)
+        } else if let Some(count) = stock_exception(&base) {
+            Some(count)
         } else {
-            ov
+            int(&e["itemPoolCopies"][int(&rec["tier"])?.to_string()])
         };
-        int(count).filter(|n| *n >= 0)
+        count.filter(|n| *n >= 0)
+    }
+    pub fn fused_from(&self, id: &str) -> Option<&[String; 2]> {
+        self.fusions.get(id)
     }
     pub fn is_unlimited_gift_item(&self, id: &str) -> bool {
         self.fixed_gift_items.contains(self.base_id_of(id).as_ref())
@@ -896,9 +919,10 @@ impl GameData {
     pub fn boss_overtime_start(&self, r: i32) -> f64 {
         match self.boss_level_time(r) {
             Some(limit)
-                if self.round_cfg(r).is_some_and(|cfg| cfg["isBoss"] == true) && self.is_solo() =>
+                if self.round_cfg(r).is_some_and(|cfg| cfg["isBoss"] == true)
+                    && self.config["version"]["id"] == crate::Season::VERSION =>
             {
-                (limit - SOLO_LEADER_ENTRY_SECONDS).max(0.)
+                (limit - LEADER_ENTRY_SECONDS).max(0.)
             }
             Some(limit) => limit,
             None => self.boss_overtime_after_real(),
@@ -949,13 +973,22 @@ impl GameData {
             0.
         }
     }
-    /// The round's own field (ordinary, leader or hidden). Joint defence keeps its independent start.
-    pub fn fight_flags(&self, round: i32) -> Value {
+    /// The round's own field (ordinary, leader or hidden), on its battle's frame.
+    pub fn fight_flags(&self, round: i32, frame: Frame) -> Value {
         let mut flags = self.dp();
-        // Pieces deploy during the lead-in. Deployment points start to recover just before the battle does.
-        let lead_in = 2.0 + 0.1 * f64::from(round.max(0)) + 0.5;
+        let window = 2.0 + 0.1 * f64::from(round.max(0));
+        let lead_in = window + frame.seconds + 0.5;
         flags["leadIn"] = json!(lead_in);
         flags["startOpCooldown"] = json!(lead_in + 0.2);
+        flags
+    }
+    /// Joint defence starts the schedule half a second after the last deployment.
+    pub fn help_flags(&self) -> Value {
+        let mut flags = self.dp();
+        {
+            flags["leadIn"] = json!(0.5);
+            flags["startOpCooldown"] = json!(0.7);
+        }
         flags
     }
     pub fn dp(&self) -> Value {
@@ -1436,11 +1469,15 @@ mod mode_tests {
     }
 
     #[test]
-    fn solo_leader_overtime_counts_entry_but_does_not_delay_the_field() {
-        let gd = clock_tables().get("mode_single_20").unwrap();
+    fn leader_overtime_counts_entry_but_does_not_delay_the_field() {
+        let device = clock_tables();
+        assert_eq!(device.get(HARD).unwrap().boss_overtime_start(14), 115.);
+        assert_eq!(device.get(HARD).unwrap().boss_overtime_start(15), 90.);
+        let gd = device.get("mode_single_20").unwrap();
         let start = Some(gd.boss_overtime_start(14));
         assert_eq!(gd.boss_level_time(14), Some(120.));
-        assert!((gd.fight_flags(14)["leadIn"].as_f64().unwrap() - 3.9).abs() < 1e-9);
+        let lead_in = |round, frame| gd.fight_flags(round, frame)["leadIn"].as_f64().unwrap();
+        assert!((lead_in(14, Frame::LEADER) - 3.95).abs() < 1e-9);
         assert_eq!(gd.boss_overtime_start(15), 90.);
         assert_eq!(gd.boss_overtime_start(8), 85.);
         assert_eq!(gd.boss_overtime_due(173.99, start), 0.);
@@ -1452,12 +1489,13 @@ mod mode_tests {
     fn ordinary_battles_run_at_double_speed_and_leader_rounds_at_one_and_a_half() {
         for mode in ["mode_single_20", HARD] {
             let gd = clock_tables().get(mode).unwrap();
-            assert_eq!(gd.fight_flags(8)["leadIn"], 3.3);
-            assert!((gd.fight_flags(14)["startOpCooldown"].as_f64().unwrap() - 4.1).abs() < 1e-9);
+            let flag = |round, frame, key| gd.fight_flags(round, frame)[key].as_f64().unwrap();
+            assert!((flag(8, Frame::FIELD, "leadIn") - 3.3 - 1. / 30.).abs() < 1e-9);
+            assert!((flag(14, Frame::LEADER, "startOpCooldown") - 4.15).abs() < 1e-9);
             assert_eq!(gd.combat_time_limit(8), 170.);
             assert_eq!(gd.boss_level_time(14), Some(120.));
             let after = Some(gd.boss_overtime_start(14));
-            let entry = if gd.is_solo() { 7.5 } else { 0. };
+            let entry = 7.5; // 5 seconds at 1.5x
             assert_eq!(gd.boss_overtime_start(13), 150.);
             assert_eq!(gd.boss_overtime_due(181.4 - entry, after), 0.);
             assert_eq!(gd.boss_overtime_due(181.5 - entry, after), 1.);
@@ -1575,7 +1613,7 @@ mod mode_tests {
     fn only_a_scheduled_solo_level_leaves_its_table() {
         let stale = json!({"1": {"hp": 1., "atk": 1., "speed": 1.}});
         let mut effects = toy_effects();
-        for id in SOLO_SERVER_SCHEDULES[0].1.iter().flat_map(|r| r.iter()) {
+        for id in SOLO_SERVER_SCHEDULES.iter().flat_map(|(_, rounds)| rounds.iter()).flat_map(|r| r.iter()) {
             effects[format!("aceffect_enemy_{id}")] = effects["aceffect_enemy_a"].clone();
         }
         let raw = json!({"effects": effects, "config": {
@@ -1583,17 +1621,18 @@ mod mode_tests {
             "modes": {
                 (ABYSS): {"enemyScale": stale},
                 "mode_single_9":  {"enemyScale": stale},
-                "mode_single_19": {"enemyScale": stale},
+                "mode_single_14": {"enemyScale": stale},
+                "mode_single_15": {"enemyScale": stale},
                 "mode_single_20": {"enemyScale": stale}
             }
         }});
-        for id in [ABYSS, "mode_single_9", "mode_single_19"] {
+        for id in [ABYSS, "mode_single_9", "mode_single_14"] {
             assert!(scheduled_solo_scale(&raw, id).unwrap().is_none(), "{id}");
         }
-        let rows = scheduled_solo_scale(&raw, "mode_single_20")
-            .unwrap()
-            .unwrap();
-        assert_eq!(rows["1"]["hp"], 2.);
+        for id in ["mode_single_15", "mode_single_20"] {
+            let rows = scheduled_solo_scale(&raw, id).unwrap().unwrap();
+            assert_eq!(rows["1"]["hp"], 2.);
+        }
     }
 
     #[test]

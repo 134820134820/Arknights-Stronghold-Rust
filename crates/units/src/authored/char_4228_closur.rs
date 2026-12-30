@@ -1,6 +1,8 @@
+use simcore_engine::engine::{Beat, Cadence, First};
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DeathReason, Flag, RedeployCost};
+use simcore_engine::engine::{Battle, Buff, DeathReason, Flag, RedeployCost, stage::COLS};
+use simcore_engine::unit_content::AttackCheck;
 use simcore_model::grid::Tile;
 use std::collections::BTreeMap;
 
@@ -55,8 +57,8 @@ struct Supply {
     total: f64,
     step: f64,
     interval: f64,
-    next: f64,
-    elapsed: f64,
+    half_first: bool,
+    elapsed: Beat,
     given: f64,
 }
 
@@ -68,6 +70,7 @@ struct State {
     extra: usize,
     guarded: Vec<usize>,
     range: Vec<Tile>,
+    blocked_only: Vec<Tile>,
     checked_at: Option<f64>,
     reinforcements: Vec<usize>,
 }
@@ -95,7 +98,6 @@ pub(super) fn configure(
             total: n(bb, "cost_period", 0.),
             step: n(bb, &format!("closur_s_{name}[add_cost_period].cost"), 1.),
             interval,
-            next: interval,
             ..Default::default()
         }
     };
@@ -142,14 +144,23 @@ pub(super) fn configure(
     u.profile.reinforcement_scale = None;
     u.uses_ground_path_tiles = true;
     u.board_token = Some(board_base);
+    if !matches!(ability, Ability::Supply { .. }) {
+        u.attack_condition = Some(may_attack);
+    }
     let rhodes = n(&d["namedTalents"][1]["bb"], "atk", 0.);
     if rhodes > 0. {
         u.talents.push(Talent::RosterPermanent {
             key: RHODES.into(),
             mods: vec![("atkPct".into(), rhodes)],
-            covers: |id, nation| super::group_tag::in_group(id, nation, "rhodes"),
+            covers: |id, nation, _| super::group_tag::in_group(id, nation, "rhodes"),
             sourced: true,
+            at_least: 0,
+            adds: false,
         });
+    }
+    let floor = n(&d["namedTalents"][1]["bb"], "cost", 0.);
+    if floor < 0. {
+        u.talents.push(Talent::DeckCostFloor(floor));
     }
     u.kit_config = Some(std::sync::Arc::new(Setup {
         skill: ability,
@@ -202,6 +213,13 @@ fn up(b: &Battle, i: usize) -> bool {
     b.actors()[i].alive && !b.actors()[i].hidden
 }
 
+#[derive(Debug, Default)]
+struct Recharging(bool);
+
+fn covers(b: &Battle, base: usize) -> bool {
+    up(b, base) || b.actors()[base].content.get::<Recharging>().is_some_and(|r| r.0)
+}
+
 fn reinforcements(b: &mut Battle, i: usize) -> Vec<usize> {
     let now = b.time();
     if let Some(state) = b.actors()[i]
@@ -212,8 +230,8 @@ fn reinforcements(b: &mut Battle, i: usize) -> Vec<usize> {
         return state.reinforcements.clone();
     }
     let mut units = Vec::new();
-    for base in bases(b, i).into_iter().filter(|&j| up(b, j)) {
-        if !units.contains(&base) {
+    for base in bases(b, i).into_iter().filter(|&j| covers(b, j)) {
+        if up(b, base) && !units.contains(&base) {
             units.push(base);
         }
         for (j, actor) in b.actors().iter().enumerate() {
@@ -232,6 +250,24 @@ fn reinforcements(b: &mut Battle, i: usize) -> Vec<usize> {
     state.checked_at = Some(now);
     state.reinforcements.clone_from(&units);
     units
+}
+
+fn may_attack(b: &Battle, i: usize, check: AttackCheck) -> bool {
+    let (AttackCheck::Target(j) | AttackCheck::LockedTarget(j)) = check else {
+        return true;
+    };
+    let Some(state) = b.actors()[i].content.get::<State>().filter(|s| !s.blocked_only.is_empty()) else {
+        return true;
+    };
+    if b.actors()[j].blocker().is_some_and(|a| state.reinforcements.contains(&a)) {
+        return true;
+    }
+    let keys: Vec<u16> = b
+        .range_tiles_of(i)
+        .filter(|p| !state.blocked_only.contains(p))
+        .map(|(r, c)| (r * COLS + c) as u16)
+        .collect();
+    b.body_in_keys(j, &keys)
 }
 
 fn summon(b: &mut Battle, i: usize) {
@@ -283,14 +319,12 @@ fn tick_supply(b: &mut Battle, i: usize) {
     if dp.interval <= 0. || dp.step <= 0. {
         return;
     }
-    dp.elapsed += dt;
+    let first = if dp.half_first { First::After(dp.interval / 2.) } else { First::AfterInterval };
     let mut produced = 0.;
-    // At most 8 payouts per tick.
-    for _ in 0..8 {
-        if dp.elapsed + 1e-9 < dp.next || dp.given + dp.step > dp.total + 1e-9 {
+    for _ in 0..dp.elapsed.advance_many(dt, Cadence::new(dp.interval, first), 8) {
+        if dp.given + dp.step > dp.total + 1e-9 {
             break;
         }
-        dp.next += dp.interval;
         dp.given += dp.step;
         produced += dp.step;
     }
@@ -336,19 +370,36 @@ fn slow(b: &mut Battle, i: usize, j: usize) {
     let count = (if held.1 > now + 1e-9 { held.0 } else { 0 } + 1).min(stacks);
     *held = (count, now + duration);
     let value = cap.min(step * count as f64);
-    let attack_interval = if value < 0.99 {
-        value / (1. - value)
-    } else {
-        99.
-    };
     b.apply_strongest(
         j,
         "slowdown",
         duration,
         value,
-        json!({"moveMul": (1. - value).max(0.), "batPct": attack_interval}),
+        json!({"movePct": -value, "aspdPct": -value}),
         Some(i),
     );
+}
+
+/// Each source pays once when its effect becomes active.
+#[derive(Debug, Default)]
+struct Refunds(Vec<usize>);
+
+fn pay_refund(b: &mut Battle, i: usize, j: usize, refund: f64) {
+    let a = &b.actors()[j];
+    if !a.content.get::<Refunds>().is_some_and(|r| r.0.contains(&i))
+        || !a.buffs().iter().any(|f| f.key == GUARD && f.source == Some(i))
+    {
+        return;
+    }
+    let cost = a.base_deployment_cost();
+    drop_refund(b, i, j);
+    b.add_dp(i, (cost * refund - 1e-9).ceil());
+}
+
+fn drop_refund(b: &mut Battle, i: usize, j: usize) {
+    if b.actors()[j].content.get::<Refunds>().is_some_and(|r| r.0.contains(&i)) {
+        b.actor_mut(j).content_mut().get_or_default::<Refunds>().0.retain(|&k| k != i);
+    }
 }
 
 pub(super) fn install(h: &mut Hooks) {
@@ -357,11 +408,17 @@ pub(super) fn install(h: &mut Hooks) {
             b.actor_mut(i).content_mut().get_or_default::<State>().casts = 0;
             summon(b, i);
         }
+        if b.actors()[i].content.get::<Refunds>().is_some() {
+            b.actor_mut(i).content_mut().insert(Refunds::default());
+        }
+        if b.actors()[i].content.get::<Recharging>().is_some() {
+            b.actor_mut(i).content_mut().insert(Recharging(false));
+        }
         let a = &b.actors()[i];
         if initial || !a.is_operator() || a.is_move_deployment() {
             return;
         }
-        let (seat, cost) = (a.field_seat(), a.base_deployment_cost());
+        let seat = a.field_seat();
         for j in b.ally_indices().collect::<Vec<_>>() {
             let a = &b.actors()[j];
             let Some(Setup {
@@ -378,9 +435,9 @@ pub(super) fn install(h: &mut Hooks) {
                 && a.field_seat() == seat
                 && bases(b, j)
                     .into_iter()
-                    .any(|t| up(b, t) && b.in_current_range(t, i))
+                    .any(|t| covers(b, t) && b.in_current_range(t, i))
             {
-                b.add_dp(j, (cost * refund - 1e-9).ceil());
+                b.actor_mut(i).content_mut().get_or_default::<Refunds>().0.push(j);
             }
         }
     });
@@ -388,6 +445,7 @@ pub(super) fn install(h: &mut Hooks) {
         if b.actors()[i].unit_config::<Setup>().is_some() {
             for j in bases(b, i) {
                 b.actor_mut(j).content_mut().insert(TacticalRefresh(0));
+                b.actor_mut(j).content_mut().insert(Recharging(false));
                 b.withdraw_token(j);
             }
         }
@@ -403,8 +461,9 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(owner) = b.actors()[i].summon_owner().filter(|&j| up(b, j)) else {
             return;
         };
+        b.actor_mut(i).content_mut().insert(Recharging(reason == DeathReason::Killed));
         if !b.actors()[i].uid().is_null() {
-            b.respawn_hand_token_after(i, delay);
+            b.recover_token_after(i, delay);
             return;
         }
         let seq = b.actors()[i].deployment();
@@ -412,17 +471,17 @@ pub(super) fn install(h: &mut Hooks) {
         b.actor_mut(i).content_mut().insert(TacticalRefresh(seq));
         b.after_effect(delay.max(0.), false, move |b| recover(b, i, owner, seq));
     });
-    h.on_damage_hit.on(0, false, |b, j, d| {
-        let Some(i) = d.source else { return };
-        // Main hits on enemies blocked by her reinforcements are scaled before DEF.
-        if d.is_attack
-            && !d.off_target
+    h.on_damage_calculate.from_kit::<Setup>(0, false, |b, j, d| {
+        if let Some(i) = d.source
             && let Some(c) = b.actors()[i].unit_config::<Setup>().copied()
             && let Some(blocker) = b.actors()[j].blocker()
-            && reinforcements(b, i).contains(&blocker)
+            && (b.actors()[blocker].summon_owner() == Some(i) || reinforcements(b, i).contains(&blocker))
         {
             d.amount *= c.scale;
         }
+    });
+    h.on_damage_hit.to_actor(|b, i| !b.actors()[i].is_enemy(), 0, false, |b, j, d| {
+        let Some(i) = d.source else { return };
         if let Some(blocker) = b.actors()[i].blocker().filter(|&a| a == j) {
             for o in b.ally_indices().collect::<Vec<_>>() {
                 let Some(c) = b.actors()[o]
@@ -463,7 +522,7 @@ pub(super) fn install(h: &mut Hooks) {
                 Supply {
                     total,
                     interval,
-                    next: interval / 2.,
+                    half_first: true,
                     step: 1.,
                     ..Default::default()
                 }
@@ -493,6 +552,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
         let units = reinforcements(b, i);
         let mut tiles = Vec::new();
+        let mut blocked = Vec::new();
         for &j in &units {
             if matches!(c.skill, Ability::Slow { .. }) {
                 let extra = b.actors()[j].content.get::<State>().map(|s| &s.range);
@@ -501,14 +561,21 @@ pub(super) fn install(h: &mut Hooks) {
                         .filter(|p| !extra.is_some_and(|r| r.contains(p))),
                 );
             }
-            tiles.extend(b.actors()[j].blocked_enemies().iter().filter_map(|&e| {
+            blocked.extend(b.actors()[j].blocked_enemies().iter().filter_map(|&e| {
                 let e = &b.actors()[e];
                 (e.alive && e.blocker() == Some(j)).then(|| e.tile())
             }));
         }
+        blocked.retain(|p| !tiles.contains(p));
+        if !blocked.is_empty() {
+            let own: Vec<_> = b.tiles_in_grid(i, &b.unit_range(i)).collect();
+            blocked.retain(|p| !own.contains(p));
+        }
+        tiles.extend_from_slice(&blocked);
         tiles.sort_unstable();
         tiles.dedup();
-        if let Ability::Guard { def, block, .. } = c.skill {
+        b.actor_mut(i).content_mut().get_or_default::<State>().blocked_only = blocked;
+        if let Ability::Guard { def, block, refund, .. } = c.skill {
             b.lease_strongest(units.iter().copied(), GUARD, i, def, |_, _| true, |_, _| {
                 json!({"defPct": def, "blockCnt": block})
             });
@@ -516,7 +583,11 @@ pub(super) fn install(h: &mut Hooks) {
             for j in old {
                 if !units.contains(&j) {
                     b.withdraw_strongest(j, GUARD, i);
+                    drop_refund(b, i, j);
                 }
+            }
+            for &j in &units {
+                pay_refund(b, i, j, refund);
             }
             b.actor_mut(i).content_mut().get_or_default::<State>().guarded = units;
         }
@@ -534,16 +605,18 @@ pub(super) fn install(h: &mut Hooks) {
         let dp = std::mem::take(&mut state.dp);
         let guarded = std::mem::take(&mut state.guarded);
         state.range.clear();
+        state.blocked_only.clear();
         if up(b, i) && dp.total - dp.given > 1e-9 {
             b.add_dp(i, dp.total - dp.given);
         }
         for j in guarded {
             b.withdraw_strongest(j, GUARD, i);
+            drop_refund(b, i, j);
         }
         b.actor_mut(i).remove("closur:s3");
         b.set_extra_range(i, Vec::new());
     });
-    h.on_attack_hit.on(0, false, |b, i, j, hit| {
+    h.on_attack_buffs.on(0, false, |b, i, j, hit| {
         if hit.is_skill() {
             slow(b, i, j);
         }

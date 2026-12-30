@@ -79,7 +79,7 @@ fn install_warning(b: &mut Battle, unit: usize) {
 }
 
 pub(super) fn install(h: &mut Hooks) {
-    h.on_damage_hit.on(0, false, |b, j, d| {
+    h.on_damage_hit.from_kit::<Kaitou>(0, false, |b, j, d| {
         let Some(i) = d.source else { return };
         let Some(c) = b.actors()[i].unit_config::<Kaitou>().copied() else {
             return;
@@ -90,7 +90,7 @@ pub(super) fn install(h: &mut Hooks) {
         if t.is_enemy() && c.burst_scale > 1. && t.flag(Flag::BurstLock) && d.kind != DamageType::Element {
             d.multiplier *= c.burst_scale;
         }
-        if !t.is_enemy() || !d.is_attack || !matches!(d.kind, DamageType::Phys | DamageType::Arts) {
+        if !t.is_enemy() || !d.is_attack() || !matches!(d.kind, DamageType::Phys | DamageType::Arts) {
             return;
         }
         if b.actors()[i].active
@@ -98,10 +98,12 @@ pub(super) fn install(h: &mut Hooks) {
             && t.hp() > 0.
             && t.buffs.iter().any(|v| v.key == "apoptosisBurst")
         {
-            let mut hit = DamageEvent::new(
+            let mut hit = DamageEvent::classified(
                 Some(i),
                 DamageType::Elemental,
                 b.actors()[i].attack() * c.extra,
+                DamagePath::NotApplicable,
+                AttackType::Normal,
             );
             hit.element = Some("apoptosis");
             hit.is_skill = true;
@@ -109,19 +111,23 @@ pub(super) fn install(h: &mut Hooks) {
             b.deal_damage(j, hit);
         }
     });
-    h.on_damage_taken.on(0, false, |b, j, d, n| {
+    h.on_damage_taken.from_kit::<Kaitou>(0, false, |b, j, d, n| {
         let Some(i) = d.source else { return };
         let Some(c) = b.actors()[i].unit_config::<Kaitou>() else {
             return;
         };
         if b.actors()[i].active
-            && d.is_attack
+            && d.is_attack()
             && matches!(d.kind, DamageType::Phys | DamageType::Arts)
             && c.gauge_ratio > 0.
             && n > 0.
             && b.actors()[j].hp() > 0.
         {
-            let mut hit = DamageEvent::new(Some(i), DamageType::Element, n * c.gauge_ratio);
+            let mut hit = DamageEvent::classified(
+                Some(i), DamageType::Element, n * c.gauge_ratio,
+                DamagePath::NotApplicable,
+                AttackType::None,
+            );
             hit.element = Some("apoptosis");
             hit.is_skill = true;
             hit.tags = vec!["skill", "kaitou:apop"];

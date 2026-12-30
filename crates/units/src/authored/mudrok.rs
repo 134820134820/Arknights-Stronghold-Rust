@@ -1,3 +1,4 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, Flag, HealOptions, SpGainOptions, SpSource};
@@ -8,6 +9,7 @@ const S3: &str = "skchr_mudrok_3";
 const LAYERS: &str = "mudrok:layers";
 const DORMANT: &str = "mudrok:dormant";
 const AWAKE: &str = "mudrok:awake";
+const SHELTERED: [Status; 3] = [Status::Stun, Status::Freeze, Status::Silence];
 const MODULE: &str = "mudrok:module";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 
@@ -101,6 +103,26 @@ fn set_layers(b: &mut Battle, i: usize, layers: i32) {
     }
 }
 
+/// Filling the last shield layer stops recharge. Losing it starts a fresh interval.
+fn recharge(b: &mut Battle, i: usize) {
+    let a = &b.actors()[i];
+    let c = a.unit_config::<Mudrok>().unwrap();
+    let (max, step, interval, deployment) =
+        (c.max_layers, c.new_layers, c.interval, a.deployment());
+    b.schedule_periodic(Cadence::delayed(interval), Some(i), move |b| {
+        let a = &b.actors()[i];
+        if a.deployment() != deployment || !a.alive {
+            return false;
+        }
+        if a.hidden {
+            return true;
+        }
+        let layers = (a.content.get::<Memory>().map_or(0, |s| s.layers) + step).min(max);
+        set_layers(b, i, layers);
+        layers < max
+    });
+}
+
 fn heal_self(b: &mut Battle, i: usize, ratio: f64) {
     let hp = b.actor_mut(i).effective_max_hp();
     b.heal_with_options(i, i, hp * ratio, HealOptions::SELF);
@@ -126,24 +148,14 @@ fn install_mudrok(b: &mut Battle, owner: usize) {
         if b.hook_owner() != Some(i) {
             return;
         }
-        let a = &b.actors()[i];
-        let c = a.unit_config::<Mudrok>().unwrap();
-        let (max, step, interval, deployment) =
-            (c.max_layers, c.new_layers, c.interval, a.deployment());
+        let c = b.actors()[i].unit_config::<Mudrok>().unwrap();
+        let (max, step) = (c.max_layers, c.new_layers);
         set_layers(b, i, step.min(max));
-        b.every_owned_effect(i, interval, false, move |b| {
-            let a = &b.actors()[i];
-            if a.deployment() != deployment || !a.alive {
-                return false;
-            }
-            let layers = a.content.get::<Memory>().map_or(0, |s| s.layers);
-            if !a.hidden && layers < max {
-                set_layers(b, i, (layers + step).min(max));
-            }
-            true
-        });
+        if step < max {
+            recharge(b, i);
+        }
     });
-    h.on_damage_taken.on_owned(owner, 0, false, |b, i, _, _| {
+    h.on_damage_taken.to_unit(owner, 0, false, |b, i, _, _| {
         if b.hook_owner() != Some(i) {
             return;
         }
@@ -157,13 +169,17 @@ fn install_mudrok(b: &mut Battle, owner: usize) {
             .iter()
             .find(|f| f.key == LAYERS)
             .map_or(0, |f| f.shield);
-        let broken = a.content.get::<Memory>().map_or(0, |s| s.layers) - left;
+        let held = a.content.get::<Memory>().map_or(0, |s| s.layers);
+        let broken = held - left;
         if broken > 0 {
-            let (heal, sp) = (c.shield_heal, c.shield_sp);
+            let (heal, sp, full) = (c.shield_heal, c.shield_sp, held == c.max_layers);
             b.actor_mut(i)
                 .content_mut()
                 .get_or_default::<Memory>()
                 .layers = left;
+            if full {
+                recharge(b, i);
+            }
             heal_self(b, i, heal * f64::from(broken));
             if sp > 0. {
                 b.gain_skill_points(
@@ -175,7 +191,7 @@ fn install_mudrok(b: &mut Battle, owner: usize) {
             }
         }
     });
-    h.on_damage_hit.on_owned(owner, 0, false, |b, i, hit| {
+    h.on_damage_hit.to_unit(owner, 0, false, |b, i, hit| {
         if b.hook_owner() != Some(i) {
             return;
         }
@@ -188,10 +204,8 @@ fn install_mudrok(b: &mut Battle, owner: usize) {
         }
     });
     if non_sarkaz != 1. {
-        h.on_damage_output.on_owned(owner, 0, false, |b, j, hit, damage| {
-            let Some(i) = b.hook_owner() else { return };
-            if hit.source == Some(i)
-                && matches!(hit.kind, DamageType::Phys | DamageType::Arts)
+        h.on_damage_output.from_unit(owner, 0, false, |b, i, j, hit, damage| {
+            if matches!(hit.kind, DamageType::Phys | DamageType::Arts)
                 && b.actors()[j].enemy_definition().is_some_and(|e| {
                     !e.tags.iter().any(|tag| tag == "sarkaz")
                 })
@@ -200,8 +214,16 @@ fn install_mudrok(b: &mut Battle, owner: usize) {
             }
         });
     }
+    h.on_before_status.on_owned(owner, 0, false, |b, _, i, event| {
+        if b.hook_owner() == Some(i)
+            && b.actors()[i].buffs.iter().any(|f| f.key == DORMANT)
+            && SHELTERED.contains(&event.status)
+        {
+            event.cancel = true;
+        }
+    });
     if blocked_scale > 0. {
-        h.on_damage_hit.on_owned(owner, 0, false, |b, i, hit| {
+        h.on_damage_hit.to_unit(owner, 0, false, |b, i, hit| {
             if b.hook_owner() == Some(i)
                 && hit.source.is_some_and(|j| b.actors()[j].blocker == Some(i))
             {
@@ -222,8 +244,7 @@ fn install_mudrok(b: &mut Battle, owner: usize) {
                     j != i
                         && ally.alive
                         && !ally.hidden
-                        && !ally.is_enemy()
-                        && !ally.device
+                        && ally.is_operator()
                         && (r - ar).abs() <= 1
                         && (c - ac).abs() <= 1
                 });
@@ -244,8 +265,15 @@ pub(super) fn install(h: &mut Hooks) {
             let c = a.unit_config::<Mudrok>().unwrap();
             let asleep =
                 a.alive && a.active && a.content.get::<Memory>().is_some_and(|m| m.asleep.is_some());
-            let foes = if asleep { targets_in_grid(b, i, &c.grid) } else { Vec::new() };
+            let area =
+                if asleep { b.side_units_in_grid(i, Some(&c.grid), Some(true), 0, false) } else { Vec::new() };
             let (slow, key) = (c.slow, format!("mudrok:slow:{}", i + 1));
+            let foes = b.aura_members(
+                i,
+                "mudrok:slow",
+                |_, j| area.contains(&j),
+                |b, j| !b.actors()[j].is_target_free(),
+            );
             b.lease_on(&foes, &key, i, slow, || json!({"moveMul":slow}));
         });
     });
@@ -265,9 +293,12 @@ pub(super) fn install(h: &mut Hooks) {
             let a = b.actor_mut(i);
             a.content_mut().get_or_default::<Memory>().asleep = Some(0.);
             a.put(buff);
+            for status in SHELTERED {
+                a.remove(status.key());
+            }
         }
     });
-    h.on_attack_hit.on(0, false, |b, i, j, impact| {
+    h.on_attack_buffs.on(0, false, |b, i, j, impact| {
         let a = &b.actors()[i];
         if !impact.is_skill()
             || !b.actors()[j].alive

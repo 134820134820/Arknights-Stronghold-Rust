@@ -1,4 +1,4 @@
-pub(super) use super::attack::helpers::DamageOrigin;
+use super::attack::transfer::STEAD_SHARE;
 use super::*;
 
 #[derive(Debug)]
@@ -139,8 +139,9 @@ pub(super) fn install(h: &mut hooks::Hooks) {
         .on(0, false, |b, _, bond, src, _, reason, n| {
             b.on_layer_gain(bond, src, reason, n)
         });
-    // An enemy's own hit effect can change the damage type. These reductions use the resulting type.
-    h.on_damage_hit.on(199, false, |b, target, event| {
+    h.on_damage_hit.on_target_definition(|a| a.op.as_ref().is_some_and(|op| {
+        op.talents.iter().any(|t| matches!(t, Talent::ReduceDamageFromBlocked { .. } | Talent::ReducePhysicalAboveHp { .. }))
+    }), 199, false, |b, target, event| {
         let actor = &b.actors[target];
         if let Some(unit) = &actor.op {
             for talent in &unit.talents {
@@ -160,57 +161,30 @@ pub(super) fn install(h: &mut hooks::Hooks) {
             }
         }
     });
-    // Default-priority listeners receive the compact arguments.
-    h.on_damage_hit.on(0, false, |b, j, d| {
-        b.on_hit(
-            d.source,
-            j,
-            d.kind,
-            d.amount,
-            d.path.filter(|_| d.is_attack),
-            d.normal_or_splash(),
-        )
-    });
     h.on_damage_taken.on(0, false, |b, j, d, n| {
         b.on_damaged(
             d.source,
             j,
             d.kind,
             n,
-            d.path.filter(|_| d.is_attack),
+            d.path,
             d.normal_or_splash(),
         )
     });
-    h.on_hp_damage.on(-2000, false, Battle::apply_damage_share);
-    // Weakness retyping runs after the source's ordinary damage modifiers.
-    h.on_damage_calculate.on(-10, false, |b, target, hit| {
-        if b.actors[target].is_enemy()
-            && hit
-                .source
-                .is_some_and(|source| b.unit_hit_modifiers(source).weak_enemy_calculation)
-        {
-            b.retype_weakness(target, hit, true);
-        }
-    });
+    h.on_hp_damage.to_actor(|b, i| b.shares_damage(i), -2000, false, Battle::apply_damage_share);
+    fn weak_damage(b: &mut Battle, target: usize, hit: &mut DamageEvent) {
+        b.retype_weakness(target, hit);
+    }
+    h.on_damage_calculate.from_actor(|b, i| b.unit_hit_modifiers(i).weak_damage, -10, false, weak_damage);
     h.on_effect_setup.on(0, true, |b| {
-        // The strategy and equipment see hit before the default-priority damage listeners.
-        b.hooks_mut().on_damage_hit.on(5, false, |b, target, hit| {
-            let Some(source) = hit.source else { return };
-            let mods = b.unit_hit_modifiers(source);
-            if (mods.weak_enemy_hit && b.actors[target].is_enemy())
-                || (mods.weak_hit && hit.calculation == Calculation::Base)
-            {
-                b.retype_weakness_hit(target, hit);
-            }
-        });
+        // The default-priority hit listeners already look at the type the hit will have.
+        b.hooks_mut().on_damage_hit.from_actor(|b, i| b.unit_hit_modifiers(i).weak_damage, 5, false, weak_damage);
     });
-    h.after_injury.on(0, false, |b, origin, target, _| {
-        if !matches!(origin, DamageOrigin::Share | DamageOrigin::Thorn(_)) {
-            b.apply_thorns(origin.source(), target);
+    h.on_damage_landing.to_actor(|b, i| b.reacts_to_landing(i), 0, false, |b, target, event, _| {
+        if !event.tags.contains(&STEAD_SHARE) {
+            b.apply_thorns(event.source, target);
         }
-    });
-    h.after_injury.on(0, false, |b, origin, j, damage| {
-        b.defensive_status(origin.source(), origin.credit(), j, damage, false);
+        b.conceal_on_damage(target);
     });
     // The high-priority guaranteed revives precede priority 11 content; rolls follow it.
     h.on_death_context.on(12, false, |b, unit, reason, _, _| {

@@ -2,6 +2,7 @@ use super::*;
 use simcore_engine::engine::DamageEvent;
 #[derive(Clone, Debug)]
 pub(super) struct Params {
+    listener: Cadence,
     interval: f64,
     limit: u32,
     speed: f64,
@@ -22,6 +23,7 @@ pub(super) fn read(a: AbilityInput<'_>) -> Params {
     };
     let interval = a.talent_or(&t("rush.dlancer_t[trigger].interval"), 0.5);
     Params {
+        listener: if mmstck { Cadence::delayed(0.1) } else { Cadence::immediate(0.1) },
         interval: if interval > 0. {
             interval.max(0.05)
         } else {
@@ -43,21 +45,20 @@ pub(super) fn read(a: AbilityInput<'_>) -> Params {
 #[derive(Debug, Default)]
 struct Rush {
     active: bool,
-    listen: f64,
-    elapsed: f64,
+    listen: Beat,
+    elapsed: Beat,
     count: u32,
 }
 fn held(a: &Actor) -> bool {
     a.has_catalogue_status("stun") || a.has_catalogue_status("bind")
 }
 pub(super) const HOOKS: Hooks = Hooks {
-    spawn: Some(|battle, i, _| {
+    spawn: Some(|battle, i, ab| {
         let a = battle.actor_mut(i);
-        let active = a.blocker().is_none() && !held(a);
-        a.content_mut().insert(Rush {
-            active,
-            ..Default::default()
-        });
+        let mut rush = Rush::default();
+        rush.active = rush.listen.advance(0., ab.config::<Params>().unwrap().listener)
+            && a.blocker().is_none() && !held(a);
+        a.content_mut().insert(rush);
     }),
     tick_hidden: true,
     tick: Some(|b, i, ab| {
@@ -67,12 +68,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         let held = held(a);
         let free = a.blocker().is_none();
         let s = a.content_mut().get_or_default::<Rush>();
-        s.listen += dt;
-        if s.listen < 0.1 - 1e-9 {
-            return;
-        }
-        s.listen -= 0.1;
-        if held {
+        let check = s.listen.advance(dt, p.listener);
+        if check && held {
             if s.active {
                 s.active = false;
                 a.remove("ab:rush");
@@ -80,9 +77,9 @@ pub(super) const HOOKS: Hooks = Hooks {
             return;
         }
         if !s.active {
-            if free {
+            if check && free {
                 s.active = true;
-                s.elapsed = 0.;
+                s.elapsed.reset();
                 s.count = 0;
             }
             return;
@@ -90,19 +87,15 @@ pub(super) const HOOKS: Hooks = Hooks {
         if s.count >= p.limit || p.interval <= 0. {
             return;
         }
-        s.elapsed += 0.1;
         let prev = s.count;
-        while s.elapsed >= p.interval - 1e-9 && s.count < p.limit {
-            s.count += 1;
-            s.elapsed -= p.interval;
-        }
+        s.count += s.elapsed.advance_many(dt, Cadence::delayed(p.interval), (p.limit - prev) as usize) as u32;
         if prev != s.count {
             let mut buff = Buff::new("ab:rush", json!({"movePct": p.speed * s.count as f64}));
             buff.persist = true;
             a.put(buff);
         }
     }),
-    dealt: Some(|b, i, j, ab, _, _| {
+    attached: Some(|b, i, j, ab| {
         let a = b.actor_mut(i);
         if !std::mem::take(&mut a.content_mut().get_or_default::<Rush>().active) {
             return;
@@ -111,8 +104,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let (amount, kind) = (a.movement_speed() * p.scale, p.damage);
         a.remove("ab:rush");
         if amount > 0. && b.actors()[j].is_alive() {
-            let mut d = DamageEvent::new(Some(i), kind, amount);
-            d.can_dodge = false;
+            let mut d = DamageEvent::from_value(i, kind, amount, DamagePath::Melee, AttackType::Normal);
             d.no_sp = true;
             d.is_skill = true;
             d.tags = vec!["enemyAbility", "rush"];

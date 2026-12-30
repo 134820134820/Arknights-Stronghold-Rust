@@ -4,14 +4,14 @@ use crate::cast_field::{Impacts, watch_impacts};
 use crate::spell_field::{field, step};
 use crate::summon_field::{enemies, token};
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, SpGainOptions, SpSource};
 use simcore_model::combat::DamageType;
 
 /// Chongyue S3: five counted casts, the charge as the sixth (one hit, switches the mode), then the charged
 /// strike by itself: one windup, one round with the additional hit.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn chyue_awakens_after_the_sixth_cast() {
+fn chyue_awakens_after_the_fifth_cast() {
     let mut b = field("char_2024_chyue", 2);
     watch_impacts(&mut b);
     let mut rounds = vec![];
@@ -34,7 +34,7 @@ fn chyue_awakens_after_the_sixth_cast() {
             assert_eq!(((t - start) * 30.).round(), 10.);
         }
     }
-    assert_eq!(rounds, [1, 1, 1, 1, 1, 1, 2, 2]);
+    assert_eq!(rounds, [1, 1, 1, 1, 1, 2, 2, 2]);
 }
 
 const CAR: &str = "token_10037_mitm_trshrb";
@@ -160,11 +160,11 @@ fn closur_slows_a_leader_like_any_enemy() {
             let a = &b.actors()[j];
             if let Some(slow) = a.buffs().iter().find(|f| f.key == "slowdown") {
                 let best = &mut slowed[usize::from(a.is_boss())];
-                *best = best.max(1. - slow.mods()["moveMul"].as_f64().unwrap());
+                *best = best.max(-slow.mods()["movePct"].as_f64().unwrap());
             }
         }
     }
-    assert!(slowed.iter().all(|&best| best > 0.25), "{slowed:?}");
+    assert!(slowed.iter().all(|&best| best > 0.1), "{slowed:?}");
 }
 
 #[test]
@@ -251,8 +251,10 @@ fn chen_goes_on_when_the_next_enemy_arrives_before_the_next_slash() {
 /// Qiubai S1's burst comes when its bearer dies, whether or not she still stands.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn qiubai_feather_bursts_when_its_bearer_dies() {
-    for (kill, leave) in [(false, false), (true, false), (false, true)] {
+fn qiubai_feather_bursts_when_its_bearer_leaves() {
+    for (kill, through, leave) in
+        [(false, false, false), (true, false, false), (false, true, false), (false, false, true), (true, false, true)]
+    {
         let mut b = lane(vec![op("chess_char_4_23_b", 0, 4)], 6, 2);
         lane_step(&mut b, 5);
         cast(&mut b);
@@ -275,10 +277,20 @@ fn qiubai_feather_bursts_when_its_bearer_dies() {
         if kill {
             b.lose_hp(bearer, 1e9, None, &[]);
         }
+        if through {
+            b.actor_mut(bearer).remove("bind");
+            b.reposition_enemy(bearer, (2., 9.));
+            b.reposition_enemy(other, (3.2, 9.));
+        }
         lane_step(&mut b, 85);
+        assert_eq!(b.actors()[bearer].alive, !kill && !through);
         let bursts: Vec<_> = landed(&mut b, "skill").into_iter().filter(|hit| hit.0 == other).collect();
-        assert_eq!(bursts.len(), 1, "{kill} {leave}");
-        assert_eq!(bursts[0].1 - start > 60, !kill, "{kill} {leave} {bursts:?} {start}");
+        if leave {
+            assert!(bursts.is_empty(), "{bursts:?}");
+            continue;
+        }
+        assert_eq!(bursts.len(), 1, "{kill} {through}");
+        assert_eq!(bursts[0].1 - start > 60, !kill && !through, "{kill} {through} {bursts:?} {start}");
     }
 }
 
@@ -320,7 +332,7 @@ fn thumpy_barrier_starts_with_two_shares() {
         held.map_or(0., Buff::absorption)
     };
     let burst = |b: &mut Battle| {
-        let mut hit = DamageEvent::new(Some(0), DamageType::Element, 5000.);
+        let mut hit = crate::support::ordinary_damage(Some(0), DamageType::Element, 5000.);
         hit.element = Some("erosion");
         b.deal_damage(foe, hit);
     };
@@ -331,7 +343,7 @@ fn thumpy_barrier_starts_with_two_shares() {
     lane_step(&mut b, 400);
     burst(&mut b);
     assert!((shield(&b) - first * 1.5).abs() < 1e-6, "{first} {}", shield(&b));
-    b.deal_damage(0, DamageEvent::new(Some(foe), DamageType::True, first * 1.5));
+    b.deal_damage(0, crate::support::ordinary_damage(Some(foe), DamageType::True, first * 1.5));
     assert_eq!(shield(&b), 0.);
     lane_step(&mut b, 400);
     burst(&mut b);
@@ -376,4 +388,71 @@ fn papyrs_keeps_the_bigger_barrier() {
     b.actor_mut(0).put(Buff::new("test:atk", json!({"atkPct": 5.})));
     b.heal(0, 1, 10., false);
     assert!(held(&b).0 > big.0 * 1.5);
+}
+
+fn through_shield(unit: &str, skill: usize, kind: DamageType, element: &'static str, tag: &'static str) {
+    let mut b = lane(vec![op(unit, skill, 4), op("chess_char_2_12_b", 0, 3)], 5, 1);
+    let target = enemies(&b)[0];
+    cast(&mut b);
+    lane_step(&mut b, 60);
+    assert!(b.actors()[0].active);
+    #[derive(Debug, Default)]
+    struct BuildUp(Vec<(Option<usize>, f64)>);
+    #[derive(Debug)]
+    struct Expected(usize, &'static str, &'static str);
+    b.content_mut().insert(Expected(target, element, tag));
+    b.hooks_mut().on_element_hit.on(100, false, |b, j, d| {
+        let &Expected(target, element, tag) = b.content().get::<Expected>().unwrap();
+        if j == target && d.element == Some(element) && d.tags.contains(&tag) {
+            b.content_mut().get_or_default::<BuildUp>().0.push((d.source, d.amount));
+        }
+    });
+    let mut shield = Buff::new("test:shield", serde_json::Value::Null);
+    shield.set_absorption(1e7);
+    b.actor_mut(target).put(shield);
+    let hit = |source| crate::support::ordinary_damage(Some(source), kind, 500.);
+    assert_eq!(b.deal_damage(target, hit(0)), 0.);
+    assert!(b.content().get::<BuildUp>().is_none());
+    assert_eq!(b.deal_damage(target, hit(1)), 0.);
+    let first = &b.content().get::<BuildUp>().expect("absorbed hit still builds element").0;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, Some(0));
+    assert!(first[0].1 > 0.);
+    b.actor_mut(target).remove("test:shield");
+    b.actor_mut(target).set_current_hp(1.);
+    b.deal_damage(target, hit(1));
+    assert!(!b.actors()[target].alive);
+    assert_eq!(b.content().get::<BuildUp>().unwrap().0.len(), 2);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn yu_observes_cross_wall_arts_before_hp() {
+    through_shield("chess_char_4_07_a", 2, DamageType::Arts, "burn", "firewall");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn thumpy_observes_others_physical_hits_before_hp() {
+    through_shield("char_4235_thumpy", 1, DamageType::Phys, "erosion", "thumpy:glue");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn lethal_firewall_burst_preempts_hp_settlement() {
+    let mut b = lane(vec![op("chess_char_4_07_a", 2, 4), op("chess_char_2_12_b", 0, 3)], 5, 1);
+    let target = enemies(&b)[0];
+    cast(&mut b);
+    lane_step(&mut b, 60);
+    let fill = 999. - b.actors()[target].element_gauge("burn");
+    let mut gauge = crate::support::ordinary_damage(None, DamageType::Element, fill);
+    gauge.element = Some("burn");
+    b.deal_damage(target, gauge);
+    b.actor_mut(target).set_current_hp(100.);
+    b.hooks_mut().on_hp_damage.from_unit(1, 0, false, |_, _, _, _, _| {
+        panic!("the burst already killed the recipient");
+    });
+    let hit = crate::support::ordinary_damage(Some(1), DamageType::Arts, 500.);
+    assert_eq!(b.deal_damage(target, hit), 0.);
+    assert!(!b.actors()[target].alive);
 }

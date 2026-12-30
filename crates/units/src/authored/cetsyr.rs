@@ -1,3 +1,5 @@
+use simcore_engine::engine::Beat;
+use simcore_engine::engine::Cadence;
 use super::*;
 use radian::NoInspire;
 use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, Flag};
@@ -43,7 +45,7 @@ enum CetsyrSkill {
 struct Motes {
     ready: Vec<f64>,
     launched: f64,
-    redistribute: f64,
+    redistribute: Beat,
 }
 
 pub(super) fn configure(
@@ -51,6 +53,7 @@ pub(super) fn configure(
     d: &Value,
     k: &mut SkillContent,
 ) -> Result<(), String> {
+    u.mode_auras = &["trait:bard"];
     let t = &d["namedTalents"][0]["bb"];
     let bb = &d["skill"]["bb"];
     let module = &d["moduleTalents"];
@@ -148,7 +151,7 @@ fn orbit(b: &mut Battle, i: usize, c: Bard, key: &str) {
                 continue;
             }
             let dd = hypot(ally.x - mx, ally.y - my);
-            if dd <= 0.4 + 1e-9 && dd < dist {
+            if ally.overlaps_circle(mx, my, 0.4) && dd < dist {
                 best = Some(j);
                 dist = dd;
             }
@@ -167,7 +170,7 @@ fn orbit(b: &mut Battle, i: usize, c: Bard, key: &str) {
         }
     }
 }
-/// While S2 or S3 runs, the allies in her range, not herself, are inspired: S2 adds a share of her
+/// While S2 or S3 runs, other allies in her range are inspired: S2 adds a share of her
 /// ATK, S3 a share of her max HP. The bonus ends when an ally leaves the range (radian::encourage).
 fn encourage(b: &mut Battle, i: usize) {
     let a = &b.actors()[i];
@@ -180,7 +183,16 @@ fn encourage(b: &mut Battle, i: usize) {
         CetsyrSkill::Present { inspire, .. } => (2, inspire, a.max_hp()),
     };
     let on = a.alive && !a.hidden && a.active;
-    let inside = on.then(|| b.allies_in_grid(i).into_iter().filter(|&j| j != i).collect());
+    let covered = b.aura_members(
+        i,
+        "cetsyr:encourage",
+        |b, j| {
+            let a = &b.actors()[j];
+            on && j != i && a.is_default_ally() && a.alive && !a.hidden && b.in_current_range(i, j)
+        },
+        |_, _| true,
+    );
+    let inside = on.then_some(covered);
     radian::encourage(b, i, "cetsyr:encourage", inside, &[grant]);
 }
 
@@ -194,11 +206,9 @@ fn skill_tick(b: &mut Battle, i: usize, _: &SkillContent) {
         return;
     };
     let state = b.actor_mut(i).content_mut().get_or_default::<Motes>();
-    state.redistribute += dt;
-    if state.redistribute + 1e-9 < interval {
+    if !state.redistribute.advance(dt, Cadence::immediate(interval)) {
         return;
     }
-    state.redistribute -= interval;
     let pool = b.allies_in_grid(i);
     if pool.len() < 2 {
         return;
@@ -227,7 +237,6 @@ fn attack_motes(b: &mut Battle, i: usize, c: Bard) {
         speed,
         radius,
         damage,
-        bind,
         ..
     } = c.skill
     else {
@@ -258,13 +267,14 @@ fn attack_motes(b: &mut Battle, i: usize, c: Bard) {
         };
         b.actor_mut(i).content_mut().get_or_default::<Motes>().ready[slot] = now + c.cooldown;
         let mut event =
-            DamageEvent::new(Some(i), DamageType::True, b.actors()[i].attack() * damage);
+            DamageEvent::classified(
+                Some(i), DamageType::True, b.actors()[i].attack() * damage,
+                DamagePath::Ranged,
+                AttackType::Normal,
+            );
         event.is_skill = true;
         event.tags = vec!["skill", "mote"];
         b.deal_damage(j, event);
-        if b.actors()[j].alive {
-            b.status(i, j, Status::Bind, bind);
-        }
     }
 }
 
@@ -304,13 +314,22 @@ fn install_cetsyr(b: &mut Battle, i: usize) {
         ..Motes::default()
     });
     if matches!(c.skill, CetsyrSkill::Future { .. }) {
-        b.every_owned_effect(i, dt, false, move |b| {
+        b.schedule_periodic(Cadence::delayed(dt), Some(i), move |b| {
             attack_motes(b, i, c);
             true
         });
+        b.hooks_mut().on_damage_output.from_unit(i, 0, false, |b, i, j, _, _| {
+            let a = &b.actors()[i];
+            if !a.active {
+                return;
+            }
+            if let Some(CetsyrSkill::Future { bind, .. }) = a.unit_config::<Bard>().map(|c| c.skill) {
+                b.status(i, j, Status::Bind, bind);
+            }
+        });
     }
     let key = format!("cetsyr:mote:{}", i + 1);
-    b.every_owned_effect(i, dt, false, move |b| {
+    b.schedule_periodic(Cadence::delayed(dt), Some(i), move |b| {
         orbit(b, i, c, &key);
         true
     });
@@ -329,6 +348,13 @@ fn install_cetsyr(b: &mut Battle, i: usize) {
                 }
             }
         });
+    b.hold_aura_on(i, Watch::ALLIES, move |b| {
+        let owner = &b.actors()[i];
+        let targets = b.ally_indices().filter(|&j| {
+            owner.is_alive() && !owner.is_hidden() && b.actors()[j].is_alive() && b.actors()[j].field_seat() == owner.field_seat()
+        }).collect::<Vec<_>>();
+        first_aura(b, i, "cetsyr:resist", &targets);
+    });
     b.hooks_mut()
         .on_damage_hit
         .on_owned(i, 0, false, |b, j, d| {
@@ -336,8 +362,9 @@ fn install_cetsyr(b: &mut Battle, i: usize) {
             let Some(c) = owner.unit_config::<Bard>() else {
                 return;
             };
-            if !b.actors()[j].is_enemy()
-                && b.actors()[j].field_seat() == owner.field_seat()
+            if owner.alive
+                && !owner.hidden
+                && b.actors()[j].buff("cetsyr:resist").is_some_and(|f| f.source == b.hook_owner())
                 && d.source
                     .and_then(|s| b.actors()[s].enemy_definition())
                     .is_some_and(|e| e.tags.iter().any(|t| t == "sarkaz"))
@@ -358,17 +385,13 @@ fn install_cetsyr(b: &mut Battle, i: usize) {
         };
         let now = b.time();
         let state = b.actor_mut(i).content_mut().get_or_default::<Motes>();
-        state.redistribute = 0.;
+        state.redistribute.reset();
         if let CetsyrSkill::Future { count, .. } = c.skill {
             state.ready = vec![now; count];
             state.launched = now;
         }
     });
-    h.on_skill_tick.on_owned(i, 0, false, |b, i, k| {
-        if b.hook_owner() == Some(i) {
-            skill_tick(b, i, k);
-        }
-    });
+    h.on_skill_tick.for_unit(i, skill_tick);
     h.on_before_skill_cleanup.on_owned(i, 0, false, |b, i| {
         if b.hook_owner() != Some(i) {
             return;

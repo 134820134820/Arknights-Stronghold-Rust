@@ -1,7 +1,7 @@
 use super::{tier5::*, *};
 use crate::professions::ReaperHealScale;
 use serde_json::json;
-use simcore_engine::engine::{Actor, AttackPath, Battle, Buff, DamageEvent, Flag, InjuryDodge};
+use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag, InjuryDodge};
 use simcore_model::{clip::playback_scale, wave_content::event_steps_from};
 use std::cell::Cell;
 
@@ -138,6 +138,9 @@ pub(super) fn configure(
     Ok(())
 }
 
+/// Keeps every skill of hers from opening between the two strikes of a double attack.
+const IN_MULTI_ATTACK: &str = "excu2:multi-attack";
+
 fn double_attack_chance(a: &Actor) -> f64 {
     let (Some(cfg), Some(memory)) = (a.unit_config::<Executor>(), a.content().get::<State>())
     else {
@@ -154,7 +157,7 @@ fn state(b: &mut Battle, i: usize) -> &mut State {
 }
 
 fn starts_dodge(b: &Battle, i: usize, hit: &DamageEvent) -> bool {
-    let eligible = hit.path != Some(AttackPath::Ranged)
+    let eligible = hit.path == DamagePath::Melee
         && hit
             .source
             .is_some_and(|source| b.actors()[source].is_enemy());
@@ -168,10 +171,35 @@ fn after_injury(b: &mut Battle, i: usize, _: &Buff, _: &DamageEvent, _: f64, _: 
     state(b, i).attempting_dodge.set(false);
 }
 
+fn ammo_dodge(b: &mut Battle, i: usize, cfg: Executor, on: bool) {
+    if !on {
+        b.actor_mut(i).remove(AMMO_DODGE);
+    } else if b.actors()[i].buff(AMMO_DODGE).is_none() {
+        let mut buff = Buff::new(AMMO_DODGE, Value::Null);
+        buff.injury.dodge = Some(InjuryDodge {
+            matches: |_, _, hit| matches!(hit.kind, DamageType::Phys | DamageType::Arts),
+            probability: Some(cfg.ammo_dodge),
+            consume_on_success: false,
+        });
+        b.actor_mut(i).put(buff);
+    }
+}
+
 pub(super) fn install(h: &mut Hooks) {
-    // The penetration applies to every shot after the first, including its splash.
-    h.on_damage_calculate.on(0, false, |b, _, hit| {
-        if hit.is_attack
+    h.install_unit.on(0, false, |b, i| {
+        let Some(cfg) = b.actors()[i].unit_config::<Executor>().copied().filter(|c| c.ammo_dodge > 0.) else {
+            return;
+        };
+        recheck_on_deploy(b, i, AMMO_DODGE, 0.2, move |b, i| {
+            let a = &b.actors()[i];
+            if a.active {
+                let max = a.content().get::<State>().map_or(0, |s| s.magazine);
+                ammo_dodge(b, i, cfg, a.skill_rounds() as f64 >= max as f64 * cfg.ammo_ratio);
+            }
+        });
+    });
+    h.on_damage_calculate.from_kit::<Executor>(0, false, |b, _, hit| {
+        if hit.is_attack()
             && let Some(i) = hit.source
             && let Some(cfg) = b.actors()[i].unit_config::<Executor>()
             && b.actors()[i].content().get::<State>().is_some_and(|s| s.extra_attack)
@@ -184,21 +212,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         };
         if cfg.ammo_dodge > 0. {
-            let mut buff = Buff::new(AMMO_DODGE, Value::Null);
-            buff.injury.dodge = Some(InjuryDodge {
-                matches: |b, i, hit| {
-                    let a = &b.actors()[i];
-                    let Some(cfg) = a.unit_config::<Executor>() else { return false };
-                    // The module reads the current maximum, including Laterano ammo.
-                    let max = a.content().get::<State>().map_or(0, |s| s.magazine);
-                    matches!(hit.kind, DamageType::Phys | DamageType::Arts)
-                        && a.active
-                        && a.skill_rounds() as f64 >= max as f64 * cfg.ammo_ratio
-                },
-                probability: Some(cfg.ammo_dodge),
-                consume_on_success: false,
-            });
-            b.actor_mut(i).put(buff);
+            ammo_dodge(b, i, cfg, true);
         }
         if skill.id == S2 {
             let mut buff = Buff::new(DODGE, Value::Null);
@@ -221,21 +235,18 @@ pub(super) fn install(h: &mut Hooks) {
                 .0 = Some(v.heal_ratio);
         }
     });
-    // S3: main and splash victims of an attack made under the skill.
-    h.on_main_attack_hit.on(0, false, |b, i, j, impact| {
-        verdict_hit(b, i, j, impact.is_skill())
+    h.on_damage_output.from_kit::<Executor>(0, false, |b, j, hit, _| {
+        if let Some(i) = hit.source {
+            verdict_hit(b, i, j);
+        }
     });
-    h.on_splash_attack_hit.on(0, false, |b, i, j, impact| {
-        verdict_hit(b, i, j, impact.is_skill())
-    });
-    h.on_dodge.on(0, false, |b, i, _, _| {
+    h.on_dodge.on(0, false, |b, i, _| {
         let Some(cfg) = b.actors()[i].unit_config::<Executor>() else {
             return;
         };
         let refill = cfg.refill;
-        // Dodge success refills ammo even if this damage rejects cancellation.
         if state(b, i).attempting_dodge.replace(false) {
-            b.actor_mut(i).add_ammo(refill);
+            b.actor_mut(i).recover_ammo(refill);
         }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {
@@ -250,9 +261,8 @@ pub(super) fn install(h: &mut Hooks) {
     });
 }
 
-fn verdict_hit(b: &mut Battle, i: usize, j: usize, is_skill: bool) {
-    if is_skill
-        && b.actors()[j].is_enemy()
+fn verdict_hit(b: &mut Battle, i: usize, j: usize) {
+    if b.actors()[j].is_enemy()
         && let Some(hit) = b
             .actor_mut(i)
             .content_mut()
@@ -338,7 +348,11 @@ fn verdict(b: &mut Battle, i: usize, marked: Vec<usize>) {
     for j in marked {
         if b.actors()[j].alive {
             let amount = b.actors()[i].attack() * v.final_scale;
-            let mut damage = DamageEvent::new(Some(i), DamageType::Phys, amount);
+            let mut damage = DamageEvent::classified(
+                Some(i), DamageType::Phys, amount,
+                DamagePath::Melee,
+                AttackType::Normal,
+            );
             damage.is_skill = true;
             damage.tags = vec!["skill", "verdict"];
             b.deal_damage(j, damage);
@@ -399,6 +413,7 @@ fn install_talents(b: &mut Battle, unit: usize) {
             if !b.actors()[i].double_attack {
                 return;
             }
+            b.actor_mut(i).put(Buff::new(IN_MULTI_ATTACK, Value::Null));
             let gap = followup_gap(&b.actors()[i]);
             let attack = b.actors()[i].attack_count();
             b.after_effect(f64::from(gap) * dt, false, move |b| {
@@ -418,6 +433,11 @@ fn install_talents(b: &mut Battle, unit: usize) {
                 state(b, i).extra_attack = false;
             });
         });
+    b.hooks_mut().on_attack_end.on_owned(unit, 0, false, |b, i| {
+        if b.hook_owner() == Some(i) {
+            b.actor_mut(i).remove(IN_MULTI_ATTACK);
+        }
+    });
     b.hooks_mut()
         .on_skill_start
         .on_owned(unit, 0, false, |b, i, _| {

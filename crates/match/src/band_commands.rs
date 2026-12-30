@@ -22,6 +22,13 @@ pub(crate) fn retain_surviving_chests(marks: &mut Vec<Value>, result: &Value) {
     });
 }
 
+fn destroyed_when_equipped(item: &Value) -> bool {
+    item["duration"] == 0
+        && !array(&item["buffs"])
+            .iter()
+            .any(|b| b["key"] == "equip_round_start_upgrade_char")
+}
+
 pub fn params_of(buff: &Value) -> Map<String, Value> {
     entries(&buff["bb"])
         .chain(entries(&buff["bbStr"]))
@@ -218,11 +225,7 @@ impl Match {
                                 .as_str()
                                 .and_then(|id| self.gd.item(id))
                                 .is_some_and(|r| {
-                                    r["itemType"] == "EQUIP"
-                                        && !r["desc"]
-                                            .as_str()
-                                            .unwrap_or_default()
-                                            .contains("装备时销毁")
+                                    r["itemType"] == "EQUIP" && !destroyed_when_equipped(r)
                                 })
                     })
                     .map(|(i, _)| json!({"slot":i}))
@@ -467,8 +470,15 @@ impl Match {
         );
         if !buffs.is_empty()
             && buffs.iter().all(|b| {
-                b["key"] == "preparation_start_gain_chess_from_round"
-                    && params_of(b)
+                matches!(
+                    b["key"].as_str(),
+                    Some(
+                        "preparation_start_gain_chess_from_round"
+                            | "prep_start_random_equip_in_round"
+                            | "give_coin_in_round"
+                            | "prep_start_gain_chess_from_pool_in_round"
+                    )
+                ) && params_of(b)
                         .get("round")
                         .and_then(crate::int)
                         .is_some_and(|grant| grant < round || (grant == round && prep_started))
@@ -490,6 +500,7 @@ impl Match {
             return false;
         }
         let mut cards: Vec<_> = entries(&self.gd.raw()["bands"])
+            .filter(|(id, _)| self.gd.band_allowed(id))
             .filter_map(|(_, band)| self.draft_skill(seat, array(&band["skills"])))
             .map(|skill| skill["effectId"].clone())
             .collect();
@@ -514,20 +525,9 @@ impl Match {
             .get(idx)
             .and_then(Value::as_str)
             .ok_or(BAD_TARGET)?;
-        let (rows, skill) = entries(&self.gd.raw()["bands"])
-            .map(|(_, band)| array(&band["skills"]))
-            .find_map(|rows| {
-                rows.iter()
-                    .find(|row| row["effectId"] == effect)
-                    .map(|skill| (rows, skill))
-            })
-            .ok_or(BAD_TARGET)?;
-        let records = ps.command["records"].as_object_mut().unwrap();
-        for row in rows {
-            if let Some(id) = row["effectId"].as_str() {
-                records.remove(id);
-            }
-        }
+        let skill = self.gd.command_skill(effect).ok_or(BAD_TARGET)?;
+        // Uses, cooldown and cost belong to the command for the whole match: a command limited to one use per match
+        // and one whose cost rises for good come back as they were left.
         activate(ps, skill, self.state.round);
         ps.command["swapped"] = json!(true);
         ps.command_drafts.remove(0);
@@ -594,7 +594,6 @@ impl Match {
             .iter()
             .filter(|m| effect_is_live(m, self.state.round))
             .collect();
-        let mut reserves = vec![];
         for mark in &marks {
             let idx = mark["uid"]
                 .as_u64()
@@ -619,12 +618,8 @@ impl Match {
                         .map(|id| id.into_owned())
                     {
                         u["chessId"] = json!(golden);
-                        let lo = ps.loadout_for(
-                            &self.gd,
-                            ps.chess(&self.gd, &golden).unwrap_or(&Value::Null),
-                        );
-                        u["skillIndex"] = lo["skillIndex"].clone();
-                        u["moduleId"] = lo["moduleId"].clone();
+                        let rec = ps.chess(&self.gd, &golden).unwrap_or(&Value::Null);
+                        crate::battle_input::apply_loadout(self, ps, rec, u);
                     }
                 }
                 if b["key"] == "auto_chess_battle_give_all_equip" && mark["itemId"].is_string() {
@@ -638,42 +633,9 @@ impl Match {
                         }
                     }
                 }
-                if b["bbStr"]["key"] == "act3autochess_band22_buff"
-                    && let Some(i) = idx
-                {
-                    let u = &units[i];
-                    let (row, col) = (
-                        crate::int(&u["row"]).unwrap_or_default(),
-                        crate::int(&u["col"]).unwrap_or_default(),
-                    );
-                    let map = self.deploy_map_for(ps, None);
-                    if let Some(p) = ps.hand.iter().rev().flatten().find(|p| {
-                        p.kind == PieceKind::Chess
-                            && ps.legal(&self.gd, &map, self.state.round, p, (row, col), None)
-                    }) {
-                        let mut reserve = crate::battle_input::chess_input(self, ps, p);
-                        reserve
-                            .as_object_mut()
-                            .unwrap()
-                            .shift_remove("itemProgress");
-                        reserve["row"] = json!(row);
-                        reserve["col"] = json!(col);
-                        reserve["dir"] = u["dir"].clone();
-                        reserve["commandReserveFor"] = u["uid"].clone();
-                        if reserve.get("diy").is_some() || reserve.get("standIn").is_some() {
-                            let lo = ps.loadout_for(
-                                &self.gd,
-                                ps.chess(&self.gd, &p.id).unwrap_or(&Value::Null),
-                            );
-                            reserve["skillIndex"] = lo["skillIndex"].clone();
-                            reserve["moduleId"] = lo["moduleId"].clone();
-                        }
-                        reserves.push(reserve);
-                    }
-                }
             }
         }
-        json!({"commandEffectId":skill["effectId"],"commandMarks":marks,"commandReserves":reserves,
+        json!({"commandEffectId":skill["effectId"],"commandMarks":marks,
             "bondEffectOverrides":command_bond_overrides(&self.gd,ps)})
         .as_object_mut()
         .map(std::mem::take)

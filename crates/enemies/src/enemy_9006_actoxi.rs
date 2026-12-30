@@ -1,25 +1,24 @@
-use super::helpers::{area_allies, enemy_hit};
+use super::helpers::area_allies;
 use super::*;
-use simcore_engine::engine::EnemyShotTarget;
+use simcore_engine::engine::{AttackType, DamageEvent, EnemyShotTarget};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Cloud {
     radius: f64,
-    duration: f64,
     interval: f64,
     scale: f64,
 }
 
 pub(super) fn read(input: AbilityInput<'_>) -> Cloud {
     Cloud {
-        radius: input.talent_or("1.projectile_range", 0.8),
-        duration: input.talent_or("1.projectile_life_time", 0.),
+        radius: 1.5 * input.talent_or("1.projectile_range", 0.8),
         interval: input.talent_or("1.interval", 1.),
         scale: input.talent_or("1.damage_atk_scale", 0.),
     }
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
+    spawn: Some(|battle, enemy, _| battle.actor_mut(enemy).set_enemy_attack_form(DamageType::Phys, true)),
     death: Some(death),
     ..Hooks::EMPTY
 };
@@ -42,28 +41,44 @@ fn death(battle: &mut Battle, enemy: usize, ability: &EnemyAbility, killer: Opti
         battle.enemy_projectile(
             enemy,
             EnemyShotTarget::Homing(target),
-            8., // tiles per second
+            5.,
             true,
-            move |battle, _, x, y| poison_cloud(battle, enemy, cloud, x, y, amount),
+            move |battle, _, x, y| poison_cloud(battle, cloud, x, y, amount),
         );
     } else {
-        poison_cloud(battle, enemy, cloud, x, y, amount);
+        poison_cloud(battle, cloud, x, y, amount);
     }
 }
 
-// The first cloud hit waits a full interval.
-// Each hit deals fixed damage credited to
-// the dead enemy throughout the cloud's
-// lifetime. Area selection is independent
-// of the source.
-fn poison_cloud(battle: &mut Battle, source: usize, cloud: Cloud, x: f64, y: f64, amount: f64) {
-    let mut left = cloud.duration;
-    battle.every_effect(cloud.interval, false, move |battle| {
-        let targets: Vec<_> = area_allies(battle, None, x, y, cloud.radius).collect();
-        for target in targets {
-            enemy_hit(battle, Some(source), target, amount, DamageType::Arts, &["poison"]);
-        }
+const LASTS: f64 = 10.;
+
+/// The cloud marks its targets on landing. They take periodic damage wherever they go.
+fn poison_cloud(battle: &mut Battle, cloud: Cloud, x: f64, y: f64, amount: f64) {
+    let poisoned: Vec<_> = area_allies(battle, None, x, y, cloud.radius)
+        .map(|j| (j, battle.actors()[j].deployment()))
+        .collect();
+    let mut left = LASTS;
+    battle.schedule_periodic(Cadence::delayed(cloud.interval), None, move |battle| {
         left -= cloud.interval;
-        left > 1e-6
+        if left <= 1e-6 {
+            return false;
+        }
+        for &(j, deployment) in &poisoned {
+            let ally = &battle.actors()[j];
+            if !ally.is_alive() || ally.deployment() != deployment {
+                continue;
+            }
+            let mut hit = DamageEvent::classified(
+                None, DamageType::Arts, amount,
+                DamagePath::NotApplicable,
+                AttackType::Buff,
+            );
+            hit.is_skill = true;
+            hit.no_sp = true;
+            hit.ignore_select = true;
+            hit.tags = vec!["enemyAbility", "poison"];
+            battle.deal_damage(j, hit);
+        }
+        true
     });
 }

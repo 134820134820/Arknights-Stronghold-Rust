@@ -1,6 +1,7 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, DamageEvent, RadiusOrder, ReturningAttack};
+use simcore_engine::engine::{Battle, Buff, Grant, RadiusOrder, ReturningAttack};
 use simcore_model::projectile_flight;
 
 const S1: &str = "skchr_brigid_1";
@@ -25,7 +26,6 @@ struct Brigid {
     onward: Onward,
     dodge_hits: usize,
     dodge: f64,
-    near: f64,
 }
 
 #[derive(Debug, Default)]
@@ -42,7 +42,7 @@ pub(super) fn configure(
     let onward = if skill.id == S1 {
         skill.kind = SkillKind::Instant;
         skill.attack.attack_scale = Some(n(bb, "atk_scale", 1.));
-        Onward::Bounce(n(bb, "times", 0.).max(0.) as usize)
+        Onward::Bounce((n(bb, "times", 0.) as usize).saturating_sub(1))
     } else {
         skill.kind = SkillKind::Duration;
         attack_bonus(skill, bb);
@@ -66,7 +66,6 @@ pub(super) fn configure(
         onward,
         dodge_hits: n(talent, "trigger_damage_count", 1.).max(1.) as usize,
         dodge: n(talent, "prob", 0.),
-        near: n(&d["traitBb"], "atk_scale", 1.),
     }));
     Ok(())
 }
@@ -85,14 +84,14 @@ fn bounce(
     if let Some(target) = previous {
         seen.push(target);
     }
-    let next = if left > 0 && flight.home(battle) {
+    let next = if left > 0 {
         let distance = |target: usize| {
             let (x, y) = battle.actors()[target].position();
             let (dx, dy) = (x - point.0, y - point.1);
             dx * dx + dy * dy
         };
         battle
-            .ordered_overlapping_foes(point, RING, previous.as_slice(), RadiusOrder::Body)
+            .ordered_overlapping_foes(point, RING, previous.as_slice(), RadiusOrder::Nearest)
             .into_iter()
             .min_by(|&a, &b| {
                 seen.contains(&a)
@@ -137,6 +136,15 @@ fn bounce(
 fn install_brigid(battle: &mut Battle, unit: usize) {
     let cfg = *battle.actors()[unit].unit_config::<Brigid>().unwrap();
     let hooks = battle.hooks_mut();
+    if matches!(cfg.onward, Onward::Cut { .. }) {
+        hooks.on_death.on_owned(unit, 0, false, |b, i| {
+            if b.hook_owner() == Some(i) {
+                for j in 0..b.actors().len() {
+                    b.withdraw_strongest(j, CUT, i);
+                }
+            }
+        });
+    }
     if cfg.dodge > 0. {
         // Clear the previous deployment's dodge.
         hooks.on_deploy.on_owned(unit, 0, false, |battle, unit, _| {
@@ -149,11 +157,7 @@ fn install_brigid(battle: &mut Battle, unit: usize) {
         // Grant the dodge once, after the configured number of hits.
         hooks
             .on_damage_output
-            .on_owned(unit, 0, false, |battle, _, damage, amount| {
-                let unit = battle.hook_owner().unwrap();
-                if damage.source != Some(unit) {
-                    return;
-                }
+            .from_unit(unit, 0, false, |battle, unit, _, damage, amount| {
                 let actor = battle.actor_mut(unit);
                 let cfg = *actor.unit_config::<Brigid>().unwrap();
                 if !actor.is_alive()
@@ -173,30 +177,34 @@ fn install_brigid(battle: &mut Battle, unit: usize) {
                 }
             });
     }
-    if cfg.near > 1. {
-        // The module multiplier applies once to each hit, delayed cuts included.
-        hooks
-            .on_damage_hit
-            .on_owned(unit, 0, false, |battle, target, damage| {
-                let unit = battle.hook_owner().unwrap();
-                if damage.source != Some(unit)
-                    || !damage.is_attack
-                    || !battle.actors()[target].is_enemy()
-                {
-                    return;
-                }
-                let source = &battle.actors()[unit];
-                if battle.actors()[target].body_tile_reach(source.tile()) <= 1 {
-                    damage.amount *= source.unit_config::<Brigid>().unwrap().near;
-                }
-            });
+}
+
+const CUT: &str = "brigid:cut";
+
+fn cut(battle: &mut Battle, target: usize, buff: &Buff) {
+    let (Some(unit), Some(clock)) = (buff.source, buff.ticker) else { return };
+    let actor = &battle.actors()[unit];
+    if !actor.is_alive() {
+        return;
     }
+    if !battle.actors()[target].is_selectable_foe() {
+        battle.withdraw_strongest(target, CUT, unit);
+        return;
+    }
+    let mut damage = battle.unit_attack(unit).damage(
+        DamageType::Phys, actor.attack() * clock.data,
+        DamagePath::Ranged,
+        AttackType::Normal,
+    );
+    damage.is_skill = true;
+    damage.tags.push(CUT);
+    battle.deal_damage(target, damage);
 }
 
 pub(super) fn install(hooks: &mut Hooks) {
     // An S2 attack carries its slow with it once fired.
     hooks
-        .on_main_attack_hit
+        .on_attack_buffs
         .on(0, false, |battle, unit, target, impact| {
             if impact.is_skill()
                 && let Some(Brigid {
@@ -241,31 +249,30 @@ pub(super) fn install(hooks: &mut Hooks) {
                     return_delay,
                     ..
                 } => {
-                    if let Some(target) = target
-                        && ticks > 0
-                    {
-                        let left = std::cell::Cell::new(ticks);
-                        battle.every_owned_effect(unit, interval, false, move |battle| {
-                            let actor = &battle.actors()[unit];
-                            if !actor.is_alive() || !battle.actors()[target].is_alive() {
-                                return false;
-                            }
-                            let mut damage = DamageEvent::new(
-                                Some(unit),
-                                DamageType::Phys,
-                                actor.attack() * scale,
-                            );
-                            damage.is_attack = true;
-                            damage.is_skill = true;
-                            damage.tags.push("brigid:cut");
-                            battle.deal_damage(target, damage);
-                            left.set(left.get() - 1);
-                            left.get() > 0
-                        });
-                    }
+                    if !flight.home(battle) { return }
                     let flight = flight.clone();
-                    battle.after_effect(return_delay, false, move |battle| {
+                    let Some(target) = target else {
                         flight.come_back(battle, point);
+                        return;
+                    };
+                    if ticks > 0 {
+                        let clock = Cadence::delayed(interval).ticker(scale, cut);
+                        battle.apply_strongest_ticking(target, CUT, interval * ticks as f64, Grant::unranked(0.),
+                            Value::Null, Some(unit), Some(clock));
+                    }
+                    let start = battle.time();
+                    let mut at = point;
+                    battle.schedule_periodic(Cadence::delayed(battle.dt()), Some(unit), move |battle| {
+                        let actor = &battle.actors()[target];
+                        let held = actor.is_selectable_foe();
+                        if held {
+                            at = actor.position();
+                        }
+                        if held && battle.time() - start + 1e-9 < return_delay {
+                            return true;
+                        }
+                        flight.come_back(battle, at);
+                        false
                     });
                 }
             }

@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Actor, Battle, Buff, Calculation, DamageCancellation, DamageEvent, Flag, StatusEvent,
+    Actor, Battle, Buff, DamageCancellation, DamageEvent, Payload,
 };
 use simcore_engine::engine::{SpGainOptions, SpSource};
 use std::collections::{HashMap, HashSet};
@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 const S1: &str = "skchr_logos_1";
 const S2: &str = "skchr_logos_2";
 const S3: &str = "skchr_logos_3";
+const EXECUTE: &str = "logos:kill";
 const REND: &str = "logos:soulRend";
 const LOCK_IDLE: f64 = 0.1; // seconds the beam may idle
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
@@ -169,48 +170,31 @@ fn lexicon(battle: &mut Battle, unit: usize, cfg: Logos) {
         // appears. It starts from where Logos stands now.
         battle.rng_draw();
         let born = TALENT_BORN_DELAY * battle.rng_draw();
-        let source = &battle.actors()[unit];
-        let (from, deployment) = (source.position(), source.deployment());
-        // The ATK at launch, used if Logos is gone by the time of the hit.
-        let cached = source.attack();
+        let shot = battle.payload(unit);
+        let from = battle.actors()[unit].position();
         battle.after_effect(born, false, move |b| {
             if !b.actors()[target].is_alive() {
                 return;
             }
-            b.projectile_from(
-                unit,
-                from,
-                target,
-                TALENT_SPEED,
-                false,
-                move |b, hit, _, _| {
-                    if let Some(target) = hit {
-                        // The hit uses Logos's ATK at that moment; only if he is gone does it use the ATK at launch.
-                        let source = &b.actors()[unit];
-                        let attack = if source.is_alive() && source.deployment() == deployment {
-                            source.attack()
-                        } else {
-                            cached
-                        };
-                        lexicon_hit(b, unit, target, attack, cfg);
-                    }
-                },
-            );
+            shot.fly_from(b, from, target, TALENT_SPEED, false, move |b, hit, _, _| {
+                if let Some(target) = hit {
+                    lexicon_hit(b, shot, target, cfg);
+                }
+            });
         });
     }
 }
 
-fn lexicon_hit(battle: &mut Battle, unit: usize, target: usize, attack: f64, cfg: Logos) {
-    let mut arts = DamageEvent::new(Some(unit), DamageType::Arts, attack * cfg.lex_scale);
-    arts.calculation = Calculation::Precomputed;
+fn lexicon_hit(battle: &mut Battle, shot: Payload, target: usize, cfg: Logos) {
+    let attack = shot.attack(battle);
+    let mut arts = shot.hit(
+        battle, DamageType::Arts, attack * cfg.lex_scale,
+        DamagePath::NotApplicable, AttackType::Normal,
+    );
     arts.tags = vec!["talent", "logosLexicon"];
     battle.deal_damage(target, arts);
     if battle.actors()[target].is_alive() && cfg.lex_slow > 0. {
-        battle.apply_status(
-            Some(unit),
-            target,
-            StatusEvent::new(Status::Sluggish, cfg.lex_slow),
-        );
+        shot.status(battle, target, Status::Sluggish, cfg.lex_slow);
     }
     let enemy = &battle.actors()[target];
     if cfg.lex_element > 0.
@@ -221,9 +205,12 @@ fn lexicon_hit(battle: &mut Battle, unit: usize, target: usize, attack: f64, cfg
             .iter()
             .any(|buff| buff.key == "apoptosisBurst")
     {
-        let mut hit = DamageEvent::new(Some(unit), DamageType::Elemental, attack * cfg.lex_element);
+        let mut hit = shot.value_hit(
+            battle, DamageType::Elemental, attack * cfg.lex_element,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
+        );
         hit.element = Some("apoptosis");
-        hit.calculation = Calculation::Precomputed;
         hit.tags = vec!["talent", "logosLexicon"];
         battle.deal_damage(target, hit);
     }
@@ -231,7 +218,11 @@ fn lexicon_hit(battle: &mut Battle, unit: usize, target: usize, attack: f64, cfg
 
 fn execute(battle: &mut Battle, unit: usize, target: usize, damage: f64, cfg: Logos) {
     let remaining = battle.actors()[target].hp();
-    let mut hit = DamageEvent::sourceless(DamageType::True, damage, Some(unit), Some(unit));
+    let mut hit = DamageEvent::classified_sourceless(
+        DamageType::True, damage, Some(unit), Some(unit),
+        DamagePath::NotApplicable,
+        AttackType::Normal,
+    );
     hit.is_skill = true;
     hit.ignored_cancellations = &[
         DamageCancellation::Dodge,
@@ -258,15 +249,20 @@ fn execute(battle: &mut Battle, unit: usize, target: usize, damage: f64, cfg: Lo
         // The splash flies from the executed enemy and carries the remaining HP as damage when it hits. Nothing
         // happens if its target is gone.
         let from = battle.actors()[target].position();
-        battle.projectile_from(
-            unit,
+        let shot = battle.payload(unit);
+        shot.fly_from(
+            battle,
             from,
             enemy,
             SPLASH_SPEED,
             false,
             move |b, hit, _, _| {
                 if let Some(enemy) = hit {
-                    let mut hit = DamageEvent::new(Some(unit), DamageType::Arts, remaining);
+                    let mut hit = shot.hit(
+                        b, DamageType::Arts, remaining,
+                        DamagePath::NotApplicable,
+                        AttackType::Normal,
+                    );
                     hit.is_skill = true;
                     hit.tags = vec!["skill", "logosPerish"];
                     b.deal_damage(enemy, hit);
@@ -359,7 +355,7 @@ pub(super) fn install(hooks: &mut Hooks) {
         match cfg.mechanic {
             Mechanic::Execute { threshold, damage } => {
                 let threshold = actor.attack() * threshold;
-                let range = battle.range_targets_in_index_order(unit, false);
+                let range = battle.aura_foes(unit, EXECUTE, true, |e| !e.is_target_free());
                 battle
                     .actor_mut(unit)
                     .content_mut()
@@ -416,9 +412,12 @@ pub(super) fn install(hooks: &mut Hooks) {
     hooks.on_before_skill_cleanup.on(0, false, |battle, unit| {
         let actor = &battle.actors()[unit];
         match actor.unit_config::<Logos>().map(|cfg| cfg.mechanic) {
+            Some(Mechanic::Execute { .. }) => {
+                battle.aura_foes(unit, EXECUTE, false, |_| false);
+            }
             Some(Mechanic::Lock { .. }) => unlock(battle, unit),
             Some(Mechanic::SlowShots { .. }) => {
-                let clear = actor.is_alive() && !actor.flag(Flag::Disarm);
+                let clear = actor.is_alive() && !cannot_attack(battle, unit);
                 edit_shots(battle, unit, None, clear);
             }
             _ => {}
@@ -462,11 +461,10 @@ pub(super) fn install(hooks: &mut Hooks) {
                 targets.truncate(1);
             }
         });
-    // S2: the beam's current multiplier applies to the attack before mitigation.
-    hooks.on_damage_hit.on(10, false, |battle, target, damage| {
+    hooks.on_damage_hit.from_kit::<Logos>(10, false, |battle, target, damage| {
         let Some(source) = damage
             .source
-            .filter(|_| damage.is_attack && damage.is_skill)
+            .filter(|_| damage.is_attack() && damage.is_skill)
         else {
             return;
         };
@@ -533,7 +531,7 @@ pub(super) fn install(hooks: &mut Hooks) {
     // Talent 2: the strongest RES reduction applies before this hit's RES is calculated.
     hooks
         .on_damage_calculate
-        .on(10, false, |battle, target, damage| {
+        .from_kit::<Logos>(10, false, |battle, target, damage| {
             let Some(source) = damage.source else { return };
             let Some(cfg) = battle.actors()[source].unit_config::<Logos>().copied() else {
                 return;
@@ -555,7 +553,7 @@ pub(super) fn install(hooks: &mut Hooks) {
     // CCR-Δ uses the damage dealt before it is capped at the target's remaining HP.
     hooks
         .on_damage_applied
-        .on(0, false, |battle, target, damage, amount, _| {
+        .from_kit::<Logos>(0, false, |battle, target, damage, amount, _| {
             let Some(source) = damage.source.filter(|_| damage.kind == DamageType::Arts) else {
                 return;
             };
@@ -565,7 +563,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             let enemy = &battle.actors()[target];
             if cfg.apoptosis > 0. && enemy.is_enemy() && enemy.is_alive() && enemy.hp() > 0. {
                 let mut gauge =
-                    DamageEvent::new(Some(source), DamageType::Element, amount * cfg.apoptosis);
+                    lexicon_buildup(source, amount * cfg.apoptosis);
                 gauge.element = Some("apoptosis");
                 gauge.tags = vec!["trait", "logosCcrd"];
                 battle.deal_damage(target, gauge);
@@ -573,8 +571,8 @@ pub(super) fn install(hooks: &mut Hooks) {
         });
     // CCR-Y: the talent's extra damage counts too, even when the main hit was blocked.
     hooks
-        .on_damage_taken
-        .on(0, false, |battle, target, damage, _| {
+        .on_damage_output
+        .from_kit::<Logos>(0, false, |battle, target, damage, _| {
             let Some(source) = damage.source else { return };
             let Some(cfg) = battle.actors()[source].unit_config::<Logos>() else {
                 return;
@@ -582,7 +580,7 @@ pub(super) fn install(hooks: &mut Hooks) {
             if cfg.elite_sp > 0.
                 && damage.kind != DamageType::Element
                 && !damage.tags.contains(&"hpLoss")
-                && (damage.is_attack || damage.tags.contains(&"logosLexicon"))
+                && (damage.is_attack() || damage.tags.contains(&"logosLexicon"))
                 && battle.actors()[target].elite_or_boss()
             {
                 battle.gain_skill_points(
@@ -593,4 +591,23 @@ pub(super) fn install(hooks: &mut Hooks) {
                 );
             }
         });
+}
+
+fn lexicon_buildup(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::Element,
+        amount,
+        DamagePath::NotApplicable,
+        AttackType::None,
+    )
+}
+
+#[test]
+fn lexicon_buildup_classification() {
+    let hit = lexicon_buildup(1, 10.);
+    assert_eq!(
+        (hit.kind, hit.path, hit.attack_type),
+        (DamageType::Element, DamagePath::NotApplicable, AttackType::None),
+    );
 }

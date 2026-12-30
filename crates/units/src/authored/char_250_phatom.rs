@@ -78,6 +78,7 @@ pub(super) fn configure(
         lonely: n(&d["traitBb"], "atk", 0.),
         redeploy: 0.,
     }));
+    u.skill_attack_mode = Some(|a| a.attack_mode() != 0);
     u.install_owned_hooks = Some(install_owned);
     u.board_token = Some(|_, u, d| {
         if u.id != TWIN {
@@ -221,7 +222,10 @@ fn bloody_opus(b: &mut Battle, i: usize, key: &str, count: usize, attack: f64) {
     v.stacks = count;
     b.actor_mut(i).put(v);
 }
-// S3: damage and a push, plus one random effect.
+fn opus_left(b: &Battle, i: usize) -> bool {
+    let a = &b.actors()[i];
+    a.unit_config::<Phantom>().is_some_and(|c| a.buffs().iter().any(|v| v.key == key(c.twin)))
+}
 fn night_raid(
     b: &mut Battle,
     i: usize,
@@ -238,7 +242,7 @@ fn night_raid(
             continue;
         }
         if scale > 0. {
-            let mut d = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].s.atk * scale);
+            let mut d = night_raid_hit(i, b.actors()[i].s.atk * scale);
             d.tags = vec!["skill", "phatom:raid"];
             d.is_skill = true;
             b.deal_damage(j, d);
@@ -282,9 +286,8 @@ fn install_owned(b: &mut Battle, i: usize) {
     if opus {
         b.hooks_mut()
             .on_damaged
-            .on_owned(i, 0, false, |b, source, j, kind, _, _, _| {
-                let i = b.hook_owner().unwrap();
-                if source != Some(i) || kind == DamageType::Element || !b.actors()[j].is_enemy() {
+            .from_unit(i, 0, false, |b, i, j, kind, _, _, _| {
+                if kind == DamageType::Element || !b.actors()[j].is_enemy() {
                     return;
                 }
                 let Some(c) = b.actors()[i].unit_config::<Phantom>() else {
@@ -301,6 +304,18 @@ fn install_owned(b: &mut Battle, i: usize) {
                     }
                 }
             });
+    }
+    if opus {
+        b.hooks_mut().on_attack_end.on_owned(i, 0, false, |b, i| {
+            if b.hook_owner() == Some(i) && !opus_left(b, i) {
+                b.switch_attack_mode(i, 0);
+            }
+        });
+        b.hooks_mut().on_deploy.on_owned(i, -11, false, |b, i, _| {
+            if b.hook_owner() == Some(i) && !opus_left(b, i) {
+                b.switch_attack_mode(i, 0);
+            }
+        });
     }
     b.hooks_mut().on_deploy.on_owned(i, -10, false, |b, i, _| {
         // A 【移动】 does not trigger the deployment skill.
@@ -348,4 +363,23 @@ fn install_both(b: &mut Battle, i: usize) {
             both_buff(b, i);
         }
     });
+}
+
+fn night_raid_hit(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::Phys,
+        amount,
+        DamagePath::Melee,
+        AttackType::Normal,
+    )
+}
+
+#[test]
+fn night_raid_hit_classification() {
+    let hit = night_raid_hit(1, 10.);
+    assert_eq!(
+        (hit.kind, hit.path, hit.attack_type),
+        (DamageType::Phys, DamagePath::Melee, AttackType::Normal),
+    );
 }

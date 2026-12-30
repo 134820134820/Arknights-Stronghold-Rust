@@ -17,43 +17,12 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         None
     }),
-    after_attack: Some(after_attack),
+    attack_profile: Some(|a, _| EnemyAttackProfile {
+        max_targets: ChargedStrike::selected(a).then_some(2),
+        ..Default::default()
+    }),
+    after_attack: Some(|b, i, a, targets, _| {
+        ChargedStrike::strike(b.actor_mut(i), *a.config::<f64>().unwrap(), targets);
+    }),
     ..Hooks::EMPTY
 };
-
-fn after_attack(battle: &mut Battle, i: usize, ability: &EnemyAbility, targets: &[(usize, u32)]) {
-    // Only the main target counts.
-    let target = targets.first().copied();
-    if !ChargedStrike::strike(
-        battle.actor_mut(i),
-        *ability.config::<f64>().unwrap(),
-        targets,
-    ) {
-        return;
-    }
-    let Some((target, _)) = target else { return };
-    let (x, y) = battle.actors()[target].position();
-    let source = &battle.actors()[i];
-    let pick = battle
-        .actors()
-        .iter()
-        .enumerate()
-        .filter(|(j, actor)| {
-            actor.overlaps_circle(x, y, 1.5) && battle.enemy_area_selectable(i, *j) && *j != target
-        })
-        .min_by(|(j, a), (k, b)| {
-            let (taunt_a, aggro_a) = a.enemy_target_priority();
-            let (taunt_b, aggro_b) = b.enemy_target_priority();
-            (Some(*j) != source.blocker())
-                .cmp(&(Some(*k) != source.blocker()))
-                .then_with(|| {
-                    taunt_b
-                        .partial_cmp(&taunt_a)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| aggro_b.cmp(&aggro_a))
-        });
-    if let Some((j, _)) = pick {
-        helpers::hurt(battle, Some(i), j, source.attack(), DamageType::Phys);
-    }
-}

@@ -42,11 +42,13 @@ fn pulse(b: &mut Battle, shell: usize, aim: Target, p: Params) {
         .map(|(i, _)| i)
         .collect();
     for target in targets {
-        let mut hit = DamageEvent::new(None, DamageType::Phys, p.damage);
+        let mut hit = DamageEvent::classified(
+            None, DamageType::Phys, p.damage,
+            DamagePath::NotApplicable,
+            AttackType::Splash,
+        );
         hit.attribute_to(Some(aim.boss));
-        hit.attack_type = AttackType::Splash;
         hit.off_target = true;
-        hit.can_dodge = false;
         hit.ignore_select = true;
         hit.tags.extend(["enemyAbility", "helmShell"]);
         hit.on_applied(move |b, target, _| {
@@ -85,7 +87,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             pulse(b, i, aim, p);
             let mut left = p.life - 1.;
             if left > 1e-6 {
-                b.every_effect(1., false, move |b| {
+                b.schedule_periodic(Cadence::delayed(1.), None, move |b| {
                     pulse(b, i, aim, p);
                     left -= 1.;
                     left > 1e-6

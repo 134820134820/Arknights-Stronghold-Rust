@@ -30,14 +30,31 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 fn split(battle: &mut Battle, source: usize, bound: f64) {
     let actor = &battle.actors()[source];
     let ratio = actor.effective_hp_ratio();
-    // Draw the horizontal and vertical offsets
-    // independently. If the resulting position is
-    // unreachable, spawn the copy at its parent's position.
-    let (x, y) = actor.position();
-    let px = x + (battle.rng_draw() * 2. - 1.) * bound;
-    let py = y + (battle.rng_draw() * 2. - 1.) * bound;
-    let (x, y) = if battle.ground_at(px, py) { (px, py) } else { (x, y) };
-    battle.spawn_child_at(source, x, y, WaveChildSpawn { hp_ratio: Some(ratio), ..battle.walking_child() });
+    let (x, y) = battle.passable_center(source, false);
+    let options = WaveChildSpawn { hp_ratio: Some(ratio), offset: bound, ..battle.walking_child() };
+    battle.spawn_child_at(source, x, y, options);
+}
+
+fn listen(battle: &mut Battle, source: usize, ability: &EnemyAbility) {
+    let Some(&Params { threshold, bound }) = ability.config::<Params>() else {
+        return;
+    };
+    let now = battle.time();
+    let actor = battle.actor_mut(source);
+    if !actor.is_alive()
+        || actor.flag(Flag::Silence)
+        || actor.child_key().is_none()
+        || actor.content().get::<Split>().is_some()
+        || actor.effective_hp_ratio() >= threshold
+        || !can_cast_skill(actor, now, "0")
+    {
+        return;
+    }
+    actor.content_mut().insert(Split);
+    interrupt_casts(actor);
+    let cast = Cast::Clip(SPLIT_CLIP).seconds(actor);
+    begin_skill(actor, "0", 0., cast);
+    on_skill_event(battle, source, "0", cast, move |battle| split(battle, source, bound));
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
@@ -51,27 +68,6 @@ pub(super) const HOOKS: Hooks = Hooks {
     tick: Some(|battle, i, _| {
         tick_skill(battle.actor_mut(i), "0", 0.);
     }),
-    taken: Some(|battle, source, ability, _, _| {
-        let Some(&Params { threshold, bound }) = ability.config::<Params>() else {
-            return;
-        };
-        let now = battle.time();
-        let actor = battle.actor_mut(source);
-        if !actor.is_alive()
-            || actor.flag(Flag::Silence)
-            || actor.child_key().is_none()
-            || actor.content().get::<Split>().is_some()
-            || actor.effective_hp_ratio() >= threshold
-            || !can_cast_skill(actor, now, "0")
-        {
-            return;
-        }
-        actor.content_mut().insert(Split);
-        // The split interrupts a basic attack under way.
-        interrupt_casts(actor);
-        let cast = Cast::Clip(SPLIT_CLIP).seconds(actor);
-        begin_skill(actor, "0", 0., cast);
-        on_skill_event(battle, source, "0", cast, move |battle| split(battle, source, bound));
-    }),
+    spawn: Some(|battle, i, ability| install_modifier_check(battle, i, ability, listen)),
     ..Hooks::EMPTY
 };

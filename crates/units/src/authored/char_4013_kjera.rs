@@ -20,6 +20,7 @@ struct Kjera {
 struct Release {
     drones: Vec<(Option<usize>, Option<f64>)>,
     cd: f64,
+    period: f64,
     ramp: Option<(usize, f64)>,
 }
 
@@ -79,7 +80,8 @@ fn tick(b: &mut Battle, i: usize) {
             *scale = None;
         }
     }
-    rel.cd = (rel.cd - dt).max(0.);
+    let period = b.actors()[i].attack_period();
+    rel.cd = (rel.cd * reperiod(&mut rel.period, period) - dt).max(0.);
     if rel.cd <= 1e-9
         && rel.drones.iter().any(|(lock, _)| lock.is_none())
         && let Some(target) = idle_funnel_target(b, i, false)
@@ -90,7 +92,7 @@ fn tick(b: &mut Battle, i: usize) {
     }
     if rel.cd <= 1e-9 && rel.drones.iter().any(|(lock, _)| lock.is_some()) {
         let c = b.actors()[i].unit_config::<Kjera>().unwrap().clone();
-        rel.cd = b.actors()[i].attack_period();
+        rel.cd = period;
         for (index, (lock, scale)) in rel.drones.iter_mut().enumerate() {
             let Some(j) = lock.filter(|&j| b.actors()[j].alive) else {
                 continue;
@@ -104,15 +106,17 @@ fn tick(b: &mut Battle, i: usize) {
             *scale = Some(next);
             rel.ramp = None;
             let a = &b.actors()[i];
-            let mut hit = DamageEvent::new(
+            let mut hit = DamageEvent::classified(
                 Some(i),
                 DamageType::Arts,
                 a.s.atk * a.mul(simcore_engine::engine::Attr::AtkScaleMul) * next,
+                DamagePath::Ranged,
+                AttackType::Normal,
             );
             hit.is_skill = true;
             hit.tags = vec!["skill", "drone", "kjera:drone"];
-            b.deal_damage(j, hit);
             cold(b, i, j, c.chance, c.cold);
+            b.deal_damage(j, hit);
         }
     }
     // A drone hit can end the skill in the middle of this function; the release then stays cleared.
@@ -145,11 +149,9 @@ fn install_owned(b: &mut Battle, unit: usize) {
             .put(Buff::new("talent:kjera_brow", json!({"atkPct":atk})));
     });
     super::tier3::install_funnel_prune(h, unit);
-    h.on_damage_taken.on_owned(unit, 0, false, |b, j, d, _| {
-        let i = b.hook_owner().unwrap();
+    h.on_damage_hit.from_unit(unit, 0, false, |b, i, j, d| {
         let a = &b.actors()[i];
-        if d.source != Some(i)
-            || !d.is_attack
+        if !d.is_attack()
             || d.is_skill
             || d.tags
                 .iter()
@@ -173,6 +175,7 @@ fn install_owned(b: &mut Battle, unit: usize) {
         a.content_mut().get_or_default::<ActiveRelease>().0 = Some(Release {
             drones: vec![(None, None); count],
             cd: 0.,
+            period: 0.,
             ramp,
         });
     });
@@ -192,8 +195,8 @@ fn install_owned(b: &mut Battle, unit: usize) {
                 }
             }
         });
-    h.on_skill_tick.on_owned(unit, 0, false, |b, i, k| {
-        if b.hook_owner() == Some(i) && k.id == S2 {
+    h.on_skill_tick.for_unit(unit, |b, i, k| {
+        if k.id == S2 {
             tick(b, i);
         }
     });

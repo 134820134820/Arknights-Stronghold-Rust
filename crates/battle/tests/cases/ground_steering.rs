@@ -113,15 +113,15 @@ fn lower_gate_enemy_cuts_through_the_floor_tile() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn steering_acceleration_depends_on_the_level_and_the_unit_is_on_the_ground() {
+fn steering_acceleration_depends_on_the_level_for_walkers_and_flyers_alike() {
     let pack = support::pack();
     let mut spec = lower_gate("act3autochess_m04", json!([]));
     spec["enemyOverrides"]["enemy_1007_slime"]["stats"]["moveSpeed"] = json!(12);
     for (enabled, flying, expected) in [
         (true, false, 10. / 30. / 30.),
         (false, false, 100. / 30. / 30.),
-        (true, true, 6. / 30.),
-        (false, true, 6. / 30.),
+        (true, true, 10. / 30. / 30.),
+        (false, true, 100. / 30. / 30.),
     ] {
         let mut data = pack.resolve(&spec).unwrap();
         assert_eq!(data["steeringEnabled"], true);
@@ -329,8 +329,11 @@ fn short_push_inside_the_selected_tile_keeps_the_corner_target() {
             force,
             simcore_engine::engine::PushDirection::FixedFacing,
             false
-        ) > 0.
+        )
     );
+    while battle.actors()[i].is_unbalanced() {
+        support::step(&mut battle).unwrap();
+    }
     let a = &battle.actors()[i];
     assert_eq!(a.tile(), (11, 9));
     assert!(a.y < 10.75);
@@ -399,4 +402,37 @@ fn a_hovering_walker_steers_along_the_same_ground_route() {
         track
     };
     assert_eq!(track(true), track(false));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_route_with_a_random_entrance_spreads_its_enemies_for_good() {
+    let pack = support::pack();
+    let mut spec = lower_gate("act3autochess_m04", json!([]));
+    spec["routes"][0]["end"] = json!([9, 5]);
+    spec["routes"][0]["spawnRandom"] = json!([0.3, 0.1]);
+    spec["spawns"][0]["count"] = json!(8);
+    spec["spawns"][0]["interval"] = json!(0);
+    let mut data = pack.resolve(&spec).unwrap();
+    data["effect"] = pack.effects().clone();
+    data["wave"]["enemy_1007_slime"]["motion"] = json!("FLY");
+    let mut battle = support::build(&spec, &data).unwrap();
+    let rows = |battle: &Battle| -> Vec<(f64, f64)> {
+        battle.actors().iter().filter(|a| a.is_enemy() && a.is_alive()).map(|a| (a.x, a.y)).collect()
+    };
+    while rows(&battle).len() < 8 {
+        support::step(&mut battle).unwrap();
+    }
+    let first = rows(&battle);
+    let (x0, y0) = (first.iter().map(|p| p.0).sum::<f64>() / 8., 9.);
+    assert!(first.iter().all(|&(x, y)| (x - x0).abs() < 0.65 && (y - y0).abs() <= 0.1 + 1e-9), "{first:?}");
+    assert!(first.iter().any(|p| (p.1 - y0).abs() > 0.02), "{first:?}");
+    for _ in 0..60 {
+        support::step(&mut battle).unwrap();
+    }
+    let later = rows(&battle);
+    assert_eq!(later.len(), 8);
+    for (a, z) in first.iter().zip(&later) {
+        assert!(z.0 < a.0 && (z.1 - a.1).abs() < 0.02, "{a:?} {z:?}");
+    }
 }

@@ -15,9 +15,7 @@ struct Device {
 }
 #[derive(Debug, Default)]
 struct Charge {
-    until: f64,
-    remaining: i32,
-    patient: Option<usize>,
+    layers: i32,
 }
 const ID: &str = "token_10018_robrta_mach";
 
@@ -85,81 +83,70 @@ pub(super) fn configure(
     Ok(())
 }
 
-fn give(b: &mut Battle, i: usize, j: usize, c: Device) {
-    let a = &b.actors()[j];
-    if !a.alive
-        || !(a.is_operator() || a.is_summon())
-        || a.key() == ID
-        || !b.battlefield().terrain_low(a.tile())
-    {
-        return;
-    }
-    let Some(state) = b.actors()[i].content.get::<Charge>() else {
-        return;
+/// The device covers the melee tile ahead. Successive occupants share its remaining shield charges.
+fn aura(b: &mut Battle, i: usize, c: Device) {
+    let layers = b.actors()[i].content().get::<Charge>().map_or(0, |s| s.layers);
+    let front = b.tiles_in_grid(i, &[[0, 1]]).next().filter(|&p| b.battlefield().can_stand(p));
+    let on = b.actors()[i].alive;
+    let stands = |b: &Battle, j: usize| {
+        let a = &b.actors()[j];
+        on && a.alive
+            && !a.hidden
+            && (a.is_operator() || a.is_summon())
+            && !a.is_device()
+            && a.key() != ID
+            && Some(a.tile()) == front
     };
-    let left = state.until - b.time();
-    if left <= 0. {
-        return;
+    let all = 0..b.actors().len();
+    if c.def > 0. {
+        b.lease_strongest(all.clone(), "robrta:def", i, c.def, stands, |_, _| json!({"defPct":c.def}));
     }
     let key = format!("robrta:shield:{}", i + 1);
-    let pool = state.remaining;
-    if c.def > 0. {
-        b.apply_strongest(j, "robrta:def", left, c.def, json!({"defPct":c.def}), Some(i));
+    for j in all {
+        let want = layers > 0 && stands(b, j);
+        let held = b.actors()[j].buffs().iter().any(|f| f.key == key);
+        if want && !held {
+            let mut v = Buff::new(&key, Value::Null);
+            v.shield = layers;
+            v.injury.priority = 1000;
+            v.injury.observe = Some(track_shield);
+            v.source = Some(i);
+            b.actor_mut(j).put(v);
+        } else if held && !want {
+            b.actor_mut(j).remove(&key);
+        }
     }
-    if pool > 0 {
-        let mut v = Buff::new(&key, Value::Null);
-        v.shield = pool;
-        v.left = left;
-        v.injury.priority = 1000;
-        v.injury.observe = Some(track_shield);
-        v.source = Some(i);
-        b.actor_mut(j).put(v);
-    }
-    let s = b.actor_mut(i).content_mut().get_or_default::<Charge>();
-    s.remaining = pool;
-    s.patient = (pool > 0).then_some(j);
 }
 
-fn track_shield(b: &mut Battle, patient: usize, buff: &Buff, _: &DamageEvent, _: f64, _: bool) {
+fn track_shield(b: &mut Battle, bearer: usize, buff: &Buff, _: &DamageEvent, _: f64, _: bool) {
     let device = buff.source.unwrap();
-    // The device remembers what is left of its last shield even after the bearer loses the buff.
-    if let Some(charge) = b.actor_mut(device).content_mut().get_mut::<Charge>()
-        && charge.patient == Some(patient)
-    {
-        charge.remaining = buff.shield;
-    }
+    b.actor_mut(device).content_mut().get_or_default::<Charge>().layers = buff.shield;
     if buff.shield == 0 {
-        b.actor_mut(patient).remove(&buff.key);
+        b.actor_mut(bearer).remove(&buff.key);
     }
 }
 
 fn install_device(b: &mut Battle, unit: usize) {
+    let c = *b.actors()[unit].unit_config::<Device>().unwrap();
     b.hooks_mut().on_deploy.on_owned(unit, 0, false, |b, deployed, _| {
-        let unit = b.hook_owner().unwrap();
-        let c = *b.actors()[unit].unit_config::<Device>().unwrap();
-        let front = b.tiles_in_grid(unit, &[[0, 1]]).next();
-        if deployed == unit {
-            if c.life > 0. {
-                let until = b.time() + c.life;
-                b.actor_mut(unit).content_mut().insert(Charge {
-                    until,
-                    remaining: c.pool,
-                    patient: None,
-                });
-                if let Some(target) = front.and_then(|tile| b.ally_occupying_tile(tile)) {
-                    give(b, unit, target, c);
-                }
-            }
-        } else if b.actors()[unit].alive && front == Some(b.actors()[deployed].tile()) {
-            give(b, unit, deployed, c);
+        if b.hook_owner() == Some(deployed) {
+            let c = *b.actors()[deployed].unit_config::<Device>().unwrap();
+            b.actor_mut(deployed).content_mut().insert(Charge { layers: c.pool });
+            b.start_token_countdown(deployed, c.life);
         }
     });
+    b.hold_aura_on(unit, Watch::ANYONE, move |b| aura(b, unit, c));
 }
 
 pub(super) fn install(h: &mut Hooks) {
     h.install_unit.on(0, false, |b, i| {
         if let Some(c) = b.actors()[i].unit_config::<Owner>() {
-            b.set_device_stock(i, c.cap, c.cap);
+            b.set_device_stock(i, c.cap, 0.);
+        }
+    });
+    h.on_deploy.on(0, false, |b, i, _| {
+        if let Some(c) = b.actors()[i].unit_config::<Owner>() {
+            b.recharge_devices(i, c.cap);
         }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {
@@ -176,17 +163,9 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_death.on(-10, false, |b, i| {
         if let Some(c) = b.actors()[i].unit_config::<Device>() {
-            let delay = c.delay;
-            // Both aura effects go with this device, even if its shields ran out.
-            let shield = format!("robrta:shield:{}", i + 1);
-            for j in 0..b.actors().len() {
-                if b.actors()[j].is_enemy() {
-                    continue;
-                }
-                b.actor_mut(j).remove(&shield);
-                b.withdraw_strongest(j, "robrta:def", i);
-            }
-            b.return_stocked_device(i, delay, RedeployCost::Base)
+            let c = *c;
+            aura(b, i, c);
+            b.return_stocked_device(i, c.delay, RedeployCost::Base)
         }
     });
 }

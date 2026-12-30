@@ -78,12 +78,12 @@ fn confinement_changes_before_damage_frame() {
     );
     assert_eq!(liberty_mods(ability)["atkPct"], 0.5);
     let mut state = ConfinementState::default();
-    assert_eq!(state.before_attack(ability), ConfinementTurn::Unchanged);
-    assert_eq!(state.before_attack(ability), ConfinementTurn::Warning);
-    assert_eq!(state.before_attack(ability), ConfinementTurn::Liberate);
+    assert_eq!(state.attack_begins(ability, false), ConfinementTurn::Unchanged);
+    assert_eq!(state.attack_begins(ability, false), ConfinementTurn::Warning);
+    assert_eq!(state.attack_begins(ability, false), ConfinementTurn::Liberate);
     assert!(state.liberate());
     assert!(!state.liberate());
-    assert_eq!(state.before_attack(ability), ConfinementTurn::Unchanged);
+    assert_eq!(state.attack_begins(ability, false), ConfinementTurn::Unchanged);
 }
 
 #[test]

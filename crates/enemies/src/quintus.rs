@@ -1,7 +1,5 @@
 use super::helpers::{bound_leader, by_defense, elem, hurt};
 use super::*;
-use simcore_engine::engine::{AttackPath, DamageEvent, StatusEvent};
-use simcore_model::math::hypot;
 
 type Tile = (i32, i32);
 
@@ -10,12 +8,6 @@ const ROCKFALL_DELAY: f64 = 1.;
 /// The damage comes once, this long after the attack put it on its target.
 const ATTACK_DELAY: f64 = 0.4;
 const ROCKFALL_TARGETS: [usize; 3] = [2, 4, 8];
-const TENTACLE_RADIUS: f64 = 1.;
-/// From the tentacle's coming to its first strike.
-const TENTACLE_GROW: f64 = 14.;
-const TENTACLE_ATTACK: f64 = 150.;
-const TENTACLE_STRIKES: usize = 5;
-/// Counted from the cast's start, whatever becomes of the cast.
 const DOOM_DELAY: f64 = 4.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,7 +60,7 @@ struct Skill {
     scale: f64,
     element: f64,
     branch: String,
-    /// The season prefabKey.
+    /// The skill key in the season data.
     name: &'static str,
 }
 
@@ -166,16 +158,23 @@ fn grow(actor: &mut Actor, p: &Params, now: f64) {
     switch_mode(actor, stage);
 }
 
-// Tidewater hits every ally on the map with arts damage and neural element.
-fn tidewater(b: &mut Battle, i: usize, skill: &Skill) {
+fn tidewater(b: &mut Battle, i: usize, skill: &Skill, event: f64) {
     let targets: Vec<_> = (0..b.actors().len())
         .filter(|&j| b.enemy_area_selectable(i, j))
+        .map(|j| (j, b.actors()[j].deployment()))
         .collect();
-    for j in targets {
-        let atk = b.actors()[i].attack();
-        hurt(b, Some(i), j, atk * skill.scale, DamageType::Arts);
-        elem(b, i, j, b.actors()[i].attack() * skill.element, "neural");
-    }
+    let (scale, element) = (skill.scale, skill.element);
+    on_skill_event(b, i, skill.name, event, move |b| {
+        for (j, deployment) in targets {
+            let a = &b.actors()[j];
+            if !a.is_alive() || a.deployment() != deployment {
+                continue;
+            }
+            let atk = b.actors()[i].attack();
+            hurt(b, Some(i), j, atk * scale, DamageType::Arts, DamagePath::Melee, AttackType::Normal);
+            elem(b, i, j, b.actors()[i].attack() * element, "neural");
+        }
+    });
 }
 
 fn rockfall(b: &mut Battle, i: usize, skill: &Skill, event: f64) {
@@ -205,65 +204,13 @@ fn rockfall(b: &mut Battle, i: usize, skill: &Skill, event: f64) {
                         target,
                         b.actors()[i].attack() * scale,
                         DamageType::Phys,
+                        DamagePath::Ranged,
+                        AttackType::Normal,
                     );
                 }
             });
         }
     });
-}
-
-// Without preset spots, a tentacle rises on the tile of a random targetable ally.
-fn summon_tentacle(b: &mut Battle, i: usize, mut spots: Vec<Tile>) {
-    if spots.is_empty() {
-        let options: Vec<_> = (0..b.actors().len())
-            .filter(|&j| b.enemy_can_target(i, j, true))
-            .collect();
-        if !options.is_empty() {
-            let j = options[(b.rng_draw() * options.len() as f64) as usize];
-            spots.push(b.actors()[j].tile());
-        }
-    }
-    for (r, c) in spots {
-        let (x, y) = (f64::from(c), f64::from(r));
-        let distance = move |a: &Actor| hypot(a.x - x, a.y - y);
-        // Each strike on this tile shares the lock from the previous strike.
-        let selected = std::rc::Rc::new(std::cell::Cell::new(None::<usize>));
-        for k in 0..TENTACLE_STRIKES {
-            let selected = selected.clone();
-            b.after_effect(TENTACLE_GROW + k as f64, false, move |b| {
-                if !b.actors()[i].is_alive() {
-                    return;
-                }
-                let target = selected
-                    .get()
-                    .filter(|&j: &usize| {
-                        let a = &b.actors()[j];
-                        a.is_alive() && !a.is_hidden() && distance(a) <= TENTACLE_RADIUS + 1e-9
-                    })
-                    .or_else(|| {
-                        (0..b.actors().len())
-                            .filter(|&j| {
-                                b.enemy_can_target(i, j, true)
-                                    && b.actors()[j].body_near(x, y, TENTACLE_RADIUS)
-                            })
-                            .min_by(|&a, &b_idx| {
-                                let actors = b.actors();
-                                distance(&actors[a])
-                                    .total_cmp(&distance(&actors[b_idx]))
-                                    .then(actors[a].deployment().cmp(&actors[b_idx].deployment()))
-                            })
-                    });
-                selected.set(target);
-                if let Some(target) = target {
-                    hurt(b, Some(i), target, TENTACLE_ATTACK, DamageType::Phys);
-                    elem(b, i, target, TENTACLE_ATTACK, "neural");
-                    let mut status = StatusEvent::new(Status::Stun, 1.);
-                    status.resist_applied = true;
-                    b.apply_status(Some(i), target, status);
-                }
-            });
-        }
-    }
 }
 
 fn doom(b: &mut Battle, i: usize, amount: f64) {
@@ -288,7 +235,7 @@ fn attack_turn(b: &mut Battle, i: usize, p: &Params, own_only: bool) -> Option<f
         if skill.stage != state.stage
             || !skill_timer_out(actor, skill.name, skill.initial)
             || (own_only && !skill.kind.own())
-            || (!phases.is_empty() && state.tent >= phases.len())
+            || (skill.kind == Kind::Tentacle && state.tent >= phases.len())
             || !can_cast_skill(actor, b.time(), skill.name)
         {
             continue;
@@ -311,7 +258,7 @@ fn attack_turn(b: &mut Battle, i: usize, p: &Params, own_only: bool) -> Option<f
     let (seconds, event) = (cast.seconds(&b.actors()[i]), cast.at(&b.actors()[i], event));
     begin_skill_cast(b.actor_mut(i), skill.name, skill.cooldown, seconds, skill.kind.own());
     match skill.kind {
-        Kind::Tide => on_skill_event(b, i, skill.name, event, move |b| tidewater(b, i, &skill)),
+        Kind::Tide => tidewater(b, i, &skill, event),
         Kind::Rockfall => rockfall(b, i, &skill, event),
         Kind::Tentacle => on_skill_event(b, i, skill.name, event, move |b| {
             let Some(state) = b.actor_mut(i).content_mut().get_mut::<Quintus>() else {
@@ -319,7 +266,9 @@ fn attack_turn(b: &mut Battle, i: usize, p: &Params, own_only: bool) -> Option<f
             };
             let spots = state.devices[slot].get(state.tent).cloned().unwrap_or_default();
             state.tent += 1;
-            summon_tentacle(b, i, spots);
+            for spot in spots {
+                super::dstnta::place(b, spot);
+            }
         }),
         Kind::Doom => doom(b, i, skill.scale),
     }
@@ -364,28 +313,31 @@ pub(super) const HOOKS: Hooks = Hooks {
             .map_or(0., |def| def.range_radius);
         let candidates = b.enemy_skill_targets(i, if range > 0. { range } else { 99. });
         if !candidates.is_empty() {
-            *targets = by_defense(b, i, candidates).into_iter().take(2).collect();
+            let mut order = by_defense(b, i, candidates);
+            let taunt = |j: usize| b.actors()[j].enemy_target_priority().0;
+            order.sort_by(|&p, &q| taunt(q).total_cmp(&taunt(p)));
+            order.truncate(2);
+            *targets = order;
         }
     }),
     prepare_strike: Some(|_, _, _, _, profile| profile.defer_hit = true),
-    after_attack: Some(|b, i, _, targets| {
-        let volley = b.actors()[i].attack_count();
+    after_attack: Some(|b, i, ability, targets, volley| {
+        let neural = ability.config::<Params>().map_or(0., |p| p.neural);
         for &(target, deployment) in targets {
             b.after_effect(ATTACK_DELAY, false, move |b| {
                 let a = &b.actors()[target];
                 if b.actors()[i].is_alive() && a.is_alive() && a.deployment() == deployment {
-                    let mut hit = DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack());
-                    hit.is_attack = true;
-                    hit.path = Some(AttackPath::Ranged);
-                    hit.source_attack = Some(volley);
+                    let hit = volley.damage(
+                        DamageType::Phys, b.actors()[i].attack(),
+                        DamagePath::Ranged,
+                        AttackType::Normal,
+                    );
                     b.deal_damage(target, hit);
+                    if neural > 0. && b.actors()[target].is_alive() {
+                        elem(b, i, target, b.actors()[i].attack() * neural, "neural");
+                    }
                 }
             });
-        }
-    }),
-    dealt: Some(|b, i, target, ability, _, _| {
-        if let Some(p) = ability.config::<Params>() {
-            elem(b, i, target, b.actors()[i].attack() * p.neural, "neural");
         }
     }),
     attack_turn: Some(|b, i, ability, own| attack_turn(b, i, ability.config::<Params>()?, own)),

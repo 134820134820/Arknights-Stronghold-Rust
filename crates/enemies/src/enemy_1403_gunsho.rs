@@ -10,8 +10,8 @@ fn bolt(b: &mut Battle, source: usize, dx: f64, dy: f64) {
     // The bolt flies straight at five tiles per second for
     // up to ten seconds. Every 0.03 s it checks for an ally
     // within 0.3 tiles. The first contact consumes the bolt
-    // and deals physical damage equal to its launch ATK.
-    let amount = b.actors()[source].attack();
+    // and deals physical damage equal to the ATK.
+    let shot = b.payload(source);
     b.enemy_line_projectile(
         source,
         (dx, dy),
@@ -19,7 +19,7 @@ fn bolt(b: &mut Battle, source: usize, dx: f64, dy: f64) {
         BOLT_LIFE,
         HIT_RADIUS,
         move |b, j, _, _| {
-            super::helpers::projectile_hit(b, source, j, amount, DamageType::Phys);
+            super::helpers::missile(b, shot, j, 1., DamageType::Phys);
             // A bolt stops as soon as
             // it hits its first target.
             true

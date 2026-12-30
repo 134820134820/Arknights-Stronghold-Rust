@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use simcore_engine::engine::{
-    Actor, AttackPath, Battle, Buff, CLIP_FRAME, DamageEvent, DeathReason, EnemyAttackProfile,
-    Flag, Grant, WaveChildSpawn, WaveRegistry, WaveSchedule, WaveTimer, cast_turns,
+    Actor, AttackCast, AttackType, Battle, Beat, Buff, Cadence, CLIP_FRAME, DamageEvent, DamagePath, DeathReason, EnemyAttackProfile,
+    First, Flag, Grant, Landing, Schedule, WaveChildSpawn, WaveRegistry, WaveSchedule, WaveTimer, cast_turns,
     hooks::{ON_CHANGE, Watch},
 };
 use simcore_model::{
@@ -14,7 +14,7 @@ type BattleHook = fn(&mut Battle, usize, &EnemyAbility);
 type WaveDeath = fn(&mut Battle, usize, &EnemyAbility, Option<usize>);
 type ActorHook = fn(&mut Actor, &EnemyAbility);
 type DamageHook = fn(&mut Battle, usize, usize, &EnemyAbility);
-type AfterAttack = fn(&mut Battle, usize, &EnemyAbility, &[(usize, u32)]);
+type AfterAttack = fn(&mut Battle, usize, &EnemyAbility, &[(usize, u32)], AttackCast);
 type HitEvent = fn(&mut Battle, usize, usize, &EnemyAbility, &mut DamageEvent);
 
 struct Hooks {
@@ -28,6 +28,7 @@ struct Hooks {
     companion_death: Option<simcore_engine::engine::CompanionDeath>,
     blocked: Option<DamageHook>,
     status_applied: Option<fn(&mut Battle, usize, &EnemyAbility, Status)>,
+    attack_begins: Option<BattleHook>,
     before_attack: Option<BattleHook>,
     /// The attack's own selector, run as the attack begins.
     lock_targets: Option<fn(&mut Battle, usize, &EnemyAbility, &mut Vec<usize>)>,
@@ -42,8 +43,12 @@ struct Hooks {
         ),
     >,
     attack_turn: Option<fn(&mut Battle, usize, &EnemyAbility, bool) -> Option<f64>>,
+    /// What the attack puts on its target before it deals the damage, whether or not that is dodged.
+    attached: Option<fn(&mut Battle, usize, usize, &EnemyAbility)>,
     dealt: Option<fn(&mut Battle, usize, usize, &EnemyAbility, &DamageEvent, f64)>,
     taken: Option<fn(&mut Battle, usize, &EnemyAbility, &DamageEvent, f64)>,
+    splash: Option<fn(&mut Battle, Landing, DamageType, &EnemyAbility)>,
+    on_landing: Option<fn(&mut Battle, Landing, DamageType, &EnemyAbility)>,
     attack_profile: Option<fn(&Actor, &EnemyAbility) -> EnemyAttackProfile>,
     after_attack: Option<AfterAttack>,
     buff_tick: Option<fn(&mut Battle, usize, &EnemyAbility, &str)>,
@@ -65,12 +70,16 @@ impl Hooks {
         companion_death: None,
         blocked: None,
         status_applied: None,
+        attack_begins: None,
         before_attack: None,
         lock_targets: None,
         prepare_strike: None,
         attack_turn: None,
+        attached: None,
         dealt: None,
         taken: None,
+        splash: None,
+        on_landing: None,
         attack_profile: None,
         after_attack: None,
         buff_tick: None,
@@ -115,9 +124,11 @@ fn install_status_rejection(
 // Damage that skips hit events changes HP without running it.
 fn install_modifier_check(b: &mut Battle, i: usize, ability: &EnemyAbility, check: BattleHook) {
     let ability = ability.clone();
-    b.hooks_mut()
-        .on_modifier_applied
-        .on_owned(i, 0, false, move |b, _, _, target, _, _| {
+    b.hooks_mut().on_modifier_applied.to_unit(
+        i,
+        0,
+        false,
+        move |b, _, _, target, _, _| {
             if target == i {
                 check(b, i, &ability);
             }
@@ -258,11 +269,6 @@ fn hooks(ability: &EnemyAbility) -> &'static Hooks {
 
 pub const REGISTRY: WaveRegistry = WaveRegistry {
     read_ability,
-    incoming: |b, i, a, d| {
-        if let Some(f) = hooks(a).incoming {
-            f(b, i, a, d);
-        }
-    },
     spawn: |battle, i, ability| {
         if let Some(run) = hooks(ability).spawn {
             run(battle, i, ability);
@@ -271,10 +277,17 @@ pub const REGISTRY: WaveRegistry = WaveRegistry {
     schedule: |key, ability| {
         let kit = hooks(ability);
         WaveSchedule {
+            hit_out: kit.hit_out,
+            dealt: kit.dealt,
+            attached: kit.attached,
+            incoming: kit.incoming,
+            taken: kit.taken,
             before_tick: kit.before_tick,
             tick: kit.tick,
             tick_hidden: kit.tick_hidden,
             attack_turn: kit.attack_turn,
+            splash: kit.splash,
+            on_landing: kit.on_landing,
             attack_profile: kit.attack_profile,
             empty_attack: skill_turn::empty_attack(key),
         }
@@ -283,16 +296,6 @@ pub const REGISTRY: WaveRegistry = WaveRegistry {
     death: |b, i, ability, killer| {
         if let Some(run) = hooks(ability).death {
             run(b, i, ability, killer);
-        }
-    },
-    taken: |b, i, ability, event, amount| {
-        if let Some(run) = hooks(ability).taken {
-            run(b, i, ability, event, amount);
-        }
-    },
-    dealt: |b, i, j, ability, event, amount| {
-        if let Some(run) = hooks(ability).dealt {
-            run(b, i, j, ability, event, amount);
         }
     },
     status_applied: |battle, i, ability, status| {
@@ -310,6 +313,11 @@ pub const REGISTRY: WaveRegistry = WaveRegistry {
             run(b, i, ability, targets);
         }
     },
+    attack_begins: |b, i, ability| {
+        if let Some(run) = hooks(ability).attack_begins {
+            run(b, i, ability);
+        }
+    },
     before_attack: |b, i, ability, targets, profile| {
         if let Some(run) = hooks(ability).prepare_strike {
             run(b, i, ability, targets, profile);
@@ -318,10 +326,10 @@ pub const REGISTRY: WaveRegistry = WaveRegistry {
             run(b, i, ability);
         }
     },
-    after_attack: |b, i, ability, target| {
+    after_attack: |b, i, ability, target, cast| {
         hooks(ability)
             .after_attack
-            .map_or((), |run| run(b, i, ability, target))
+            .map_or((), |run| run(b, i, ability, target, cast))
     },
     has_buff_callbacks: |a| hooks(a).buff_tick.is_some() || hooks(a).buff_expired.is_some(),
     buff_tick: |b, i, a, key| {
@@ -334,11 +342,6 @@ pub const REGISTRY: WaveRegistry = WaveRegistry {
             f(b, i, a, key);
         }
     },
-    hit_out: |b, i, j, ability, event| {
-        if let Some(run) = hooks(ability).hit_out {
-            run(b, i, j, ability, event);
-        }
-    },
     prevent_death: |b, i, ability| {
         hooks(ability)
             .prevent_death
@@ -347,20 +350,6 @@ pub const REGISTRY: WaveRegistry = WaveRegistry {
     requires_child: |ability| hooks(ability).requires_child,
     supports_child: |ability| hooks(ability).supports_child,
 };
-
-#[derive(Debug, Default)]
-struct PulseElapsed(f64);
-
-fn half_second_pulse(source: &mut Actor) -> bool {
-    let dt = source.dt();
-    let elapsed = &mut source.content_mut().get_or_default::<PulseElapsed>().0;
-    *elapsed += dt;
-    if *elapsed < 0.5 - 1e-9 {
-        return false;
-    }
-    *elapsed -= 0.5;
-    true
-}
 
 fn start_rebirth(
     battle: &mut Battle,
@@ -385,9 +374,20 @@ fn start_rebirth(
     }
 }
 
-/// Target selection radius of an enemy skill: the skill's `range_radius`, or else the enemy's own range
-/// radius, multiplied by `origin` when the range is `scaleble`. Targets count by their body (circle
-/// overlap).
+const REBIRTH: f64 = 1.;
+const REBORN: &str = "ab:reborn";
+
+/// During rebirth the enemy stays in place, invulnerable and unblockable.
+fn enter_rebirth(battle: &mut Battle, i: usize) {
+    let mut reborn = Buff::new(REBORN, Value::Null);
+    reborn.flags = json!({"invulnerable":true,"untargetable":true,"unblockable":true,"noMove":true,"noDisplace":true});
+    reborn.left = REBIRTH;
+    battle.actor_mut(i).put(reborn);
+    battle.release(i);
+    battle.actor_mut(i).clear_route();
+}
+
+/// Use the skill radius or the mode radius, scaled by `origin` for scalable ranges. Body overlap counts.
 fn skill_select_radius(skill: &Value, actor: &Actor, origin: f64, scaleble: bool) -> f64 {
     let range = || {
         actor
@@ -469,8 +469,8 @@ struct SkillCast {
     /// Some: the main attack's cooldown restarts when the cast ends. The value tells whether that reset
     /// waits for the first period.
     reset_main: Option<bool>,
-    unbalance_until: f64,
-    /// When the enemy's latest palsy interruption ends, as of the cast's start: a later one interrupts the cast.
+    /// The enemy's balance_losses as the cast began.
+    balance_losses: u32,
     palsying_until: f64,
     stun_immune: bool,
 }
@@ -488,29 +488,18 @@ impl SkillCast {
         !a.is_alive()
             || a.is_hidden()
             || stunned
-            || a.unbalance_until() > self.unbalance_until + 1e-9
+            || a.balance_losses() != self.balance_losses
             || a.palsying_until() > self.palsying_until + 1e-9
     }
 }
 
 // Position after the last movement, used to detect displacement; portal transitions do not count.
 #[derive(Debug, Default)]
-struct PreviousPosition(Option<(f64, f64, bool)>);
+struct Recoveries(u32);
 
-fn displaced(actor: &mut Actor) -> Option<(f64, f64, f64)> {
-    let (x, y) = actor.position();
-    let hidden = actor.is_hidden();
-    let (px, py, was_hidden) = actor
-        .content_mut()
-        .get_or_default::<PreviousPosition>()
-        .0
-        .replace((x, y, hidden))?;
-    let (dx, dy) = (x - px, y - py);
-    let distance = simcore_model::math::hypot(dx, dy);
-    (!hidden
-        && !was_hidden
-        && distance - (actor.movement_speed() * 0.5 * actor.dt() * 1.5 + 0.001) > 0.05)
-        .then_some((dx, dy, distance))
+fn recovered(actor: &mut Actor) -> bool {
+    let recoveries = actor.balance_recoveries();
+    std::mem::replace(&mut actor.content_mut().get_or_default::<Recoveries>().0, recoveries) != recoveries
 }
 
 mod blink_state;

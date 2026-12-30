@@ -1,6 +1,7 @@
 // 令 and her summons.
 use super::*;
 use serde_json::json;
+use simcore_model::projectile_flight::flight;
 use simcore_engine::engine::{Battle, Buff, DamageEvent, DeathReason, SpGainOptions, SpSource};
 
 pub(super) const SKILLS: &[&str] = &["skchr_ling_1", "skchr_ling_2", "skchr_ling_3"];
@@ -188,6 +189,7 @@ fn evolve(b: &mut Battle, j: usize) {
     let buff = Buff::new(ADVANCED, s.advanced.clone());
     b.actor_mut(j).put(buff);
     b.actor_mut(j).set_full();
+    b.switch_attack_mode(j, 2);
 }
 
 fn withdraw(b: &mut Battle, j: usize, counts: bool) {
@@ -226,39 +228,38 @@ fn sync_strike(b: &mut Battle, j: usize, n: usize) {
     let Some(soul) = a.unit_config::<Soul>() else {
         return;
     };
-    let from = a.position();
-    let (amount, span) = (a.attack() * soul.scale, soul.bind);
-    let projectile = a
-        .unit_content()
-        .is_some_and(|u| u.profile.attack == "ranged");
-    let targets = acquire_candidates(b, j, None);
-    // Interrupt the summon's current wind-up and restart its attack interval.
+    let (scale, span, seq) = (soul.scale, soul.bind, a.deployment());
+    let mut targets = acquire_candidates(b, j, None);
+    targets.truncate(n);
+    let locked = b.snapshot_targets(j, &targets);
     b.interrupt_attack(j);
-    let strike = move |b: &mut Battle, e: usize| {
-        if !b.actors()[e].alive {
+    b.after_effect(0.5, false, move |b| {
+        let a = &b.actors()[j];
+        if !a.is_alive() || a.deployment() != seq || a.cannot_use_abilities() {
             return;
         }
-        let mut hit = DamageEvent::new(Some(j), DamageType::Arts, amount);
-        hit.is_skill = true;
-        hit.tags.extend(["skill", "ling:s2"]);
-        b.deal_damage(e, hit);
-        if span > 0. {
-            b.status(j, e, Status::Bind, span);
-        }
-    };
-    for e in targets.into_iter().take(n) {
-        if projectile {
-            if let Some(speed) = Projectile::Bolt.speed() {
-                b.projectile_from(j, from, e, speed, false, move |b, target, _, _| {
-                    if let Some(target) = target {
-                        strike(b, target);
-                    }
-                });
+        let from = a.position();
+        let speed = flight("projectile_chr_ling_soul2_2").speed;
+        for t in locked.targets {
+            let e = t.actor;
+            if !b.actors()[e].alive || b.actors()[e].deployment() != t.deployment {
+                continue;
             }
-        } else {
-            strike(b, e);
+            let shot = b.payload(j);
+            shot.fly_from(b, from, e, speed, false, move |b, target, _, _| {
+                let Some(e) = target else { return };
+                if span > 0. {
+                    shot.status(b, e, Status::Bind, span);
+                }
+                let mut hit = shot.hit(
+                    b, DamageType::Arts, shot.attack(b) * scale, DamagePath::Ranged, AttackType::Normal,
+                );
+                hit.is_skill = true;
+                hit.tags.extend(["skill", "ling:s2"]);
+                b.deal_damage(e, hit);
+            });
         }
-    }
+    });
 }
 
 pub(super) fn install(h: &mut Hooks) {
@@ -326,7 +327,13 @@ pub(super) fn install(h: &mut Hooks) {
             .insert(AbsorbedOrRecalled(false));
         b.wait_for_summon_deck(j, c.limit);
         if counts && b.actors()[i].alive {
-            b.gain_skill_points(i, c.death_sp, SpSource::Talent, SpGainOptions::default());
+            let seq = b.actors()[i].deployment();
+            let sp = c.death_sp;
+            b.after_effect(0.1, false, move |b| {
+                if b.actors()[i].is_alive() && b.actors()[i].deployment() == seq {
+                    b.gain_skill_points(i, sp, SpSource::Talent, SpGainOptions::default());
+                }
+            });
             if c.death_atk != 0. {
                 let mut f = b.actors()[i]
                     .buffs()
@@ -343,10 +350,10 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_damage_hit.on(50, false, |b, _, hit| {
+    h.on_damage_hit.from_kit::<Soul>(50, false, |b, _, hit| {
         let Some(j) = hit.source else { return };
         let a = &b.actors()[j];
-        if a.unit_config::<Soul>().is_none() || !hit.is_attack || hit.kind == DamageType::Element {
+        if a.unit_config::<Soul>().is_none() || !hit.is_attack() || hit.kind == DamageType::Element {
             return;
         }
         if advanced(b, j)
@@ -405,7 +412,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_main_attack_hit.on(0, false, |b, i, j, hit| {
+    h.on_attack_buffs.on(0, false, |b, i, j, hit| {
         let Some(c) = b.actors()[i].unit_config::<Ling>().copied() else {
             return;
         };
@@ -443,11 +450,13 @@ fn soul_tick(b: &mut Battle, j: usize, now: f64) -> f64 {
             continue;
         }
         let amount = b.actors()[i].attack() * c.scale;
-        let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
-        hit.attack_type = simcore_engine::engine::AttackType::Splash;
+        let mut hit = DamageEvent::classified(
+            Some(i), DamageType::Arts, amount,
+            DamagePath::NotApplicable,
+            AttackType::Splash,
+        );
         hit.off_target = true;
         hit.is_skill = true;
-        hit.can_dodge = false;
         hit.tags.extend(["skill", "ling:s3"]);
         b.deal_damage(e, hit);
     }

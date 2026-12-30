@@ -90,10 +90,10 @@ pub(super) fn install(h: &mut Hooks) {
             b.pay_nonlethal_hp_cost(i, a.hp() * c.loss);
         }
     });
-    h.on_damage_hit.on(0, false, |b, j, hit| {
+    h.on_damage_hit.from_kit::<Utage>(0, false, |b, j, hit| {
         if let Some(i) = hit
             .source
-            .filter(|_| hit.is_attack && hit.kind == DamageType::Phys)
+            .filter(|_| hit.is_attack() && hit.kind == DamageType::Phys)
             && b.actors()[j].is_enemy()
         {
             let a = &b.actors()[i];

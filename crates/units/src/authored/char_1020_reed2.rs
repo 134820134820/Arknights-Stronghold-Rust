@@ -1,3 +1,4 @@
+use simcore_engine::engine::{Cadence, First};
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
@@ -9,6 +10,7 @@ const S2: &str = "skchr_reed2_2";
 const S3: &str = "skchr_reed2_3";
 pub(super) const SKILLS: &[&str] = &[QUICK, S2, S3];
 const SCORCH: &str = "reed2:scorch";
+const DIFFUSE: &str = "reed2:diffuse";
 
 #[derive(Clone, Copy, Debug)]
 struct Reed {
@@ -31,9 +33,13 @@ struct Reed {
 
 #[derive(Debug, Default)]
 struct ReedState {
-    elapsed: f64,
     carriers: Vec<Fireballs>,
 }
+
+const BURST_DELAY: f64 = 0.1;
+
+#[derive(Debug, Default)]
+struct BurstRound(u32);
 
 #[derive(Debug)]
 struct Fireballs {
@@ -87,6 +93,9 @@ pub(super) fn configure(
     };
     let prob = n(t0, "prob", 0.);
     unit.install_owned_hooks = Some(install_owned);
+    if skill.id == S3 {
+        unit.skill_attachment = Some(diffuse);
+    }
     unit.kit_config = Some(std::sync::Arc::new(Reed {
         prob,
         skill_prob: n(bb, "talent@prob", prob),
@@ -111,32 +120,82 @@ fn live(a: &Actor) -> bool {
     a.alive && !a.hidden
 }
 
-fn scorch(b: &mut Battle, i: usize, j: usize, c: Reed) {
-    if !b.actors()[j].alive {
+/// A stronger mark replaces the current one. Other applications extend its duration.
+fn mark(b: &mut Battle, i: usize, j: usize, key: &str, duration: f64, c: Reed) {
+    let source = match holder(b, j, key) {
+        Some(source) if !outranks(b, i, source, key) => source,
+        _ => {
+            clear_mark(b, j, key);
+            i
+        }
+    };
+    let mods = if c.scorch_atk != 0. { json!({"atkPct": c.scorch_atk}) } else { Value::Null };
+    let mut buff = Buff::new(key, mods);
+    buff.source = Some(source);
+
+    buff.left = duration;
+    b.actor_mut(j).put_or_extend(buff);
+    let fragile = b.actors()[source].unit_config::<Reed>().map_or(0., |c| c.scorch_fragile);
+    if fragile > 0. {
+        let mut status = StatusEvent::new(Status::ArtsFragile, duration);
+        status.value = Some(fragile);
+        b.apply_status(Some(source), j, status);
+    }
+}
+
+fn holder(b: &Battle, j: usize, key: &str) -> Option<usize> {
+    b.actors()[j].buff(key).and_then(|v| v.source)
+}
+
+fn outranks(b: &Battle, i: usize, held: usize, key: &str) -> bool {
+    let rank = |k: usize| {
+        let c = b.actors()[k].unit_config::<Reed>().unwrap();
+        if key == DIFFUSE { c.burst } else { c.scorch_fragile }
+    };
+    rank(i) > rank(held)
+}
+
+fn clear_mark(b: &mut Battle, j: usize, key: &str) {
+    if let Some(source) = holder(b, j, key) {
+        b.actor_mut(j).remove(key);
+        b.withdraw_strongest(j, Status::ArtsFragile.key(), source);
+    }
+}
+
+fn diffuse(b: &mut Battle, i: usize, j: usize) {
+    let c = *b.actors()[i].unit_config::<Reed>().unwrap();
+    if holder(b, j, DIFFUSE).is_none_or(|k| outranks(b, i, k, DIFFUSE)) {
+        end_diffuse(b, j);
+        clear_mark(b, j, SCORCH);
+    }
+    mark(b, i, j, DIFFUSE, f64::INFINITY, c);
+    let mut dot = Buff::new(&burn(i), Value::Null);
+    dot.source = Some(i);
+    dot.ticker = Some(Cadence::new(1., First::After(0.2)).ticker(c.dot, tick_scorch));
+    b.actor_mut(j).extend_periodic(dot);
+}
+
+fn burn(i: usize) -> String {
+    format!("reed2:dot:{}", i + 1)
+}
+
+/// The mark of S3 goes, and every pulse hung on it.
+fn end_diffuse(b: &mut Battle, j: usize) {
+    if b.actors()[j].buff(DIFFUSE).is_none() {
         return;
     }
-    let a = &b.actors()[i];
-    // While her skill is active, the scorch lasts as long as the skill has left.
-    let duration = if a.active {
-        a.time_left.max(0.1)
-    } else {
-        c.scorch_duration
-    };
-    let old = b.actors()[j].buffs.iter().find(|v| v.key == SCORCH);
-    let mods = if c.scorch_atk != 0. {
-        json!({"atkPct": c.scorch_atk})
-    } else {
-        old.map_or(Value::Null, |v| v.mods().clone())
-    };
-    let mut buff = Buff::new(SCORCH, mods);
-    // A refresh extends the scorch but keeps its first source.
-    buff.source = old.map_or(Some(i), |v| v.source);
-    buff.left = old.map_or(duration, |v| duration.max(v.left));
-    b.actor_mut(j).put(buff);
-    if c.scorch_fragile > 0. {
-        let mut status = StatusEvent::new(Status::ArtsFragile, duration);
-        status.value = Some(c.scorch_fragile);
-        b.apply_status(Some(i), j, status);
+    clear_mark(b, j, DIFFUSE);
+    for k in b.ally_indices().collect::<Vec<_>>() {
+        b.actor_mut(j).remove(&burn(k));
+    }
+}
+
+fn put_out(b: &mut Battle, i: usize) {
+    for j in 0..b.actors().len() {
+        if holder(b, j, DIFFUSE) == Some(i) {
+            end_diffuse(b, j);
+        }
+        b.actor_mut(j).remove(&burn(i));
     }
 }
 
@@ -157,7 +216,7 @@ fn start_fireballs(b: &mut Battle, i: usize, c: Reed) {
     });
     carriers.truncate(c.targets);
     let key = format!("reed2:fireball:{}", i + 1);
-    let duration = b.actors()[i].time_left;
+    let duration = b.actors()[i].time_left();
     for &j in &carriers {
         let mut buff = Buff::new(&key, Value::Null);
         buff.left = duration;
@@ -199,7 +258,11 @@ fn tick_fireballs(b: &mut Battle, i: usize, c: Reed) {
             };
             *ready = now + c.cooldown + 2. * dt;
             let mut damage =
-                DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].s.atk * c.fireball);
+                DamageEvent::classified(
+                    Some(i), DamageType::Arts, b.actors()[i].s.atk * c.fireball,
+                    DamagePath::Ranged,
+                    AttackType::Normal,
+                );
             damage.is_skill = true;
             damage.tags = vec!["skill", "fireball"];
             damage.mark::<Fireball>(ally);
@@ -211,32 +274,20 @@ fn tick_fireballs(b: &mut Battle, i: usize, c: Reed) {
     }
 }
 
-fn tick_scorch(b: &mut Battle, i: usize, c: Reed) {
-    let dt = b.dt();
-    let elapsed = &mut b
-        .actor_mut(i)
-        .content_mut()
-        .get_or_default::<ReedState>()
-        .elapsed;
-    *elapsed += dt;
-    // S3 deals one pulse per second.
-    if *elapsed + 1e-9 < 1. {
+fn tick_scorch(b: &mut Battle, j: usize, dot: &Buff) {
+    let (Some(i), Some(clock)) = (dot.source, dot.ticker) else {
         return;
-    }
-    *elapsed -= 1.;
-    if c.dot > 0. {
-        for j in 0.. {
-            let Some(target) = b.actors().get(j) else {
-                break;
-            };
-            if target.is_enemy() && live(target) && target.buffs.iter().any(|v| v.key == SCORCH) {
-                let mut damage =
-                    DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].s.atk * c.dot);
-                damage.is_skill = true;
-                damage.tags = vec!["skill", "scorch"];
-                b.deal_damage(j, damage);
-            }
-        }
+    };
+    let a = &b.actors()[i];
+    if live(a) && a.active && live(&b.actors()[j]) {
+        let mut damage = DamageEvent::classified(
+            Some(i), DamageType::Arts, a.s.atk * clock.data,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
+        );
+        damage.is_skill = true;
+        damage.tags = vec!["skill", "scorch"];
+        b.deal_damage(j, damage);
     }
 }
 
@@ -258,15 +309,6 @@ pub(super) fn install(h: &mut Hooks) {
             b.hold_stats(i, "reed2:corner", on.then(|| [(Attr::DmgDealtMul, c.corner)]));
         });
     });
-    h.on_skill_open.on(0, false, |b, i, skill| {
-        if skill.id == S3 && b.actors()[i].unit_config::<Reed>().is_some() {
-            b.actor_mut(i)
-                .content_mut()
-                .get_or_default::<ReedState>()
-                .elapsed = 0.
-        }
-    });
-    // S2 picks its allies and hands out the fireballs when its spell lands.
     h.on_skill_spell.on(0, false, |b, i, skill| {
         if skill.id == S2
             && let Some(c) = b.actors()[i].unit_config::<Reed>().copied()
@@ -278,13 +320,14 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = b.actors()[i].unit_config::<Reed>().copied() else {
             return;
         };
-        match skill.id.as_str() {
-            S2 => tick_fireballs(b, i, c),
-            S3 => tick_scorch(b, i, c),
-            _ => {}
+        if skill.id == S2 {
+            tick_fireballs(b, i, c);
         }
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {
+        if b.actors()[i].skill_definition().is_some_and(|k| k.id == S3) {
+            put_out(b, i);
+        }
         if b.actors()[i]
             .unit_config::<Reed>()
             .is_some_and(|c| c.incantation.is_some())
@@ -307,13 +350,17 @@ pub(super) fn install(h: &mut Hooks) {
 fn install_owned(b: &mut Battle, owner: usize) {
     let incantation = b.actors()[owner].unit_config::<Reed>().unwrap().incantation;
     let h = b.hooks_mut();
+    h.on_death.on_owned(owner, 0, false, |b, i| {
+        if b.hook_owner() == Some(i) {
+            for j in 0..b.actors().len() {
+                clear_mark(b, j, SCORCH);
+            }
+            put_out(b, i);
+        }
+    });
     if incantation.is_some() {
         h.on_damage_applied
-            .on_owned(owner, 0, false, |b, j, d, amount, _| {
-                let i = b.hook_owner().unwrap();
-                if d.source != Some(i) {
-                    return;
-                }
+            .from_unit(owner, 0, false, |b, i, j, d, amount, _| {
                 let Some(ratio) = b.actors()[i]
                     .unit_config::<Reed>()
                     .and_then(|c| c.incantation)
@@ -342,11 +389,7 @@ fn install_owned(b: &mut Battle, owner: usize) {
                 }
             });
     }
-    h.on_damage_taken.on_owned(owner, 0, false, |b, j, d, _| {
-        let i = b.hook_owner().unwrap();
-        if d.source != Some(i) {
-            return;
-        }
+    h.on_damage_output.from_unit(owner, 0, false, |b, i, j, d, _| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Reed>().copied() else {
             return;
@@ -355,19 +398,20 @@ fn install_owned(b: &mut Battle, owner: usize) {
         if !target.is_enemy()
             || !target.alive
             || d.kind == DamageType::Element
+            || a.active && a.skill_definition().is_some_and(|s| s.id == S3)
             || d.tags.contains(&"scorch")
         {
             return;
         }
         let p = if a.active { c.skill_prob } else { c.prob };
         if p >= 1. || (p > 0. && b.rng_draw() < p) {
-            scorch(b, i, j, c);
+            mark(b, i, j, SCORCH, c.scorch_duration, c);
         }
     });
     h.on_kill_victim.on_owned(owner, 0, false, |b, _, victim| {
         let i = b.hook_owner().unwrap();
         let target = &b.actors()[victim];
-        if !target.is_enemy() || !target.buffs.iter().any(|v| v.key == SCORCH) {
+        if !target.is_enemy() || holder(b, victim, DIFFUSE) != Some(i) {
             return;
         }
         let point = target.position();
@@ -379,28 +423,40 @@ fn install_owned(b: &mut Battle, owner: usize) {
         else {
             return;
         };
-        // Zero-delay scheduling prevents chained kills from nesting the damage hook.
-        b.after_effect(0., false, move |b| {
-            if !live(&b.actors()[i]) {
-                return;
+        // The burst scorches everyone around at once; its damage is a buff's first pulse, BURST_DELAY later. Another
+        // burst on the same enemy meanwhile starts that buff again.
+        for j in b.centre_foes_in_radius(point, c.radius) {
+            if !b.actors()[j].alive {
+                continue;
             }
-            let foes = b.centre_foes_in_radius(point, c.radius);
-            for j in foes {
-                if b.actors()[j].alive {
-                    let mut damage =
-                        DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].s.atk * c.burst);
-                    damage.is_skill = true;
-                    damage.attack_type = AttackType::Splash;
-                    damage.off_target = true;
-                    damage.tags = vec!["skill", "scorch"];
-                    b.deal_damage(j, damage);
-                    scorch(b, i, j, c);
+            diffuse(b, i, j);
+            let round = &mut b.actor_mut(j).content_mut().get_or_default::<BurstRound>().0;
+            *round += 1;
+            let round = *round;
+            let seq = b.actors()[j].deployment();
+            b.after_effect(BURST_DELAY, false, move |b| {
+                let target = &b.actors()[j];
+                if !target.alive
+                    || target.deployment() != seq
+                    || target.content.get::<BurstRound>().is_none_or(|held| held.0 != round)
+                {
+                    return;
                 }
-            }
-        });
+                let mut damage =
+                    DamageEvent::classified(
+                        Some(i), DamageType::Arts, b.actors()[i].s.atk * c.burst,
+                        DamagePath::NotApplicable,
+                        AttackType::Splash,
+                    );
+                damage.is_skill = true;
+                damage.off_target = true;
+                damage.tags = vec!["skill", "scorch"];
+                b.deal_damage(j, damage);
+            });
+        }
     });
     h.on_heal
-        .on_owned(owner, 0, false, |b, source, j, amount, _| {
+        .modifier(owner, 0, |b, source, j, amount, _| {
             let i = b.hook_owner().unwrap();
             if source != Some(i) || i == j {
                 return;

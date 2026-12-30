@@ -104,16 +104,12 @@ fn install_aurora(b: &mut Battle, unit: usize) {
     });
     hooks
         .on_damage_hit
-        .on_owned(unit, 0, false, |b, target, dmg| {
-            if b.hook_owner() != dmg.source {
-                return;
-            }
-            let Some(source) = dmg.source else { return };
+        .from_unit(unit, 0, false, |b, source, target, dmg| {
             let actor = &b.actors()[source];
             if let Some(config) = actor.unit_config::<Aurora>() {
                 if !config.s1
                     && actor.active
-                    && dmg.is_attack
+                    && dmg.is_attack()
                     && b.actors()[target].flag(Flag::Freeze)
                 {
                     dmg.amount *= config.frozen_scale;
@@ -128,7 +124,7 @@ fn install_aurora(b: &mut Battle, unit: usize) {
             }
             if let Some(config) = b.actors()[unit].unit_config::<Aurora>() {
                 if config.s1 && config.resist > 0.0 {
-                    let mut event = StatusEvent::new(Status::Resist, b.actors()[unit].time_left);
+                    let mut event = StatusEvent::new(Status::Resist, b.actors()[unit].time_left());
                     event.value = Some(config.resist);
                     debug_assert!(skill.kind == SkillKind::Duration);
                     b.apply_status(Some(unit), unit, event);
@@ -148,7 +144,7 @@ fn install_aurora(b: &mut Battle, unit: usize) {
             }
         });
     hooks
-        .on_attack_hit
+        .on_attack_buffs
         .on_owned(unit, 0, false, |b, unit, target, impact| {
             if b.hook_owner() != Some(unit) {
                 return;

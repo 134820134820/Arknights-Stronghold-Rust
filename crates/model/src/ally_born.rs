@@ -266,9 +266,9 @@ pub const ALLY_BORN_TIME: [(&str, f32); 352] = [
     ("token_10054_phatm2_encdool", 1.0),
     ("token_10055_phatm2_mndclv", 0.0),
     ("token_10056_angel2_target", 1.0),
-    ("token_10057_svash2_eagle1", 1.0),
-    ("token_10057_svash2_eagle2", 1.0),
-    ("token_10057_svash2_eagle3", 1.0),
+    ("token_10057_svash2_eagle1", 0.0),
+    ("token_10057_svash2_eagle2", 0.0),
+    ("token_10057_svash2_eagle3", 0.0),
     ("token_10058_sbell2_icetgt", 0.0),
     ("token_10059_nasti_nstdef", 1.0),
     ("token_10060_nasti_nstchr", 1.0),
@@ -360,8 +360,8 @@ pub const ALLY_BORN_TIME: [(&str, f32); 352] = [
     ("trap_196_cnnon", 0.0),
 ];
 
-/// Skills that open by themselves, sorted, and whether they wait for the end of the entrance instead of opening
-/// as their owner lands.
+/// Skills that start automatically, sorted by key. The flag indicates whether the skill waits
+/// for the entrance to finish.
 const APPEAR_SKILLS: &[(&str, bool)] = &[
     ("skchr_acspec_1", true),
     ("skchr_acspec_2", true),
@@ -420,6 +420,7 @@ mod tests {
         assert_eq!(ally_born_time("token_10012_rosmon_shield"), Some(0.13333334));
         // No entrance clip.
         assert_eq!(ally_born_time("token_10028_vigil_wolf"), Some(0.));
+        assert_eq!(ally_born_time("token_10057_svash2_eagle1"), Some(0.));
         assert_eq!(ally_born_time("missing"), None);
         assert!(APPEAR_SKILLS.is_sorted_by(|a, b| a.0 < b.0));
         assert_eq!(appears_on_locate("skchr_skadi_2"), Some(true));

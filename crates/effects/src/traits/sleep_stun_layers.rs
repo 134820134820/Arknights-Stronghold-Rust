@@ -1,5 +1,4 @@
 use super::*;
-const BEHIND: &[[i32; 2]] = &[[0, -1]];
 
 #[derive(Debug)]
 struct SleepStunGrant {
@@ -90,14 +89,12 @@ pub(super) fn install(h: &mut Hooks) {
                     bonds.extend(holder.bonds.iter().cloned());
                 }
                 if grant.behind {
-                    for (i, ally) in battle.actors().iter().enumerate() {
-                        if i != unit
-                            && ally.is_alive()
-                            && !ally.is_hidden()
-                            && !ally.is_enemy()
-                            && !ally.is_device()
-                            && !ally.is_summon()
-                            && battle.inside_range(unit, i, BEHIND)
+                    let (row, col) = holder.tile();
+                    let (dr, dc) = simcore_model::grid::rotate_offset((0, -1), &holder.dir);
+                    for (i, ally) in battle.roster_pieces() {
+                        if battle.field_slot(i) == seat
+                            && (ally.alive || ally.is_waiting_operator())
+                            && ally.rest_tile() == (row + dr, col + dc)
                         {
                             bonds.extend(ally.bonds.iter().cloned());
                         }

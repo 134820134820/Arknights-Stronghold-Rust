@@ -1,7 +1,8 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, BuffTicker, CLIP_FRAME, DamageEvent, Flag, HealOptions, SpGainOptions, SpSource,
+    Battle, Buff, CLIP_FRAME, DamageEvent, Flag, HealOptions, SpGainOptions, SpSource,
 };
 
 const S1: &str = "skchr_zuole_1";
@@ -186,18 +187,17 @@ fn barrier(b: &mut Battle, i: usize, key: &str, extra: f64, max_ratio: f64, dura
     buff.set_absorption(amount);
     buff.left = duration;
     if key == S2_BARRIER && buff.ticker.is_none() {
-        buff.ticker = Some(BuffTicker {
-            interval: 1.,
-            acc: 0.,
-            data: 0.,
-            tick: decay,
-        });
+        buff.ticker = Some(Cadence::delayed(1.).ticker(0., decay));
     }
     b.actor_mut(i).put(buff);
 }
 
 fn slash(b: &mut Battle, i: usize, target: usize, amount: f64) {
-    let mut hit = DamageEvent::new(Some(i), DamageType::Phys, amount);
+    let mut hit = DamageEvent::classified(
+        Some(i), DamageType::Phys, amount,
+        DamagePath::Melee,
+        AttackType::Normal,
+    );
     hit.is_skill = true;
     hit.tags.push("skill");
     b.deal_damage(target, hit);
@@ -265,7 +265,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_damage_hit
-        .on(0, false, |b, i, _| protect(b, i));
+        .to_kit::<Zuole>(0, false, |b, i, _| protect(b, i));
     h.on_skill_open.on(0, false, |b, i, skill| {
         let Some(c) = b.actors()[i]
             .unit_content()
@@ -367,7 +367,7 @@ pub(super) fn install(h: &mut Hooks) {
             let victim = b.actors()[target].deployment();
             let gap = b.frame().wait(0.1) as usize;
             let mut frames = 0usize;
-            b.every_owned_effect(i, dt, false, move |b| {
+            b.schedule_periodic(Cadence::delayed(dt), Some(i), move |b| {
                 let a = &b.actors()[i];
                 let e = &b.actors()[target];
                 if !a.is_alive()
@@ -389,7 +389,7 @@ pub(super) fn install(h: &mut Hooks) {
             });
         }
     });
-    h.on_damage_calculate.on(0, false, |b, j, hit| {
+    h.on_damage_calculate.from_kit::<Zuole>(0, false, |b, j, hit| {
         let Some(i) = hit.source else { return };
         let Some(c) = b.actors()[i]
             .unit_content()
@@ -405,9 +405,7 @@ pub(super) fn install(h: &mut Hooks) {
             hit.amount *= c.bonus;
         }
     });
-    // 守正自明 and the S3 barrier run before the 武者 trait heal (priority -10), so the roll uses the HP from
-    // before that heal.
-    h.on_damage_output.on(0, false, |b, j, hit, amount| {
+    h.on_damage_output.from_kit::<Zuole>(0, false, |b, j, hit, amount| {
         let Some(i) = hit.source else { return };
         let Some(c) = b.actors()[i]
             .unit_content()
@@ -443,8 +441,7 @@ pub(super) fn install(h: &mut Hooks) {
             );
         }
     });
-    // Only the 武者 trait's self-heal is replaced during S3; other heals are unchanged.
-    h.on_heal.on(0, false, |b, i, j, amount, opts| {
+    h.on_heal.modifier(None, 0, |b, i, j, amount, opts| {
         let Some(i) = i else { return };
         if i == j
             && opts.self_heal
@@ -457,12 +454,12 @@ pub(super) fn install(h: &mut Hooks) {
             *amount = 0.;
         }
     });
-    h.on_fatal.on(-60, false, |b, i, _, _, prevented| {
+    h.on_fatal.on(fatal_order::TALENT, false, |b, i, _, _, outcome| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Zuole>() else {
             return;
         };
-        if *prevented || c.revive <= 0. || a.flag(Flag::Undying) {
+        if !outcome.is_lethal() || c.revive <= 0. {
             return;
         }
         let deployment = a.deployment();
@@ -472,7 +469,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         state.survived_deployment = Some(deployment);
-        *prevented = true;
+        outcome.hold();
         b.heal_with_options(
             i,
             i,

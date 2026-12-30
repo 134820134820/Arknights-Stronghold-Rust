@@ -66,8 +66,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         {
             return None;
         }
-        weakest_target(battle)?;
-        // The cast lasts 1.5 s and the weakening lands 0.4 s in.
+        weakest_target(battle, i)?;
         let cast = Cast::Clip(1.5);
         let actor = battle.actor_mut(i);
         let seconds = cast.seconds(actor);
@@ -76,7 +75,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         // The target is chosen again when the effect lands, so a stronger operator deployed meanwhile, or one
         // weakened since the start, counts.
         on_skill_event(battle, i, "AtkDesWeaken", cast.at(&battle.actors()[i], 0.4), move |battle| {
-            let Some(target) = weakest_target(battle) else {
+            let Some(target) = weakest_target(battle, i) else {
                 return;
             };
             let mut buff = Buff::new("reg:weaken", json!({"atkMul": attack}));
@@ -88,15 +87,13 @@ pub(super) const HOOKS: Hooks = Hooks {
     ..Hooks::EMPTY
 };
 
-/// The operator with the highest ATK, leaving out those already weakened.
-fn weakest_target(battle: &Battle) -> Option<usize> {
+fn weakest_target(battle: &Battle, i: usize) -> Option<usize> {
     battle
         .actors()
         .iter()
         .enumerate()
-        .filter(|(_, actor)| {
-            actor.is_default_ally()
-                && actor.is_alive()
+        .filter(|&(j, actor)| {
+            battle.enemy_can_target(i, j, true)
                 && !actor.buffs().iter().any(|buff| buff.key == "reg:weaken")
         })
         .max_by(|(_, a), (_, b)| {

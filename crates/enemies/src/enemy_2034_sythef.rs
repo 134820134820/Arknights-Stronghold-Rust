@@ -20,12 +20,12 @@ pub(super) const HOOKS: Hooks = Hooks {
             stealth::apply(battle.actor_mut(i), params.stealth);
         }
     }),
-    dealt: Some(|battle, source, target, ability, _, _| {
+    hit_out: Some(|battle, source, target, ability, hit| {
         let Some(params) = ability.config::<Params>() else {
             return;
         };
         let duration = params.stun;
-        if duration > 0. {
+        if hit.is_attack() && hit.path != DamagePath::NotApplicable && duration > 0. {
             battle.status(source, target, Status::Stun, duration);
         }
     }),

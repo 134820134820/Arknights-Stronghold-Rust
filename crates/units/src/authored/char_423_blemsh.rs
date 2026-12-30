@@ -1,12 +1,14 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AuraClock, Battle, Buff, DamageEvent, Flag, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, Buff, DamageEvent, Flag, SpGainOptions, SpSource};
 
 const S1: &str = "skchr_blemsh_1";
 const S2: &str = "skchr_blemsh_2";
 const S3: &str = "skchr_blemsh_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const REGEN: &str = "blemsh:s2-regen";
+const BLOCK_RADIUS_SQ: f64 = 0.49999037;
 
 #[derive(Debug)]
 struct Blemsh {
@@ -106,50 +108,45 @@ fn regen(b: &mut Battle, i: usize) {
         && !a.spell_pending()
         && a.skill_definition().is_some_and(|k| k.id == S2);
     let value = a.attack() * c.regen;
-    let wants = |b: &Battle, j: usize| {
-        let a = &b.actors()[j];
-        on && a.alive && !a.hidden && !a.device && (j == i || !a.flag(Flag::Isolated)) && b.inside_range(i, j, &grid)
-    };
+    let covered = b.aura_allies(i, REGEN, on, |b, j| b.inside_range(i, j, &grid));
     let allies: Vec<usize> = b.ally_indices().collect();
-    let inside: Option<Vec<(usize, usize)>> =
-        on.then(|| allies.iter().copied().filter(|&j| wants(b, j)).map(|j| (i, j)).collect());
     let now = b.time();
     let key = regen_key(i);
-    let due = b.pulse_aura(i, REGEN, now, inside.as_deref(), |_| AuraClock { first: 0., interval: 1. });
+    let due = b.pulse_targets(i, REGEN, now, &covered, Cadence::immediate(1.));
     let make = || {
         let mut buff = Buff::new(&key, json!({"hpRegen": value}));
         buff.source = Some(i);
         buff
     };
-    for (_, j) in due {
+    for j in due {
         if let Some(seq) = b.actors()[j].buffs().iter().find(|x| x.key == key && x.source == Some(i)).map(|x| x.seq) {
             let mut buff = make();
             buff.seq = seq;
             b.actor_mut(j).put(buff);
         }
     }
-    b.lease_aura(allies, &key, None, Some(i), wants, make);
+    b.lease_aura(allies, &key, None, Some(i), |_, j| covered.contains(&j), make);
 }
 
 fn refresh_sleep_range(b: &mut Battle, i: usize) {
-    let Some(c) = b.actors()[i].unit_config::<Blemsh>() else {
-        return;
-    };
+    let (x, y) = b.actors()[i].position();
     let mut tiles = b
-        .tiles_in_grid(i, &c.grid)
-        .filter(|&tile| {
-            b.actors().iter().any(|a| {
-                a.is_enemy()
-                    && a.alive
-                    && !a.hidden
-                    && !a.is_flying()
-                    && a.flag(Flag::Sleep)
-                    && !a.flag(Flag::Untargetable)
-                    && a.body_tile_reach(tile) == 0
-            })
+        .actors()
+        .iter()
+        .filter(|a| {
+            let (ex, ey) = a.position();
+            a.is_enemy()
+                && a.alive
+                && !a.hidden
+                && !a.is_flying()
+                && a.flag(Flag::Sleep)
+                && !a.flag(Flag::Untargetable)
+                && (ex - x).powi(2) + (ey - y).powi(2) <= BLOCK_RADIUS_SQ
         })
+        .map(|a| a.tile())
         .collect::<Vec<_>>();
     tiles.sort_unstable();
+    tiles.dedup();
     b.set_extra_range(i, tiles);
 }
 
@@ -176,7 +173,7 @@ pub(super) fn install(h: &mut Hooks) {
             return;
         }
         let a = &b.actors()[i];
-        let duration = a.time_left;
+        let duration = a.time_left();
         let tile = a.tile();
         let targets = b
             .actors()
@@ -209,7 +206,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
         b.set_extra_range(i, Vec::new());
     });
-    h.on_main_attack_hit.on(0, false, |b, i, j, hit| {
+    h.on_attack_buffs.on(0, false, |b, i, j, hit| {
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Blemsh>().filter(|_| hit.is_skill()) else {
             return;
@@ -217,7 +214,11 @@ pub(super) fn install(h: &mut Hooks) {
         match a.skill_definition().map(|k| k.id.as_str()) {
             Some(S1) => heal_in_grid(b, i, false),
             Some(S3) if c.bonus > 0. && b.actors()[j].alive => {
-                let mut damage = DamageEvent::new(Some(i), DamageType::Arts, a.attack() * c.bonus);
+                let mut damage = DamageEvent::classified(
+                    Some(i), DamageType::Arts, a.attack() * c.bonus,
+                    DamagePath::NotApplicable,
+                    AttackType::Normal,
+                );
                 damage.is_skill = true;
                 damage.tags = vec!["skill", "blemshBonus"];
                 b.deal_damage(j, damage);
@@ -289,10 +290,8 @@ fn install_talents(b: &mut Battle, unit: usize) {
         });
     b.hooks_mut()
         .on_damage_hit
-        .on_owned(unit, 0, false, |b, j, hit| {
-            let i = b.hook_owner().unwrap();
-            if hit.source == Some(i)
-                && b.actors()[j].is_enemy()
+        .from_unit(unit, 0, false, |b, i, j, hit| {
+            if b.actors()[j].is_enemy()
                 && b.actors()[j].flag(Flag::Sleep)
                 && let Some(c) = b.actors()[i].unit_config::<Blemsh>()
             {
@@ -308,7 +307,7 @@ fn install_talents(b: &mut Battle, unit: usize) {
     {
         b.hooks_mut()
             .on_heal
-            .on_owned(unit, 0, false, |b, i, j, amount, _| {
+            .modifier(unit, 0, |b, i, j, amount, _| {
                 let o = b.hook_owner().unwrap();
                 if i != Some(o) {
                     return;

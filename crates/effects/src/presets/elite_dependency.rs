@@ -81,7 +81,7 @@ fn register(battle: &mut Battle, unit: usize, _initial: bool) {
     if !battle.actors()[unit].is_operator() {
         return;
     }
-    let present: BTreeSet<_> = battle.deployment_members(true).map(|(i, _)| i).collect();
+    let present: BTreeSet<_> = battle.roster_pieces().map(|(i, _)| i).collect();
     let Some((effects, local)) = battle.owner_effects_mut(unit) else {
         return;
     };

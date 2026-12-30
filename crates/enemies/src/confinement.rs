@@ -42,8 +42,9 @@ pub enum ConfinementTurn {
 }
 
 impl ConfinementState {
-    pub fn before_attack(&mut self, ability: Confinement) -> ConfinementTurn {
-        if self.freed {
+    pub fn attack_begins(&mut self, ability: Confinement, palsied: bool) -> ConfinementTurn {
+        let warned = self.attacks >= ability.attacks - 1.0;
+        if self.freed || (palsied && !warned) {
             return ConfinementTurn::Unchanged;
         }
         self.attacks += 1.0;
@@ -64,7 +65,7 @@ impl ConfinementState {
 
 pub(super) const HOOKS: Hooks = Hooks {
     spawn: Some(|battle, i, ability| spawn(battle.actor_mut(i), ability)),
-    before_attack: Some(before_attack),
+    attack_begins: Some(attack_begins),
     ..Hooks::EMPTY
 };
 
@@ -83,37 +84,34 @@ pub(super) fn liberty_mods(c: Confinement) -> Value {
         "resFlat": c.liberty_res, "hpRegen": c.liberty_regen})
 }
 
-fn before_attack(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
+fn attack_begins(battle: &mut Battle, i: usize, ability: &EnemyAbility) {
     let Some(&c) = ability.config::<Confinement>() else {
         return;
     };
-    // A palsied prisoner's attack does not count toward its liberty.
-    if battle.actors()[i].buffs().iter().any(|b| b.key == "palsy") {
-        return;
-    }
+    let palsied = battle.actors()[i].buffs().iter().any(|b| b.key == "palsy");
     if battle.actors_mut()[i]
         .content_mut()
         .get_or_default::<ConfinementState>()
-        .before_attack(c)
+        .attack_begins(c, palsied)
         != ConfinementTurn::Liberate
     {
         return;
     }
     if c.free_all {
-        free_all_prisoners(battle, Some(i));
+        free_all_prisoners(battle);
     } else {
-        free_prisoner(battle.actor_mut(i), true);
+        free_prisoner(battle.actor_mut(i));
     }
 }
 
-/// Free every prisoner; `by` is the one that frees itself with its own attack.
-pub(super) fn free_all_prisoners(battle: &mut Battle, by: Option<usize>) {
-    for (i, actor) in battle.actors_mut().iter_mut().enumerate() {
-        free_prisoner(actor, by == Some(i));
+/// Free every prisoner.
+pub(super) fn free_all_prisoners(battle: &mut Battle) {
+    for actor in battle.actors_mut() {
+        free_prisoner(actor);
     }
 }
 
-fn free_prisoner(actor: &mut Actor, itself: bool) {
+fn free_prisoner(actor: &mut Actor) {
     if !actor.is_alive() {
         return;
     }
@@ -126,12 +124,7 @@ fn free_prisoner(actor: &mut Actor, itself: bool) {
             .get_or_default::<ConfinementState>()
             .liberate()
     {
-        // The liberator's mode: with the next attack when its own attacks freed it, at once when another enemy did.
-        if itself {
-            actor.switch_enemy_mode_before_attack(2);
-        } else {
-            actor.switch_enemy_mode(2);
-        }
+        actor.switch_enemy_mode(2);
         actor.remove(CONFINED_BUFF);
         actor.put(Buff::new(LIBERTY_BUFF, liberty_mods(ab)));
     }

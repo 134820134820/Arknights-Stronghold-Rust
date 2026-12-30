@@ -1,3 +1,4 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent, Flag};
@@ -24,6 +25,7 @@ struct Mixer {
     max_stacks: usize,
     shield_ratio: f64,
     shield_interval: f64,
+    shield_atk: f64,
     reveal: bool,
     speed_floor: bool,
 }
@@ -116,6 +118,11 @@ pub(super) fn configure(
         max_stacks: n(t0, "max_stack_cnt", 3.).max(1.) as usize,
         shield_ratio: n(t1, "shield", 0.15),
         shield_interval: n(t1, "interval", 8.),
+        shield_atk: if d["loadout"]["moduleId"] == "uniequip_003_rmixer" {
+            n(&d["moduleTalents"], "atk", 0.)
+        } else {
+            0.
+        },
         speed_floor: u.tier == 6 && d["loadout"]["moduleId"] == "uniequip_002_rmixer",
         reveal: d["moduleActive"] == true && d["loadout"]["moduleId"] == "uniequip_002_rmixer",
     }));
@@ -142,9 +149,9 @@ fn reload_nearest_deployment(b: &mut Battle, i: usize, rounds: usize) {
             let (dx, dy) = (a.x - x, a.y - y);
             !a.hidden && ammo_ally(b, i, j) && dx * dx + dy * dy <= 2.25 + 1e-9
         })
-        .min_by_key(|&j| (Reverse(b.actors()[j].deployment()), j));
+        .min_by_key(|&j| (b.actors()[j].refillable_ammo() == 0, Reverse(b.actors()[j].deployment()), j));
     if let Some(j) = ally {
-        b.actor_mut(j).add_ammo(rounds);
+        b.actor_mut(j).refill_ammo(rounds);
     }
 }
 
@@ -168,10 +175,7 @@ fn observe_counter(b: &mut Battle, i: usize, _: &Buff, hit: &DamageEvent, _: f64
     if now < state(b, i).counter_ready - 1e-9 {
         return;
     }
-    let mut targets = b.current_range_targets(i, true, false, None, 0);
-    if let Some(p) = targets.iter().position(|&j| Some(j) == hit.source) {
-        targets[..=p].rotate_right(1);
-    }
+    let mut targets = b.attack_candidates(i, None);
     targets.truncate(c.counter_targets);
     let period = b.actors()[i].interval() * c.counter_ratio;
     state(b, i).counter_ready = now + period;
@@ -215,11 +219,7 @@ fn install_mixer(b: &mut Battle, i: usize) {
     let c = *b.actors()[i].unit_config::<Mixer>().unwrap();
     let h = b.hooks_mut();
     h.on_damage_applied
-        .on_owned(i, 0, false, |b, j, hit, _, _| {
-            if b.hook_owner() != hit.source {
-                return;
-            }
-            let Some(i) = hit.source else { return };
+        .from_unit(i, 0, false, |b, i, j, _, _, _| {
             let a = &b.actors()[i];
             if !a.alive || !b.actors()[j].is_enemy() {
                 return;
@@ -258,13 +258,18 @@ fn install_mixer(b: &mut Battle, i: usize) {
             *state(b, i) = State::default();
         }
     });
-    b.every_owned_effect(i, 0.1, false, move |b| {
+    b.schedule_periodic(Cadence::delayed(0.1), Some(i), move |b| {
         shield_pulse(b, i, c);
+        if c.shield_atk > 0. {
+            let a = &b.actors()[i];
+            let on = a.alive && a.buffs().iter().any(|v| v.key == SHIELD);
+            b.hold_own(i, "rmixer:shieldAtk", on.then(|| json!({"atkPct": c.shield_atk})));
+        }
         true
     });
     if c.fatal_cost > 0 {
         let h = b.hooks_mut();
-        h.on_damage_hit.on_owned(i, -100, false, |b, i, hit| {
+        h.on_damage_hit.to_unit(i, -100, false, |b, i, hit| {
             if b.hook_owner() != Some(i) {
                 return;
             }
@@ -281,7 +286,7 @@ fn install_mixer(b: &mut Battle, i: usize) {
             hit.mark::<Mixer>(s.hit);
         });
         h.on_fatal
-            .on_owned(i, -99, false, |b, i, hit, _, prevented| {
+            .on_owned(i, fatal_order::SKILL, false, |b, i, hit, _, outcome| {
                 if b.hook_owner() != Some(i) {
                     return;
                 }
@@ -289,10 +294,10 @@ fn install_mixer(b: &mut Battle, i: usize) {
                 let Some(c) = a.unit_config::<Mixer>().copied() else {
                     return;
                 };
-                if *prevented
+                if !outcome.is_lethal()
                     || c.fatal_cost == 0
                     || !a.ammo_skill_running()
-                    || a.flag(Flag::Undying)
+                    || a.spell_pending()
                 {
                     return;
                 }
@@ -303,7 +308,7 @@ fn install_mixer(b: &mut Battle, i: usize) {
                 } else {
                     1.
                 };
-                *prevented = true;
+                outcome.hold();
                 b.actor_mut(i).set_current_hp(hp);
                 b.drain_skill_ammo(i, c.fatal_cost);
             });
@@ -377,7 +382,7 @@ fn install_mixer(b: &mut Battle, i: usize) {
         b.actor_mut(i).put(buff);
         for j in 0..b.actors().len() {
             if ammo_ally(b, i, j) {
-                b.actor_mut(j).add_ammo(c.reload);
+                b.actor_mut(j).refill_ammo(c.reload);
             }
         }
     });

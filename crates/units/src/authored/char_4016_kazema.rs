@@ -10,6 +10,7 @@ struct Kazemaru {
     loss: f64,
     burst: f64,
     bonus: f64,
+    doll_atk: f64,
 }
 #[derive(Default, Debug)]
 struct Paper {
@@ -40,6 +41,7 @@ pub(super) fn configure(
         loss: n(bb, "hp_ratio", 0.),
         burst: n(&d["namedTalents"][0]["bb"], "damage_scale", 0.),
         bonus: n(&d["traitBb"], "atk", 0.),
+        doll_atk: n(bb, "atk", 0.),
     }));
     // A board doll with an authored owner delegates the appearance burst to the owner.
     u.board_token = Some(|_, u, _| Ok(u.id == DOLL));
@@ -91,9 +93,12 @@ fn burst(b: &mut Battle, i: usize, scale: f64) {
             && !a.is_flying()
             && reach <= 1
         {
-            let mut e = DamageEvent::new(Some(i), DamageType::Arts, amount);
+            let mut e = DamageEvent::classified(
+                Some(i), DamageType::Arts, amount,
+                DamagePath::Melee,
+                AttackType::Normal,
+            );
             e.is_skill = true;
-            e.can_dodge = false;
             e.tags = vec!["talent"];
             b.deal_damage(j, e);
         }
@@ -105,31 +110,21 @@ fn install_owned(b: &mut Battle, unit: usize) {
         let i = b.hook_owner().unwrap();
         let a = &b.actors()[i];
         let c = *a.unit_config::<Kazemaru>().unwrap();
-        let sub = a.alive && a.buffs.iter().any(|v| v.key == "trait:substitute");
+        let sub = a.alive
+            && a.buffs.iter().any(|v| v.key == "trait:substitute")
+            && !a.buffs.iter().any(|v| v.key == "trait:dollSwitching");
         if a.content.get::<Paper>().is_some_and(|p| p.substitute) == sub {
             return;
-        }
-        let mut mods = json!({});
-        if sub {
-            if let Some(stats) = a.summon_definition(DOLL).map(|d| &d["stats"]) {
-                if let Some(atk) = stats["atk"].as_f64().filter(|&n| n > 0.) {
-                    mods["atkFlat"] = json!(atk - a.unit_content().unwrap().stats.atk);
-                }
-                if let Some(def) = stats["def"].as_f64() {
-                    mods["defFlat"] = json!(def - a.base_defenses().0);
-                }
-            }
-            if c.bonus > 0. {
-                mods["atkPct"] = json!(c.bonus);
-            }
         }
         b.actor_mut(i)
             .content_mut()
             .get_or_default::<Paper>()
             .substitute = sub;
         if sub {
-            b.actor_mut(i).put(Buff::new("kazema:doll", mods));
             burst(b, i, c.burst);
+            if c.bonus > 0. && b.actors()[i].alive {
+                b.actor_mut(i).put(Buff::new("kazema:doll", json!({"atkPct": c.bonus})));
+            }
         } else {
             b.actor_mut(i).remove("kazema:doll");
         }
@@ -165,7 +160,13 @@ fn install_owned(b: &mut Battle, unit: usize) {
                     .content_mut()
                     .get_or_default::<Paper>()
                     .summon = Some(j);
-                burst(b, j, c.burst);
+                b.actor_mut(j).put(Buff::new("kazema:s2", json!({"atkPct": c.doll_atk})));
+                let deployment = b.actors()[j].deployment();
+                b.after_effect(0.2, false, move |b| {
+                    if b.actors()[j].alive && b.actors()[j].deployment() == deployment {
+                        burst(b, j, c.burst);
+                    }
+                });
             }
         }
     });

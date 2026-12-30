@@ -66,7 +66,7 @@ struct State {
     /// The skill casts itself, with the additional hit
     charged: bool,
     full_cast: bool,
-    killed: bool,
+    refund: Option<bool>,
 }
 
 pub(super) fn configure(
@@ -137,6 +137,10 @@ fn charged(b: &Battle, i: usize) -> bool {
         .is_some_and(|s| s.charged)
 }
 
+fn has_mark(b: &Battle, j: usize) -> bool {
+    b.actors()[j].buffs().iter().any(|f| f.key.starts_with("talent:chyue:mark#"))
+}
+
 fn mark_key(i: usize) -> String {
     format!("talent:chyue:mark#{}", i + 1)
 }
@@ -157,7 +161,7 @@ fn mark(b: &mut Battle, i: usize, j: usize, duration: f64) {
 }
 
 fn settle(b: &mut Battle, i: usize) {
-    let killed = std::mem::take(&mut state(b, i).killed);
+    let Some(killed) = state(b, i).refund.take() else { return };
     let a = &b.actors()[i];
     if let Some(c) = a.unit_config::<Chongyue>() {
         if a.alive && !a.hidden {
@@ -167,8 +171,12 @@ fn settle(b: &mut Battle, i: usize) {
     }
 }
 
-fn skill_hit(b: &mut Battle, i: usize, j: usize, amount: f64, off_target: bool) {
-    let mut hit = DamageEvent::new(Some(i), DamageType::Phys, amount);
+fn skill_hit(b: &mut Battle, i: usize, j: usize, amount: f64, off_target: bool, path: DamagePath) {
+    let mut hit = DamageEvent::classified(
+        Some(i), DamageType::Phys, amount,
+        path,
+        AttackType::Normal,
+    );
     hit.is_skill = true;
     hit.off_target = off_target;
     hit.tags = vec!["skill"];
@@ -194,7 +202,7 @@ fn second_segment(b: &mut Battle, i: usize, deployment: u32) {
     );
     let amount = a.attack() * c.s2_down_scale;
     let duration = c.mark_duration;
-    state(b, i).killed = false;
+    settle(b, i);
     // Lock the lifted targets before removing any levitation or dealing damage.
     let lifted: Vec<_> = targets
         .into_iter()
@@ -212,7 +220,7 @@ fn second_segment(b: &mut Battle, i: usize, deployment: u32) {
             target.remove_by_seq(seq);
         }
         if target.alive {
-            skill_hit(b, i, j, amount, false);
+            skill_hit(b, i, j, amount, false, DamagePath::Melee);
             mark(b, i, j, duration);
         }
     }
@@ -236,7 +244,8 @@ fn whisk_targets(b: &mut Battle, i: usize) {
         true,
     );
     b.sort_enemy_targets(i, &mut targets, None);
-    targets.sort_by_key(|&j| !marked(b, i, j));
+    // those with the mark first, and among equals the blocked ones
+    targets.sort_by_key(|&j| (!has_mark(b, j), b.actors()[j].blocker().is_none()));
     targets.truncate(limit);
     b.set_spell_targets(i, targets);
 }
@@ -248,11 +257,10 @@ fn whisk(b: &mut Battle, i: usize) {
         return;
     };
     let amount = a.attack() * c.scale;
-    state(b, i).killed = false;
     for j in b.spell_targets(i) {
         if b.actors()[j].alive {
-            let lift = marked(b, i, j);
-            skill_hit(b, i, j, amount, false);
+            let lift = has_mark(b, j);
+            skill_hit(b, i, j, amount, false, DamagePath::Melee);
             if lift && b.actors()[j].alive {
                 b.apply_status(Some(i), j, StatusEvent::new(Status::Levitate, LEVITATE));
             }
@@ -288,7 +296,7 @@ pub(super) fn install(h: &mut Hooks) {
         }
     });
     h.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             toggle_aspd(b, i);
         }
     });
@@ -312,7 +320,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         });
     });
-    h.on_damage_hit.on(0, false, |b, j, d| {
+    h.on_damage_hit.from_kit::<Chongyue>(0, false, |b, j, d| {
         if let Some(i) = d.source {
             let a = &b.actors()[i];
             if let Some(c) = a.unit_config::<Chongyue>() {
@@ -322,7 +330,7 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_damage_taken.on(0, false, |b, j, d, _| {
+    h.on_damage_taken.from_kit::<Chongyue>(0, false, |b, j, d, _| {
         let Some(i) = d.source else { return };
         let a = &b.actors()[i];
         let Some(c) = a.unit_config::<Chongyue>() else {
@@ -334,9 +342,9 @@ pub(super) fn install(h: &mut Hooks) {
         }
         if !target.alive || target.hp() <= 0. {
             if d.is_skill {
-                state(b, i).killed = true;
+                state(b, i).refund = Some(true);
             }
-        } else if d.is_attack
+        } else if d.is_attack()
             && !d.is_skill
             && !d.tags.contains(&"hpLoss")
             && d.kind != DamageType::Element
@@ -352,6 +360,7 @@ pub(super) fn install(h: &mut Hooks) {
         if b.actors()[i].unit_config::<Chongyue>().is_none() {
             return;
         }
+        state(b, i).refund = Some(false);
         match &*skill.id {
             S1 => {
                 let full = b.actors()[i].charged_cast();
@@ -396,7 +405,7 @@ pub(super) fn install(h: &mut Hooks) {
             let s = state(b, i);
             if s.changed {
                 s.charged = true;
-            } else if s.casts >= threshold {
+            } else if s.casts + 1 >= threshold {
                 s.charging = true;
             }
         }
@@ -421,12 +430,12 @@ pub(super) fn install(h: &mut Hooks) {
         let amount = b.actors()[i].attack() * c.scale;
         let center = b.actors()[j].position();
         if b.actors()[j].alive {
-            skill_hit(b, i, j, amount, false);
+            skill_hit(b, i, j, amount, false, DamagePath::Ranged);
         }
         for target in b.foes_overlapping_circle(center, SPLASH) {
             let a = &b.actors()[target];
             if target != j && a.alive && !a.is_flying() && !a.flag(Flag::Untargetable) {
-                skill_hit(b, i, target, amount, true);
+                skill_hit(b, i, target, amount, true, DamagePath::Ranged);
             }
         }
     });

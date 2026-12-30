@@ -18,6 +18,8 @@ pub(super) const HOOKS: Hooks = Hooks {
     ..Hooks::EMPTY
 };
 
+const HEAL_DELAY: f64 = 0.7;
+
 fn death(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: Option<usize>) {
     let origin = &battle.actors()[source];
     if origin.flag(Flag::Silence) {
@@ -26,21 +28,23 @@ fn death(battle: &mut Battle, source: usize, ability: &EnemyAbility, _: Option<u
     let params = ability.config::<Params>().unwrap();
     let (x, y) = origin.position();
     let amount = origin.attack() * params.heal_scale;
-    // Targets are fixed in spawn order before any heal listener runs.
-    let targets: Vec<_> = battle
-        .actors()
-        .iter()
-        .enumerate()
-        .filter(|(i, actor)| {
-            *i != source
-                && actor.is_enemy()
-                && actor.is_alive()
-                && !actor.is_hidden()
-                && actor.overlaps_circle(x, y, params.radius)
-        })
-        .map(|(i, _)| i)
-        .collect();
-    for target in targets {
-        battle.heal(source, target, amount, false);
-    }
+    let radius = params.radius;
+    battle.after_effect(HEAL_DELAY, false, move |battle| {
+        let targets: Vec<_> = battle
+            .actors()
+            .iter()
+            .enumerate()
+            .filter(|(i, actor)| {
+                *i != source
+                    && actor.is_enemy()
+                    && actor.is_alive()
+                    && !actor.is_hidden()
+                    && actor.overlaps_circle(x, y, radius)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for target in targets {
+            battle.heal(source, target, amount, false);
+        }
+    });
 }

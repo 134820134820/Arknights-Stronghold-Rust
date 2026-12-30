@@ -1,6 +1,7 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AuraClock, Battle, Buff, DamageEvent};
+use simcore_engine::engine::{Battle, Buff, DamageEvent};
 use std::collections::BTreeSet;
 
 const S1: &str = "skchr_mizuki_1";
@@ -82,22 +83,21 @@ fn transference(b: &mut Battle, i: usize) -> f64 {
     let a = &b.actors()[i];
     let c = a.unit_config::<Mizuki>().unwrap();
     let (threshold, atk) = (c.threshold, c.atk);
-    let inside: Option<Vec<(usize, usize)>> = (a.alive && !a.hidden).then(|| {
+    let inside: Option<Vec<usize>> = (a.alive && !a.hidden).then(|| {
         (0..b.actors().len())
             .filter(|&j| {
                 let e = &b.actors()[j];
                 e.is_enemy() && e.alive && !e.hidden && b.body_in_current_range(i, j)
             })
-            .map(|j| (i, j))
             .collect()
     });
     let now = b.time();
-    let due = b.pulse_aura(i, TRANSFERENCE, now, inside.as_deref(), |_| AuraClock { first: 0., interval: 0.2 });
+    let due = b.pulse_targets(i, TRANSFERENCE, now, inside.as_deref().unwrap_or_default(), Cadence::immediate(0.2));
     let checked: Vec<(usize, bool)> =
-        due.into_iter().map(|(_, j)| (j, b.actors()[j].hp_ratio() <= threshold + 1e-9)).collect();
+        due.into_iter().map(|j| (j, b.actors()[j].hp_ratio() <= threshold + 1e-9)).collect();
     let a = b.actor_mut(i);
     let low = &mut a.content_mut().get_or_default::<Low>().0;
-    low.retain(|&j| inside.as_ref().is_some_and(|v| v.contains(&(i, j))));
+    low.retain(|&j| inside.as_ref().is_some_and(|v| v.contains(&j)));
     for (j, is_low) in checked {
         if is_low {
             low.insert(j);
@@ -121,16 +121,14 @@ fn slowdown(b: &mut Battle, i: usize) {
     let on = a.alive && !a.hidden;
     let slow = (1. + a.unit_config::<Mizuki>().unwrap().slow).max(0.);
     let key = format!("mizuki:slow:{}", i + 1);
+    let foes = b.aura_foes(i, "mizuki:slow", on, |e| !e.is_target_free() && !e.is_flying());
     let enemies: Vec<usize> = (0..b.actors().len()).filter(|&j| b.actors()[j].is_enemy()).collect();
     b.lease_aura(
         enemies,
         &key,
         None,
         Some(i),
-        |b, j| {
-            let e = &b.actors()[j];
-            on && e.alive && !e.hidden && !e.is_flying() && !e.is_target_free() && b.body_in_current_range(i, j)
-        },
+        |_, j| foes.contains(&j),
         || {
             let mut buff = Buff::new(&key, json!({"moveMul": slow}));
             buff.source = Some(i);
@@ -181,7 +179,11 @@ fn install_owned(b: &mut Battle, i: usize) {
             });
             for j in selected.into_iter().take(num) {
                 let mut hit =
-                    DamageEvent::new(Some(i), DamageType::Arts, b.actors()[i].attack() * scale);
+                    DamageEvent::classified(
+                        Some(i), DamageType::Arts, b.actors()[i].attack() * scale,
+                        DamagePath::NotApplicable,
+                        AttackType::Normal,
+                    );
                 hit.tags.push("talent");
                 b.deal_damage(j, hit);
                 if let Some((status, duration)) = control

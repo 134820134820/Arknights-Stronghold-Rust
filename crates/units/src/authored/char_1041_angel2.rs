@@ -1,8 +1,8 @@
-// 新约能天使
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Battle, Buff, BuffTicker, DamageEvent, HealOptions, SpGainOptions, SpSource,
+    Attr, Battle, Buff, DamageEvent, HealOptions, SpGainOptions, SpSource,
 };
 use simcore_engine::engine::{EnemyTiles, TileCoverage};
 use simcore_model::unit_content::DeploymentPosition;
@@ -13,8 +13,7 @@ const S2: &str = "skchr_angel2_2";
 const S3: &str = "skchr_angel2_3";
 pub(super) const SKILLS: &[&str] = &[S1, S2, S3];
 const DELIVERY: &str = "token_10056_angel2_target";
-// Airstrike radius in tiles, and rounds per attack.
-const DELIVERY_RADIUS: f64 = 1.;
+const DELIVERY_RADIUS: f64 = 1.8;
 const DELIVERY_ROUNDS: usize = 5;
 const BARRIER: &str = "angel2:barrier";
 const ALLY_BARRIER: &str = "angel2:barrier:ally";
@@ -53,7 +52,7 @@ struct Round {
     target: usize,
     position: std::cell::Cell<(f64, f64)>,
     count: std::cell::Cell<usize>,
-    amount: f64,
+    scale: f64,
 }
 
 pub(super) fn configure(
@@ -79,7 +78,14 @@ pub(super) fn configure(
     } else if skill.id == S3 {
         push_mod(&mut skill.mods, "atkPct", n(bb, "atk", 0.));
         skill.attack.hits = Some(DELIVERY_ROUNDS);
+        if let Some(timing) = &mut unit.attack_windup {
+            std::sync::Arc::make_mut(timing).skill_owner =
+                simcore_model::wave_content::attack_timing_record(&json!({
+                    "T": 1.6, "event": 2. / 30., "mas": -1, "wait": 1, "group": 1
+                }));
+        }
     } else {
+        skill.attack.cached_atk = true;
         push_mod(
             &mut skill.mods,
             "batPct",
@@ -145,7 +151,7 @@ fn wear(b: &mut Battle, target: usize, key: &str, shield: Shield) {
     buff.source = Some(shield.source);
     buff.set_absorption(shield.total);
     buff.ticker =
-        Some(BuffTicker { interval: 1., acc: 0., data: shield.total / shield.duration, tick: decay });
+        Some(Cadence::delayed(1.).ticker(shield.total / shield.duration, decay));
     buff.on_injury_remove = Some(next_barrier);
     b.actor_mut(target).put(buff);
 }
@@ -202,13 +208,17 @@ fn bomb(b: &mut Battle, source: usize, round: &Round) {
     if target.is_alive() {
         round.position.set(target.position());
     }
-    for j in b.foes_overlapping_circle(round.position.get(), BOMB_RADIUS) {
-        let mut damage = DamageEvent::new(Some(source), DamageType::Phys, round.amount);
-        damage.is_skill = true;
-        damage.off_target = true;
-        damage.tags = vec!["talent", "airstrike"];
-        b.deal_damage(j, damage);
-    }
+    // The bomb stays in place during the 0.3 s delay.
+    let point = round.position.get();
+    let scale = round.scale;
+    b.after_projectile("projectile_chr_angel2_t1", source, 0.3, point, false, move |b, shot| {
+        for j in b.foes_overlapping_circle(shot.point, BOMB_RADIUS) {
+            let mut damage = shot.damage(b, DamageType::Phys, scale, DamagePath::NotApplicable, AttackType::Normal);
+            damage.off_target = true;
+            damage.tags = vec!["talent", "airstrike"];
+            b.deal_damage(j, damage);
+        }
+    });
 }
 
 fn ammo_used(b: &mut Battle, owner: usize, consumer: usize) {
@@ -249,7 +259,7 @@ fn ammo_used(b: &mut Battle, owner: usize, consumer: usize) {
             target,
             position: std::cell::Cell::new(b.actors()[target].position()),
             count: std::cell::Cell::new(0),
-            amount: b.actors()[owner].attack() * c.bomb_scale,
+            scale: c.bomb_scale,
         });
         let state = b.actor_mut(owner).content_mut().get_or_default::<State>();
         state.rounds.retain(|(_, r)| r.time == now);
@@ -284,10 +294,12 @@ fn stopped_volley(b: &mut Battle, i: usize) {
             break;
         }
         let target = targets[(b.rng_draw() * targets.len() as f64) as usize];
-        let mut damage =
-            DamageEvent::new(Some(i), DamageType::Phys, b.actors()[i].attack() * scale);
+        let mut damage = b.unit_attack(i).damage(
+            DamageType::Phys, b.actors()[i].attack() * scale,
+                DamagePath::Ranged,
+                AttackType::Normal,
+            );
         damage.is_skill = true;
-        damage.is_attack = true;
         damage.tags = vec!["skill", "volley"];
         b.deal_damage(target, damage);
         b.emit_ammo_used(i, remaining, &skill);
@@ -334,7 +346,11 @@ fn splash(b: &mut Battle, unit: usize, targets: Vec<usize>, amount: f64, tags: &
         if !b.actors()[target].alive {
             continue;
         }
-        let mut hit = DamageEvent::new(Some(unit), DamageType::Phys, amount);
+        let mut hit = DamageEvent::classified(
+            Some(unit), DamageType::Phys, amount,
+            DamagePath::Ranged,
+            AttackType::Normal,
+        );
         hit.is_skill = true;
         hit.off_target = true;
         hit.tags = tags.to_vec();
@@ -342,22 +358,24 @@ fn splash(b: &mut Battle, unit: usize, targets: Vec<usize>, amount: f64, tags: &
     }
 }
 
-fn deliver(b: &mut Battle, unit: usize, scale: f64, sp: f64) {
-    if pending(b, unit) {
-        place_coordinate(b, unit);
-    }
+fn launch_delivery(b: &mut Battle, unit: usize) {
     let Some(marker) = coordinate(b, unit) else {
         return;
     };
-    let tile = b.actors()[marker].tile();
-    let targets = b.foes_in_radius(b.actors()[marker].position(), DELIVERY_RADIUS);
-    splash(
-        b,
-        unit,
-        targets,
-        b.actors()[unit].s.atk * scale,
-        &["skill", "delivery"],
-    );
+    let speed = simcore_model::projectile_flight::flight("projectile_chr_angel2_s3_start").speed;
+    b.linked_projectile(unit, marker, speed, move |b, unit, marker, (x, y)| {
+        let a = &b.actors()[unit];
+        let (scale, sp) = a.unit_config::<Angel>().unwrap().delivery;
+        let amount = a.attack() * scale;
+        let tile = b.actors()[marker].tile();
+        b.withdraw_token(marker);
+        deliver(b, unit, tile, sp);
+        let targets = b.foes_overlapping_circle((x, y), DELIVERY_RADIUS);
+        splash(b, unit, targets, amount, &["skill", "delivery"]);
+    });
+}
+
+fn deliver(b: &mut Battle, unit: usize, tile: (i32, i32), sp: f64) {
     let owner = b.actors()[unit].field_seat();
     let waiting = b
         .battlefield()
@@ -383,7 +401,6 @@ fn deliver(b: &mut Battle, unit: usize, scale: f64, sp: f64) {
         })
         .flatten();
     if let Some(waiting) = waiting {
-        b.withdraw_token(marker);
         if b.redeploy_operator(waiting, Some(tile), None) {
             b.gain_skill_points(waiting, sp, SpSource::Skill, SpGainOptions::default());
         }
@@ -447,7 +464,7 @@ fn install_angel(b: &mut Battle, i: usize) {
                         && a.skill_definition()
                             .is_some_and(|k| k.kind == SkillKind::Ammo);
                     ammo.then(|| {
-                        if a.bonds.iter().any(|bond| bond == "lateranoShip") {
+                        if super::group_tag::has_group_tag(a, "laterano") {
                             c.covenant * c.laterano
                         } else {
                             c.covenant
@@ -459,9 +476,9 @@ fn install_angel(b: &mut Battle, i: usize) {
         });
     }
     if let Some((threshold, sp)) = c.calm {
-        b.hold_aura(i, move |b| {
+        recheck_on_deploy(b, i, "angel2:calm", 1., move |b, i| {
             let a = b.actor_mut(i);
-            let on = a.is_alive() && !a.is_hidden() && a.effective_hp_ratio() >= threshold;
+            let on = !a.is_hidden() && a.effective_hp_ratio() >= threshold;
             b.hold_stats(i, "angel2:calm", on.then(|| [(Attr::SpRecoveryFlat, sp)]));
         });
     }
@@ -471,13 +488,20 @@ fn install_angel(b: &mut Battle, i: usize) {
         S2 => install_steal(b, i),
         S3 => {
             install_delivery(b, i);
-            let h = b.hooks_mut();
-            h.on_skill_open.on_owned(i, 0, false, |b, unit, _| {
-                if b.hook_owner() == Some(unit) {
-                    let (scale, sp) = b.actors()[unit].unit_config::<Angel>().unwrap().delivery;
-                    deliver(b, unit, scale, sp);
+            b.set_attack_action(i, |b, i| {
+                if !b.actors()[i].active {
+                    return true;
                 }
+                if pending(b, i) {
+                    place_coordinate(b, i);
+                }
+                if coordinate(b, i).is_none() {
+                    return true;
+                }
+                b.begin_owner_action(i, launch_delivery);
+                false
             });
+            let h = b.hooks_mut();
             h.on_skill_ammo_cost
                 .on_owned(i, 0, false, |b, unit, count| {
                     if b.hook_owner() == Some(unit) && *count != 0 {
@@ -567,11 +591,9 @@ fn install_steal(b: &mut Battle, i: usize) {
             }
         });
         if let Some(j) = victim {
-            let mut stolen = Buff::new(STOLEN, json!({"aspd":-c.steal}));
-            stolen.source = Some(i);
-            b.actor_mut(j).put(stolen);
+            b.apply_strongest(j, STOLEN, f64::INFINITY, c.steal, json!({"aspdFinal":-c.steal}), Some(i));
             b.actor_mut(i)
-                .put(Buff::new(STEAL, json!({"aspd":c.steal})));
+                .put(Buff::new(STEAL, json!({"aspdFinal":c.steal})));
             barrier(b, i, j, c);
             b.actor_mut(i).add_ammo(c.extra);
         }
@@ -584,7 +606,7 @@ fn install_steal(b: &mut Battle, i: usize) {
         let state = a.content_mut().get_or_default::<State>();
         let victim = state.stolen_from.take();
         if let Some(j) = victim {
-            b.actor_mut(j).remove(STOLEN);
+            b.withdraw_strongest(j, STOLEN, i);
         }
         b.actor_mut(i).remove(STEAL);
     });

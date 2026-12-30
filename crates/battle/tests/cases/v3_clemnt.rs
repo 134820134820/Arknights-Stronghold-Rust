@@ -3,7 +3,7 @@ use crate::support;
 
 use serde_json::json;
 use simcore_engine::engine::{
-    Battle, Buff, DamageEvent, Flag, SkillActivation, SpGainOptions, SpSource,
+    Battle, Buff, Flag, SkillActivation, SpGainOptions, SpSource,
 };
 use simcore_model::combat::DamageType;
 
@@ -181,7 +181,7 @@ fn clemnt_cabin_passengers_cannot_act_or_be_hurt_or_selected() {
     assert!(!a.is_selectable_foe() && !a.is_area_target());
     assert!(!b.can_target_with_profile(0, j));
     let hp = b.actors()[j].current_hp();
-    let mut hit = DamageEvent::new(Some(0), DamageType::True, 1000.);
+    let mut hit = crate::support::ordinary_damage(Some(0), DamageType::True, 1000.);
     hit.ignore_sleep = true;
     b.deal_damage(j, hit);
     assert_eq!(b.actors()[j].current_hp(), hp);

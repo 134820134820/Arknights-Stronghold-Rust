@@ -41,7 +41,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             .unwrap();
         shot.shot = shot.ammo > 0.;
     }),
-    after_attack: Some(|battle, i, _, target| {
+    after_attack: Some(|battle, i, _, target, _| {
         let actor = battle.actor_mut(i);
         let shot = actor.content_mut().get_mut::<Headshot>().unwrap();
         if shot.shot && !target.is_empty() {
@@ -51,7 +51,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
     }),
     hit_out: Some(|battle, i, _, ability, damage| {
-        if damage.is_attack && battle.actors()[i].content().get::<Headshot>().unwrap().shot {
+        if damage.is_attack() && battle.actors()[i].content().get::<Headshot>().unwrap().shot {
             // Headshots scale the attack before defense or resistance applies.
             damage.amount *= ability.config::<Params>().unwrap().scale;
         }

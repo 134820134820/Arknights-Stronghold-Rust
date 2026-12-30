@@ -5,8 +5,7 @@ use std::rc::Rc;
 pub(super) enum Params {
     Defense { radius: f64, amount: f64 },
     Resistance { amount: f64 },
-    // The chef grants nearby ground enemies +25 resistance and +50
-    // attack speed within 2.5 tiles, excluding the chef itself.
+    // The chef grants nearby ground enemies and itself 25 resistance and 50 attack speed.
     Chef { radius: f64, res: f64, aspd: f64 },
 }
 
@@ -33,7 +32,7 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
 pub(super) enum Targets {
     Operators,
     OtherEnemies,
-    GroundPeers,
+    GroundEnemies,
     Phalanx,
     AllEnemies,
 }
@@ -74,30 +73,53 @@ fn update(b: &mut Battle, i: usize, active: bool) {
     let (x, y) = source.position();
     let drone = matches!(aura.targets, Targets::Operators | Targets::OtherEnemies);
     let active = active && !source.is_hidden() && !(drone && source.flag(Flag::Silence));
-    let wants = |b: &Battle, j: usize| {
-        let a = &b.actors()[j];
-        active
-            && a.is_alive()
-            && !a.is_hidden()
-            && match aura.targets {
-                Targets::Operators => a.is_default_ally(),
-                Targets::OtherEnemies => j != i && a.is_enemy(),
-                Targets::GroundPeers => j != i && a.is_enemy() && !a.is_flying(),
-                Targets::Phalanx => {
-                    j != i && matches!(a.key(), "enemy_1169_duphlx" | "enemy_1169_duphlx_2")
+    lease_on_contact(
+        b,
+        i,
+        aura.key,
+        aura.shared.map(|value| (value, &aura.mods)),
+        |b, j| {
+            let a = &b.actors()[j];
+            active
+                && a.is_alive()
+                && !a.is_hidden()
+                && match aura.targets {
+                    Targets::Operators => a.is_default_ally(),
+                    Targets::OtherEnemies => j != i && a.is_enemy(),
+                    Targets::GroundEnemies | Targets::AllEnemies => a.is_enemy(),
+                    Targets::Phalanx => {
+                        j != i && matches!(a.key(), "enemy_1169_duphlx" | "enemy_1169_duphlx_2")
+                    }
                 }
-                Targets::AllEnemies => a.is_enemy(),
-            }
-            && a.overlaps_circle(x, y, aura.radius)
-    };
-    let candidates = 0..b.actors().len();
-    if let Some(value) = aura.shared {
-        b.lease_strongest(candidates, aura.key, i, value, wants, |_, _| {
-            aura.mods.clone()
-        });
+                && a.overlaps_circle(x, y, aura.radius)
+        },
+        |b, j| match aura.targets {
+            Targets::Operators => !b.actors()[j].is_target_free(),
+            Targets::GroundEnemies => !b.actors()[j].is_flying(),
+            _ => true,
+        },
+        || Buff::new(aura.key, aura.mods.clone()),
+    );
+}
+
+pub(super) fn lease_on_contact(
+    b: &mut Battle,
+    i: usize,
+    key: &'static str,
+    shared: Option<(f64, &Value)>,
+    inside: impl Fn(&Battle, usize) -> bool,
+    admits: impl Fn(&Battle, usize) -> bool,
+    make: impl Fn() -> Buff,
+) {
+    let previous: Vec<_> = (0..b.actors().len()).filter(|&j| b.in_aura(i, key, j)).collect();
+    let covered = b.aura_members(i, key, inside, admits);
+    let wants = |_: &Battle, j: usize| covered.contains(&j);
+    let candidates = (0..b.actors().len()).filter(|j| !previous.contains(j) || !covered.contains(j));
+    if let Some((value, mods)) = shared {
+        b.lease_strongest(candidates, key, i, value, wants, |_, _| mods.clone());
     } else {
-        b.lease_aura(candidates, aura.key, None, Some(i), wants, || {
-            let mut grant = Buff::new(aura.key, aura.mods.clone());
+        b.lease_aura(candidates, key, None, Some(i), wants, || {
+            let mut grant = make();
             grant.source = Some(i);
             grant
         });
@@ -127,7 +149,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             Params::Chef { radius, res, aspd } => Aura {
                 key: "ab:agactr",
                 radius,
-                targets: Targets::GroundPeers,
+                targets: Targets::GroundEnemies,
                 shared: None,
                 mods: json!({"resFlat":res,"aspd":aspd}),
             },

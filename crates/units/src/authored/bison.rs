@@ -103,24 +103,19 @@ fn hold(battle: &mut Battle, i: usize, behind: bool) {
             _ => (r + dr, c + dc),
         })
         .collect();
+    let covered = battle.aura_allies(i, key, on, |battle, j| {
+        let ally = &battle.actors()[j];
+        i != j
+            && (!behind || !ally.is_summon() && matches!(ally.profession(), Some("PIONEER" | "WARRIOR")))
+            && cells.contains(&if ally.is_summon() { ally.home_tile() } else { ally.tile() })
+    });
     let allies: Vec<usize> = battle.ally_indices().collect();
     battle.lease_strongest(
         allies,
         key,
         i,
         amount.abs(),
-        |battle, j| {
-            let ally = &battle.actors()[j];
-            // Isolated allies are excluded before the aura's own target tests; the talent for allies behind
-            // takes Vanguards (PIONEER) and Guards (WARRIOR).
-            if !on || !ally.is_alive() || ally.is_hidden() || ally.is_device() || i == j || ally.is_isolated()
-                || (behind && (ally.is_summon() || !matches!(ally.profession(), Some("PIONEER" | "WARRIOR"))))
-            {
-                return false;
-            }
-            // A mobile summon counts at the tile where it was created.
-            cells.contains(&if ally.is_summon() { ally.home_tile() } else { ally.tile() })
-        },
+        |_, j| covered.contains(&j),
         |_, _| json!({(stat): amount}),
     );
 }
@@ -129,7 +124,7 @@ pub(super) fn install(hooks: &mut Hooks) {
     // Priority 1: ahead of the default-priority player effects.
     hooks.on_deploy.on(1, false, |b, i, _| toggle(b, i));
     hooks.on_battle_start.on(1, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             toggle(b, i);
         }
     });

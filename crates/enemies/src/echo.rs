@@ -56,8 +56,9 @@ struct Echo {
     form: Form,
     strikes: f64,
     sp: f64,
-    poll: f64,
-    pulses: VecDeque<f64>,
+    poll: Beat,
+    /// Pulses still to come: the attack at the blow, and whether the blow gives SP.
+    pulses: VecDeque<(f64, bool)>,
     pulsing: bool,
 }
 
@@ -87,8 +88,8 @@ pub(super) fn set_echo_form(actor: &mut Actor, form: Form) {
     actor.switch_enemy_mode(form as usize);
 }
 
-// Earned pulses resolve first in, first out, including the pulse earned by a lethal hit.
-pub(super) fn echo_hit(b: &mut Battle, enemy: usize) {
+// Pulses resolve in order, including the pulse earned on a lethal hit.
+fn echo_hit(b: &mut Battle, enemy: usize, gives_sp: bool) {
     let a = b.actor_mut(enemy);
     if !a.is_alive() {
         return;
@@ -100,7 +101,7 @@ pub(super) fn echo_hit(b: &mut Battle, enemy: usize) {
     let Some(echo) = a.content_mut().get_mut::<Echo>() else {
         return;
     };
-    echo.pulses.push_back(attack);
+    echo.pulses.push_back((attack, gives_sp));
     if echo.pulsing {
         return;
     }
@@ -109,14 +110,14 @@ pub(super) fn echo_hit(b: &mut Battle, enemy: usize) {
         let Some(echo) = b.actor_mut(enemy).content_mut().get_mut::<Echo>() else {
             return;
         };
-        let Some(attack) = echo.pulses.pop_front() else {
+        let Some((attack, gives_sp)) = echo.pulses.pop_front() else {
             echo.pulsing = false;
             return;
         };
         let (x, y) = b.actors()[enemy].position();
         let targets: Vec<_> = area_allies(b, enemy, x, y, 1.6).collect(); // 1.6: pulse radius
         for target in targets {
-            hurt(b, Some(enemy), target, attack * p.pulse, DamageType::Arts);
+            hurt(b, Some(enemy), target, attack * p.pulse, DamageType::Arts, DamagePath::Melee, AttackType::Normal);
             elem(b, enemy, target, attack * p.element, "apoptosis");
         }
         let a = b.actor_mut(enemy);
@@ -125,7 +126,7 @@ pub(super) fn echo_hit(b: &mut Battle, enemy: usize) {
             return;
         };
         echo.strikes += 1.;
-        echo.sp += 1.;
+        echo.sp += f64::from(gives_sp);
         let (need, other) = match echo.form {
             Form::Gold => (p.gold.strikes, Form::Dark),
             Form::Dark => (p.dark.strikes, Form::Gold),
@@ -159,7 +160,11 @@ fn ensemble(b: &mut Battle, p: Params) {
         }; // ensemble radius
         let targets: Vec<_> = area_allies(b, i, x, y, radius).collect();
         for target in targets {
-            hurt(b, Some(i), target, b.actors()[i].attack(), DamageType::Arts);
+            hurt(
+                b, Some(i), target, b.actors()[i].attack(), DamageType::Arts,
+                DamagePath::Melee,
+                AttackType::Normal,
+            );
             elem(b, i, target, b.actors()[i].attack() * ratio, "apoptosis");
         }
     }
@@ -176,21 +181,14 @@ pub(super) const HOOKS: Hooks = Hooks {
             form: Form::Gold,
             strikes: 0.,
             sp: 0.,
-            poll: 0.,
+            poll: Beat::default(),
             pulses: VecDeque::new(),
             pulsing: false,
         });
         set_echo_form(a, Form::Gold);
     }),
-    taken: Some(|b, i, _, hit, _| {
-        if hit
-            .source
-            .or(hit.credit)
-            .is_some_and(|source| !b.actors()[source].is_enemy())
-        {
-            echo_hit(b, i);
-        }
-    }),
+    // A blow counts whoever deals it: the pipe's and the string's own shots play the echo too.
+    taken: Some(|b, i, _, hit, _| echo_hit(b, i, !hit.no_sp)),
     tick_hidden: true,
     tick: Some(|b, i, ability| {
         let dt = b.dt();
@@ -201,9 +199,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(echo) = a.content_mut().get_mut::<Echo>() else {
             return;
         };
-        echo.poll += dt;
-        if echo.poll + 1e-9 >= SP_POLL {
-            echo.poll -= SP_POLL;
+        if echo.poll.advance(dt, Cadence::delayed(SP_POLL)) {
             if echo.sp >= p.cost {
                 ensemble(b, p);
             }

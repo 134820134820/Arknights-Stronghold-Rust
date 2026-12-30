@@ -37,7 +37,7 @@ fn deploy(battle: &mut Battle, unit: usize, initial: bool) {
     }
     let carrier = &battle.actors()[unit];
     let others = battle
-        .deployment_members(initial)
+        .pieces_at_deploy(initial)
         .filter(|(i, ally)| {
             *i != unit
                 && ally.field_seat() == carrier.field_seat()

@@ -15,43 +15,39 @@ pub(super) fn read(a: AbilityInput<'_>) -> Params {
         normal: a.talent_or("pow.attack@ep_damage_ratio_normal", 0.),
     }
 }
-#[derive(Debug)]
+const STEP: f64 = 0.1;
+
+#[derive(Debug, Default)]
 struct Ramp {
-    start: f64,
+    clock: Beat,
+    steps: u32,
     spent: bool,
 }
 pub(super) fn burn(b: &mut Battle, i: usize, j: usize, amount: f64) {
     if amount > 0. && b.actors()[j].is_alive() {
-        let mut d = DamageEvent::new(Some(i), DamageType::Element, amount);
+        let mut d = DamageEvent::classified(
+            Some(i), DamageType::Element, amount,
+            DamagePath::NotApplicable,
+            AttackType::None,
+        );
         d.element = Some("burn");
         d.tags.push("enemyAbility");
         b.deal_damage(j, d);
     }
 }
 pub(super) const HOOKS: Hooks = Hooks {
-    spawn: Some(|b, i, _| {
-        let start = b.time();
-        b.actor_mut(i).content_mut().insert(Ramp {
-            start,
-            spent: false,
-        });
-    }),
     tick_hidden: true,
     tick: Some(|b, i, a| {
         let p = a.config::<Params>().unwrap();
-        let now = b.time();
+        let dt = b.dt();
         let e = b.actor_mut(i);
-        if !half_second_pulse(e) {
+        let s = e.content_mut().get_or_default::<Ramp>();
+        if s.spent || p.span <= 0. || !s.clock.advance(dt, Cadence::delayed(STEP)) {
             return;
         }
-        let s = e.content().get::<Ramp>().unwrap();
-        if s.spent || p.span <= 0. {
-            return;
-        }
-        let mut f = Buff::new(
-            "ab:pow",
-            json!({"atkPct":p.ramp*((now-s.start)/p.span).min(1.)}),
-        );
+        s.steps += 1;
+        let ratio = (f64::from(s.steps) * STEP / p.span).min(1.);
+        let mut f = Buff::new("ab:pow", json!({"atkPct": p.ramp * ratio}));
         f.persist = true;
         e.put(f);
     }),
@@ -61,8 +57,7 @@ pub(super) const HOOKS: Hooks = Hooks {
             &mut b
                 .actor_mut(i)
                 .content_mut()
-                .get_mut::<Ramp>()
-                .unwrap()
+                .get_or_default::<Ramp>()
                 .spent,
             true,
         ) {
@@ -78,23 +73,15 @@ pub(super) const HOOKS: Hooks = Hooks {
             .collect();
         for t in std::iter::once(j).chain(area) {
             if t != j {
-                helpers::hurt(b, Some(i), t, b.actors()[i].attack(), DamageType::Arts);
+                helpers::hurt(
+                    b, Some(i), t, b.actors()[i].attack(), DamageType::Arts,
+                    DamagePath::Melee,
+                    AttackType::Splash,
+                );
             }
             burn(b, i, t, b.actors()[i].attack() * p.first);
         }
         b.actor_mut(i).remove("ab:pow");
-    }),
-    after_attack: Some(|b, i, _, _| {
-        let (x, y) = b.actors()[i].position();
-        for t in b.actors_mut() {
-            if t.key() == "enemy_10065_ftzlc"
-                && t.is_alive()
-                && !t.is_hidden()
-                && t.body_near(x, y, 1.5)
-            {
-                t.content_mut().insert(death_blast::Ignited);
-            }
-        }
     }),
     ..Hooks::EMPTY
 };

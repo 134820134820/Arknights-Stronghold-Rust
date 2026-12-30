@@ -60,16 +60,18 @@ struct RefractionState(Option<bool>);
 
 fn tick(actor: &mut Actor, ability: &EnemyAbility) {
     if let Some(c) = ability.config::<Params>() {
-        update(actor, c.res);
+        update(actor, c.res, false);
     }
 }
 
-pub(super) fn update(actor: &mut Actor, res: f64) {
+pub(super) fn update(actor: &mut Actor, res: f64, retain_on_rebirth: bool) {
     let silent = actor.flag(Flag::Silence);
     let previous = &mut actor.content_mut().get_or_default::<RefractionState>().0;
     if let Some(on) = refraction_changed(previous, silent) {
         if on {
-            actor.put(Buff::new(REFRACTION_BUFF, json!({"resFlat":res})));
+            let mut buff = Buff::new(REFRACTION_BUFF, json!({"resFlat":res}));
+            buff.persist = retain_on_rebirth;
+            actor.put(buff);
         } else {
             actor.remove(REFRACTION_BUFF);
         }
@@ -114,7 +116,7 @@ fn death_shot(battle: &mut Battle, enemy: usize, ability: &EnemyAbility, _: Opti
         if !actor.is_enemy()
             || !actor.is_alive()
             || actor.is_hidden()
-            || !actor.body_near(x, y, shot.radius)
+            || !actor.overlaps_circle(x, y, shot.radius)
         {
             continue;
         }
@@ -142,7 +144,6 @@ fn death_shot(battle: &mut Battle, enemy: usize, ability: &EnemyAbility, _: Opti
             let existing = actor.buffs().iter().find(|buff| buff.key == "reg:res");
             let mut buff = existing.cloned().unwrap_or_else(|| {
                 let mut buff = Buff::new("reg:res", json!({"resFlat": shot.bonus}));
-                buff.persist = true;
                 buff.stacks = 0;
                 buff
             });

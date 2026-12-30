@@ -184,6 +184,37 @@ fn reward_overlay_and_observed_prices_override_the_shop() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
+fn goods_named_under_a_reward_stay_out_of_the_observation() {
+    let mut req = prep();
+    let mut live = Live::default();
+    let shop = &mut req["view"]["self"]["shop"];
+    shop["slots"][0]["standIn"] = json!("guest");
+    shop["offer"] = json!({"slots":[{"kind":"chess","id":"chess_char_1_03_a","price":0,"standIn":"other"}]});
+    let read = live.request(season(), &req).unwrap();
+    let shop = &read["observation"]["self"]["shop"];
+    assert_eq!(shop["slots"], json!([]));
+    assert_eq!(shop["offer"]["slots"][0]["standIn"], "other");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_malformed_view_is_refused_and_leaves_the_ledger() {
+    let mut live = Live::default();
+    let req = prep();
+    live.request(season(), &req).unwrap();
+    let export = json!({"op":"live_export","game_id":"test"});
+    let saved = live.request(season(), &export).unwrap();
+    for me in [json!([]), json!(false), json!(0), json!("")] {
+        let mut bad = req.clone();
+        bad["view"]["self"] = me;
+        assert!(live.request(season(), &bad).is_err(), "{bad}");
+        assert_eq!(live.request(season(), &export).unwrap(), saved);
+        assert!(Live::default().request(season(), &bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
 fn refuses_unknown_inventory_duplicates_and_wrong_seats() {
     for key in ["hand", "board", "temp", "funds", "lp", "shop"] {
         let mut req = prep();
@@ -226,7 +257,6 @@ fn summon_identity_is_local_to_the_current_reading_and_game() {
         .unwrap();
     assert_eq!(wolf["owner"], 3);
     assert_eq!(r["observation"]["self"]["deployCap"], 3);
-    // Without an earlier view, either twin may own it. One whose range covers it comes first.
     req["game_id"] = "next-game".into();
     let owner = |live: &mut Live, req: &Value| {
         let r = live.request(season(), req).unwrap();
@@ -328,8 +358,6 @@ fn visible_opening_and_draft_keep_exact_seats_and_choices() {
             .unwrap()
             .contains(&json!(["pickBand", taken]))
     );
-    // Null stands for a seat that already picked, never for a later turn. Every earlier seat still needs its
-    // strategy.
     let other = gd.band_ids()[1];
     let picks = json!([{"seat":0,"strategy":taken},{"seat":2,"strategy":other}]);
     req["seats"] = 4.into();
@@ -385,7 +413,7 @@ fn visible_opening_and_draft_keep_exact_seats_and_choices() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn every_early_decision_reads_back_like_the_simulation() {
+fn simulated_prompts_reopen_as_live_without_a_hidden_match() {
     use simcore_match::flow::phases::{Boundary, Flow};
     use std::collections::BTreeSet;
     let gd = season().modes.get("mode_single_20").unwrap();
@@ -421,16 +449,16 @@ fn every_early_decision_reads_back_like_the_simulation() {
             };
             let source = decision::view(&flow.game, d.seat, d.kind).unwrap();
             let req = json!({"op":"live_view","game_id":"check","seat":d.seat,"seats":seats,"mode":mode,"view":source["observation"]});
-            let read = Live::default()
+            let screen = Live::default()
                 .request(season(), &req)
                 .unwrap_or_else(|e| panic!("{mode} seed {seed} {:?}: {e}", d.kind));
             assert_eq!(
-                read["legal"], source["legal"],
+                screen["legal"], source["legal"],
                 "{mode} seed {seed} {:?}",
                 d.kind
             );
             assert_eq!(
-                read["observation"]["choice"], source["observation"]["choice"],
+                screen["observation"]["choice"], source["observation"]["choice"],
                 "{mode} seed {seed} {:?}",
                 d.kind
             );
@@ -440,11 +468,11 @@ fn every_early_decision_reads_back_like_the_simulation() {
                         key.as_str(),
                         "itemIncome" | "pendingFunds" | "roundGained" | "perfectStreak"
                     ) {
-                        assert!(read["observation"]["self"][key].is_null());
+                        assert!(screen["observation"]["self"][key].is_null());
                         continue;
                     }
                     assert_eq!(
-                        read["observation"]["self"][key], source["observation"]["self"][key],
+                        screen["observation"]["self"][key], source["observation"]["self"][key],
                         "{key}, {mode} seed {seed}"
                     );
                 }
@@ -541,7 +569,7 @@ fn observed_terrain_applies_to_both_view_and_layout() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn personal_and_command_choices_have_pages_of_their_own() {
+fn personal_and_command_choices_hide_the_inventory() {
     let mut live = Live::default();
     let mut req = prep();
     let gd = season().modes.get("mode_single_20").unwrap();
@@ -600,6 +628,66 @@ fn boss_sides_are_explicit_and_not_carried_to_the_next_round() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_leader_page_of_a_team_never_becomes_the_own_life() {
+    let gd = season().modes.get("mode_multi_abyss").unwrap();
+    let mut live = Live::default();
+    let mut req = prep();
+    req["mode"] = "mode_multi_abyss".into();
+    req["seats"] = 4.into();
+    req["seat"] = 1.into();
+    for (round, page) in [(13, 12.), (14, 40.), (15, 25.)] {
+        req["view"]["round"] = round.into();
+        req["view"]["self"]["lp"] = page.into();
+        // The price drops by one each round.
+        req["view"]["self"]["shop"]["upgradePrice"] = json!(17 - round);
+        if gd.is_leader_round(round) {
+            req["view"]["self"]["deployField"] = "bossL".into();
+        }
+        let frame = live.request(season(), &req).unwrap();
+        assert_eq!(frame["status"], "read", "{round}: {frame}");
+        let leader = gd.is_leader_round(round);
+        let seen = &frame["observation"];
+        let own = if leader { Value::Null } else { json!(page) };
+        assert_eq!((&seen["self"]["lp"], &seen["teamLp"]), (&own, &if leader { json!(page) } else { Value::Null }));
+        let book = live.book.as_ref().unwrap();
+        assert_eq!(book.player.lp, 12.);
+        let reading = live.current.as_ref().unwrap();
+        assert_eq!(reading.game.team_life(), page);
+        let state = replay::freeze(&reading.game, 1, &frame["observation"]);
+        assert_eq!(state["hp"], page);
+
+        // The life stays with the round through a restart of the program.
+        let saved = live
+            .request(season(), &json!({"op":"live_export","game_id":"test"}))
+            .unwrap();
+        live = Live::default();
+        live.request(
+            season(),
+            &json!({"op":"live_import","game_id":"test","snapshot":saved["snapshot"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            live.request(season(), &req).unwrap()["observation"],
+            frame["observation"]
+        );
+
+        let end = json!({"decision_id":live.id,"action":["end"]});
+        let battle = json!({"op":"live_view","game_id":"test","mode":"mode_multi_abyss","seats":4,"seat":1,
+            "view":{"round":round,"battle":true},"confirm":end});
+        assert_eq!(
+            live.request(season(), &battle).unwrap()["status"],
+            "confirmed"
+        );
+        let done = json!({"op":"live_battle","game_id":"test","seat":1,"round":round,
+            "result":{"leaks":0},"victory":gd.is_leader_round(round).then_some(true)});
+        let unknown = live.request(season(), &done).unwrap()["unknown"].clone();
+        let unread = if leader { "/teamLp" } else { "/self/lp" };
+        assert!(unknown.as_array().unwrap().contains(&json!(unread)), "{unknown}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
 fn hp_exchange_requires_a_known_lower_living_ally() {
     let mut req = prep();
     req["mode"] = json!("mode_multi_normal");
@@ -608,7 +696,7 @@ fn hp_exchange_requires_a_known_lower_living_ally() {
     let me = &mut req["view"]["self"];
     me["lp"] = 1.into();
     me["command"] =
-        json!({"effectId":"aceffect_band_94","currentCost":0,"usable":true,"targets":[{}]});
+        json!({"effectId":"aceffect_band_94","currentCost":0,"usesLeft":1});
     let check = |req: &Value, usable: Option<bool>| {
         let allowed = usable == Some(true);
         let mut live = Live::default();
@@ -752,10 +840,10 @@ fn ending_a_solo_preparation_returns_the_whole_position() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn projection_does_not_consume_the_view() {
+fn projection_preserves_the_current_view() {
     let mut live = Live::default();
-    let view = prep();
-    let id = live.request(season(), &view).unwrap()["decision_id"].clone();
+    let screen = prep();
+    let id = live.request(season(), &screen).unwrap()["decision_id"].clone();
     let query = json!({"op":"live_project","game_id":"test","seat":0,"decision_id":id,"action":["deploy",1,9,3,"RIGHT"]});
     let projected = live.request(season(), &query).unwrap();
     assert_eq!(projected["expected"]["self"]["board"][0]["uid"], 1);
@@ -767,7 +855,7 @@ fn projection_does_not_consume_the_view() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn an_unsupported_turn_becomes_two_moves_or_no_route() {
+fn an_unsupported_turn_gets_two_legal_moves_or_no_route() {
     let mut req = prep();
     let me = &mut req["view"]["self"];
     let mut p = me["hand"][0].take();
@@ -792,7 +880,7 @@ fn an_unsupported_turn_becomes_two_moves_or_no_route() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn an_operator_is_identified_by_level_and_tier() {
+fn the_nameplate_uses_the_season_level_and_tier() {
     let mut live = Live::default();
     let mut req = json!({"op":"live_detail","mode":"mode_single_20","id":"chess_char_1_01_a","level":50,"tier":1});
     let got = live.request(season(), &req).unwrap();
@@ -804,9 +892,12 @@ fn an_operator_is_identified_by_level_and_tier() {
 #[path = "paired.rs"]
 mod paired;
 
+#[path = "stops.rs"]
+mod stops;
+
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn contradictory_or_unchanged_confirmed_do_not_spend_the_decision() {
+fn contradictory_or_unchanged_receipts_do_not_spend_the_decision() {
     let mut live = Live::default();
     let mut req = prep();
     let frame = live.request(season(), &req).unwrap();
@@ -829,13 +920,13 @@ fn contradictory_or_unchanged_confirmed_do_not_spend_the_decision() {
         .as_array_mut()
         .unwrap()
         .push(json!({"kind":"chess","id":"chess_char_1_02_a","items":[],"uid":91}));
-    let reply = live.request(season(), &req).unwrap();
-    assert_eq!(reply["status"], "confirmed");
-    let card = &reply["observation"]["self"]["shop"]["slots"][0];
+    let receipt = live.request(season(), &req).unwrap();
+    assert_eq!(receipt["status"], "confirmed");
+    let card = &receipt["observation"]["self"]["shop"]["slots"][0];
     assert_eq!(card["id"], "chess_char_1_02_a");
     assert_eq!(card["sold"], true);
     assert!(
-        !reply["legal"]
+        !receipt["legal"]
             .as_array()
             .unwrap()
             .contains(&json!(["buy", 0]))
@@ -848,7 +939,7 @@ fn contradictory_or_unchanged_confirmed_do_not_spend_the_decision() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn a_training_target_may_be_listed_among_the_ordinary_enemies() {
+fn training_icon_may_be_in_the_normal_panel_but_must_be_present() {
     for (id, key, ok) in [
         ("enemyeffect_5_1", "enemy_1007_slime", true),
         ("enemyeffect_5_1", "enemy_1041_lazerd_2", false),
@@ -1028,7 +1119,7 @@ fn all_visible_balances_produce_individual_conflict_paths() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn verified_command_counters_correct_the_book() {
+fn rechecked_command_counters_correct_the_book_without_faking_a_cast() {
     let mut live = Live::default();
     let mut req = prep();
     req["view"]["self"]["strategy"] = json!("band_transfer");
@@ -1046,8 +1137,66 @@ fn verified_command_counters_correct_the_book() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_confirmed_cast_keeps_its_gear_when_its_mark_is_read_back() {
+    let mut live = Live::default();
+    let mut req = prep();
+    let gear = "chess_item_1_01_e_a";
+    let me = &mut req["view"]["self"];
+    me["strategy"] = json!("band_pudd");
+    me["command"] = json!({"lit":true});
+    me["shop"]["slots"] = json!([null, null, null, {"kind":"item","id":gear,"price":1}]);
+    let frame = live.request(season(), &req).unwrap();
+    let cast = frame["legal"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a[0] == "useCommand")
+        .unwrap();
+    req["confirm"] = json!({"decision_id":frame["decision_id"],"action":cast});
+    let me = &mut req["view"]["self"];
+    me["funds"] = json!(3);
+    me["shop"]["slots"][3] = Value::Null;
+    me["command"] = json!({"lit":false});
+    let receipt = live.request(season(), &req).unwrap();
+    assert_eq!(receipt["status"], "confirmed", "{receipt}");
+    req.as_object_mut().unwrap().remove("confirm");
+    req["view"]["commandMarks"] = json!([{"tag":"eff_band24"}]);
+    live.request(season(), &req).unwrap();
+    let marks = &live.book.as_ref().unwrap().player.command_marks;
+    assert_eq!(marks[0]["itemId"], gear);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_page_that_an_item_opens_confirms_putting_it_on() {
+    let mut live = Live::default();
+    let mut req = prep();
+    let me = &mut req["view"]["self"];
+    me["strategy"] = json!("band_limit");
+    let hand = me["hand"].as_array_mut().unwrap();
+    hand.push(json!({"uid":2,"kind":"item","id":"chess_item_5_06_e_a"}));
+    let frame = live.request(season(), &req).unwrap();
+    let confirm = json!({"decision_id":frame["decision_id"],"action":["equip",2,1]});
+    let gd = season().modes.get("mode_single_20").unwrap();
+    let skill = simcore_match::band_commands::skill_rows(&gd)
+        .find(|s| s["effectId"].is_string())
+        .unwrap();
+    let mut page = json!({"op":"live_view","game_id":"test","mode":"mode_single_20","seats":1,"seat":0,
+        "confirm":confirm,"view":{"round":1,"map":"act3autochess_m02",
+            "choice":{"kind":"personal","id":"dice","cards":[]}}});
+    assert_eq!(live.request(season(), &page).unwrap()["status"], "waiting");
+    page["view"]["choice"] =
+        json!({"kind":"command","id":"dice","cards":[{"effectId":skill["effectId"]}]});
+    let receipt = live.request(season(), &page).unwrap();
+    assert_eq!(receipt["status"], "confirmed", "{receipt}");
+    assert_eq!(receipt["legal"], json!([["pickCommand", "dice", 0]]));
+    let hand = &receipt["observation"]["self"]["hand"];
+    assert!(!hand.as_array().unwrap().iter().any(|p| p["uid"] == 2), "{hand}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_random_gain_keeps_the_hidden_state_of_the_operator_in_view() {
-    // The equipment draws one operator of the first bond. Only the one in view may leave its counter in the book.
     let key = "garrison:upgrade:chess_char_2_08_a:SERVER_GAIN_FREE_REFRESH_UPGRADE_COUNT";
     let mut counted = vec![];
     for (gain, free) in [("chess_char_2_08_a", 1), ("chess_char_1_18_a", 0)] {
@@ -1065,16 +1214,16 @@ fn a_random_gain_keeps_the_hidden_state_of_the_operator_in_view() {
             {"uid":3,"kind":"chess","id":gain,"items":[]}]);
         me["shop"]["freeRefreshes"] = json!(free);
         me["shop"]["refreshPrice"] = json!(1 - free);
-        let reply = live.request(season(), &req).unwrap();
-        assert_eq!(reply["status"], "confirmed", "{gain}: {reply}");
+        let receipt = live.request(season(), &req).unwrap();
+        assert_eq!(receipt["status"], "confirmed", "{gain}: {receipt}");
         assert!(
-            !reply["unknown"]
+            !receipt["unknown"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|p| p.as_str().unwrap().starts_with("/hidden")),
             "{gain}: {}",
-            reply["unknown"]
+            receipt["unknown"]
         );
         let snap = live
             .request(season(), &json!({"op":"live_export","game_id":"test"}))
@@ -1083,6 +1232,343 @@ fn a_random_gain_keeps_the_hidden_state_of_the_operator_in_view() {
         counted.push(!book["player"]["counters"][key].is_null());
     }
     assert_eq!(counted, [true, false]);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_doubly_checked_reading_does_not_hide_which_roll_came_up() {
+    for gain in 1..=6 {
+        let mut live = Live::default();
+        let mut req = prep();
+        req["view"]["self"]["strategy"] = json!("band_fund");
+        req["view"]["self"]["command"] = json!({"lit":true});
+        let frame = live.request(season(), &req).unwrap();
+        req["confirm"] =
+            json!({"decision_id":frame["decision_id"],"action":["useCommand","aceffect_band_80",{}]});
+        let me = &mut req["view"]["self"];
+        me["funds"] = json!(me["funds"].as_i64().unwrap() + gain);
+        me["command"]["lit"] = json!(false);
+        me["shop"]["upgradePrice"] = json!(3);
+        req["verified"] = json!(["/self/shop/upgradePrice"]);
+        let receipt = live.request(season(), &req).unwrap();
+        assert_eq!(receipt["status"], "confirmed", "{receipt}");
+        assert_eq!(receipt["observation"]["self"]["command"]["cooldown"], gain as f64);
+        assert_eq!(receipt["unknown"], frame["unknown"]);
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn hidden_state_that_no_roll_settles_keeps_its_last_known_value() {
+    let mut live = Live::default();
+    live.request(season(), &prep()).unwrap();
+    let mut old = live.book.unwrap().player;
+    old.counters.insert("known".into(), json!(2));
+    let mut player = old.clone();
+    player.counters.insert("known".into(), json!(5));
+    player.counters.insert("new".into(), json!(1));
+    let paths = ["/hidden/counters/known", "/hidden/counters/new"];
+    ledger::keep_known(&mut player, &old, &paths.map(String::from).into()).unwrap();
+    assert_eq!(player.counters["known"], 2);
+    assert!(!player.counters.contains_key("new"));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn survivors_and_temporary_layers_that_were_not_read_leave_the_layers_open() {
+    let bond = "/self/bonds/ursusShip";
+    for (extra, open) in [
+        (json!({}), true),
+        (json!({"unitsEnd":[]}), true),
+        (json!({"unitsEnd":[],"tempLayerGains":{}}), false),
+    ] {
+        let mut live = Live::default();
+        let mut req = prep();
+        let me = &mut req["view"]["self"];
+        me["hand"] = json!([]);
+        me["slotsLeft"] = json!(5);
+        me["board"] = [("chess_char_1_01_a", 5), ("chess_char_1_16_a", 6), ("chess_char_3_03_a", 4)]
+            .iter()
+            .map(|(id, col)| json!({"uid":col-4+1,"kind":"chess","id":id,"items":[],"row":10,"col":col,"dir":"RIGHT"}))
+            .collect();
+        me["bonds"] = json!([{"bondId":"ursusShip","layers":0}]);
+        let frame = live.request(season(), &req).unwrap();
+        assert_eq!(frame["observation"]["self"]["board"].as_array().unwrap().len(), 3, "{frame}");
+        let mut result = json!({"leaks":0,"layerGains":{}});
+        result.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let report = live
+            .request(season(), &json!({"op":"live_battle","game_id":"test","seat":0,"round":1,"result":result}))
+            .unwrap();
+        assert_eq!(report["unknown"].as_array().unwrap().contains(&json!(bond)), open, "{report}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_command_with_an_unread_past_is_not_offered() {
+    let offered = |frame: &Value| {
+        let legal = frame["legal"].as_array().unwrap();
+        legal.iter().any(|a| a[0] == "useCommand")
+    };
+    let has = |frame: &Value, path: &str| {
+        frame["unknown"].as_array().unwrap().iter().any(|p| p == path)
+    };
+    for (band, path) in [
+        ("band_copy", "/self/command/usesLeft"),
+        ("band_fund", "/self/command/cooldown"),
+    ] {
+        let mut live = Live::default();
+        let mut req = prep();
+        req["view"]["self"]["strategy"] = json!(band);
+        let frame = live.request(season(), &req).unwrap();
+        assert!(!offered(&frame) && has(&frame, path), "{frame}");
+        assert!(frame["observation"]["self"]["command"]["usable"].is_null());
+        assert!(frame["observation"].pointer(path).unwrap().is_null());
+        let frame = live.request(season(), &req).unwrap();
+        assert!(!offered(&frame) && has(&frame, path), "{frame}");
+        req["view"]["self"]["command"] = json!({"lit":true});
+        let frame = live.request(season(), &req).unwrap();
+        assert!(offered(&frame) && !has(&frame, path), "{frame}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_shop_first_seen_midway_keeps_its_layout_and_its_freeze() {
+    let gd = season().modes.get("mode_single_20").unwrap();
+    let layout = gd.shop_slots(1);
+    let card = |id: &str| json!({"kind":"chess","id":id,"price":1});
+    let mut slots = vec![card("chess_char_1_02_a"); layout["chess"].as_u64().unwrap() as usize];
+    slots.push(json!({"kind":"item","id":"chess_item_1_01_e_a","price":1}));
+    let mut live = Live::default();
+    let mut req = prep();
+    let shop = &mut req["view"]["self"]["shop"];
+    shop["slots"] = json!(slots);
+    shop["frozen"] = json!(true);
+    shop["slots"][0]["frozen"] = json!(false);
+    let frame = live.request(season(), &req).unwrap();
+    let frozen = |frame: &Value| {
+        assert_eq!(frame["status"], "read", "{frame}");
+        let slots = frame["observation"]["self"]["shop"]["slots"].as_array().unwrap();
+        slots.iter().map(|s| s["frozen"] == true).collect::<Vec<_>>()
+    };
+    let mut want = vec![true; slots.len()];
+    want[0] = false;
+    assert_eq!(frozen(&frame), want);
+    req["view"]["self"]["shop"]["slots"][0]["frozen"] = Value::Null;
+    let frame = live.request(season(), &req).unwrap();
+    assert_eq!(frozen(&frame), want);
+    let plan = live
+        .request(
+            season(),
+            &json!({"op":"live_project","game_id":"test","seat":0,
+                "decision_id":frame["decision_id"],"action":["levelUp"]}),
+        )
+        .unwrap();
+    let next = plan["expected"]["self"]["shop"]["slots"].as_array().unwrap();
+    let after = gd.shop_slots(2);
+    assert_eq!(next.len() as u64, after["chess"].as_u64().unwrap() + after["item"].as_u64().unwrap());
+    assert_eq!(next[after["chess"].as_u64().unwrap() as usize]["kind"], "item", "{next:?}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_counter_of_a_team_leader_battle_adds_up_every_living_seat() {
+    let kinds = ["enemy_9021_acduml", "enemy_1381_winman", "enemy_1209_sfden_2", "enemy_9023_acdums"];
+    let issues = |total: i32, allies: Value| {
+        let mut live = Live::default();
+        let mut req = prep();
+        req["mode"] = "mode_multi_normal".into();
+        req["seats"] = 4.into();
+        let view = &mut req["view"];
+        view["round"] = 14.into();
+        view["boss"] = "boss_3".into();
+        view["self"]["deployField"] = "bossL".into();
+        view["enemyKinds"] = json!(kinds);
+        view["bountyKeys"] = json!([]);
+        view["allies"] = allies;
+        let frame = live.request(season(), &req).unwrap();
+        assert!(frame["observation"]["nextEnemies"].is_array(), "{frame}");
+        let done = json!({"op":"live_battle","game_id":"test","seat":0,"round":14,
+            "result":{"leaks":0,"totals":[total]},"victory":true});
+        live.request(season(), &done).unwrap()["issues"].clone()
+    };
+    let allies = json!([{"seat":1,"alive":true,"lp":5},{"seat":2,"alive":true,"lp":5},
+        {"seat":3,"alive":false,"lp":0}]);
+    assert_eq!(issues(55, allies.clone()), json!([]));
+    assert_eq!(issues(19, allies), json!(["enemyTotal"]));
+    assert_eq!(issues(55, Value::Null), json!([]));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_card_page_shows_the_bonds_of_the_board_with_their_last_known_layers() {
+    let mut live = Live::default();
+    let mut req = prep();
+    let on = |uid: i32, id: &str, col: i32| json!({"uid":uid,"kind":"chess","id":id,"items":[],"row":10,"col":col,"dir":"RIGHT"});
+    let me = &mut req["view"]["self"];
+    me["hand"] = json!([]);
+    // One of the three turns temporary layers into lasting ones as the battle ends.
+    me["board"] = json!([
+        on(1, "chess_char_1_01_a", 3),
+        on(2, "chess_char_1_16_a", 4),
+        on(3, "chess_char_2_20_a", 5)
+    ]);
+    me["bonds"] = json!([{"bondId":"ursusShip","layers":10}]);
+    let rest = live.request(season(), &req).unwrap();
+    let ursus = |frame: &Value| {
+        let rows = frame["observation"]["self"]["bonds"].as_array().expect("bonds are known");
+        rows.iter().find(|b| b["bondId"] == "ursusShip").unwrap().clone()
+    };
+    let before = ursus(&rest);
+    assert_eq!((&before["count"], &before["active"]), (&json!(3), &json!(true)));
+    let report = json!({"op":"live_battle","game_id":"test","seat":0,"round":1,"result":{"leaks":0}});
+    live.request(season(), &report).unwrap();
+    let card = json!({"op":"live_view","game_id":"test","mode":"mode_single_20","seats":1,"seat":0,
+        "view":{"round":2,"map":"act3autochess_m02","choice":{
+            "kind":"card","order":[0],"idx":0,"family":"item","taken":[],
+            "cards":[{"kind":"item","id":"chess_item_1_01_e_a"},{"kind":"item","id":"chess_item_1_02_e_a"}]}}});
+    // A page that is read again says the same.
+    for _ in 0..2 {
+        let page = live.request(season(), &card).unwrap();
+        assert_eq!(ursus(&page), before);
+        let unknown = page["unknown"].as_array().unwrap();
+        assert!(!unknown.contains(&json!("/self/bonds")));
+        assert!(unknown.contains(&json!("/self/bonds/ursusShip")));
+    }
+    // What the battle gave is read on the next rest page, without a conflict.
+    let mut next = req.clone();
+    next["view"]["round"] = json!(2);
+    next["view"]["self"]["bonds"][0]["layers"] = json!(14);
+    next["verified"] = json!(["/self/shop/upgradePrice", "/self/funds"]);
+    let frame = live.request(season(), &next).unwrap();
+    assert_eq!(frame["status"], "read", "{frame}");
+    assert_eq!(ursus(&frame)["layers"], 14.);
+    assert!(!frame["unknown"].as_array().unwrap().contains(&json!("/self/bonds/ursusShip")));
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_choice_page_over_the_rest_shows_the_bonds_and_pays_nothing_for_open_layers() {
+    let gd = season().modes.get("mode_single_20").unwrap();
+    let skill = simcore_match::band_commands::skill_rows(&gd)
+        .find(|s| s["effectId"].is_string())
+        .unwrap();
+    let bounty = &gd.choices()["cards"]["bounty"][0];
+    let on = |uid: i32, id: &str, col: i32| json!({"uid":uid,"kind":"chess","id":id,"items":[],"row":10,"col":col,"dir":"RIGHT"});
+    for (choice, pick) in [
+        (
+            json!({"kind":"command","id":"draft","cards":[{"effectId":skill["effectId"]}]}),
+            json!(["pickCommand", "draft", 0]),
+        ),
+        (
+            json!({"kind":"personal","id":"offer",
+                "cards":[{"id":bounty["effectId"],"enemyKey":bounty["enemyKey"]}]}),
+            json!(["pickPersonalChoice", 0, "offer"]),
+        ),
+    ] {
+        let mut live = Live::default();
+        let mut req = prep();
+        let me = &mut req["view"]["self"];
+        me["strategy"] = json!("band_limit");
+        me["hand"] = json!([]);
+        me["board"] = json!([on(1, "chess_char_2_17_a", 3), on(2, "chess_char_3_16_a", 4)]);
+        me["bonds"] = json!([{"bondId":"visiShip","layers":1}]);
+        let visi = |frame: &Value| {
+            let rows = frame["observation"]["self"]["bonds"].as_array().expect("bonds are known");
+            rows.iter().find(|b| b["bondId"] == "visiShip").unwrap().clone()
+        };
+        let before = visi(&live.request(season(), &req).unwrap());
+        assert_eq!((&before["active"], &before["layers"]), (&json!(true), &json!(1.)));
+        let report = json!({"op":"live_battle","game_id":"test","seat":0,"round":1,"result":{"leaks":0}});
+        live.request(season(), &report).unwrap();
+        let mut page = req.clone();
+        page["view"] = json!({"round":2,"map":"act3autochess_m02","choice":choice});
+        let shown = live.request(season(), &page).unwrap();
+        // The round start adds 7 for sure. The battle's own layers stay open.
+        assert_eq!(visi(&shown)["count"], before["count"]);
+        assert_eq!(visi(&shown)["active"], true);
+        assert_eq!(visi(&shown)["layers"], 8.);
+        let unknown = shown["unknown"].as_array().unwrap();
+        assert!(!unknown.contains(&json!("/self/bonds")));
+        assert!(unknown.contains(&json!("/self/bonds/visiShip")));
+        let layers = live.current.as_ref().unwrap().shown_layers();
+        assert_eq!(layers.get("visiShip"), Some(&Value::Null));
+        let plan = json!({"op":"live_project","game_id":"test","seat":0,
+            "decision_id":shown["decision_id"],"action":pick});
+        let plan = live.request(season(), &plan).unwrap();
+        assert!(plan["expected"]["self"]["bonds"].is_null());
+        assert!(!plan["checks"].as_array().unwrap().contains(&json!("/self/bonds")));
+        let paid = |live: &mut Live| {
+            let counters = &live.book.as_ref().unwrap().player.counters;
+            counters.get("bondaddon:visi:paid").and_then(Value::as_f64).unwrap_or_default()
+        };
+        assert_eq!(paid(&mut live), 0.);
+        // The layers are at 15, so the step at 10 has been paid. The rest page is taken as it is.
+        let mut rest = req.clone();
+        rest["view"]["round"] = 2.into();
+        rest["view"]["self"]["bonds"][0]["layers"] = 15.into();
+        rest["view"]["self"]["funds"] = 9.into();
+        rest["confirm"] = json!({"decision_id":shown["decision_id"],"action":pick});
+        rest["verified"] = json!(["/self/hand", "/self/shop/upgradePrice"]);
+        let reply = live.request(season(), &rest).unwrap();
+        assert_eq!(reply["status"], "confirmed", "{reply}");
+        assert_eq!(visi(&reply)["layers"], 15.);
+        assert_eq!(reply["observation"]["self"]["funds"], 9.);
+        assert!(!reply["unknown"].as_array().unwrap().contains(&json!("/self/bonds/visiShip")));
+        assert_eq!(paid(&mut live), 1.);
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_card_page_gives_the_life_and_funds_that_it_shows() {
+    for (mode, seats) in [("mode_single_20", 1), ("mode_multi_normal", 4)] {
+        let team = seats > 1;
+        let mut live = Live::default();
+        let mut req = prep();
+        req["mode"] = mode.into();
+        req["seats"] = seats.into();
+        live.request(season(), &req).unwrap();
+        let report = json!({"op":"live_battle","game_id":"test","seat":0,"round":1,"result":{"leaks":0}});
+        live.request(season(), &report).unwrap();
+        let mut card = req.clone();
+        card["view"] = json!({"round":2,"map":"act3autochess_m02","choice":{
+            "kind":"card","order":[0],"idx":0,"family":"item","taken":[],
+            "cards":[{"kind":"item","id":"chess_item_1_01_e_a"}]}});
+        let values = |frame: &Value| {
+            let me = &frame["observation"]["self"];
+            [me["lp"].as_f64(), me["funds"].as_f64()]
+        };
+        let blank = live.request(season(), &card).unwrap();
+        let [lp, funds] = values(&blank);
+        assert_eq!((lp.is_none(), funds.is_none()), (team, true), "{blank}");
+        let read = [lp.unwrap_or(7.), 6.];
+        card["view"]["self"] = json!({"lp":team.then_some(7),"funds":read[1]});
+        let page = live.request(season(), &card).unwrap();
+        assert_eq!(page["status"], "read", "{page}");
+        assert_eq!(values(&page), read.map(Some));
+        for path in ["/self/lp", "/self/funds"] {
+            assert!(!page["unknown"].as_array().unwrap().contains(&json!(path)));
+        }
+        card["view"]["self"]["funds"] = json!(read[1] + 3.);
+        let reply = live.request(season(), &card).unwrap();
+        assert_eq!(reply["status"], "conflict");
+        assert_eq!(reply["paths"], json!(["/self/funds"]));
+        card["verified"] = reply["paths"].clone();
+        let page = live.request(season(), &card).unwrap();
+        assert_eq!(values(&page), [Some(read[0]), Some(read[1] + 3.)]);
+        // The rest page behind the draft is checked against what the card page gave.
+        let mut rest = req.clone();
+        rest["view"]["round"] = 2.into();
+        rest["view"]["self"]["lp"] = read[0].into();
+        rest["view"]["self"]["shop"]["upgradePrice"] = 3.into();
+        for (funds, status) in [(read[1], "conflict"), (read[1] + 3., "read")] {
+            rest["view"]["self"]["funds"] = funds.into();
+            let reply = live.request(season(), &rest).unwrap();
+            assert_eq!(reply["status"], status, "{reply}");
+        }
+    }
 }
 
 #[test]
@@ -1145,7 +1631,6 @@ fn covered_inventory_uses_ledger_and_masks_unread_rolls() {
     assert!(live.book.as_ref().unwrap().unread.is_empty());
 }
 
-/// The page timed out before a choice. The covered inventory is still checked, and preparation goes on.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_page_that_closed_by_itself_still_checks_the_covered_inventory() {
@@ -1212,7 +1697,6 @@ fn a_benched_bond_keeps_an_unread_battle_gain_unknown_until_shown() {
         &json!({"op":"live_battle","game_id":"test","seat":0,"round":1,"result":{"leaks":0}}),
     )
     .unwrap();
-    // The next round opens with both members benched, so no count is in view.
     req["view"]["round"] = json!(2);
     req["verified"] = json!(["/self/board", "/self/hand", "/self/shop/upgradePrice"]);
     let me = &mut req["view"]["self"];
@@ -1232,8 +1716,8 @@ fn a_benched_bond_keeps_an_unread_battle_gain_unknown_until_shown() {
     me["board"] = json!([on(1, cloud, 3)]);
     me["hand"] = json!([unit(2, frost)]);
     me["bonds"] = json!([{"bondId":"skillfulShip","layers":95}]);
-    let reply = live.request(season(), &req).unwrap();
-    assert_eq!(reply["status"], "confirmed", "{reply}");
+    let receipt = live.request(season(), &req).unwrap();
+    assert_eq!(receipt["status"], "confirmed", "{receipt}");
     let export = json!({"op":"live_export","game_id":"test"});
     let snap = live.request(season(), &export).unwrap();
     let book: Value = serde_json::from_str(snap["snapshot"].as_str().unwrap()).unwrap();
@@ -1242,7 +1726,7 @@ fn a_benched_bond_keeps_an_unread_battle_gain_unknown_until_shown() {
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn activating_a_bond_with_unread_layers_settles_its_payout_from_the_view() {
+fn activating_a_bond_with_unread_layers_settles_its_payout_from_the_screen() {
     // An inactive bond hides its layers. The purchase that activates it shows
     // them, and the catch-up payout must match the shown count, once.
     let mut live = Live::default();
@@ -1274,8 +1758,8 @@ fn activating_a_bond_with_unread_layers_settles_its_payout_from_the_view() {
     me["shop"]["slots"] = json!([null]);
     me["bonds"] = json!([{"bondId":"visiShip","layers":15}]);
     me["funds"] = json!(3);
-    let reply = live.request(season(), &req).unwrap();
-    assert_eq!(reply["status"], "confirmed", "{reply}");
+    let receipt = live.request(season(), &req).unwrap();
+    assert_eq!(receipt["status"], "confirmed", "{receipt}");
     let snap = live.request(season(), &export).unwrap();
     let book: Value = serde_json::from_str(snap["snapshot"].as_str().unwrap()).unwrap();
     assert_eq!(book["player"]["counters"]["bondaddon:visi:paid"], 1.);
@@ -1284,6 +1768,7 @@ fn activating_a_bond_with_unread_layers_settles_its_payout_from_the_view() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn layer_rewards_already_reached_in_view_are_not_paid_again() {
+    // The first observation can arrive after the refund threshold.
     let unit = |uid: u64, id: &str| json!({"uid":uid,"kind":"chess","id":id,"items":[]});
     let paid = |live: &mut Live| {
         let export = json!({"op":"live_export","game_id":"test"});
@@ -1319,18 +1804,16 @@ fn layer_rewards_already_reached_in_view_are_not_paid_again() {
         me["bonds"][0]["layers"] = layers.into();
         let hand = me["hand"].as_array_mut().unwrap();
         hand.push(unit(90 + i as u64, id));
-        let reply = live.request(season(), &req).unwrap();
-        assert_eq!(reply["status"], "confirmed", "{reply}");
+        let receipt = live.request(season(), &req).unwrap();
+        assert_eq!(receipt["status"], "confirmed", "{receipt}");
         req.as_object_mut().unwrap().remove("confirm");
         frame = live.request(season(), &req).unwrap();
         assert_eq!(paid(&mut live), steps);
     }
-    // Layers that grew unseen, as in a battle, have been paid too.
     req["verified"] = json!(["/self/bonds/visiShip", "/self/hand"]);
     req["view"]["self"]["bonds"][0]["layers"] = 31.into();
     assert_eq!(live.request(season(), &req).unwrap()["status"], "read");
     assert_eq!(paid(&mut live), 3.);
-    // An inactive bond cannot pay. Only the first view takes its steps as paid.
     let hand = &mut req["view"]["self"]["hand"];
     *hand = json!([unit(1, "chess_char_2_17_a")]);
     req["view"]["self"]["bonds"][0]["layers"] = 40.into();
@@ -1367,3 +1850,171 @@ fn card_keeps_unread_separate_from_ledger_unknown() {
 
 #[path = "coop.rs"]
 mod coop;
+
+fn team_rest(round: i32, funds: i32, left: i32, board: Value, hand: Value) -> Value {
+    let mut uid = 900;
+    let mut piece = |row: &Value| {
+        if row.is_null() {
+            return Value::Null;
+        }
+        uid += 1;
+        let mut piece = json!({"uid":uid,"kind":"chess","id":row[0],"items":row.get(3).unwrap_or(&json!([]))});
+        if row[1].is_number() {
+            piece["row"] = row[1].clone();
+            piece["col"] = row[2].clone();
+            piece["dir"] = json!("RIGHT");
+        }
+        piece
+    };
+    let board: Value = board.as_array().unwrap().iter().map(&mut piece).collect();
+    let hand: Value = hand.as_array().unwrap().iter().map(|id| piece(&if id.is_null() { json!(null) } else { json!([id]) })).collect();
+    json!({"op":"live_view","game_id":"test","mode":"mode_multi_abyss","seats":4,"seat":0,
+    "view":{"round":round,"map":"act3autochess_m05","disabledBonds":[],
+    "self":{"strategy":"band_bonus","lp":15,"funds":funds,"slotsLeft":left,"board":board,"hand":hand,
+        "temp":[null,null,null,null,null],
+        "shop":{"level":4,"upgradePrice":12,"frozen":false,"freeRefreshes":0,"refreshPrice":1,
+            "slots":[null,null,{"kind":"chess","id":"chess_char_3_08_a","price":3},null,null,null],"offer":null}}}})
+}
+
+/// Sell the operator in the hand slot, before anything the sale brings is put on the page.
+fn sell(live: &mut Live, page: &mut Value, slot: usize) {
+    let frame = live.request(season(), page).unwrap();
+    assert_eq!(frame["status"], "read", "{frame}");
+    let sold = page["view"]["self"]["hand"][slot].take();
+    page["view"]["self"]["funds"] = json!(1);
+    page["confirm"] = json!({"decision_id":frame["decision_id"],"action":["sell",sold["uid"]]});
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_merged_ration_cannot_leave_the_worn_copy_on_the_page() {
+    // Selling 伊桑 can bring 卡涅利安 and merge her ration with 黑键’s.
+    let start = || {
+        let page = team_rest(7, 0, 7, json!([
+            ["chess_char_4_01_a",11,4,[{"id":"chess_item_3_04_e_a","uid":16}]]]),
+            json!(["chess_char_3_18_a"]));
+        let mut live = Live::default();
+        let mut page = page;
+        sell(&mut live, &mut page, 0);
+        page["view"]["self"]["hand"][0] = json!({"uid":27,"kind":"chess","id":"chess_char_3_02_a","items":[]});
+        (live, page)
+    };
+    let ration = |uid: u64, tier: &str| json!({"uid":uid,"kind":"item","id":format!("chess_item_3_04_e_{tier}")});
+
+    let (mut live, mut page) = start();
+    page["view"]["self"]["temp"][4] = ration(28, "b");
+    let refused = live.request(season(), &page).unwrap();
+    assert_eq!(refused["status"], "conflict", "{refused}");
+    let paths = refused["paths"].as_array().unwrap();
+    assert!(paths.contains(&json!("/self/board")), "{refused}");
+    let board = refused["issues"].as_array().unwrap().iter().find(|x| x["path"] == "/self/board").unwrap();
+    let cells = |side: &str, other: &str| {
+        let other = board[other].as_array().unwrap();
+        let rows = board[side].as_array().unwrap().iter().filter(|p| !other.contains(p));
+        rows.map(|p| (p["row"].as_i64(), p["col"].as_i64())).collect::<Vec<_>>()
+    };
+    assert_eq!(cells("seen", "predicted"), [(Some(11), Some(4))]);
+    assert_eq!(cells("predicted", "seen"), [(Some(11), Some(4))]);
+    let mut twice = page.clone();
+    twice["verified"] = refused["paths"].clone();
+    assert_eq!(live.request(season(), &twice).unwrap()["status"], "confirmed");
+
+    let (mut live, mut page) = start();
+    page["view"]["self"]["temp"][4] = ration(28, "b");
+    page["view"]["self"]["board"][0]["items"] = json!([]);
+    let read = live.request(season(), &page).unwrap();
+    assert_eq!(read["status"], "confirmed", "{read}");
+
+    let (mut live, mut page) = start();
+    page["view"]["self"]["temp"][4] = ration(28, "a");
+    let refused = live.request(season(), &page).unwrap();
+    assert_eq!(refused["paths"], json!(["/self/board", "/self/temp"]), "{refused}");
+    let (mut live, mut page) = start();
+    page["view"]["self"]["board"][0]["items"] = json!([]);
+    let refused = live.request(season(), &page).unwrap();
+    assert_eq!(refused["status"], "conflict", "{refused}");
+    assert!(refused["paths"].as_array().unwrap().contains(&json!("/self/board")), "{refused}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_rest_that_starts_with_random_gear_conserves_it_too() {
+    // The operator gives one random item as the rest starts.
+    for (worn, gift, fits) in [(true, "b", false), (false, "b", true), (true, "", true)] {
+        let mut live = Live::default();
+        let mut page = prep();
+        let me = &mut page["view"]["self"];
+        me["hand"] = json!([]);
+        me["board"] = json!([{"uid":1,"kind":"chess","id":"chess_char_6_07_a","row":10,"col":5,"dir":"RIGHT",
+            "items":[{"uid":2,"id":"chess_item_1_01_e_a"}]}]);
+        live.request(season(), &page).unwrap();
+        let result = json!({"leaks":0,"layerGains":{},"unitsEnd":[],"tempLayerGains":{}});
+        live.request(season(), &json!({"op":"live_battle","game_id":"test","seat":0,"round":1,"result":result}))
+            .unwrap();
+        page["view"]["round"] = json!(2);
+        page["verified"] = json!(["/self/funds", "/self/shop/upgradePrice"]);
+        let me = &mut page["view"]["self"];
+        if !worn {
+            me["board"][0]["items"] = json!([]);
+        }
+        let id = if gift.is_empty() { "chess_item_1_02_e_a".into() } else { format!("chess_item_1_01_e_{gift}") };
+        me["temp"] = json!([{"uid":3,"kind":"item","id":id}]);
+        let read = live.request(season(), &page).unwrap();
+        assert_eq!(read["status"], if fits { "read" } else { "conflict" }, "{read}");
+        if !fits {
+            assert!(read["paths"].as_array().unwrap().contains(&json!("/self/board")), "{read}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_random_promotion_requires_readback() {
+    // A sale that brings a third 陨星 opens a promotion page.
+    for level in 4..=6 {
+        let mut page = team_rest(9, 0, 7, json!([["chess_char_1_17_a",11,6]]),
+            json!(["chess_char_1_17_a","chess_char_3_18_a"]));
+        page["view"]["self"]["shop"]["level"] = json!(level);
+        let mut live = Live::default();
+        sell(&mut live, &mut page, 1);
+        let project = json!({"op":"live_project","game_id":"test","seat":0,
+            "decision_id":page["confirm"]["decision_id"],"action":page["confirm"]["action"]});
+        let projection = live.request(season(), &project).unwrap();
+        let readback = projection["readback"].as_array().unwrap();
+        assert!(readback.contains(&json!("/self/shop/offer")), "{readback:?}");
+
+        let me = &mut page["view"]["self"];
+        me["hand"][0] = Value::Null;
+        me["board"][0]["id"] = json!("chess_char_1_17_b");
+        me["board"][0]["uid"] = json!(43);
+        let cards = ["chess_char_5_02_a", "chess_char_5_17_a", "chess_char_5_21_a"];
+        let cards = cards.map(|id| json!({"kind":"chess","id":id,"price":0}));
+        me["shop"] = json!({"level":level,"upgradePrice":12,"frozen":null,"freeRefreshes":null,"refreshPrice":null,
+            "slots":[],"offer":{"slots":cards}});
+        let read = live.request(season(), &page).unwrap();
+        assert_eq!(read["status"], "confirmed", "{read}");
+        let shown = read["observation"]["self"]["shop"]["offer"]["slots"].as_array().unwrap();
+        assert!(shown.iter().map(|card| &card["id"]).eq(cards.iter().map(|card| &card["id"])), "{shown:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_battle_leaves_the_layers_of_an_inactive_bond_known() {
+    // Two 乌萨斯 operators leave the bond inactive.
+    let bond = "/self/bonds/ursusShip";
+    for (last, open) in [(json!(["chess_char_1_15_a",12,4]), false), (json!(["chess_char_1_16_a",9,4]), true)] {
+        let page = team_rest(4, 0, 5, json!([
+            ["chess_char_2_20_a",11,5], ["chess_char_3_03_a",9,3], last]), json!([]));
+        let mut live = Live::default();
+        let mut shown = page.clone();
+        shown["view"]["self"]["bonds"] = json!([{"bondId":"ursusShip","layers":0}]);
+        let frame = live.request(season(), &shown).unwrap();
+        let rows = frame["observation"]["self"]["bonds"].as_array().unwrap();
+        let row = rows.iter().find(|b| b["bondId"] == "ursusShip").unwrap();
+        assert_eq!(row["active"], open, "{row}");
+        let report = live.request(season(), &json!({"op":"live_battle","game_id":"test","seat":0,"round":4,
+            "result":{"leaks":0}})).unwrap();
+        assert_eq!(report["unknown"].as_array().unwrap().contains(&json!(bond)), open, "{report}");
+    }
+}

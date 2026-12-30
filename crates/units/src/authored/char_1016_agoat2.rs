@@ -1,6 +1,8 @@
+use simcore_engine::engine::Schedule;
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Attr, AuraClock, Battle, Buff, BuffTicker, Flag, hooks::Hooks};
+use simcore_engine::engine::{Attr, Battle, Buff, Flag, hooks::Hooks};
 
 const S1: &str = "skchr_agoat2_1";
 const S3: &str = "skchr_agoat2_3";
@@ -43,7 +45,7 @@ struct Veil {
     source: usize,
     pool: f64,
     until: f64,
-    next: f64,
+    next: Schedule,
 }
 const VEIL: &str = "agoat2_s_2";
 
@@ -55,6 +57,7 @@ pub(super) fn configure(
     d: &Value,
     s: &mut SkillContent,
 ) -> Result<(), String> {
+    u.mode_auras = &[ASH];
     let bb = &d["skill"]["bb"];
     let mist = &d["namedTalents"][0]["bb"];
     let ash = &d["namedTalents"][1]["bb"];
@@ -153,9 +156,13 @@ fn spell(b: &mut Battle, i: usize, skill: &SkillContent) {
         return;
     }
     for j in allies_in_grid(b, i) {
+        if b.actors()[j].heal_free_for(i) {
+            continue;
+        }
         let atk = b.actors()[i].attack();
         b.heal_element(j, atk * c.ratio, None);
-        secondary_heal(b, i, j, atk);
+        // The Heal carries the talent attachment even for a patient at full HP.
+        b.heal(i, j, atk, false);
     }
     // A running shield is restarted (new pool, extended time,
     // trigger clock from now), else the shield starts.
@@ -164,7 +171,7 @@ fn spell(b: &mut Battle, i: usize, skill: &SkillContent) {
         source: i,
         pool: b.actors()[i].attack() * c.veil_scale,
         until: now + c.veil_duration,
-        next: now + VEIL_CHECK,
+        next: Cadence::delayed(VEIL_CHECK).starting(now),
     };
     if b.content().get::<Veils>().is_none() {
         install_veil(b);
@@ -182,8 +189,10 @@ const VEIL_CHECK: f64 = 0.1;
 fn veil_tick(b: &mut Battle, i: usize) {
     let now = b.time();
     let up = b.actors()[i].is_alive() && !b.actors()[i].is_hidden();
-    let veils = &mut b.content_mut().get_or_default::<Veils>().0;
-    // Keep get_or_default above: spell installation observes this content slot.
+    // The first spell creates the pool and installs its shared element hit listener.
+    let Some(Veils(veils)) = b.content_mut().get_mut::<Veils>() else {
+        return;
+    };
     // Expiry still gets one final pass to withdraw this source's leases.
     if !veils.iter().any(|v| v.source == i) {
         return;
@@ -195,15 +204,14 @@ fn veil_tick(b: &mut Battle, i: usize) {
         if !up {
             return false;
         }
-        if now + 1e-9 >= v.next {
-            v.next += VEIL_CHECK;
+        if v.next.due(now) {
             return now + 1e-9 < v.until;
         }
         true
     });
     let on = veils.iter().any(|v| v.source == i);
     let allies: Vec<_> = b.ally_indices().collect();
-    let inside: Vec<_> = allies.iter().copied().filter(|&j| on && in_grid(b, i, j)).collect();
+    let inside = b.aura_allies(i, VEIL, on, |b, j| b.in_current_range(i, j));
     b.lease_aura(allies, VEIL, None, Some(i), |_, j| inside.contains(&j), || {
         let mut buff = Buff::new(VEIL, Value::Null);
         buff.source = Some(i);
@@ -247,12 +255,13 @@ fn ash(b: &mut Battle, i: usize) {
     let c = *a.unit_config::<Agoat>().unwrap();
     let scale = if a.active { c.ash_scale } else { 1. };
     let (hp, cut) = (c.ash_hp * scale, (c.ash_cut * scale).min(1.));
+    let covered = b.aura_allies(i, ASH, on, |b, j| b.in_current_range(i, j));
     let last = b.actor_mut(i).content_mut().get_or_default::<AshScale>();
     let changed = last.scale.replace(scale).is_some_and(|x| (x - scale).abs() > 1e-12);
     // Snapshot before any withdrawals. Reuse the allocation even when summons join mid-wave.
     let mut targets = std::mem::take(&mut last.targets);
     targets.clear();
-    targets.extend(b.ally_indices().map(|j| (j, on && in_grid(b, i, j))));
+    targets.extend(b.ally_indices().map(|j| (j, covered.contains(&j))));
     if changed {
         b.lease_strongest(targets.iter().map(|t| t.0), ASH, i, 0., |_, _| false, |_, _| Value::Null);
     }
@@ -274,13 +283,40 @@ fn s1_aura(b: &mut Battle, i: usize) {
         .unit_content()
         .and_then(|u| u.skill.as_ref())
         .is_some_and(|k| k.id == S1);
-    let inside: Option<Vec<(usize, usize)>> = on.then(|| b.ally_indices().filter(|&j| in_grid(b, i, j)).map(|j| (i, j)).collect());
+    let inside = b.aura_allies(i, S1_AURA, on, |b, j| b.in_current_range(i, j));
     let now = b.time();
-    let due = b.pulse_aura(i, S1_AURA, now, inside.as_deref(), |_| AuraClock { first: 1., interval: 1. });
-    for (_, j) in due {
+    let due = b.pulse_targets(i, S1_AURA, now, &inside, Cadence::delayed(1.));
+    for j in due {
         let amount = b.actors()[i].attack() * c.recovery;
         b.heal_element(j, amount, None);
     }
+}
+
+#[derive(Debug, Default)]
+struct Injured(Vec<usize>);
+
+fn check_injury(b: &mut Battle, i: usize, now: f64, speed: f64) -> f64 {
+    const KEY: &str = "agoat2:linger";
+    let a = &b.actors()[i];
+    let inside = (a.is_alive() && !a.is_hidden()).then(|| {
+        allies_in_grid(b, i)
+    });
+    let due = b.pulse_targets(i, KEY, now, inside.as_deref().unwrap_or_default(), Cadence::immediate(0.5));
+    let mut injured = std::mem::take(&mut b.actor_mut(i).content_mut().get_or_default::<Injured>().0);
+    injured.retain(|&j| inside.as_ref().is_some_and(|pairs| pairs.contains(&j)));
+    for j in due {
+        let a = &b.actors()[j];
+        if a.element_total() > 0. || a.flag(Flag::BurstLock) {
+            if !injured.contains(&j) {
+                injured.push(j);
+            }
+        } else {
+            injured.retain(|&k| k != j);
+        }
+    }
+    b.hold_stats(i, KEY, (!injured.is_empty()).then_some([(Attr::Aspd, speed)]));
+    b.actor_mut(i).content_mut().get_or_default::<Injured>().0 = injured;
+    b.next_pulse(i, KEY)
 }
 
 fn install_agoat(b: &mut Battle, i: usize) {
@@ -300,8 +336,7 @@ fn install_agoat(b: &mut Battle, i: usize) {
             });
     }
     if c.mist > 0. {
-        // The mist talent triggers on her own heals.
-        h.on_heal.on_owned(i, 0, false, |b, i, j, _, opts| {
+        h.on_heal.modifier(i, 0, |b, i, j, _, opts| {
             let owner = b.hook_owner().unwrap();
             if i != Some(owner) {
                 return;
@@ -329,15 +364,10 @@ fn install_agoat(b: &mut Battle, i: usize) {
                     buff.stacks = 0;
                     buff
                 });
-            let acc = buff.ticker.map_or(0., |t| t.acc);
+            let existing = buff.ticker;
             buff.left = c.mist_duration;
             buff.stacks = (buff.stacks + 1).min(c.mist_max);
-            buff.ticker = Some(BuffTicker {
-                interval: 1.,
-                acc,
-                data: atk,
-                tick: mist_tick,
-            });
+            buff.ticker = Some(existing.map(|mut t| { t.data = atk; t }).unwrap_or_else(|| Cadence::delayed(1.).ticker(atk, mist_tick)));
             target.put(buff);
         });
     }
@@ -362,11 +392,7 @@ fn install_agoat(b: &mut Battle, i: usize) {
             }
         });
     if c.linger != 0. {
-        b.hold_aura_on(i, Watch::ALLIES, move |b| {
-            let on = b.actors()[i].is_alive()
-                && b.ally_indices().any(|j| b.actors()[j].element_total() > 0. && in_grid(b, i, j));
-            b.hold_stats(i, "agoat2:linger", on.then(|| [(Attr::Aspd, c.linger)]));
-        });
+        b.hold_timed_aura(i, Watch::ALLIES, move |b, now| check_injury(b, i, now, c.linger));
     }
 }
 

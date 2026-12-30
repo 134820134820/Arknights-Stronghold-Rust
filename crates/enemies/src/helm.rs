@@ -11,7 +11,7 @@ const SHELL_MUZZLE: (f64, f64) = (1.31, 2.09);
 pub(super) struct Params {
     shell: Option<(f64, f64)>,
     revive: Option<(f64, f64)>,
-    drones: Option<(f64, f64, f64, f64, String, String)>,
+    drones: Option<(f64, f64, f64, String, String)>,
     low_ratio: f64,
     low_scale: f64,
 }
@@ -30,7 +30,6 @@ pub(super) fn read(input: AbilityInput<'_>) -> Params {
                 num(drones, "initCooldown", 0.),
                 num(drones, "cooldown", 0.),
                 num(&drones["bb"], "hp_ratio", 0.),
-                num(&drones["bb"], "summon.hp_ratio", 1.),
                 drones["bbStr"]["branch_id"]
                     .as_str()
                     .unwrap_or("boss_summon_enemy")
@@ -158,7 +157,7 @@ fn cast_shell(b: &mut Battle, i: usize, p: &Params) -> Option<f64> {
 
 // Summons the drones at the clip's event; the cooldown starts only after the cast has recovered.
 fn cast_drones(b: &mut Battle, i: usize, p: &Params) -> Option<f64> {
-    let (initial, cooldown, ratio, hp_ratio, branch, key) = p.drones.as_ref()?;
+    let (initial, cooldown, ratio, branch, key) = p.drones.as_ref()?;
     let a = &b.actors()[i];
     if !skill_timer_out(a, "2", *initial) || !can_cast_skill(a, b.time(), "2") {
         return None;
@@ -166,16 +165,16 @@ fn cast_drones(b: &mut Battle, i: usize, p: &Params) -> Option<f64> {
     let cast = Cast::Clip(115. * CLIP_FRAME);
     let duration = cast.seconds(a);
     let event = cast.at(a, 64. * CLIP_FRAME);
-    let (ratio, hp_ratio, branch, key) = (*ratio, *hp_ratio, branch.clone(), key.clone());
+    let (ratio, branch, key) = (*ratio, branch.clone(), key.clone());
     begin_skill(b.actor_mut(i), "2", *cooldown, duration);
     on_skill_event(b, i, "2", event, move |b| {
-        summon_drones(b, i, ratio, hp_ratio, &branch, &key);
+        summon_drones(b, i, ratio, &branch, &key);
     });
     Some(duration)
 }
 
-fn summon_drones(b: &mut Battle, i: usize, ratio: f64, hp_ratio: f64, branch: &str, key: &str) {
-    let mods = b.boss_summon_mods_for(i, if hp_ratio > 0. { hp_ratio } else { 1. });
+fn summon_drones(b: &mut Battle, i: usize, ratio: f64, branch: &str, key: &str) {
+    let mods = b.boss_summon_mods_for(i, 1.);
     let drones = b.spawn_boss_branch(branch, 0, &mods).unwrap_or_else(|| {
         let (x, y) = b.actors()[i].position();
         let pos = b.actors()[i].tile();

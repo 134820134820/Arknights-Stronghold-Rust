@@ -60,6 +60,7 @@ pub struct MatchState {
     pub last_results: Vec<(String, Value)>,
     pub unite_plan: Value,
     pub unite_result_view: Value,
+    /// Life left to the team in the leader rounds. See `Match::team_life`.
     pub team_lp: Option<f64>,
     pub boss_pool: Value,
     pub hidden_layer_sum: f64,
@@ -144,7 +145,8 @@ impl Match {
     /// Activated layers and team life that this game's hidden round requires.
     pub fn hidden_limits(&self) -> (f64, f64) {
         let (layers, life) = crate::final_assault::hidden_limits(&self.gd);
-        (layers * self.team_share.unwrap_or(1.), life)
+        let share = self.team_share.unwrap_or(1.);
+        (layers * share, life * share)
     }
 
     /// Whole lives this game's leader battle has cost by its overtime.

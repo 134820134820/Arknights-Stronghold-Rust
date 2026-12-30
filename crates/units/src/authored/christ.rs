@@ -1,5 +1,6 @@
 use super::*;
-use simcore_engine::engine::{Battle, DamageEvent, Flag};
+use simcore_model::grid::Tile;
+use simcore_engine::engine::{Battle, DamageEvent, Flag, ModifierKey, SpiritTile};
 
 pub(super) const SKILLS: &[&str] = &["skchr_christ_1", "skchr_christ_2"];
 
@@ -29,6 +30,8 @@ pub(super) fn configure(
         // S2 launches when its cast fires; the skill state holds from the start of the cast.
         skill.spell.push(SkillStart::Spirit(SpiritSkill {
             interval,
+            first: First::Immediate,
+            speed: 8.,
             count: (val("projectile_delay_time", skill.duration) / interval)
                 .round()
                 .max(1.0) as usize,
@@ -50,12 +53,34 @@ pub(super) fn configure(
     Ok(())
 }
 
+fn spirit_tile(b: &mut Battle, i: usize) -> Option<Tile> {
+    let tiles: Vec<_> = b.range_tiles_of(i).collect();
+    let foes: std::collections::BTreeSet<_> =
+        b.field_foes().filter(|(_, e)| !e.hidden && !e.is_target_free()).map(|(_, e)| e.tile()).collect();
+    let held: Vec<_> = tiles.iter().copied().filter(|t| foes.contains(t)).collect();
+    let from = if held.is_empty() { tiles } else { held };
+    (!from.is_empty()).then(|| from[(b.rng_draw() * from.len() as f64) as usize])
+}
+
 fn install_christine(b: &mut Battle, owner: usize) {
     let c = b.actors()[owner].unit_config::<Christine>().unwrap();
     let has_feast = c.feast > 0.;
     let has_module = c.burst_scale > 1.;
     let has_skill_rider = c.neural_ratio > 0.;
+    if has_feast {
+        b.hold_aura_on(owner, Watch::ANYONE, move |b| {
+            let a = &b.actors()[owner];
+            let on = a.alive && !a.hidden;
+            b.aura_foes(owner, "feast", on, |e| !e.is_target_free());
+        });
+    }
     let h = b.hooks_mut();
+    h.on_skill_open.on_owned(owner, 0, false, |b, i, k| {
+        if b.hook_owner() == Some(i) && k.id == SKILLS[1] {
+            let tile = spirit_tile(b, i);
+            b.actor_mut(i).content_mut().insert(SpiritTile(tile));
+        }
+    });
     if has_feast {
         // The talent damage fires the moment a palsy layer interrupts an attack.
         h.on_palsy_trigger
@@ -65,26 +90,25 @@ fn install_christine(b: &mut Battle, owner: usize) {
                 }
                 let i = b.hook_owner().unwrap();
                 let a = &b.actors()[i];
-                if a.alive
-                    && !a.hidden
-                    && b.current_range_targets(i, true, false, None, 0)
-                        .contains(&j)
-                {
+                if a.alive && !a.hidden && b.in_aura(i, "feast", j) {
                     let c = a.unit_config::<Christine>().unwrap();
                     let mut d =
-                        DamageEvent::new(Some(i), DamageType::Elemental, a.attack() * c.feast);
+                        DamageEvent::classified(
+                            Some(i), DamageType::Elemental, a.attack() * c.feast,
+                            DamagePath::NotApplicable,
+                            AttackType::Normal,
+                        );
                     d.is_skill = true;
+                    d.modifier_key = Some(ModifierKey::ChristineFeast);
                     d.tags.push("christ:feast");
                     b.deal_damage(j, d);
                 }
             });
     }
     if has_module {
-        h.on_damage_hit.on_owned(owner, 0, false, |b, j, dmg| {
-            let i = b.hook_owner().unwrap();
+        h.on_damage_hit.from_unit(owner, 0, false, |b, i, j, dmg| {
             let t = &b.actors()[j];
-            if dmg.source == Some(i)
-                && dmg.kind != DamageType::Element
+            if dmg.kind != DamageType::Element
                 && t.is_enemy()
                 && t.flag(Flag::BurstLock)
             {
@@ -106,7 +130,11 @@ fn install_christine(b: &mut Battle, owner: usize) {
             };
             let amount = hit.main_damage_dealt * c.neural_ratio;
             if hit.is_skill() && amount > 0. && b.actors()[j].alive {
-                let mut d = DamageEvent::new(Some(i), DamageType::Element, amount);
+                let mut d = DamageEvent::classified(
+                    Some(i), DamageType::Element, amount,
+                    DamagePath::NotApplicable,
+                    AttackType::None,
+                );
                 d.element = Some("neural");
                 b.deal_damage(j, d);
             }

@@ -62,19 +62,17 @@ pub(super) fn install(h: &mut Hooks) {
                         SkillKind::Duration | SkillKind::Ammo | SkillKind::Toggle
                     )
                 });
+            let students = b.aura_allies(i, "leto:rush", on, |b, j| {
+                let ally = &b.actors()[j];
+                ally.is_operator() && ally.unit_content().is_some_and(|unit| unit.student)
+            });
             let all = 0..b.actors().len();
             b.lease_strongest(
                 all,
                 "leto:rush",
                 i,
                 aspd,
-                |b, j| {
-                    let ally = &b.actors()[j];
-                    on && ally.is_operator()
-                        && ally.alive
-                        && !ally.is_hidden()
-                        && ally.unit_content().is_some_and(|unit| unit.student)
-                },
+                |_, j| students.contains(&j),
                 |_, _| json!({"aspd": aspd}),
             );
         });

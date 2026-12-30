@@ -176,7 +176,7 @@ pub(super) fn begin_skill_cast(
     cast: f64,
     stun_immune: bool,
 ) {
-    let unbalance_until = a.unbalance_until();
+    let balance_losses = a.balance_losses();
     let palsying_until = a.palsying_until();
     if stun_immune {
         a.set_held_turns_through_stun(cast_turns(a.frame(), cast));
@@ -196,7 +196,7 @@ pub(super) fn begin_skill_cast(
         left: cast,
         cooldown: cooldown.max(CLIP_FRAME),
         reset_main: None,
-        unbalance_until,
+        balance_losses,
         palsying_until,
         stun_immune,
     });

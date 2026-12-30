@@ -18,8 +18,7 @@ fn is_opening_temp(p: &Value) -> bool {
         && s(&p["bond_add_type"]) == "by_count"
 }
 
-/// At battle start, 烈夏 adds four temporary layers to
-/// active Ursus. Apply them before calculating opening bond
+/// 烈夏 grants four temporary layers to active Ursus before applying opening
 /// effects so the starting bonuses include those layers.
 pub(crate) fn opening_temp_layers(
     player: &Value,
@@ -50,6 +49,7 @@ pub(crate) fn opening_temp_layers(
             if amount <= 0.0 {
                 continue;
             }
+            let amount = amount + front_grant::layer_bonus_from_behind(player, definitions, data, i);
             for bond in s(&p["bond_id"]).split(',').map(str::trim) {
                 if positive_tier(&player["bonds"][bond]) > 0 {
                     effects.layers.add_temp(bond, amount);

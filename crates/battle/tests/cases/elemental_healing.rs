@@ -1,13 +1,42 @@
 use crate::support;
 use crate::trait_field::{advance, build, cast, cast_when_able, spec, unit};
 use serde_json::json;
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 #[derive(Debug, Default)]
 struct Healed(Vec<usize>);
 
-// S1 heals the heaviest element injury first, then the lowest HP ratio, herself included.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn chnut_talent_goes_by_the_height_of_the_patients_tile() {
+    let healed = |high: bool| {
+        let spec = spec(
+            json!([unit(1, "chess_char_1_15_a", 10, 5, 0), unit(2, "chess_char_1_10_a", 10, 6, 0)]),
+            json!({}),
+        );
+        let mut b = build(support::pack(), &spec);
+        advance(&mut b, 0.5);
+        let tile = (0..19)
+            .flat_map(|r| (0..19).map(move |c| (r, c)))
+            .find(|&t| b.battlefield().inside(t) && b.battlefield().terrain_low(t) != high)
+            .unwrap();
+        b.actor_mut(1).set_position((f64::from(tile.1), f64::from(tile.0)));
+        assert_eq!(b.actors()[1].tile(), tile);
+        let mut hit = crate::support::ordinary_damage(None, DamageType::Element, 900.);
+        hit.element = Some("neural");
+        b.deal_damage(1, hit);
+        let hp = b.actors()[1].max_hp();
+        b.actor_mut(1).set_current_hp(hp * 0.2);
+        let gauge = b.actors()[1].element_gauge("neural");
+        b.heal(0, 1, b.actors()[0].attack(), false);
+        gauge - b.actors()[1].element_gauge("neural")
+    };
+    let (low, high) = (healed(false), healed(true));
+    // `heal` leaves out the ordinary element heal of her attack: only the talent's surplus shows.
+    assert!(low > 0. && high == 0., "{low} {high}");
+}
+
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn chnut_s1_heals_the_most_element_injured_then_the_lowest_hp_ratio_and_may_pick_herself() {
@@ -27,7 +56,7 @@ fn chnut_s1_heals_the_most_element_injured_then_the_lowest_hp_ratio_and_may_pick
     }
     b.hooks_mut()
         .on_heal
-        .on(-1000, false, |b, source, j, _, opts| {
+        .observe_all(-1000, false, |b, source, j, _, opts| {
             if source == Some(0) && !opts.regen {
                 b.content_mut().get_or_default::<Healed>().0.push(j);
             }
@@ -57,9 +86,7 @@ fn chnut_s1_heals_the_most_element_injured_then_the_lowest_hp_ratio_and_may_pick
     b.actor_mut(2).set_current_hp(m2 * 0.5);
     cast_when_able(&mut b, 0);
     assert_eq!(healed(&mut b).first(), Some(&2));
-    // Element injury is compared first: an element-injured ally at 90% HP comes before one at 30% HP with
-    // no injury.
-    let mut hit = DamageEvent::new(None, DamageType::Element, 100.);
+    let mut hit = crate::support::ordinary_damage(None, DamageType::Element, 100.);
     hit.element = Some("neural");
     b.deal_damage(2, hit);
     assert!(b.actors()[2].element_gauge("neural") > 0.);
@@ -106,7 +133,7 @@ fn agoat2_first_patient(prepare: impl Fn(&mut Battle)) -> usize {
 }
 
 fn neural(b: &mut Battle, j: usize, amount: f64) {
-    let mut hit = DamageEvent::new(None, DamageType::Element, amount);
+    let mut hit = crate::support::ordinary_damage(None, DamageType::Element, amount);
     hit.element = Some("neural");
     b.deal_damage(j, hit);
     assert!(b.actors()[j].element_gauge("neural") > 0.);
@@ -192,4 +219,21 @@ fn wandering_medic_still_heals_the_hp_of_an_ally_in_burst_recovery() {
         neural_burst(b, 2, 0.4);
     });
     assert_eq!(first, 2);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn eyja_samples_element_injury_every_half_second() {
+    let mut b = crate::operator_field::setup("chess_char_5_01_b", 0, 1, Some("uniequip_003_agoat2"), 3);
+    let boosted = |b: &Battle| b.actors()[0].buffs().iter().any(|f| f.key == "agoat2:linger");
+    neural(&mut b, 0, 600.);
+    crate::operator_field::advance(&mut b, 3);
+    assert!(!boosted(&b));
+    crate::operator_field::advance(&mut b, 12);
+    assert!(boosted(&b));
+    b.heal_element(0, 1000., None);
+    crate::operator_field::advance(&mut b, 3);
+    assert!(boosted(&b));
+    crate::operator_field::advance(&mut b, 12);
+    assert!(!boosted(&b));
 }

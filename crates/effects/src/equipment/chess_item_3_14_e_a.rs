@@ -17,10 +17,8 @@ pub(super) fn apply(i: usize, _: &str, _: &str, p: &Value, effects: &mut PlayerE
 pub(super) fn register(b: &mut Battle, unit: usize, scale: f64, hits: usize) -> Subscription {
     b.hooks_mut()
         .on_damage_taken
-        .on_owned(unit, 0, false, move |b, target, hit, amount| {
-            if hit.source == Some(unit) {
-                damaged(b, unit, target, hit, amount, scale, hits);
-            }
+        .from_unit(unit, 0, false, move |b, unit, target, hit, amount| {
+            damaged(b, unit, target, hit, amount, scale, hits);
         })
 }
 
@@ -35,9 +33,8 @@ fn damaged(
 ) {
     if hit.kind == DamageType::Element
         || hit.attack_type == AttackType::Addition
-        || hit.tags.iter().any(|tag| matches!(*tag, "item" | "hpLoss"))
+        || hit.tags.contains(&"hpLoss")
         || amount <= 0.
-        || !b.actors()[target].is_enemy()
         || !b.has_hp(target)
     {
         return;
@@ -46,12 +43,7 @@ fn damaged(
         if !b.actors()[target].alive {
             break;
         }
-        let mut event =
-            DamageEvent::new(Some(unit), DamageType::Arts, b.actors()[unit].s.atk * scale);
-        // This is additional damage, like the Arcane rider. Effects that exclude additional damage
-        // (Arcane, Kazimierz, Iberia, Yan) do not trigger from it.
-        event.attack_type = AttackType::Addition;
-        event.tags.extend(["item", "item:bone", "addition"]);
-        b.deal_damage(target, event);
+        let amount = b.actors()[unit].s.atk * scale;
+        b.deal_damage(target, ItemHit::Bone.event(unit, amount));
     }
 }

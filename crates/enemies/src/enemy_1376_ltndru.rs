@@ -1,37 +1,45 @@
-use super::helpers::ally_centres_in_circle;
-use super::skill_sp::ChargedStrike;
+use super::helpers::{ally_centres_in_circle, projectile_hit};
+use super::skill_sp::{self, SpSkill};
 use super::*;
 
-pub(super) fn read(input: AbilityInput<'_>) -> f64 {
-    let sp = num(input.skill("aoeAttack"), "spCost", 0.);
-    if sp > 0. { sp } else { 2. }
+const CAST: Cast = Cast::AttackSpeed { clip: 1.5, max_scale: Some(1.) };
+const ON_ATTACK: f64 = 0.666667;
+const DELAY: f64 = 0.2;
+const RADIUS: f64 = 2.;
+
+pub(super) fn read(input: AbilityInput<'_>) -> SpSkill {
+    SpSkill::read(&input, "aoeAttack")
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
-    attack_turn: Some(|b, i, a, own_only| {
-        if !own_only {
-            ChargedStrike::choose(b.actor_mut(i), *a.config::<f64>()?);
+    tick_hidden: true,
+    tick: Some(|b, i, a| a.config::<SpSkill>().unwrap().tick(b.actor_mut(i))),
+    // The charged drumbeat goes off at the next attack even with nobody in range.
+    attack_turn: Some(|b, i, a, _| {
+        let skill = a.config::<SpSkill>()?;
+        if !skill.available(&b.actors()[i], b.time()) {
+            return None;
         }
-        None
+        let seconds = skill.cast(b.actor_mut(i), CAST);
+        on_skill_event(b, i, skill.timer(), CAST.at(&b.actors()[i], ON_ATTACK), move |b| {
+            b.after_effect(DELAY, false, move |b| {
+                let drummer = &b.actors()[i];
+                if !drummer.is_alive() {
+                    return;
+                }
+                let ((x, y), amount) = (drummer.position(), drummer.attack());
+                let struck: Vec<_> = ally_centres_in_circle(b, i, x, y, RADIUS).collect();
+                for j in struck {
+                    projectile_hit(b, i, j, amount, DamageType::Arts);
+                }
+            });
+        });
+        Some(seconds)
     }),
     attack_profile: Some(|_, _| EnemyAttackProfile {
         radius: Some(1.5),
         ..Default::default()
     }),
-    prepare_strike: Some(|battle, i, _, targets, _| {
-        let actor = &battle.actors()[i];
-        if !ChargedStrike::selected(actor) {
-            return;
-        }
-        let (x, y) = actor.position();
-        // The attack is an area hit centred on the drummer.
-        let area: Vec<_> = ally_centres_in_circle(battle, i, x, y, 2.).collect();
-        if !area.is_empty() {
-            *targets = area;
-        }
-    }),
-    after_attack: Some(|battle, i, a, targets| {
-        ChargedStrike::strike(battle.actor_mut(i), *a.config::<f64>().unwrap(), targets);
-    }),
+    after_attack: Some(|b, i, _, targets, _| skill_sp::on_attack(b, i, targets)),
     ..Hooks::EMPTY
 };

@@ -154,12 +154,7 @@ pub(super) fn install(h: &mut Hooks) {
                 continue;
             }
             let (own, other) = (c.own_sp, c.other_sp);
-            if !(a.active
-                && a.skill_definition()
-                    .is_some_and(|s| s.kind == SkillKind::Duration))
-            {
-                b.gain_skill_points(i, own, SpSource::Init, SpGainOptions::IGNORE_LOCK);
-            }
+            b.gain_skill_points(i, own, SpSource::Init, SpGainOptions::IGNORE_LOCK);
             if other > 0. {
                 let mates: Vec<_> = pioneers(b, i).filter(|&j| j != i).collect();
                 if !mates.is_empty() {
@@ -174,7 +169,7 @@ pub(super) fn install(h: &mut Hooks) {
             b.add_dp(i, c.dp);
         }
     });
-    h.on_main_attack_hit.on(0, false, |b, i, j, impact| {
+    h.on_attack_buffs.on(0, false, |b, i, j, impact| {
         if impact.is_skill()
             && b.actors()[j].alive
             && b.actors()[j].is_enemy()

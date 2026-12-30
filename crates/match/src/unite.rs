@@ -80,7 +80,7 @@ pub fn plan_unite(m: &Match, results: &[(String, Value)]) -> Option<UnitePlan> {
             leaked.push(json!({
                 "enemyKey":key,"mods":if truthy(mods) { mods } else { &Value::Null },
                 "lpr":l.get("lpr").filter(|v| !v.is_null()).unwrap_or(&json!(1)),
-                "sourcePlayerId":ps.player_id,"tag":l["tag"],"bounty":bounty,
+                "sourcePlayerId":ps.player_id,"tag":l["tag"],"isToken":l["isToken"],"bounty":bounty,
             }));
         }
     }
@@ -225,15 +225,16 @@ pub fn unite_battle_opts(
             };
             let sp = num(&u["sp"], 0.).max(0.);
             let alive = truthy(&u["alive"]);
+            let percent = |n: f64, least: f64| (n * 100.).round_ties_even().clamp(least, 100.) / 100.;
             let state = if summon_uids.contains(&uid) {
                 if !alive {
                     continue;
                 }
                 json!({"sp":sp})
             } else if !alive {
-                json!({"down":true})
+                json!({"down":true,"respawnProgress":percent(num(&u["respawnProgress"], 0.), 0.)})
             } else {
-                json!({"hpPct":num(&u["hpPct"], 1.).clamp(0., 1.),"sp":sp})
+                json!({"hpPct":percent(num(&u["hpPct"], 1.), 1.),"sp":sp})
             };
             carry.insert(uid, state);
         }

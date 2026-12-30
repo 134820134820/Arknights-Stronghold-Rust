@@ -40,7 +40,6 @@ struct Huang {
     resistance_at: f64,
     atk: (f64, f64),
     aspd: (f64, f64),
-    blocked_scale: f64,
     phys_reduction: f64,
     phys_reduction_hp: f64,
     attack_ramp: f64,
@@ -119,7 +118,6 @@ pub(super) fn configure(
             n(training, "huang_t_2[e_002_atk_speed].attack_speed", 0.),
             n(training, "huang_t_2[e_002_atk_speed].interval", 0.),
         ),
-        blocked_scale: n(trait_bb, "atk_scale", 1.),
         phys_reduction: n(trait_bb, "damage_resistance", 0.),
         phys_reduction_hp: n(trait_bb, "hp_ratio", 0.5),
         attack_ramp: n(bb, "atk", 0.),
@@ -162,7 +160,11 @@ fn tal_after(b: &mut Battle, i: usize, delay: f64, action: impl FnOnce(&mut Batt
 
 fn skill_damage(b: &mut Battle, i: usize, j: usize, amount: f64) {
     if b.actors()[j].alive {
-        let mut damage = DamageEvent::new(Some(i), DamageType::Phys, amount);
+        let mut damage = DamageEvent::classified(
+            Some(i), DamageType::Phys, amount,
+            DamagePath::Melee,
+            AttackType::Normal,
+        );
         damage.is_skill = true;
         damage.tags.push("skill");
         b.deal_damage(j, damage);
@@ -192,6 +194,7 @@ pub(super) fn install(h: &mut Hooks) {
         let Some(c) = b.actors()[i].unit_config::<Huang>().copied() else {
             return;
         };
+        physical_guard(b, i, c.phys_reduction_hp, c.phys_reduction);
         let state = b.actor_mut(i).content_mut().get_or_default::<State>();
         state.unspent = [true, c.second.is_some()];
         state.lock_until = [f64::NEG_INFINITY; 2];
@@ -215,13 +218,19 @@ pub(super) fn install(h: &mut Hooks) {
         penetration(b, i);
     });
     h.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             penetration(b, i);
         }
     });
     // Each one has her own tick listener, registered when the talent is installed.
     h.install_unit.on(0, false, |b, i| {
-        if b.actors()[i].unit_config::<Huang>().is_some() {
+        if let Some(c) = b.actors()[i].unit_config::<Huang>().copied() {
+            if c.phys_reduction > 0. {
+                b.hooks_mut().on_hp_tick(i, |b, i, _| {
+                    let c = *b.actors()[i].unit_config::<Huang>().unwrap();
+                    physical_guard(b, i, c.phys_reduction_hp, c.phys_reduction);
+                });
+            }
             b.hooks_mut().on_hp_tick(i, defibrillate);
             b.hooks_mut().on_tick.on_owned(i, 0, false, |b, _| {
                 if let Some(i) = b.hook_owner() {
@@ -230,16 +239,16 @@ pub(super) fn install(h: &mut Hooks) {
             });
         }
     });
-    h.on_fatal.on(0, false, |b, i, _, _, prevented| {
+    h.on_fatal.on(fatal_order::UNDEADABLE, false, |b, i, _, _, outcome| {
         if b.actors()[i]
             .content
             .get::<State>()
             .is_some_and(|s| s.unspent.contains(&true))
         {
-            *prevented = true;
+            outcome.hold();
         }
     });
-    h.on_hp_damage.on(0, false, |b, i, _, damage| {
+    h.on_hp_damage.to_kit::<Huang>(0, false, |b, i, _, damage| {
         let a = &b.actors()[i];
         let (Some(c), Some(s)) = (a.unit_config::<Huang>(), a.content.get::<State>()) else {
             return;
@@ -254,23 +263,6 @@ pub(super) fn install(h: &mut Hooks) {
             // Cut the damage so that HP does not fall below the floor, a share of max HP.
             let hp = a.current_hp();
             damage.amount = damage.amount.min((hp - floor * a.max_hp()).max(0.));
-        }
-    });
-    h.on_damage_hit.on(0, false, |b, j, damage| {
-        let target = &b.actors()[j];
-        if target.is_enemy()
-            && target.blocker().is_some()
-            && let Some(c) = damage
-                .source
-                .and_then(|i| b.actors()[i].unit_config::<Huang>())
-        {
-            damage.amount *= c.blocked_scale;
-        }
-        if let Some(c) = target.unit_config::<Huang>()
-            && damage.kind == DamageType::Phys
-            && target.hp_ratio() + 1e-9 >= c.phys_reduction_hp
-        {
-            damage.multiplier *= 1. - c.phys_reduction;
         }
     });
     h.on_skill_open.on(0, false, |b, i, k| {
@@ -330,20 +322,9 @@ pub(super) fn install(h: &mut Hooks) {
     });
     h.on_before_skill_cleanup.on(0, false, |b, i| {
         let a = b.actor_mut(i);
-        let Some(c) = a.unit_config::<Huang>().copied() else {
-            return;
-        };
-        let Some(ramp) = a
-            .content_mut()
-            .get_mut::<State>()
-            .and_then(|s| s.ramp.take())
-        else {
-            return;
-        };
-        if ramp.cycles < 9 && a.alive && !a.hidden {
-            finish(b, i, c);
+        if a.content_mut().get_mut::<State>().and_then(|s| s.ramp.take()).is_some() {
+            a.remove(RAMP);
         }
-        b.actor_mut(i).remove(RAMP);
     });
 }
 

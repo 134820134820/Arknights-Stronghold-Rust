@@ -1,9 +1,10 @@
 // A bond effect that replaces a fallen member deploys the hand piece itself: its own
 // training, skill, DIY operator and equipment, facing the way the fallen operator faced.
+use simcore_engine::engine::Cadence;
 use crate::support;
 
 use serde_json::{Value, json};
-use simcore_engine::engine::{Actor, Battle, Buff, DamageEvent};
+use simcore_engine::engine::{Actor, Battle, Buff};
 use simcore_model::combat::DamageType;
 
 const BOARD: [&str; 6] = [
@@ -63,11 +64,11 @@ pub(crate) fn foe(b: &Battle) -> Option<usize> {
         .position(|a| a.key() == "enemy_1007_slime" && a.alive)
 }
 
-/// A fatal hit, once the unit's entrance is over: nothing can hurt it before that.
+/// A fatal hit, once the unit's entrance is over.
 pub(crate) fn knock_out(b: &mut Battle, unit: usize) {
     enter_fully(b, unit);
     let enemy = foe(b).unwrap();
-    b.deal_damage(unit, DamageEvent::new(Some(enemy), DamageType::True, 1e8));
+    b.deal_damage(unit, crate::support::ordinary_damage(Some(enemy), DamageType::True, 1e8));
     assert_eq!(b.fault(), None);
 }
 
@@ -305,7 +306,7 @@ fn a_kazimierz_replacement_fights_as_a_member() {
 
     let enemy = foe(&b).unwrap();
     let before = b.actors()[enemy].hp();
-    b.deal_damage(enemy, DamageEvent::new(Some(unit), DamageType::True, 100.));
+    b.deal_damage(enemy, crate::support::ordinary_damage(Some(unit), DamageType::True, 100.));
     let dealt = before - b.actors()[enemy].hp();
     let expected = 100. + 0.55 * b.actors()[unit].attack();
     assert!((dealt - expected).abs() < 1., "{dealt} vs {expected}");
@@ -322,12 +323,12 @@ fn a_steadfast_replacement_shares_damage_and_answers_hits() {
     let enemy = foe(&b).unwrap();
     // The other member survives its share of this fall.
     let fatal = b.actors()[2].max_hp() * 1.7;
-    b.deal_damage(2, DamageEvent::new(Some(enemy), DamageType::True, fatal));
+    b.deal_damage(2, crate::support::ordinary_damage(Some(enemy), DamageType::True, fatal));
     let unit = joined(&b, 9).unwrap();
     enter_fully(&mut b, unit);
     let lost = |b: &Battle, i: usize| b.actors()[i].max_hp() - b.actors()[i].hp();
     let before = (lost(&b, 0), lost(&b, unit));
-    b.deal_damage(1, DamageEvent::new(Some(enemy), DamageType::True, 100.));
+    b.deal_damage(1, crate::support::ordinary_damage(Some(enemy), DamageType::True, 100.));
     let shared = (lost(&b, 0) - before.0, lost(&b, unit) - before.1);
     assert!(
         shared.0 > 0. && (shared.0 - shared.1).abs() < 1e-6,
@@ -335,7 +336,7 @@ fn a_steadfast_replacement_shares_damage_and_answers_hits() {
     );
 
     let hp = b.actors()[enemy].hp();
-    b.deal_damage(unit, DamageEvent::new(Some(enemy), DamageType::True, 10.));
+    b.deal_damage(unit, crate::support::ordinary_damage(Some(enemy), DamageType::True, 10.));
     assert!(b.actors()[enemy].hp() < hp, "no thorns");
 }
 
@@ -345,7 +346,7 @@ fn an_arcane_replacement_adds_arts_damage() {
     let (mut b, unit) = enter("chess_char_5_11_a", &["arcaneShip"]);
     let enemy = foe(&b).unwrap();
     let before = b.actors()[enemy].hp();
-    b.deal_damage(enemy, DamageEvent::new(Some(unit), DamageType::True, 100.));
+    b.deal_damage(enemy, crate::support::ordinary_damage(Some(unit), DamageType::True, 100.));
     assert!(before - b.actors()[enemy].hp() > 101.);
 }
 
@@ -356,7 +357,7 @@ fn a_minos_talent_works_from_the_bench_and_only_for_its_own_player() {
         let enemy = foe(b).unwrap();
         // Same health ratio as the attacker: the talent asks for no more than its own.
         let before = b.actors()[enemy].hp();
-        b.deal_damage(enemy, DamageEvent::new(Some(1), DamageType::True, 1000.));
+        b.deal_damage(enemy, crate::support::ordinary_damage(Some(1), DamageType::True, 1000.));
         before - b.actors()[enemy].hp()
     };
     let mut spec = switcher_spec("chess_char_1_10_a", true, &[]);
@@ -487,8 +488,33 @@ fn a_switched_out_operator_comes_back_from_the_hand_once_its_cooldown_is_over() 
     assert_eq!(b.actors()[newcomer].home_tile(), (9, 3));
 }
 
-// The replaced card stands where the replacing one stood in the hand, so the rightmost rule sees it there. A
-// piece that joined earlier leaves and returns the same way.
+// The departing card takes the replacement’s hand slot.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_replacement_redeploys_after_the_cards_already_on_the_board() {
+    let spec = kazimierz_spec(json!([hand(9, 0, "chess_char_3_12_a", &["kazimierzShip"])]));
+    let mut b = start(&spec);
+    knock_out(&mut b, 0);
+    let replacement = joined(&b, 9).unwrap();
+    knock_out(&mut b, replacement);
+    knock_out(&mut b, 1);
+    let now = b.time();
+    for i in [0, replacement, 1] {
+        b.actor_mut(i).scale_redeployment_delay(now, 0.);
+    }
+    while !b.actors()[1].alive && !b.actors()[replacement].alive {
+        support::step(&mut b).unwrap();
+        assert!(b.result.is_none() && b.time() < now + 1.);
+    }
+    assert!(b.actors()[1].alive, "the original board card redeploys first");
+    assert!(!b.actors()[replacement].alive);
+    wait(&mut b, 1.);
+    assert_eq!(joined(&b, 9), Some(replacement));
+    assert_eq!(b.actors()[replacement].tile(), (9, 3));
+    assert!(!b.actors()[0].alive);
+    assert_eq!(b.bench_uids(0), [json!(1)]);
+}
+
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_switched_out_operator_keeps_the_slot_it_was_given() {
@@ -546,6 +572,22 @@ fn a_hand_cooldown_cut_reaches_an_operator_that_was_switched_out() {
     }
 }
 
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_result_tells_how_long_a_downed_operator_has_waited() {
+    let mut b = start(&kazimierz_spec(json!([])));
+    let respawn = b.actors()[0].unit_content().unwrap().stats.respawn_time;
+    knock_out(&mut b, 0);
+    wait(&mut b, 0.25 * respawn);
+    b.force_end("end");
+    let result = b.result.as_ref().unwrap();
+    let seat = result["perPlayer"].as_object().unwrap().values().next().unwrap();
+    let ends = &seat["unitsEnd"];
+    let progress = ends[0]["respawnProgress"].as_f64().unwrap();
+    assert!((progress - 0.25).abs() < 0.01, "{progress}");
+    assert!(ends[1].get("respawnProgress").is_none());
+}
+
 fn devoured(b: &Battle, unit: usize) -> (f64, f64) {
     let buffs = b.actors()[unit].buffs();
     let mark = buffs.iter().find(|buff| buff.key == "bond:egir:devour");
@@ -593,7 +635,7 @@ fn fall(b: &mut Battle, unit: usize) {
     enter_fully(b, unit);
     b.deal_damage(
         unit,
-        DamageEvent::sourceless(DamageType::True, 1e8, None, None),
+        crate::support::sourceless_damage(DamageType::True, 1e8, None, None),
     );
     assert_eq!(b.fault(), None);
 }
@@ -680,4 +722,164 @@ fn the_egir_bond_calls_the_hand_three_times_a_battle() {
         assert_eq!(joined(&b, 13 - i).is_some(), i < 3, "fall {i}");
     }
     assert!(b.actors()[3].is_waiting_operator());
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn steadfast_share_classification() {
+    use simcore_engine::engine::{AttackType, DamageEvent, DamagePath};
+    #[derive(Debug, Default)]
+    struct Shares(Vec<AttackType>);
+    let mut b = start(&switcher_spec("chess_char_1_06_a", true, &["steadShip"]));
+    let enemy = foe(&b).unwrap();
+    b.actor_mut(0).put(Buff::new("test:res", json!({"resFlat": 60.})));
+    b.hooks_mut().on_damage_output.on(0, false, |b, j, hit, damage| {
+        if hit.tags.contains(&"bond:stead:share") {
+            assert!(b.actors()[j].defenses().1 > 0.);
+            assert!((*damage - hit.amount).abs() < 1e-7, "a share must not pay RES twice");
+        }
+    });
+    b.hooks_mut().on_damage_hit.on(0, false, |b, _, hit| {
+        if hit.tags.contains(&"bond:stead:share") {
+            assert_eq!(hit.path, DamagePath::NotApplicable);
+            assert_eq!(hit.kind, DamageType::Arts);
+            b.content_mut().get_or_default::<Shares>().0.push(hit.attack_type);
+        }
+    });
+    for ty in [AttackType::Buff, AttackType::Splash, AttackType::Normal] {
+        let hit = DamageEvent::classified(
+            Some(enemy), DamageType::Arts, 100., DamagePath::Ranged, ty,
+        );
+        b.deal_damage(1, hit);
+        let shares = &mut b.content_mut().get_or_default::<Shares>().0;
+        assert!(!shares.is_empty());
+        assert!(shares.drain(..).all(|t| t == ty));
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn admission_is_bound_to_both_deployments() {
+    use simcore_engine::engine::DeathReason;
+    for returning in [1, 0] {
+        let mut b = start(&kazimierz_spec(json!([])));
+        enter_fully(&mut b, 1);
+        enter_fully(&mut b, 0);
+        assert_eq!(b.aura_members(0, "probe", |_, j| j == 1, |_, _| true), [1]);
+        assert!(b.in_aura(0, "probe", 1));
+        b.retreat(returning, DeathReason::Raid, false, false);
+        assert!(b.redeploy_operator(returning, None, None));
+        assert!(!b.in_aura(0, "probe", 1));
+        assert!(b.aura_members(0, "probe", |_, j| j == 1, |_, _| false).is_empty());
+        assert_eq!(b.aura_members(0, "probe", |_, j| j == 1, |_, _| true), [1]);
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn pulses_restart_on_return_but_ground_effects_keep_their_own_clock() {
+    use simcore_engine::engine::{ContactClocks, DeathReason};
+    for returning in [0, 1, 2] {
+        let mut b = start(&kazimierz_spec(json!([])));
+        enter_fully(&mut b, returning);
+        let mut ground = ContactClocks::default();
+        let c = Cadence::immediate(1.);
+        let now = b.time();
+        let pair = [(1, 2)];
+        assert_eq!(ground.due(&b, &[2], c), [2]);
+        assert_eq!(b.pulse_aura(0, "probe", now, Some(&pair), |_| c), pair);
+        assert!(b.pulse_aura(0, "probe", now, Some(&pair), |_| c).is_empty());
+        b.retreat(returning, DeathReason::Raid, false, false);
+        assert!(b.redeploy_operator(returning, None, None));
+        assert_eq!(ground.due(&b, &[2], c).len(), usize::from(returning == 2));
+        assert!(b.next_pulse(0, "probe").is_infinite());
+        assert_eq!(b.pulse_aura(0, "probe", now, Some(&pair), |_| c), pair);
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn halo_starts_its_clock_on_bench_entry() {
+    let mut spec = kazimierz_spec(
+        json!([{"uid":9,"kind":"chess","chessId":"chess_char_2_22_a","items":[],"idx":4,"bonds":["kazimierzShip"]}]),
+    );
+    spec["spawns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"time":60,"enemyKey":"enemy_1007_slime","count":1,"routeIndex":0}));
+    let mut b = start(&spec);
+    knock_out(&mut b, 1);
+    let i = joined(&b, 9).unwrap();
+    assert!(!b.in_initial_roster(i));
+    let end = b.time() + 23.;
+    for _ in 0..900 {
+        if b.time() >= end {
+            break;
+        }
+        support::step(&mut b).unwrap();
+    }
+    assert!(b.time() >= end, "stopped at {}", b.time());
+    assert!(b.actors()[i].alive);
+    spec["players"][0]["bench"] = json!([]);
+    spec["players"][0]["contentInfo"]["handPieces"] = json!([]);
+    spec["players"][0]["units"][1]["chessId"] = json!("chess_char_2_22_a");
+    let mut control = start(&spec);
+    for _ in 0..900 {
+        if control.time() >= end {
+            break;
+        }
+        support::step(&mut control).unwrap();
+    }
+    assert!(control.actors()[1].buff("halo:stack").is_some(), "control");
+    assert!(b.actors()[i].buff("halo:stack").is_some(), "bench");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn late_front_mark_works_until_the_marker_leaves() {
+    use simcore_engine::engine::{DeathReason, FRONT};
+    let mut spec = kazimierz_spec(json!([hand(9, 0, "chess_char_2_08_a", &["kazimierzShip"])]));
+    spec["players"][0]["units"][0]["chessId"] = json!("chess_char_2_08_a");
+    let mut b = start(&spec);
+    knock_out(&mut b, 1);
+    let i = joined(&b, 9).unwrap();
+    enter_fully(&mut b, i);
+    let j = foe(&b).unwrap();
+    let damage = |b: &mut Battle| b.deal_damage(j, crate::support::ordinary_damage(Some(0), DamageType::True, 1000.));
+    b.aura_members(0, FRONT, |_, _| false, |_, _| false);
+    b.aura_members(i, FRONT, |_, _| false, |_, _| false);
+    let base = damage(&mut b);
+    assert!(base > 0.);
+    b.aura_members(i, FRONT, |_, k| j == k, |_, _| true);
+    assert_eq!(damage(&mut b), 1.5 * base);
+    b.retreat(i, DeathReason::Raid, false, false);
+    assert_eq!(damage(&mut b), base);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn first_victoria_lender_can_arrive_from_the_bench() {
+    use simcore_engine::engine::{Attr, DeathReason};
+    let mut arrival = hand(9, 0, "chess_char_1_05_a", &["kazimierzShip"]);
+    arrival["items"] = json!(["chess_item_2_04_e_a"]);
+    let mut spec = kazimierz_spec(json!([arrival]));
+    let player = &mut spec["players"][0];
+    player["bonds"]["victoriaShip"] = json!({"active": true, "tier": 2, "count": 6, "layers": 0});
+    player["bondEffectOverrides"]["bondeffect_victoria"] = json!("bondeffect_victoria_2");
+    let mut b = start(&spec);
+    knock_out(&mut b, 1);
+    let lender = joined(&b, 9).unwrap();
+    enter_fully(&mut b, lender);
+    let speed = |b: &Battle| b.actors()[0].add(Attr::SpRecoveryFlat);
+    let base = speed(&b);
+    for round in 0..2 {
+        if round > 0 {
+            assert!(b.redeploy_operator(lender, None, None));
+            enter_fully(&mut b, lender);
+        }
+        crate::trait_field::cast_when_able(&mut b, lender);
+        assert!((speed(&b) - base - 0.15).abs() < 1e-6);
+        b.retreat(lender, DeathReason::Raid, false, false);
+        assert_eq!(speed(&b), base);
+    }
 }

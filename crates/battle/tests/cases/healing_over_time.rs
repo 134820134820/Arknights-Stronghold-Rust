@@ -23,7 +23,7 @@ fn turdus_recovery(casts: &[f64], seconds: f64) -> (Vec<u32>, Vec<u32>) {
     let mut b = build(pack, &spec);
     b.hooks_mut()
         .on_heal
-        .on(1000, false, |b, source, j, _, opts| {
+        .observe_all(1000, false, |b, source, j, _, opts| {
             if source == Some(0) && j == 1 && !opts.regen {
                 let f = frame(b.time());
                 b.content_mut()

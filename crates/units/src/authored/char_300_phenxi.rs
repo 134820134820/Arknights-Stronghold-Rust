@@ -1,7 +1,8 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
 use simcore_engine::engine::{
-    Attr, Battle, Buff, CLIP_FRAME, DamageEvent, EnemyShotTarget, Flag, hooks::Hooks,
+    Attr, Battle, Buff, CLIP_FRAME, EnemyShotTarget, Flag, Landing, hooks::Hooks,
 };
 use simcore_model::projectile_flight::flight;
 
@@ -25,7 +26,6 @@ struct Fiammetta {
     peak_hp: [f64; 2],
     aspd: f64,
     skill_aspd: f64,
-    blocked_scale: f64,
     blast: f64,
     mark: f64,
     spacing: f64,
@@ -69,7 +69,7 @@ pub(super) fn configure(
     match k.id.as_str() {
         S1 => {
             attack_bonus(k, bb);
-            k.attack.can_hit_fly = Some(false); // S1 cannot hit flying enemies
+            k.attack.can_hit_fly = Some(true);
             k.attack.splash_hits_fly = true;
         }
         S2 => k.kind = SkillKind::Instant,
@@ -93,7 +93,6 @@ pub(super) fn configure(
         ],
         aspd: n(t1, "attack_speed", 0.),
         skill_aspd: n(t1, "phenxi_e_t_2[in_skill].attack_speed", 0.),
-        blocked_scale: n(tb, "atk_scale", 1.),
         blast: if k.id == S2 {
             n(bb, "atk_scale", 1.)
         } else {
@@ -121,15 +120,14 @@ fn direction(dir: &str) -> (f64, f64) {
 
 fn blast(
     b: &mut Battle,
-    i: usize,
-    point: (f64, f64),
+    shot: Landing,
     radius: f64,
     scale: f64,
     tag: &'static str,
     outer: Option<(f64, f64)>,
 ) {
+    let point = shot.point;
     for j in b.foes_overlapping_circle(point, radius) {
-        let a = &b.actors()[i];
         let (x, y) = b.actors()[j].position();
         let mut damage = scale;
         if let Some((core, low)) = outer
@@ -137,47 +135,59 @@ fn blast(
         {
             damage = low;
         }
-        let mut hit = DamageEvent::new(
-            Some(i),
-            DamageType::Phys,
-            a.attack() * damage * a.mul(Attr::AtkScaleMul),
-        );
-        hit.is_skill = true;
-        if outer.is_some() {
-            hit.is_attack = true;
-            hit.off_target = true;
+        if let Some(i) = shot.source(b) {
+            damage *= b.actors()[i].mul(Attr::AtkScaleMul);
         }
+        let make = if outer.is_some() { Landing::strike } else { Landing::damage };
+        let mut hit = make(shot, b, DamageType::Phys, damage, DamagePath::Ranged, AttackType::Normal);
+        hit.off_target = outer.is_some();
         hit.tags = vec!["skill", tag];
         b.deal_damage(j, hit);
     }
 }
 
+fn reach_ahead(b: &Battle, i: usize) -> Option<i32> {
+    let a = &b.actors()[i];
+    let (dx, dy) = direction(&a.dir);
+    let (r, c) = a.tile();
+    b.range_tiles_of(i)
+        .filter(|&tile| b.battlefield().inside(tile))
+        .filter_map(|(tr, tc)| {
+            let (dr, dc) = (f64::from(tr - r), f64::from(tc - c));
+            let ahead = dc * dx + dr * dy;
+            (ahead >= 0. && dr * dx == dc * dy).then_some(ahead as i32)
+        })
+        .max()
+}
+
 fn fire_shell(b: &mut Battle, i: usize, c: Fiammetta) {
+    let Some(reach) = reach_ahead(b, i).map(f64::from) else { return };
     let a = &b.actors()[i];
     let (x, y) = a.position();
     let (dx, dy) = direction(&a.dir);
     let point = move |d| (x + dx * d, y + dy * d);
-    // The S2 shell flies 4 tiles ahead at 8 tiles per second and explodes in a radius of 1.5.
-    let end = point(4.);
+    let end = point(reach);
+    let shot = b.independent_projectile("projectile_chr_phenxi_s2", i, end, false);
     b.enemy_projectile(
         i,
         EnemyShotTarget::Point(end.0, end.1),
         8.,
         false,
         move |b, _, _, _| {
-            blast(b, i, end, 1.5, c.blast, "phenxi:s2", None);
+            blast(b, shot, 1.5, c.blast, "phenxi:s2", None);
         },
     );
     if c.spacing > 0. {
         for k in 1.. {
             let dist = c.spacing * f64::from(k);
-            if dist >= 4. - 1e-9 {
+            if dist >= reach - 1e-9 {
                 break;
             }
-            let position = point(dist);
+            let mut mark = shot;
+            mark.point = point(dist);
             b.after_effect(dist / 8., false, move |b| {
                 b.after_effect(0.8, false, move |b| {
-                    blast(b, i, position, 1.1, c.mark, "phenxi:mark", None)
+                    blast(b, mark, 1.1, c.mark, "phenxi:mark", None)
                 });
             });
         }
@@ -185,21 +195,11 @@ fn fire_shell(b: &mut Battle, i: usize, c: Fiammetta) {
 }
 
 fn fire_s3(b: &mut Battle, i: usize, c: Fiammetta) {
+    let Some(reach) = reach_ahead(b, i).map(f64::from) else { return };
     let a = &b.actors()[i];
     let (dx, dy) = direction(&a.dir);
     let (r, col) = a.tile();
-    // The farthest tile of her range straight ahead of her.
-    let point = b
-        .range_tiles_of(i)
-        .filter_map(|(tr, tc)| {
-            let dr = f64::from(tr - r);
-            let dc = f64::from(tc - col);
-            let ahead = dc * dx + dr * dy;
-            (ahead >= 0. && dr * dx == dc * dy).then_some((ahead as i32, tc, tr))
-        })
-        .max();
-    let Some((_, x, y)) = point else { return };
-    let point = (f64::from(x), f64::from(y));
+    let point = (f64::from(col) + dx * reach, f64::from(r) + dy * reach);
     let seq = b.actors()[i].deployment();
     // The strike, at most at its own speed; then the shell appears on the tile and bursts as its life ends,
     // however far the tile is.
@@ -209,9 +209,9 @@ fn fire_s3(b: &mut Battle, i: usize, c: Fiammetta) {
             return;
         }
         b.record_skill_attack(i);
-        b.after_effect(flight("projectile_chr_phenxi_s3").life, false, move |b| {
-            // S3's radius.
-            blast(b, i, point, 2., c.blast, "phenxi:s3", Some((c.core, c.mark)));
+        let key = "projectile_chr_phenxi_s3";
+        b.after_projectile(key, i, flight(key).life, point, false, move |b, shot| {
+            blast(b, shot, 2., c.blast, "phenxi:s3", Some((c.core, c.mark)));
         });
     });
 }
@@ -268,7 +268,7 @@ pub(super) fn install(h: &mut Hooks) {
         };
         if c.bleed > 0. {
             let seq = b.actors()[i].deployment();
-            b.every_owned_effect(i, c.bleed_interval, false, move |b| {
+            b.schedule_periodic(Cadence::delayed(c.bleed_interval), Some(i), move |b| {
                 let a = &b.actors()[i];
                 if !a.alive || a.hidden || a.deployment() != seq {
                     return false;
@@ -290,7 +290,7 @@ pub(super) fn install(h: &mut Hooks) {
         sync_speed(b, i, c);
     });
     h.on_battle_start.on(0, false, |b| {
-        for i in 0..b.operator_count() {
+        for i in b.initial_roster() {
             if let Some(c) = b.actors()[i].unit_config::<Fiammetta>().copied() {
                 sync_peak(b, i, c);
                 sync_speed(b, i, c);
@@ -371,16 +371,6 @@ pub(super) fn install(h: &mut Hooks) {
         if firing.cooldown <= 1e-9 && !disarmed {
             firing.cooldown = interval;
             fire_s3(b, i, c);
-        }
-    });
-    h.on_damage_hit.on(0, false, |b, j, hit| {
-        let Some(i) = hit.source else { return };
-        if hit.kind != DamageType::Element
-            && b.actors()[j].is_enemy()
-            && b.actors()[j].blocker().is_some()
-            && let Some(c) = b.actors()[i].unit_config::<Fiammetta>()
-        {
-            hit.amount *= c.blocked_scale;
         }
     });
 }

@@ -1,4 +1,5 @@
 use super::*;
+use simcore_engine::engine::Cadence;
 use serde_json::json;
 use simcore_engine::engine::{Battle, Buff, Flag};
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,7 +66,6 @@ struct Lamp {
 struct Memory {
     /// The battle's revision `previous` was worked out at.
     seen: Option<simcore_engine::engine::Revision>,
-    regen: BTreeMap<usize, f64>,
     previous: BTreeSet<usize>,
     marked: BTreeSet<usize>,
     casts: u32,
@@ -301,43 +301,34 @@ fn talent_tick(b: &mut Battle, o: usize, c: Keeper) -> f64 {
             |_, _, v| json!({"hpPct":v}),
         );
     }
-    for &j in &allies {
-        let mult = if rhine(&b.actors()[j]) { 2. } else { 1. };
-        let hp = b.actors()[j].hp() / b.actors()[j].max_hp();
-        let m = b.actor_mut(o).content_mut().get_or_default::<Memory>();
-        if c.regen > 0. && hp < c.below - 1e-9 {
-            let at = m.regen.entry(j).or_insert(now + 1.);
-            if now + 1e-9 >= *at {
-                *at += 1.;
-                let mut v = Buff::new(&regen_key(o), json!({"hpRegen":owner_atk*c.regen*mult}));
-                v.source = Some(o);
-                b.actor_mut(j).put(v);
-            }
-        } else if m.regen.remove(&j).is_some() {
-            b.actor_mut(j).remove(&regen_key(o));
+    const CHECK: &str = "slent2:check";
+    const REGEN: &str = "slent2:regen";
+    let (sample, _) = b.sample_aura(o, CHECK, &allies, Cadence::immediate(0.1), |b, j| {
+        if c.regen > 0. && b.actors()[j].hp_ratio() < c.below - 1e-9 { 1. } else { 0. }
+    });
+    let low: Vec<_> = allies.iter().copied().filter(|j| sample.get(j) == Some(&1.)).collect();
+    let due = b.pulse_targets(o, REGEN, now, &low, Cadence::delayed(1.));
+    let key = regen_key(o);
+    for &j in &previous {
+        if !low.contains(&j) && b.actors()[j].buff(&key).is_some() {
+            b.actor_mut(j).remove(&key);
         }
-        if c.barrier > 0. && !previous.contains(&j) && hp < c.barrier_below - 1e-9 {
+    }
+    for &j in &allies {
+        if due.contains(&j) {
+            let mult = if rhine(&b.actors()[j]) { 2. } else { 1. };
+            let mut v = Buff::new(&key, json!({"hpRegen":owner_atk*c.regen*mult}));
+            v.source = Some(o);
+            b.actor_mut(j).put(v);
+        }
+        if c.barrier > 0. && !previous.contains(&j) && b.actors()[j].hp_ratio() < c.barrier_below - 1e-9 {
             give_barrier(b, o, j, c, None);
         }
     }
     previous.clear();
     previous.extend(allies);
-    let m = b.actor_mut(o).content_mut().get_or_default::<Memory>();
-    let left: Vec<_> = m
-        .regen
-        .keys()
-        .copied()
-        .filter(|j| !previous.contains(j))
-        .collect();
-    m.previous = previous;
-    for j in &left {
-        m.regen.remove(j);
-    }
-    let next = m.regen.values().copied().fold(ON_CHANGE, f64::min);
-    for j in left {
-        b.actor_mut(j).remove(&regen_key(o));
-    }
-    next
+    b.actor_mut(o).content_mut().get_or_default::<Memory>().previous = previous;
+    b.next_pulse(o, CHECK).min(b.next_pulse(o, REGEN))
 }
 fn withdraw_lamps(b: &mut Battle, o: usize) {
     b.clear_skill_summon_stock(o, LAMP);
@@ -416,7 +407,7 @@ pub(super) fn install(h: &mut Hooks) {
             *sp = 0.;
         }
     });
-    h.on_hp_damage.on(100, false, |b, j, _, d| {
+    h.on_hp_damage.to_actor(|b, i| b.actors()[i].is_operator(), 100, false, |b, j, _, d| {
         if d.amount <= 0. || !b.actors()[j].is_operator() {
             return;
         }
@@ -433,14 +424,9 @@ pub(super) fn install(h: &mut Hooks) {
             }
         }
     });
-    h.on_fatal.on(-101, false, |b, j, d, _, prevented| {
+    h.on_fatal.on(fatal_order::LOW, false, |b, j, _, _, outcome| {
         let a = &b.actors()[j];
-        if *prevented
-            || !a.is_operator()
-            || d.source == Some(j)
-            || d.credit == Some(j)
-            || a.flag(Flag::Undying)
-        {
+        if !outcome.is_lethal() || !a.is_operator() {
             return;
         }
         let first = b.ally_indices()
@@ -456,18 +442,13 @@ pub(super) fn install(h: &mut Hooks) {
             })
             .min_by_key(|row| row.0);
         if let Some((_, o, true, duration)) = first {
-            *prevented = true;
+            outcome.hold();
             b.actor_mut(o).content_mut().get_or_default::<Memory>().grave = false;
             let mut v = Buff::new(GRAVE, Value::Null);
             v.left = duration;
-            v.flags = json!({"undying":true});
+            v.flags = json!({"undeadable":true});
             v.source = Some(o);
             b.actor_mut(j).put(v);
-        }
-    });
-    h.on_fatal.on(-99, false, |b, j, _, _, prevented| {
-        if b.actors()[j].buffs().iter().any(|v| v.key == GRAVE) {
-            *prevented = true;
         }
     });
 }

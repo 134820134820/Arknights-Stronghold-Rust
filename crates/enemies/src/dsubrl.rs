@@ -1,10 +1,10 @@
-use super::helpers::{area_allies, elem};
+use super::helpers::{circle_aura, elem};
 use super::*;
-use simcore_engine::engine::DamageEvent;
+use simcore_engine::engine::{DamageEvent};
 use simcore_model::combat::Status;
 
-const PULSE_INTERVAL: f64 = 1.;
-const DEFAULT_RADIUS: f64 = 1.6; // used when the enemy has no range radius
+const PULSE: Cadence = Cadence::delayed(1.);
+const DEFAULT_RADIUS: f64 = 1.6;
 const PULSE_TAG: &str = "nestPulse";
 
 #[derive(Clone, Copy, Debug)]
@@ -12,9 +12,6 @@ pub(super) struct Nest {
     neural_ratio: f64,
     status_resistance: f64,
 }
-
-#[derive(Debug, Default)]
-struct PulseClock(f64);
 
 pub(super) fn read(input: AbilityInput<'_>) -> Nest {
     Nest {
@@ -52,14 +49,11 @@ fn spawn(battle: &mut Battle, enemy: usize, ability: &EnemyAbility) {
         battle
             .hooks_mut()
             .on_damage_taken
-            .on_owned(enemy, 0, false, neural_rider);
+            .from_unit(enemy, 0, false, neural_rider);
     }
 }
 
-fn neural_rider(battle: &mut Battle, target: usize, damage: &DamageEvent, _: f64) {
-    let Some(source) = damage.source.filter(|&i| Some(i) == battle.hook_owner()) else {
-        return;
-    };
+fn neural_rider(battle: &mut Battle, source: usize, target: usize, damage: &DamageEvent, _: f64) {
     if !damage.tags.contains(&PULSE_TAG) || !battle.actors()[target].is_alive() {
         return;
     }
@@ -72,32 +66,25 @@ fn neural_rider(battle: &mut Battle, target: usize, damage: &DamageEvent, _: f64
 }
 
 fn tick(battle: &mut Battle, enemy: usize, _: &EnemyAbility) {
-    let dt = battle.dt();
-    let actor = battle.actor_mut(enemy);
-    let clock = &mut actor.content_mut().get_or_default::<PulseClock>().0;
-    *clock += dt;
-    if *clock < PULSE_INTERVAL - 1e-9 {
-        return;
-    }
-    *clock -= PULSE_INTERVAL;
-    if actor.is_hidden() || actor.is_born() {
-        return;
-    }
-    let (x, y) = actor.position();
+    let actor = &battle.actors()[enemy];
+    let on = !actor.is_hidden() && !actor.is_born();
     let radius = actor
         .enemy_definition()
         .map(|def| def.range_radius)
         .filter(|&radius| radius > 0.)
         .unwrap_or(DEFAULT_RADIUS);
-    let targets: Vec<_> = area_allies(battle, enemy, x, y, radius).collect();
-    // The pulse can be dodged; its tag lets the neural rider recognize it.
-    for target in targets {
-        let mut pulse = DamageEvent::new(
+    let inside = circle_aura(battle, enemy, "nest", on, radius);
+    let now = battle.time();
+    for target in battle.pulse_targets(enemy, "nest", now, &inside, PULSE) {
+        let mut pulse = DamageEvent::classified(
             Some(enemy),
             DamageType::Arts,
             battle.actors()[enemy].attack(),
+            DamagePath::NotApplicable,
+            AttackType::Normal,
         );
         pulse.is_skill = true;
+        pulse.no_sp = true;
         pulse.tags = vec!["enemyAbility", PULSE_TAG];
         battle.deal_damage(target, pulse);
     }

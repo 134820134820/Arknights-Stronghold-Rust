@@ -1,6 +1,7 @@
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Attr, AuraClock, Battle, Buff, DamageEvent, DeathReason, Flag, lease_hold, StatusEvent};
+use simcore_engine::engine::{Attr, Battle, Buff, DamageEvent, DeathReason, Flag, lease_hold, StatusEvent};
 use simcore_model::math::hypot;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,6 +45,7 @@ struct Bullet {
 struct Battery {
     cd: f64,
     bullets: Vec<Bullet>,
+    prism_at: f64,
 }
 /// The value of each 鼓舞 buff, with that buff's seq, shared by every kit that grants `inspire*`.
 #[derive(Debug, Default)]
@@ -190,13 +192,12 @@ pub(super) fn encourage(
     inside: Option<Vec<usize>>,
     grants: &[(usize, f64, f64)],
 ) {
-    let pairs: Option<Vec<(usize, usize)>> = inside.as_ref().map(|v| v.iter().map(|&j| (o, j)).collect());
     let now = b.time();
-    let due = b.pulse_aura(o, aura, now, pairs.as_deref(), |_| AuraClock { first: 0., interval: 1. });
+    let due = b.pulse_targets(o, aura, now, inside.as_deref().unwrap_or_default(), Cadence::immediate(1.));
     let mut all = std::mem::take(&mut b.actor_mut(o).content_mut().get_or_default::<Encouraged>().0);
     let held = all.entry(aura).or_default();
     held.retain(|j, _| inside.as_ref().is_some_and(|v| v.contains(j)));
-    for (_, j) in due {
+    for j in due {
         held.insert(j, grants.iter().map(|&(_, r, x)| r * x).collect());
     }
     for j in 0..b.actors().len() {
@@ -232,6 +233,9 @@ fn sync(b: &mut Battle, j: usize, o: usize, c: Summoner) {
         return;
     }
     let key = ["radian:s1:tower", "radian:s2:tower", "radian:s3:tower"][c.mode];
+    if c.mode > 0 {
+        b.switch_attack_mode(j, usize::from(b.actors()[o].active));
+    }
     let mods = json!({(if c.mode==0{"defPct"}else{"atkPct"}):c.buff});
     if b.actors()[o].active {
         if !b.actors()[j]
@@ -248,11 +252,11 @@ fn sync(b: &mut Battle, j: usize, o: usize, c: Summoner) {
 // A barrier for the rest of the skill; it absorbs physical, arts and true damage.
 fn barrier(b: &mut Battle, j: usize, o: usize, ratio: f64) {
     let a = &b.actors()[o];
-    if ratio <= 0. || !a.active || a.time_left <= 0. || !b.actors()[j].alive {
+    if ratio <= 0. || !a.active || a.time_left() <= 0. || !b.actors()[j].alive {
         return;
     }
     let mut v = Buff::new(BARRIER, Value::Null);
-    v.left = a.time_left;
+    v.left = a.time_left();
     v.injury.shield_types = Some(&[DamageType::Phys, DamageType::Arts, DamageType::True]);
     v.set_absorption(b.actors()[j].max_hp() * ratio);
     b.actor_mut(j).put(v);
@@ -267,22 +271,28 @@ fn relay_link(b: &mut Battle, asker: usize, target: usize, seen: &mut BTreeSet<u
         if t.mode != 2
             || seen.contains(&j)
             || !a.alive
-            || a.flag(Flag::Stun)
-            || a.flag(Flag::Disarm)
+            || cannot_attack(b, j)
             || a.attack_cooldown() > 1e-9
+            || a.content().get::<Battery>().is_some_and(|v| b.time() < v.prism_at - 1e-9)
             || !b.in_current_range(j, asker)
             || !acquire_candidates(b, j, None).is_empty()
         {
             continue;
         }
-        let atk = a.attack() * t.link;
+        let sender = b.deployed_ref(j);
+        let scale = t.link;
         let from = (a.x, a.y);
         seen.insert(j);
-        b.actor_mut(j).start_attack_interval();
+        let ready = b.time() + a.attack_period();
+        b.actor_mut(j).content_mut().get_or_default::<Battery>().prism_at = ready;
         b.projectile_from(j, from, asker, 50., true, move |b, _, _, _| {
+            let Some(j) = sender.live(b) else { return };
             if b.actors()[target].alive {
-                let mut d = DamageEvent::new(Some(j), DamageType::Arts, atk);
-                d.is_attack = true;
+                let mut d = b.unit_attack(j).damage(
+                    DamageType::Arts, b.actors()[j].attack() * scale,
+                    DamagePath::NotApplicable,
+                    AttackType::Normal,
+                );
                 d.tags.push("radian:link");
                 b.deal_damage(target, d);
             }
@@ -334,8 +344,7 @@ fn bullet_hit(b: &mut Battle, j: usize, shot: &Bullet) -> bool {
         })
         .map(|(i, _)| i);
     if let Some(e) = target {
-        let mut d = DamageEvent::new(Some(j), DamageType::Phys, shot.atk);
-        d.is_attack = true;
+        let mut d = b.unit_attack(j).bind(tower_shot(j, shot.atk));
         d.tags.push("radian:bullet");
         b.deal_damage(e, d);
         true
@@ -428,7 +437,7 @@ pub(super) fn install(h: &mut Hooks) {
         let Some((o, &c)) = summon_owner_config::<Summoner>(b, j) else {
             return;
         };
-        b.actor_mut(j).content_mut().get_or_default::<Battery>().cd = 0.;
+        *b.actor_mut(j).content_mut().get_or_default() = Battery::default();
         sync(b, j, o, c);
         if c.mode == 0 {
             barrier(b, j, o, c.barrier);
@@ -489,13 +498,13 @@ pub(super) fn install(h: &mut Hooks) {
             relay_link(b, j, e, &mut BTreeSet::from([j]));
         }
     });
-    h.on_damage_hit.on(100, false, |b, j, d| {
+    h.on_damage_hit.from_actor(|b, i| b.actors()[i].unit_config::<Tower>().is_some() || b.actors()[i].unit_config::<Summoner>().is_some(), 100, false, |b, j, d| {
         let Some(i) = d.source else { return };
         let a = &b.actors()[i];
         let owner = if a.unit_config::<Tower>().is_some() {
             a.summon_owner()
         } else {
-            d.is_attack.then_some(i)
+            d.is_attack().then_some(i)
         };
         let Some(o) = owner else { return };
         let Some(c) = b.actors()[o].unit_config::<Summoner>().copied() else {
@@ -518,4 +527,23 @@ pub(super) fn install(h: &mut Hooks) {
             b.apply_status(Some(i), j, e);
         }
     });
+}
+
+fn tower_shot(source: usize, amount: f64) -> DamageEvent {
+    DamageEvent::classified(
+        Some(source),
+        DamageType::Phys,
+        amount,
+        DamagePath::Ranged,
+        AttackType::Normal,
+    )
+}
+
+#[test]
+fn tower_shot_classification() {
+    let hit = tower_shot(1, 10.);
+    assert_eq!(
+        (hit.kind, hit.path, hit.attack_type),
+        (DamageType::Phys, DamagePath::Ranged, AttackType::Normal),
+    );
 }

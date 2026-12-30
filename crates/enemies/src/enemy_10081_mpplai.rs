@@ -58,6 +58,7 @@ fn change(actor: &mut Actor, form: Form) {
     let mut buff = Buff::new("ab:change", Value::Null);
     buff.left = PRE_DELAY;
     buff.persist = true;
+    buff.flags = json!({"invulnerable": true});
     actor.put(buff);
 }
 
@@ -77,7 +78,8 @@ pub(super) const HOOKS: Hooks = Hooks {
         actor.put(buff);
         // The original form is immune to these controls until the transformation completes.
         install_status_rejection(battle, i, 100, |actor, status| {
-            !complete(actor) && matches!(status, Status::Stun | Status::Cold | Status::Freeze | Status::Levitate)
+            use Status::{Cold, Fear, Freeze, Levitate, Sleep, Stun};
+            !complete(actor) && matches!(status, Stun | Cold | Freeze | Levitate | Fear | Sleep)
         });
     }),
     incoming: Some(|battle, i, ability, event| {
@@ -85,13 +87,9 @@ pub(super) const HOOKS: Hooks = Hooks {
             return;
         }
         event.cancel = true;
-        let allied = event
-            .source
-            .or(event.credit)
-            .is_some_and(|j| !battle.actors()[j].is_enemy());
         let actor = battle.actor_mut(i);
         let state = actor.content_mut().get_or_default::<Transform>();
-        if !allied || state.form.is_some() {
+        if state.form.is_some() {
             return;
         }
         let p = ability.config::<Params>().unwrap();
@@ -157,6 +155,18 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
         actor.put(buff);
         actor.clear_route();
+    }),
+    lock_targets: Some(|battle, i, _, targets| {
+        let actor = &battle.actors()[i];
+        if actor.content().get::<Transform>().is_none_or(|s| !s.complete || s.form != Some(Form::Caster)) {
+            return;
+        }
+        let mut current = battle.enemy_skill_targets(i, actor.enemy_definition().unwrap().range_radius);
+        helpers::by_hatred_alone(battle, &mut current);
+        current.truncate(2);
+        if !current.is_empty() {
+            *targets = current;
+        }
     }),
     attack_profile: Some(|actor, _| EnemyAttackProfile {
         max_targets: actor

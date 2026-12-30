@@ -34,10 +34,11 @@ fn chalice_share(battle: &mut Battle, target: usize, damage: &DamageEvent, hp: &
     };
     let carrier = &battle.actors()[chalice];
     let victim = &battle.actors()[target];
-    if chalice == target
-        || !carrier.alive
+    if !carrier.alive
+        || carrier.is_hidden()
         || !victim.is_enemy()
         || victim.is_flying()
+        || victim.enemy_ability().is_some_and(|a| a.config::<Chalice>().is_some())
         || hp.amount <= 0.
         || damage.cancel
         || damage.kind == DamageType::Element
@@ -55,14 +56,13 @@ fn chalice_share(battle: &mut Battle, target: usize, damage: &DamageEvent, hp: &
     if config.keep <= 0. || hypot(x - tx, y - ty) > config.radius {
         return;
     }
-    let source = damage.source;
-    let credit = source.or(damage.credit);
-    let killer = damage.killer;
-    // The share is reserved only once per event and keeps attribution for source-less damage.
     hp.reserve(1. - config.keep, SHARE_TAG, move |battle, amount, tags| {
-        let mut shared = DamageEvent::new(source, DamageType::True, amount);
-        shared.credit = credit;
-        shared.killer = killer;
+        let mut shared = DamageEvent::from_value(
+            chalice, DamageType::True, amount,
+            DamagePath::NotApplicable,
+            AttackType::Normal,
+        );
+        shared.no_sp = true;
         shared.can_dodge = false;
         shared.tags = tags.to_vec();
         battle.deal_damage(chalice, shared);

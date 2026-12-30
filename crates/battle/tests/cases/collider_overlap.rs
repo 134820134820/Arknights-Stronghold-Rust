@@ -3,7 +3,6 @@ use crate::attack_field::{
 };
 use crate::summon_field::enemies;
 use serde_json::json;
-use simcore_engine::engine::DamageEvent;
 use simcore_engine::unit_content::DamageType;
 
 #[test]
@@ -107,17 +106,28 @@ fn enemy_skill_selector_checks_ally_trigger() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn winbom_death_circle_hits_allied_trigger() {
-    for (gap, hit) in [(1.4, true), (1.85, false), (1.7, true)] {
-        let mut spec = board_spec(vec![defender(6)], "enemy_1385_winbom", 10, 1);
-        spec["enemyOverrides"]["enemy_1385_winbom"]["stats"]["atk"] = json!(500);
+    for (key, gap, hit) in [
+        ("enemy_1385_winbom", 1.4, true),
+        ("enemy_1385_winbom", 1.85, false),
+        ("enemy_1385_winbom_2", 1.7, true),
+    ] {
+        let mut spec = board_spec(vec![defender(6)], key, 10, 2);
+        spec["enemyOverrides"][key]["stats"]["atk"] = json!(500);
         let mut b = build_board(spec);
         step(&mut b, 16);
         let j = enemies(&b)[0];
         let (x, y) = b.actors()[0].position();
-        b.actor_mut(j).set_position((x, y + gap));
+        let initial = if hit { 2. } else { 1.4 };
+        b.actor_mut(j).set_position((x, y + initial));
         let hp = b.actors()[0].hp();
         exit(&mut b, j, true);
-        step(&mut b, 2);
+        let frames = (1. / b.dt()).round() as usize;
+        // advance_tick runs timers at the start of a frame, before advancing the clock.
+        step(&mut b, frames);
+        assert_eq!(b.actors()[0].hp(), hp, "the blast must wait one second");
+        // The death position is fixed, the targets are picked when the projectile expires.
+        b.actor_mut(0).set_position((x, y + initial - gap));
+        step(&mut b, 1);
         assert_eq!(b.actors()[0].hp() < hp, hit, "{gap}");
     }
 }
@@ -204,10 +214,9 @@ fn trigger_overlap_hbound_miss_uses_same_zone_as_damage() {
         cast(&mut b);
         step(&mut b, 65);
         let mut missed = false;
-        for volley in 1..=100 {
-            let mut d = DamageEvent::new(Some(j), DamageType::Arts, 2.);
-            d.is_attack = true;
-            d.source_attack = Some(volley);
+        for _ in 1..=100 {
+            let mut d = crate::support::ordinary_damage(Some(j), DamageType::Arts, 2.);
+            d = b.begin_enemy_attack(j, d.kind).bind(d);
             let hp = b.actors()[0].hp();
             b.deal_damage(0, d);
             missed |= b.actors()[0].hp() == hp;

@@ -1,4 +1,3 @@
-use super::helpers::child_row;
 use super::*;
 
 #[derive(Clone, Debug)]
@@ -41,10 +40,7 @@ impl BloodAmber {
     }
 
     pub(super) fn spawn_children(&self, battle: &mut Battle, i: usize) {
-        let (x, y) = battle.actors()[i].position();
-        for x in child_row(x, self.count) {
-            battle.spawn_stationary_child(i, x, y);
-        }
+        battle.replace_on_tile(i, 0., self.count, 0.1, false);
     }
 }
 

@@ -5,7 +5,17 @@ use simcore_engine::engine::{
 };
 use simcore_model::grid::Tile;
 
+#[derive(Clone, Copy)]
+pub(crate) struct SeatPiece<'a>(&'a str, usize);
+
+impl SeatPiece<'_> {
+    pub(crate) fn loan_tag(self, slot: usize, item: &str) -> String {
+        format!("item:{item}#{}:{}.{}@lend", self.0, self.1, slot)
+    }
+}
+
 struct Context<'a> {
+    first_piece: usize,
     id: &'a str,
     player: &'a Value,
     equipment: &'a Value,
@@ -23,6 +33,10 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
+    fn piece(&self, row: usize) -> SeatPiece<'_> {
+        SeatPiece(s(&self.player["playerId"]), self.first_piece + row)
+    }
+
     fn member(&self, unit: &Value) -> bool {
         self.own_member(unit)
             || (enabled(&self.def["core"])
@@ -49,7 +63,7 @@ impl Context<'_> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct LayerScale {
     base: f64,
     increment: f64,
@@ -99,13 +113,20 @@ pub(crate) fn ursus_kill_extra(effects: &mut PlayerEffects, normal: f64, power: 
     ursus::add_kill_extra(effects, normal, power);
 }
 
+fn area_layers(battle: &Battle, bond: &str) -> f64 {
+    battle
+        .player_effect_rosters()
+        .map(|(effects, _)| effects.layers.live(bond))
+        .fold(0., f64::max)
+}
+
 pub(super) fn install_core_timers(hooks: &mut Hooks) {
     // Install all base bonds of one player before moving to the next.
     hooks.on_effect_setup.on(0, true, |b| {
+        yan::install_timer(b);
+        siracusaship_2::install_timer(b);
         for seat in 0..b.player_effect_rosters().count() {
-            yan::install_timer(b, seat);
             kjerag::install_timer(b, seat);
-            siracusaship_2::install_timer(b, seat);
             kazimierzship_2::install_timer(b, seat);
         }
     });
@@ -156,6 +177,7 @@ pub(super) fn install_layer_refresh(hooks: &mut Hooks) {
 }
 
 pub(super) fn install(
+    first_piece: usize,
     player: &Value,
     data: &Value,
     positions: &[&str],
@@ -254,6 +276,7 @@ pub(super) fn install(
 
         handler(
             &Context {
+                first_piece,
                 id,
                 player,
                 equipment: &data["equipment"],
@@ -287,6 +310,7 @@ pub(super) fn land(
 ) -> Result<(), String> {
     let roster = json!({
         "units": [input],
+        "playerId": player["playerId"],
         "side": player["side"],
         "bonds": player["bonds"],
         "bondEffectOverrides": player["bondEffectOverrides"],
@@ -299,6 +323,7 @@ pub(super) fn land(
         ..PlayerEffects::default()
     };
     let installed = install(
+        local,
         &roster,
         data,
         &[character.position],
@@ -338,7 +363,7 @@ fn join(live: &mut PlayerEffects, arrival: &mut PlayerEffects, local: usize) {
         }
     }
     raid::join(live, arrival, local);
-    victoria::join(live, arrival, local);
+    victoria::join(live, arrival);
     let member = |members: &[bool]| members.first() == Some(&true);
     if arrival
         .state

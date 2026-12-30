@@ -1,8 +1,7 @@
-// The boss's three shield forms.
-use super::helpers::projectile_hit;
+use super::helpers::missile;
 use super::skill_sp::{self, SpSkill};
 use super::*;
-use simcore_engine::engine::{AttackType, Calculation, EnemyShotTarget, hooks::AppliedModifier};
+use simcore_engine::engine::{AttackType, Deployment, EnemyShotTarget, Payload, hooks::AppliedModifier};
 use simcore_model::{
     grid::Tile,
     math::{hypot, powi},
@@ -66,9 +65,8 @@ struct Dash {
     gun: usize,
     /// Where the leader stood when the spring last set its course, and when it looks again.
     goal: Tile,
-    look_at: f64,
+    look: Schedule,
     offset: (f64, f64),
-    touching: Vec<usize>,
 }
 
 /// How often a running spring looks where its leader is, and how far off the tile centres it may run. It keeps after the
@@ -186,10 +184,12 @@ fn observe_shield(battle: &mut Battle, i: usize, buff: &Buff, hit: &DamageEvent,
         return;
     };
     let attack = a.attack();
-    let mut counter = DamageEvent::new(None, DamageType::Phys, attack * config.counter_scale);
+    let mut counter = DamageEvent::classified(
+        None, DamageType::Phys, attack * config.counter_scale,
+        DamagePath::NotApplicable,
+        AttackType::Addition,
+    );
     counter.attribute_to(Some(i));
-    counter.attack_type = AttackType::Addition;
-    counter.calculation = Calculation::Precomputed;
     counter.ignore_select = true;
     counter.tags = vec!["springCounter"];
     counter.on_applied(counter_erosion);
@@ -201,10 +201,12 @@ fn counter_erosion(battle: &mut Battle, target: usize, hit: &DamageEvent) {
     let Some(i) = hit.credit else { return };
     let actor = &battle.actors()[i];
     let Some(config) = spring(actor) else { return };
-    let mut rider = DamageEvent::new(
+    let mut rider = DamageEvent::classified(
         Some(i),
         DamageType::Element,
         actor.attack() * config.counter_erosion,
+        DamagePath::NotApplicable,
+        AttackType::None,
     );
     rider.element = Some("erosion");
     rider.ignore_select = true;
@@ -256,9 +258,8 @@ pub(super) fn start_dash(b: &mut Battle, i: usize, gun: usize, duration: f64, sp
         until: now + duration,
         gun,
         goal,
-        look_at: now + DASH_LOOK,
+        look: Cadence::delayed(DASH_LOOK).starting(now),
         offset,
-        touching: Vec::new(),
     });
     let mut buff = Buff::new(DASH, json!({"movePct":speed}));
     buff.left = duration;
@@ -277,8 +278,7 @@ fn dash(b: &mut Battle, i: usize) {
         return;
     };
     let mut lost = false;
-    if now >= dash.look_at - 1e-9 {
-        dash.look_at += DASH_LOOK;
+    if dash.look.due(now) {
         let leader = &b.actors()[dash.gun];
         lost = !leader.alive;
         let goal = leader.tile();
@@ -288,8 +288,9 @@ fn dash(b: &mut Battle, i: usize) {
         }
     }
     let amount = b.actors()[i].attack();
-    super::gun::trample(b, i, &mut dash.touching, amount);
+    super::gun::trample(b, i, true, amount);
     if lost || now >= dash.until - 1e-9 {
+        super::gun::trample(b, i, false, 0.);
         b.stop_trace(i);
         let actor = b.actor_mut(i);
         actor.remove(DASH);
@@ -312,41 +313,44 @@ fn cast_bounce(b: &mut Battle, i: usize, special: &Special, target: usize) -> f6
     let seconds = special.skill.cast(b.actor_mut(i), cast);
     let (times, erosion) = (special.times, special.erosion);
     on_skill_event(b, i, special.skill.timer(), cast.at(&b.actors()[i], BOUNCE_ON_ATTACK), move |b| {
-        b.enemy_projectile(i, EnemyShotTarget::Homing(target), BOUNCE_SPEED[0], false, move |b, hit, _, _| {
-            if let Some(target) = hit.filter(|&j| b.actors()[j].is_alive()) {
-                bounce(b, i, target, vec![target], times, erosion);
-            }
+        let shot = b.payload(i);
+        let first = b.deployed_ref(target);
+        b.enemy_projectile(i, EnemyShotTarget::Homing(target), BOUNCE_SPEED[0], true, move |b, hit, x, y| {
+            bounce(b, shot, hit.ok_or((x, y)), vec![first], times, erosion);
         });
     });
     seconds
 }
 
-/// The bouncing shot reaches `target`, the last of `hit`.
-fn bounce(b: &mut Battle, i: usize, target: usize, hit: Vec<usize>, times: usize, erosion: f64) {
+fn bounce(b: &mut Battle, shot: Payload, target: Result<usize, (f64, f64)>, hit: Vec<Deployment>, times: usize, erosion: f64) {
     let hop = hit.len() - 1;
-    let attack = b.actors()[i].attack();
-    projectile_hit(b, i, target, attack * powi(BOUNCE_FALLOFF, hop as i32), DamageType::Phys);
-    super::helpers::elem(b, i, target, attack * erosion, "erosion");
+    if let Ok(target) = target {
+        missile(b, shot, target, powi(BOUNCE_FALLOFF, hop as i32), DamageType::Phys);
+        if let Some(source) = shot.source(b) {
+            super::helpers::elem(b, source, target, shot.attack(b) * erosion, "erosion");
+        }
+    }
     if hit.len() >= times {
         return;
     }
-    let pos @ (x, y) = b.actors()[target].position();
-    let next = super::helpers::area_allies(b, i, x, y, BOUNCE_RANGE)
-        .filter(|j| !hit.contains(j))
+    let pos @ (x, y) = target.map_or_else(|point| point, |j| b.actors()[j].position());
+    let current = hit.last().and_then(|t| t.live(b));
+    let next = super::helpers::area_allies(b, shot.source(b), x, y, BOUNCE_RANGE)
+        .filter(|&j| Some(j) != current)
         .min_by(|&a, &c| {
+            let repeated = hit.contains(&b.deployed_ref(a)).cmp(&hit.contains(&b.deployed_ref(c)));
             let (a, c) = (&b.actors()[a], &b.actors()[c]);
-            distance(pos, a.position())
-                .total_cmp(&distance(pos, c.position()))
+            repeated
+                .then_with(|| distance(pos, a.position()).total_cmp(&distance(pos, c.position())))
                 .then_with(|| c.s.taunt.total_cmp(&a.s.taunt))
                 .then_with(|| c.aggro_order().cmp(&a.aggro_order()))
         });
     let Some(next) = next else { return };
-    b.enemy_projectile_from(i, pos, EnemyShotTarget::Homing(next), BOUNCE_SPEED[1], false, move |b, reached, _, _| {
-        if let Some(next) = reached.filter(|&j| b.actors()[j].is_alive()) {
-            let mut hit = hit.clone();
-            hit.push(next);
-            bounce(b, i, next, hit, times, erosion);
-        }
+    let lock = b.deployed_ref(next);
+    shot.fly_from(b, pos, next, BOUNCE_SPEED[1], true, move |b, reached, x, y| {
+        let mut hit = hit.clone();
+        hit.push(lock);
+        bounce(b, shot, reached.ok_or((x, y)), hit, times, erosion);
     });
 }
 
@@ -359,10 +363,10 @@ fn cast_volley(b: &mut Battle, i: usize, special: &Special, target: usize) -> f6
     for k in 0..VOLLEY_SHOTS {
         let at = cast.at(&b.actors()[i], VOLLEY_FIRST + VOLLEY_GAP * k as f64);
         on_skill_event(b, i, special.skill.timer(), at, move |b| {
+            let shot = b.payload(i);
             b.enemy_projectile(i, EnemyShotTarget::Homing(target), VOLLEY_SPEED, false, move |b, hit, _, _| {
                 if let Some(target) = hit.filter(|&j| b.actors()[j].is_alive()) {
-                    let amount = b.actors()[i].attack() * scale;
-                    projectile_hit(b, i, target, amount, DamageType::Phys);
+                    missile(b, shot, target, scale, DamageType::Phys);
                 }
             });
         });
@@ -381,7 +385,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         battle.actor_mut(i).put(buff);
         raise(battle, i, config);
         if config.form == Form::Arts {
-            battle.hooks_mut().on_modifier_applied.on_owned(
+            battle.hooks_mut().on_modifier_applied.to_unit(
                 i,
                 0,
                 false,
@@ -424,7 +428,7 @@ pub(super) const HOOKS: Hooks = Hooks {
         }
     }),
     lock_targets: Some(|b, i, _, targets| super::gun::aim(b, i, targets)),
-    after_attack: Some(|b, i, ability, targets| {
+    after_attack: Some(|b, i, ability, targets, _| {
         if ability.config::<Spring>().is_some_and(|config| config.special.is_some()) {
             skill_sp::on_attack(b, i, targets);
         }

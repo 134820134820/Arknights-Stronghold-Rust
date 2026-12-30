@@ -1,7 +1,10 @@
+use simcore_engine::engine::{Beat, First};
+use simcore_engine::engine::Cadence;
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, BuffTicker, CLIP_FRAME, DamageEvent, SpGainOptions, SpSource};
-use simcore_model::math::hypot;
+use simcore_engine::engine::{
+    AttackType, Battle, Buff, CLIP_FRAME, DamageEvent, SpGainOptions, SpSource,
+};
 
 const S1: &str = "skchr_ifrit_1";
 const S2: &str = "skchr_ifrit_2";
@@ -23,9 +26,6 @@ struct Ifrit {
     dice_sp: f64,
     dice_interval: f64,
     dice_prob: f64,
-    min_distance: f64,
-    max_distance: f64,
-    distance_scale: f64,
     burn_gauge: f64,
     burst_damage: f64,
     pyro_def: f64,
@@ -38,15 +38,15 @@ struct Ifrit {
 
 #[derive(Debug, Default)]
 struct Rhine {
-    sp: f64,
-    dice: f64,
+    sp: Beat,
+    dice: Beat,
 }
 
 #[derive(Debug, Default)]
 struct Scorch {
-    elapsed: f64,
-    next: f64,
-    losses: u32,
+    first: f64,
+    damage: Beat,
+    loss: Beat,
 }
 
 pub(super) fn configure(
@@ -81,13 +81,6 @@ pub(super) fn configure(
         dice_sp: n(t1, "ifrit_e_002[dice_sp].sp", 0.),
         dice_interval: n(t1, "ifrit_e_002[dice_sp].interval", interval).max(CLIP_FRAME / 8.),
         dice_prob: n(t1, "ifrit_e_002[dice_sp].prob", 0.),
-        min_distance: n(tr, "min_dist", 0.),
-        max_distance: n(tr, "max_dist", 4.),
-        distance_scale: if tr["max_dist"].is_null() {
-            0.
-        } else {
-            n(tr, "damage_scale", 0.)
-        },
         burn_gauge: n(tr, "ep_damage_ratio", 0.),
         burst_damage: n(&d["moduleTalents"], "element_atk_scale", 0.),
         pyro_def: n(bb, "def", 0.),
@@ -111,14 +104,14 @@ fn res_cut(value: f64) -> Value {
 fn pyro_burn(b: &mut Battle, target: usize, buff: &Buff) {
     if let (Some(source), Some(ticker)) = (buff.source, buff.ticker) {
         // pyroclasm reads live ATK even after Ifrit leaves the field.
-        let mut hit = DamageEvent::from_tags(
-            Some(source),
-            DamageType::Arts,
-            b.actors()[source].attack() * ticker.data,
-            vec!["dot", "skill", "ifrit:burn"],
+        let amount = b.actors()[source].attack() * ticker.data;
+        let mut hit = DamageEvent::classified(
+            Some(source), DamageType::Arts, amount,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
         );
+        hit.tags = vec!["dot", "skill", "ifrit:burn"];
         hit.is_skill = true;
-        hit.can_dodge = false;
         b.deal_damage(target, hit);
     }
 }
@@ -141,12 +134,7 @@ fn pyroclasm(b: &mut Battle, i: usize, target: usize, c: Ifrit) {
         let mut burn = Buff::new(&format!("{PYRO_BURN}:{}", i + 1), Value::Null);
         burn.left = c.pyro_duration;
         burn.source = Some(i);
-        burn.ticker = Some(BuffTicker {
-            interval: 1.,
-            acc: 0.,
-            data: c.pyro_scale,
-            tick: pyro_burn,
-        });
+        burn.ticker = Some(Cadence::delayed(1.).ticker(c.pyro_scale, pyro_burn));
         b.actor_mut(target).put(burn);
     }
 }
@@ -165,10 +153,12 @@ fn scorch(b: &mut Battle, i: usize, c: Ifrit) {
             );
         }
         if b.actors()[target].alive && c.scorch_scale > 0. {
-            let mut hit = DamageEvent::new(
+            let mut hit = DamageEvent::classified(
                 Some(i),
                 DamageType::Arts,
                 b.actors()[i].attack() * c.scorch_scale,
+                DamagePath::Melee,
+                AttackType::Normal,
             );
             hit.is_skill = true;
             hit.tags = vec!["skill", SCORCH];
@@ -185,22 +175,14 @@ fn tick_scorch(b: &mut Battle, i: usize, c: Ifrit) {
         return;
     }
     let state = b.actor_mut(i).content_mut().get_or_default::<Scorch>();
-    state.elapsed += dt;
-    let elapsed = state.elapsed;
-    // S3 strikes once a second and loses HP once a second, both longer than a frame.
-    let pulse = elapsed >= state.next - 1e-6;
-    if pulse {
-        state.next += 1.;
-    }
-    if pulse {
+    if state.damage.advance(dt, Cadence::new(1., First::After(state.first))) {
         scorch(b, i, c);
     }
     let a = b.actor_mut(i);
     let max_hp = a.max_hp();
     let alive = a.alive;
     let state = a.content_mut().get_or_default::<Scorch>();
-    if alive && c.hp_ratio > 0. && elapsed >= f64::from(state.losses + 1) - 1e-6 {
-        state.losses += 1;
+    if alive && c.hp_ratio > 0. && state.loss.advance(dt, Cadence::delayed(1.)) {
         b.apply_skipped_loss(i, max_hp * c.hp_ratio, Some(i), &["skill", SCORCH]);
     }
 }
@@ -211,27 +193,20 @@ fn tick_rhine(b: &mut Battle, i: usize, c: Ifrit) {
         return;
     }
     let state = b.actor_mut(i).content_mut().get_or_default::<Rhine>();
-    state.sp += dt;
-    state.dice += dt;
-    let mut sp = state.sp;
-    let mut dice = state.dice;
-    for _ in 0..8 {
-        if !(c.sp > 0. && sp >= c.sp_interval - 1e-6) {
-            break;
-        }
-        sp -= c.sp_interval;
-        b.gain_skill_points(i, c.sp, SpSource::Talent, SpGainOptions::default());
-    }
-    for _ in 0..8 {
-        if !(c.dice_sp > 0. && c.dice_prob > 0. && dice >= c.dice_interval - 1e-6) {
-            break;
-        }
-        dice -= c.dice_interval;
-        if b.rng_draw() < c.dice_prob {
-            b.gain_skill_points(i, c.dice_sp, SpSource::Talent, SpGainOptions::default());
+    let sp = state.sp.advance_many(dt, Cadence::delayed(c.sp_interval), 8);
+    let dice = state.dice.advance_many(dt, Cadence::delayed(c.dice_interval), 8);
+    if c.sp > 0. {
+        for _ in 0..sp {
+            b.gain_skill_points(i, c.sp, SpSource::Talent, SpGainOptions::default());
         }
     }
-    *b.actor_mut(i).content_mut().get_or_default::<Rhine>() = Rhine { sp, dice };
+    if c.dice_sp > 0. && c.dice_prob > 0. {
+        for _ in 0..dice {
+            if b.rng_draw() < c.dice_prob {
+                b.gain_skill_points(i, c.dice_sp, SpSource::Talent, SpGainOptions::default());
+            }
+        }
+    }
 }
 
 pub(super) fn install(h: &mut Hooks) {
@@ -244,19 +219,14 @@ pub(super) fn install(h: &mut Hooks) {
             let melt = format!("{MELT}:{}", i + 1);
             b.hold_aura_on(i, Watch::ANYONE, move |b| {
                 let up = b.actors()[i].alive;
+                let foes = b.aura_foes(i, MELT, up, |e| !e.is_target_free());
                 let all = 0..b.actors().len();
                 b.lease_strongest(
                     all,
                     &melt,
                     i,
                     c.melt,
-                    |b, j| {
-                        let e = &b.actors()[j];
-                        up && e.is_enemy()
-                            && e.alive
-                            && !e.hidden
-                            && b.body_in_current_range(i, j)
-                    },
+                    |_, j| foes.contains(&j),
                     |_, _| res_cut(c.melt),
                 );
             });
@@ -283,7 +253,7 @@ pub(super) fn install(h: &mut Hooks) {
                 0.4
             };
             *b.actor_mut(i).content_mut().get_or_default::<Scorch>() = Scorch {
-                next,
+                first: next,
                 ..Default::default()
             };
         }
@@ -303,63 +273,41 @@ pub(super) fn install(h: &mut Hooks) {
             pyroclasm(b, i, target, c);
         }
     });
-    h.on_damage_hit.on(0, false, |b, target, hit| {
-        let Some(i) = hit.source else {
+    h.on_damage_output.from_kit::<Ifrit>(0, false, |b, target, hit, _| {
+        let Some(i) = hit.source else { return };
+        let (a, e) = (&b.actors()[i], &b.actors()[target]);
+        let Some(c) = a.unit_config::<Ifrit>().filter(|c| c.burst_damage > 0.) else {
             return;
         };
-        let a = &b.actors()[i];
-        let e = &b.actors()[target];
-        if hit.kind == DamageType::Element || !a.alive || !e.is_enemy() {
-            return;
-        }
-        if let Some(c) = a.unit_config::<Ifrit>().filter(|c| c.distance_scale > 0.) {
-            let (x, y) = a.position();
-            let (tx, ty) = e.position();
-            let distance = hypot(tx - x, ty - y);
-            let ratio = if c.max_distance > c.min_distance {
-                ((distance - c.min_distance) / (c.max_distance - c.min_distance)).clamp(0., 1.)
-            } else {
-                1.
-            };
-            hit.multiplier *= 1. + c.distance_scale * ratio;
+        if e.is_enemy() && (hit.is_attack() || hit.tags.contains(&SCORCH)) && e.in_burn_burst() {
+            let mut damage =
+                DamageEvent::classified(
+                    Some(i), DamageType::Elemental, a.attack() * c.burst_damage,
+                    DamagePath::NotApplicable,
+                    AttackType::Buff,
+                );
+            damage.tags = vec!["dot", "module", MELT];
+            damage.element = Some("burn");
+            b.deal_damage(target, damage);
         }
     });
     h.on_damage_applied
-        .on(0, false, |b, target, hit, amount, _| {
-            let Some(i) = hit.source else {
-                return;
-            };
-            let a = &b.actors()[i];
-            let e = &b.actors()[target];
-            let Some(c) = a
-                .unit_config::<Ifrit>()
-                .copied()
-                .filter(|_| e.is_enemy() && e.hp() > 0.)
-            else {
-                return;
-            };
-            if c.burst_damage > 0.
-                && (hit.is_attack || hit.tags.contains(&SCORCH))
-                && e.in_burn_burst()
-            {
-                let mut damage = DamageEvent::from_tags(
-                    Some(i),
-                    DamageType::Elemental,
-                    a.attack() * c.burst_damage,
-                    vec!["dot", "module", MELT],
-                );
-                damage.element = Some("burn");
-                damage.can_dodge = false;
-                b.deal_damage(target, damage);
-            }
-            if c.burn_gauge > 0.
+        .from_kit::<Ifrit>(0, false, |b, target, hit, amount, _| {
+            let Some(i) = hit.source else { return };
+            let (a, e) = (&b.actors()[i], &b.actors()[target]);
+            if let Some(c) = a.unit_config::<Ifrit>().filter(|c| c.burn_gauge > 0.)
                 && hit.kind == DamageType::Arts
                 && amount > 0.
-                && b.actors()[i].alive
-                && b.actors()[target].hp() > 0.
+                && a.alive
+                && e.is_enemy()
+                && e.hp() > 0.
             {
                 let mut gauge =
-                    DamageEvent::new(Some(i), DamageType::Element, amount * c.burn_gauge);
+                    DamageEvent::classified(
+                        Some(i), DamageType::Element, amount * c.burn_gauge,
+                        DamagePath::NotApplicable,
+                        AttackType::None,
+                    );
                 gauge.element = Some("burn");
                 gauge.tags = vec!["module", "ifrit:thermal"];
                 b.deal_damage(target, gauge);

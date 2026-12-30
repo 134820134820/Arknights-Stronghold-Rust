@@ -1,6 +1,7 @@
+use simcore_engine::engine::{Cadence, First};
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{AttackType, Attr, Battle, Buff, BuffTicker, CLIP_FRAME, DamageEvent, Flag};
+use simcore_engine::engine::{AttackType, Attr, Battle, Buff, CLIP_FRAME, DamageEvent, Flag};
 
 const S1: &str = "skchr_nymph_1";
 const S2: &str = "skchr_nymph_2";
@@ -45,6 +46,7 @@ pub(super) fn configure(
     d: &Value,
     skill: &mut SkillContent,
 ) -> Result<(), String> {
+    unit.mode_auras = &[KEYED];
     let bb = &d["skill"]["bb"];
     let t0 = &d["namedTalents"][0]["bb"];
     let t1 = &d["namedTalents"][1]["bb"];
@@ -110,10 +112,12 @@ fn soul_tick(b: &mut Battle, j: usize, buff: &Buff) {
         return;
     };
     if b.actors()[j].buffs.iter().any(|f| f.key == BURST) {
-        let mut d = DamageEvent::new(
+        let mut d = DamageEvent::classified(
             Some(i),
             DamageType::Elemental,
             b.actors()[i].attack() * ticker.data,
+            DamagePath::NotApplicable,
+            AttackType::Buff,
         );
         d.element = Some("apoptosis");
         d.can_dodge = false;
@@ -127,6 +131,7 @@ fn soul(b: &mut Battle, i: usize, j: usize, scale: f64) {
     let interval = b.actors()[i]
         .unit_config::<Nymph>()
         .map_or(1., |c| c.soul_interval);
+    let clock = Cadence::new(interval, First::After(b.dt()));
     let a = &b.actors()[j];
     let Some(burst) = a.buffs.iter().find(|f| f.key == BURST) else {
         return;
@@ -144,20 +149,17 @@ fn soul(b: &mut Battle, i: usize, j: usize, scale: f64) {
             let mut f = Buff::new(&key, Value::Null);
             f.left = 0.1; // a new talent buff lasts at least 0.1 s
             f.source = Some(i);
-            f.ticker = Some(BuffTicker {
-                interval,
-                acc: 0.,
-                data: scale,
-                tick: soul_tick,
-            });
+            f.ticker = Some(clock.ticker(scale, soul_tick));
             f
         });
     buff.left = buff.left.max(burst.left);
-    if let Some(ticker) = &mut buff.ticker {
-        ticker.data = ticker.data.max(scale);
+    if let Some(ticker) = buff.ticker.as_mut().filter(|t| t.data < scale) {
+        *ticker = clock.ticker(scale, soul_tick);
     }
     b.actor_mut(j).put(buff);
 }
+
+const KEYED: &str = "nymph:keyed";
 
 fn install_nymph(b: &mut Battle, owner: usize) {
     let cfg = *b.actors()[owner].unit_config::<Nymph>().unwrap();
@@ -173,31 +175,49 @@ fn install_nymph(b: &mut Battle, owner: usize) {
             b.hold_stats(owner, "nymph:burstSp", enabled.then(|| [(Attr::SpRecoveryFlat, cfg.burst_sp)]));
         });
     }
+    if !cfg.field_wide {
+        b.hold_aura_on(owner, Watch::ANYONE, move |b| {
+            let on = b.actors()[owner].is_alive() && !b.actors()[owner].is_hidden();
+            b.aura_foes(owner, KEYED, on, |e| !e.is_target_free());
+        });
+    }
     let h = b.hooks_mut();
     // First talent: any damage she deals can apply the periodic elemental damage.
     h.on_damage_taken
-        .on_owned(owner, 0, false, |b, j, d, amount| {
-            let i = b.hook_owner().unwrap();
-            if d.source != Some(i) {
-                return;
-            }
+        .from_unit(owner, 0, false, |b, i, j, d, amount| {
             let Some(c) = b.actors()[i].unit_config::<Nymph>().copied() else {
                 return;
             };
-            if !b.actors()[j].is_enemy() || !d.is_attack || d.kind == DamageType::Element {
+            if !b.actors()[j].is_enemy() || !d.is_attack() || d.kind == DamageType::Element {
                 return;
             }
             if b.actors()[j].alive {
-                if let Some(shock) = c.shock.filter(|_| d.is_skill) {
-                    let mut element = DamageEvent::new(
+                let shock = c.shock.filter(|_| d.is_skill);
+                if let Some(shock) = shock {
+                    let mut element = DamageEvent::classified(
                         Some(i),
                         DamageType::Element,
                         amount * shock.element_ratio,
+                        DamagePath::NotApplicable,
+                        AttackType::None,
                     );
                     element.element = Some("apoptosis");
                     b.deal_damage(j, element);
                 }
-                soul(b, i, j, if d.is_skill { c.skill_soul } else { c.soul });
+                if shock.is_some() {
+                    soul(b, i, j, c.skill_soul);
+                }
+                let held = format!("nymph:soul:{}", i + 1);
+                if !b.actors()[j].buffs.iter().any(|f| f.key == held) {
+                    b.after_effect(0.1, false, move |b| {
+                        if b.actors()[i].alive
+                            && b.actors()[j].alive
+                            && !b.actors()[j].buffs.iter().any(|f| f.key == held)
+                        {
+                            soul(b, i, j, c.soul);
+                        }
+                    });
+                }
             }
         });
     // Second talent: the stacks start from zero on each deployment.
@@ -217,9 +237,9 @@ fn install_nymph(b: &mut Battle, owner: usize) {
             let Some(c) = a.unit_config::<Nymph>().copied() else {
                 return;
             };
-            // An enemy that cannot be targeted when its burst starts gives no stack.
-            if !a.alive || a.hidden || (!c.field_wide && !b.body_in_current_range(i, j)) || b.actors()[j].is_target_free()
-            {
+            let keyed = !b.actors()[j].is_target_free()
+                || !c.field_wide && b.in_aura(i, KEYED, j);
+            if !a.alive || a.hidden || (!c.field_wide && !b.body_in_current_range(i, j)) || !keyed {
                 return;
             }
             let a = b.actor_mut(i);
@@ -237,12 +257,8 @@ fn install_nymph(b: &mut Battle, owner: usize) {
             ));
         });
     if cfg.burst_scale > 1. {
-        // Module talent: her hits on enemies in element burst are scaled.
-        h.on_damage_hit.on_owned(owner, 0, false, |b, j, d| {
-            if d.source != b.hook_owner() {
-                return;
-            }
-            if let Some(c) = d.source.and_then(|i| b.actors()[i].unit_config::<Nymph>())
+        h.on_damage_hit.from_unit(owner, 0, false, |b, i, j, d| {
+            if let Some(c) = b.actors()[i].unit_config::<Nymph>()
                 && c.burst_scale > 1.
                 && b.actors()[j].flag(Flag::BurstLock)
             {
@@ -251,12 +267,7 @@ fn install_nymph(b: &mut Battle, owner: usize) {
         });
     }
     if cfg.burst_element.is_some() {
-        // S3 against a target in apoptosis burst: attack@magic_atk_scale 0 drops the arts part and
-        // attack@split_atk_scale puts that share on element damage.
-        h.on_damage_hit.on_owned(owner, 100, false, |b, j, d| {
-            let Some(i) = d.source.filter(|&i| b.hook_owner() == Some(i)) else {
-                return;
-            };
+        h.on_damage_hit.from_unit(owner, 100, false, |b, i, j, d| {
             let Some(split) = b.actors()[i]
                 .unit_config::<Nymph>()
                 .and_then(|c| c.burst_element)
@@ -264,7 +275,7 @@ fn install_nymph(b: &mut Battle, owner: usize) {
                 return;
             };
             let a = &b.actors()[i];
-            if d.is_attack
+            if d.is_attack()
                 && d.kind == DamageType::Arts
                 && a.active
                 && a.skill_definition().is_some_and(|k| k.id == S3)
@@ -276,7 +287,7 @@ fn install_nymph(b: &mut Battle, owner: usize) {
             }
         });
     }
-    h.on_attack_landed
+    h.on_live_attack_landed
         .on_owned(owner, 0, false, |b, i, centre, impact| {
             if b.hook_owner() != Some(i) {
                 return;
@@ -292,13 +303,15 @@ fn install_nymph(b: &mut Battle, owner: usize) {
             }
             if shock.radius > 0. {
                 let caster = &b.actors()[i];
-                let amount = caster.attack() * shock.scale * caster.mul(Attr::AtkScaleMul);
-                // The second hit comes 0.33 s later and includes the main target.
-                b.after_projectile("projectile_chr_nymph_s2", i, 0.33, false, move |b| {
+                let amount = b.shot_atk(i, impact) * shock.scale * caster.mul(Attr::AtkScaleMul);
+                b.after_bound_projectile("projectile_chr_nymph_s2", i, 0.33, false, move |b| {
                     for target in b.foes_overlapping_circle(centre, shock.radius) {
-                        let mut hit = DamageEvent::new(Some(i), DamageType::Arts, amount);
+                        let mut hit = b.unit_attack(i).damage(
+                            DamageType::Arts, amount,
+                            DamagePath::Ranged,
+                            AttackType::Normal,
+                        );
                         hit.off_target = true;
-                        hit.is_attack = true;
                         hit.is_skill = true;
                         b.deal_damage(target, hit);
                     }
@@ -317,7 +330,11 @@ fn install_nymph(b: &mut Battle, owner: usize) {
             let amount = impact.main_damage_dealt * c.generic_element_ratio;
             let extra = c.burst_extra;
             if impact.is_skill() && b.actors()[j].alive && amount > 0. {
-                let mut element = DamageEvent::new(Some(i), DamageType::Element, amount);
+                let mut element = DamageEvent::classified(
+                    Some(i), DamageType::Element, amount,
+                    DamagePath::NotApplicable,
+                    AttackType::None,
+                );
                 element.element = Some("apoptosis");
                 element.tags = vec!["skill"];
                 b.deal_damage(j, element);
@@ -331,9 +348,12 @@ fn install_nymph(b: &mut Battle, owner: usize) {
                 && b.actors()[j].alive
                 && b.actors()[j].buffs.iter().any(|f| f.key == BURST)
             {
-                let mut d = DamageEvent::new(Some(i), DamageType::Elemental, a.attack() * extra);
+                let mut d = DamageEvent::classified(
+                    Some(i), DamageType::Elemental, a.attack() * extra,
+                    DamagePath::NotApplicable,
+                    AttackType::Buff,
+                );
                 d.element = Some("apoptosis");
-                d.attack_type = AttackType::Buff;
                 d.can_dodge = false;
                 d.tags = vec!["skill", "elementDmg"];
                 b.deal_damage(j, d);

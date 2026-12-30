@@ -4,6 +4,8 @@
 //! - `observation` contains the current seat's shop, pieces, public ally panel,
 //!   wave preview and pending `choice`. An empty slot stays null. Array indices
 //!   are zero-based. Piece UIDs stay stable while a piece moves between slots.
+//!   The page of a `card` draft covers the shop. `self.shop` then has its level
+//!   and a waiting reward without the goods. The rest is null.
 //!   `self.overflowWarning` reports the ready confirmation (null if unknown).
 //!   `self.lineupReads` grows when an effect looked at the board or its active bonds.
 //!   Hidden overflow never adds usable item IDs or a count to the observation.
@@ -74,7 +76,7 @@ pub fn view(game: &Match, seat: usize, kind: DecisionKind) -> Result<Value, Stri
     }
 
     let mut legal = Vec::new();
-    let menu = prep::menu(game, seat);
+    let menu = prep::menu(game, seat, kind == Card);
     let choice = match (kind, state.phase) {
         (BondGroup, Phase::InfoCheck) => {
             let choice = state
@@ -158,7 +160,7 @@ pub fn view(game: &Match, seat: usize, kind: DecisionKind) -> Result<Value, Stri
 
 /// One seat's observation right after an action, also between decisions. Outside preparation it has no choice.
 pub fn after_action(game: &Match, seat: usize) -> Result<Value, String> {
-    let menu = prep::menu(game, seat);
+    let menu = prep::menu(game, seat, false);
     let choice = if game.state.is_prep() && !game.players[seat].ready {
         prep::options(game, seat, &menu, &mut vec![])?
     } else {

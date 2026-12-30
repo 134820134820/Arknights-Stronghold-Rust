@@ -84,14 +84,14 @@ pub(super) const HOOKS: Hooks = Hooks {
             .is_some_and(|p| p.stolen_rounds.is_some()),
         ..Default::default()
     }),
-    // Against a unit whose ammo skill is running, the hit steals rounds instead of dealing damage.
-    // It still counts as an attack, but the stolen rounds do not count as ammo used.
+    // If an active ammo skill has rounds left, the attack steals rounds and deals no damage.
+    // Stolen rounds do not count as ammo used.
     hit_out: Some(|b, _, target, a, damage| {
         let Some(rounds) = a.config::<Params>().and_then(|p| p.stolen_rounds) else {
             return;
         };
         let actor = &b.actors()[target];
-        if !damage.is_attack || !actor.ammo_skill_running() || actor.skill_rounds() == 0 {
+        if !damage.is_attack() || !actor.ammo_skill_running() || actor.skill_rounds() == 0 {
             return;
         }
         b.drain_skill_ammo(target, rounds);

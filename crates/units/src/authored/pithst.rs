@@ -34,14 +34,10 @@ fn install_owner(b: &mut Battle, owner: usize) {
     // The unit's gauges resolve before bond listeners can inspect the surviving victim.
     b.hooks_mut()
         .on_damage_taken
-        .on_owned(owner, 1, false, add_elements);
+        .from_unit(owner, 1, false, add_elements);
 }
 
-fn add_elements(battle: &mut Battle, target: usize, damage: &DamageEvent, amount: f64) {
-    let source = battle.hook_owner().unwrap();
-    if damage.source != Some(source) {
-        return;
-    }
+fn add_elements(battle: &mut Battle, source: usize, target: usize, damage: &DamageEvent, amount: f64) {
     let actor = &battle.actors()[source];
     let Some(ratios) = actor.unit_config::<IterativeElements>() else {
         return;
@@ -63,7 +59,11 @@ fn add_elements(battle: &mut Battle, target: usize, damage: &DamageEvent, amount
             .is_some_and(|def| matches!(def.rank.as_str(), "ELITE" | "BOSS"));
     let amount = actor.attack() * if elite { ratios.elite } else { ratios.ordinary };
     for element in ["neural", "burn", "apoptosis"] {
-        let mut rider = DamageEvent::new(Some(source), DamageType::Element, amount);
+        let mut rider = DamageEvent::classified(
+            Some(source), DamageType::Element, amount,
+            DamagePath::NotApplicable,
+            AttackType::None,
+        );
         rider.element = Some(element);
         rider.tags = vec!["talent", "pithst"];
         battle.deal_damage(target, rider);

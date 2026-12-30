@@ -2,7 +2,7 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore::pack::Pack;
-use simcore_engine::engine::{Battle, DamageEvent};
+use simcore_engine::engine::{Battle};
 use simcore_model::combat::DamageType;
 
 fn field(key: &str, hidden: bool) -> Value {
@@ -269,7 +269,8 @@ fn leader_escorts_yield_one_frame_per_spawn() {
             "enemyKey":"enemy_1007_slime","time":0,"count":3,"interval":0,"routeIndex":0
         }));
         let mut b = build(support::pack(), &spec);
-        for expected in [0, 1, 2, 3, 3] {
+        // The leader comes second among four simultaneous spawns.
+        for expected in [1, 1, 2, 3, 3] {
             support::step(&mut b).unwrap();
             let escorts = b
                 .actors()
@@ -316,7 +317,7 @@ fn the_blow_that_ends_a_leader_battle_adds_no_layers() {
         while b.actors()[target].is_alive() {
             support::step(&mut b).unwrap();
             assert!(b.time() < 20.);
-            let mut hit = DamageEvent::new(Some(0), DamageType::True, 2e5);
+            let mut hit = crate::support::ordinary_damage(Some(0), DamageType::True, 2e5);
             hit.no_sp = true;
             b.deal_damage(target, hit);
         }
@@ -355,4 +356,60 @@ fn a_flyer_reaches_the_points_of_its_route_outside_the_field_and_a_walker_stays_
         left |= turned && b.actors().iter().all(|a| a.key() != "enemy_1005_yokai" || !a.is_alive());
     }
     assert!(turned && left);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn boss_score_uses_the_actual_loss_but_emits_the_requested_hit() {
+    let mut b = build(support::pack(), &field("enemy_9035_acspider", false));
+    support::step(&mut b).unwrap();
+    let boss = b.actors().iter().position(|a| a.is_boss()).unwrap();
+    b.set_match_pool_hp(7.).unwrap();
+    b.take_match_events();
+    b.lose_hp(boss, 12.25, None, &[]);
+    let hits: Vec<_> = b.take_match_events().into_iter().filter(|e| e[0] == "hit").collect();
+    assert_eq!(hits, [json!(["hit", 13., {"ownerId":"ai_0"}])]);
+    b.force_end("test");
+    assert_eq!(b.result.as_ref().unwrap()["perPlayer"]["ai_0"]["bossDamage"], 7.);
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn boss_score_prefers_mapped_context_then_the_current_tile() {
+    let mut spec = field("enemy_9035_acspider", false);
+    spec["players"][0]["units"] = json!([{
+        "uid":1,"kind":"chess","chessId":"chess_char_3_16_a","row":3,"col":8,
+        "dir":"RIGHT","items":[],"skillIndex":1
+    }]);
+    spec["players"].as_array_mut().unwrap().push(json!({
+        "playerId":"right","seat":1,"side":"R","units":[]
+    }));
+    let mut b = build(support::pack(), &spec);
+    support::step(&mut b).unwrap();
+    let boss = b.actors().iter().position(|a| a.is_boss()).unwrap();
+    let device = (0..=5).flat_map(|r| (0..=10).map(move |c| (r, c)))
+        .find_map(|tile| b.spawn_field_device("probe", "probe", tile, 100.)).unwrap();
+    assert_eq!(b.actor_player_id(device), None);
+    assert_eq!(b.actor_player_id(boss), Some("ai_0"));
+    b.take_match_events();
+    b.lose_hp(boss, 10., None, &[]);
+    b.reposition_enemy(boss, (13., 3.));
+    assert!(b.actors()[boss].tile().1 >= 11);
+    b.lose_hp(boss, 20., Some(boss), &[]);
+    b.lose_hp(boss, 30., Some(device), &[]);
+    b.deal_damage(boss, support::sourceless_damage(DamageType::True, 40., None, Some(0)));
+    b.deal_damage(boss, support::sourceless_damage(DamageType::True, 50., Some(0), None));
+    let hits: Vec<_> = b.take_match_events().into_iter().filter(|e| e[0] == "hit").collect();
+    assert_eq!(hits.len(), 5);
+    assert_eq!(hits[0][2], json!({"ownerId":"ai_0"}));
+    assert_eq!(hits[1][2], json!({"ownerId":"right"}));
+    assert_eq!(hits[2][2]["kind"], "device");
+    assert_eq!(hits[2][2]["ownerId"], "right");
+    assert_eq!(hits[3][2]["kind"], "op");
+    assert_eq!(hits[3][2]["ownerId"], "ai_0");
+    assert_eq!(hits[4][2], json!({"ownerId":"right"}));
+    b.force_end("test");
+    let results = b.result.as_ref().unwrap();
+    assert_eq!(results["perPlayer"]["ai_0"]["bossDamage"], 50.);
+    assert_eq!(results["perPlayer"]["right"]["bossDamage"], 100.);
 }

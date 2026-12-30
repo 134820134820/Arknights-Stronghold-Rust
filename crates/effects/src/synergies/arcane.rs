@@ -1,6 +1,6 @@
 use super::*;
 use simcore_engine::engine::hooks::Watch;
-use simcore_engine::engine::{AttackType, Attr, Battle, Buff, DamageEvent, Flag};
+use simcore_engine::engine::{DamagePath, AttackType, Attr, Battle, Buff, DamageEvent, Flag};
 use simcore_model::combat::{DamageType, Status};
 
 const BOND: &str = "arcaneShip";
@@ -104,14 +104,15 @@ fn shred(b: &mut Battle, target: usize, hit: &DamageEvent, rules: &[(usize, Resi
         .iter()
         .map(|&(seat, _)| b.field_effects(seat).layers.live(BOND))
         .fold(0., f64::max);
+    const KEY: &str = "bond:arcane:res";
     let actor = b.actor_mut(target);
+    let fresh = actor.buff(KEY).is_none();
     let res = actor.content_mut().get_or_default::<ArcaneRes>();
+    if fresh {
+        res.0.clear();
+    }
     let acc = res.apply_hit(rules, area_layers);
-    // The buff may accumulate more reduction than the enemy's starting resistance;
-    // the damage calculation floors resistance at zero.
-    let mut buff = Buff::stats("bond:arcane:res", [(Attr::ResFlat, acc)]);
-    buff.persist = true;
-    actor.put(buff);
+    actor.renew_stats(KEY, None, false, [(Attr::ResFlat, acc)]);
 }
 
 fn additional_arts(b: &mut Battle, target: usize, event: &DamageEvent) {
@@ -137,8 +138,11 @@ fn additional_arts(b: &mut Battle, target: usize, event: &DamageEvent) {
     let layers = effects.layers.live(BOND);
     let amount = (base + per_layer * layers).abs() * b.actors()[source].attack();
     if amount > 0. {
-        let mut rider = DamageEvent::new(Some(source), DamageType::Arts, amount);
-        rider.attack_type = AttackType::Addition;
+        let mut rider = DamageEvent::classified(
+            Some(source), DamageType::Arts, amount,
+            DamagePath::NotApplicable,
+            AttackType::Addition,
+        );
         rider.tags = vec!["addition", "bond:arcane"];
         b.deal_damage(target, rider);
     }
@@ -149,7 +153,7 @@ fn reveal(b: &mut Battle, target: usize) {
     let seen = enemy.is_enemy()
         && enemy.alive
         && enemy.flag(Flag::Stealth)
-        && b.deployment_members(false).any(|(i, member)| {
+        && b.active_pieces().any(|(i, member)| {
             !member.hidden
                 && b.owner_effects(i).is_some_and(|(effects, _)| {
                     effects
@@ -192,11 +196,13 @@ pub(super) fn install_hooks(h: &mut Hooks) {
         // Keep live layer counts and attack values inside the callbacks.
         let damage = &mut b.hooks_mut().on_damage_taken;
         if rules.iter().any(|(_, rule)| rule.own_power) {
-            damage.on(0, false, move |b, target, hit, _| {
+            damage.to_actor(|b, i| b.actors()[i].is_enemy(), 0, false, move |b, target, hit, _| {
                 shred(b, target, hit, &rules)
             });
         }
-        damage.on(0, false, |b, target, hit, _| additional_arts(b, target, hit));
+        damage.from_actor(|b, i| b.owner_effects(i).is_some_and(|(effects, local)| {
+            effects.seat_state.get::<ArcaneUpgrade>().is_some_and(|cfg| cfg.members.contains(&local))
+        }), 0, false, |b, target, hit, _| additional_arts(b, target, hit));
         if can_reveal {
             b.hooks_mut()
                 .on_status_applied
@@ -206,7 +212,7 @@ pub(super) fn install_hooks(h: &mut Hooks) {
                     }
                 });
             b.hooks_mut().on_tick.watch(None, Watch::ANYONE, |b, _| {
-                for i in b.operator_count()..b.actors().len() {
+                for i in b.spawned_indices() {
                     let unit = &b.actors()[i];
                     if unit.flag(Flag::Stealth) || unit.buff(REVEAL).is_some() {
                         reveal(b, i);
@@ -249,7 +255,7 @@ mod tests {
 
     #[test]
     fn a_nested_rider_cannot_create_another_rider() {
-        let mut hit = DamageEvent::new(Some(0), DamageType::Arts, 10.);
+        let mut hit = DamageEvent::classified(Some(0), DamageType::Arts, 10., DamagePath::NotApplicable, AttackType::Normal);
         assert!(crate::non_addition_damage(&hit));
         hit.attack_type = AttackType::Addition;
         assert!(!crate::non_addition_damage(&hit));

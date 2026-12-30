@@ -1,7 +1,6 @@
 use crate::spell_field::{cast, enemy, field, healing_times, step};
 use crate::support;
 use serde_json::json;
-use simcore_engine::engine::DamageEvent;
 use simcore_model::combat::DamageType;
 
 #[test]
@@ -10,7 +9,7 @@ fn cello_skips_recovering_target() {
     for burst in [false, true] {
         let mut b = field("char_245_cello", 0);
         if burst {
-            let mut d = DamageEvent::new(Some(0), DamageType::Element, 2000.);
+            let mut d = crate::support::ordinary_damage(Some(0), DamageType::Element, 2000.);
             d.element = Some("apoptosis");
             let j = b
                 .actors()
@@ -27,18 +26,18 @@ fn cello_skips_recovering_target() {
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn lumen_and_chestnut_wait_for_the_selected_healing_animation() {
-    assert_eq!(healing_times("chess_char_4_06_a", 2, false), [13, 100]);
-    assert_eq!(healing_times("chess_char_1_15_a", 1, false), [26, 113]);
+    assert_eq!(healing_times("chess_char_4_06_a", 2, false), [14, 101]);
+    assert_eq!(healing_times("chess_char_1_15_a", 1, false), [27, 114]);
     let lumen = healing_times("chess_char_4_06_a", 2, true);
     let chestnut = healing_times("chess_char_1_15_a", 1, true);
-    assert_eq!((lumen, chestnut), (vec![12, 85], vec![20, 66, 112]));
+    assert_eq!((lumen, chestnut), (vec![13, 86], vec![21, 67, 113]));
 }
 
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn eyja_repeats_heals_at_the_multi_heal_interval() {
     let unit = "chess_char_5_01_a";
-    assert_eq!(healing_times(unit, 2, false), [13, 100]);
+    assert_eq!(healing_times(unit, 2, false), [14, 101]);
     let heals = healing_times(unit, 2, true);
     assert_eq!(&heals[..5], &[9, 15, 21, 27, 33]);
     assert_eq!(heals[5], 96);

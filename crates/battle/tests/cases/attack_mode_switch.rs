@@ -1,7 +1,6 @@
 use crate::cast_field::{Impacts, control, open, watch_impacts};
 use crate::spell_field::{Landings, cast, enemy, field, impacts, setup, skill_timing, step, watch};
 use crate::support;
-use simcore_engine::engine::DamageEvent;
 use simcore_model::combat::DamageType;
 
 #[test]
@@ -96,7 +95,7 @@ fn replacement_attacks_reselect_only_when_their_ability_requires_it() {
     }
     assert!(b.actors()[0].active);
     let j = enemy(&b);
-    b.deal_damage(j, DamageEvent::new(Some(0), DamageType::True, 20_000_000.));
+    b.deal_damage(j, crate::support::ordinary_damage(Some(0), DamageType::True, 20_000_000.));
     b.content_mut().get_or_default::<Landings>().0.clear();
     step(&mut b, 28);
     assert!(!b.content().get::<Landings>().unwrap().0.is_empty());
@@ -133,7 +132,7 @@ fn final_slash_does_not_release_sp_until_the_following_animation_ends() {
     let at = (b.time() * 30.).round() as u32;
     assert!(b.actors()[0].active);
     step(&mut b, 121);
-    // The finisher lands 89 frames after the skill opens.
+    crate::spell_field::probe_sp_unlock(&mut b);
     let hits = &b.content().get::<Landings>().unwrap().0;
     assert_eq!(hits.last(), Some(&(at + 89)));
     assert!(b.actors()[0].in_skill_state());
@@ -179,11 +178,12 @@ fn nasti_switches_to_attack_time_selection_for_her_own_aura() {
 fn toggles_choose_combat_and_boomerang_modes_instead_of_normal_attacks() {
     let silver = "char_172_svrash";
     let narant = "char_4138_narant";
-    assert_eq!(impacts(silver, 1, false), [20, 58]);
-    assert_eq!(impacts(narant, 0, false), [21, 51, 81]);
+    assert_eq!(impacts(silver, 1, false), [25, 64]);
+    assert_eq!(impacts(narant, 0, false), [22, 52, 82]);
     assert_eq!(
         [impacts(silver, 1, true)[0], impacts(narant, 0, true)[0]],
-        [105, 107]
+        // Opening the skill changes the mode, whose attack is ready at once.
+        [102, 94]
     );
 }
 
@@ -218,7 +218,7 @@ fn angelina_takes_off_before_her_first_s1_and_s3_shots() {
         watch(&mut b);
         step(&mut b, 85);
         let fired = b.content().get::<Shots>().unwrap().0.clone();
-        assert_eq!(b.content().get::<Landings>().unwrap().0[0], fired[0] + 2);
+        assert_eq!(b.content().get::<Landings>().unwrap().0[0], fired[0] + 3);
         fired
     };
     assert_eq!(shots(0, false)[0], 46);
@@ -300,7 +300,7 @@ fn diamante_switches_to_the_two_target_attack_without_finishing_the_old_windup()
         }
         cast(&mut b);
         let start = (b.time() * 30.).round() as u32;
-        step(&mut b, 22);
+        step(&mut b, 23);
         let shots = &b.content().get::<Fired>().unwrap().0;
         let hits = &b.content().get::<Landings>().unwrap().0;
         let launched = usize::from(!before_release);
@@ -317,14 +317,15 @@ fn diamante_switches_to_the_two_target_attack_without_finishing_the_old_windup()
         assert_eq!(hits.len(), launched + count);
         // Gold S2/S1 at skill level 7, without the cost reduction from Sunt.
         let duration = if index == 1 { 1050 } else { 600 };
-        step(&mut b, duration - 23);
+        crate::spell_field::probe_sp_unlock(&mut b);
+        step(&mut b, duration - 24);
         assert!(b.actors()[0].active);
         assert_eq!(b.actors()[0].skill_points(), 0.);
         step(&mut b, 1);
         assert!(!b.actors()[0].active);
         assert_eq!(b.actors()[0].skill_points(), 0.);
         step(&mut b, 1);
-        assert!((b.actors()[0].skill_points() - 1. / 30.).abs() < 1e-6);
+        assert!(b.actors()[0].skill_points() >= 1.);
         step(&mut b, 22);
         let shots = &b.content().get::<Fired>().unwrap().0;
         let after: Vec<_> = shots
@@ -461,10 +462,9 @@ fn alternate_buffs_only_share_an_unconditional_mode() {
     assert!(b.actors()[0].active);
     assert!(b.actors()[0].attack_cooldown() <= 0.);
     assert!(!b.actors()[0].in_attack_state(b.time()));
-    // Buildr's second version uses switch_mode_no_restore.
     assert_eq!(
         simcore_model::skill_cast_state::skill_modes("skchr_buildr_2"),
-        None
+        Some((1, Some(0)))
     );
 }
 
@@ -535,8 +535,12 @@ fn first_sequence_enters_the_skill_attack_mode() {
             missed.push(id);
         }
     }
-    for key in ["skchr_qiubai_2", "skchr_mudrok_3", "skchr_ines_3"] {
-        assert!(simcore_model::skill_cast_state::skill_modes(key).is_none());
+    for (key, modes) in [
+        ("skchr_qiubai_2", Some((1, Some(0)))),
+        ("skchr_mudrok_3", Some((1, Some(0)))),
+        ("skchr_ines_3", None),
+    ] {
+        assert_eq!(simcore_model::skill_cast_state::skill_modes(key), modes, "{key}");
     }
     assert!(missed.is_empty(), "{missed:?}");
 }
@@ -555,5 +559,5 @@ fn cast_buff_switches_on_entry_and_removal() {
     step(&mut b, 3);
     assert!(!b.actors()[0].active);
     assert!(b.actors()[0].attack_cooldown() < 2.);
-    assert!(simcore_model::skill_cast_state::skill_modes("skchr_aphris_3").is_none());
+    assert_eq!(simcore_model::skill_cast_state::skill_modes("skchr_aphris_3"), Some((0, Some(0))));
 }

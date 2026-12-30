@@ -2,7 +2,7 @@
 use super::bench_entry::{foe, joined, kazimierz_spec, knock_out, start, wait};
 use crate::support;
 use serde_json::{Value, json};
-use simcore_engine::engine::{Battle, DamageEvent, SkillActivation, SpGainOptions, SpSource};
+use simcore_engine::engine::{Battle, SkillActivation, SpGainOptions, SpSource};
 use simcore_model::combat::{DamageType, Status};
 
 /// Left on a unit by a test's own listener.
@@ -39,7 +39,7 @@ fn replacement_of(chess: &str, diy: Value) -> (Battle, usize, usize) {
 
 fn hit(b: &mut Battle, unit: usize, enemy: usize) -> f64 {
     let before = b.actors()[unit].current_hp();
-    b.deal_damage(unit, DamageEvent::new(Some(enemy), DamageType::True, 1.));
+    b.deal_damage(unit, crate::support::ordinary_damage(Some(enemy), DamageType::True, 1.));
     before - b.actors()[unit].current_hp()
 }
 
@@ -56,11 +56,12 @@ fn first_strike(b: &mut Battle, unit: usize) -> u32 {
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn a_replacement_acts_after_its_entrance() {
     let (mut b, unit, enemy) = replacement();
+    // Damage needs no selecting.
+    assert_eq!(hit(&mut b, unit, enemy), 1.);
     let mut held = false;
     for tick in 0..30 {
         assert!(b.actors()[unit].is_entering(), "{tick}");
         assert!(!b.enemy_can_target(enemy, unit, false), "{tick}");
-        assert_eq!(hit(&mut b, unit, enemy), 0., "{tick}");
         support::step(&mut b).unwrap();
         held |= b.actors()[enemy].blocker == Some(unit);
         assert!(!b.actors()[unit].last_attack_time().is_finite(), "{tick}");
@@ -90,7 +91,7 @@ fn a_skill_can_open_during_the_entrance() {
         let ends = switch && during_born;
         assert_eq!(b.activate_ready_skill(unit, SkillActivation::Explicit), during_born, "{skill}");
         assert_eq!(b.actors()[unit].is_entering(), !ends, "{skill}");
-        assert_eq!(hit(&mut b, unit, enemy) > 0., ends, "{skill}");
+        assert_eq!(b.enemy_can_target(enemy, unit, false), ends, "{skill}");
         for tick in 0..30 {
             assert_eq!(b.actors()[unit].is_entering(), !ends, "{skill} {tick}");
             assert!(during_born || b.actors()[unit].skill_casts() == 0, "{skill} {tick}");
@@ -110,19 +111,21 @@ fn a_skill_can_open_during_the_entrance() {
 /// unit still in its entrance, and the hit does nothing.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
-fn an_enemy_swings_at_its_blocker_during_the_entrance_without_hurting_it() {
+fn an_enemy_hurts_its_blocker_during_the_entrance() {
     let (mut b, unit, enemy) = replacement();
     b.actor_mut(enemy).set_base_attack_and_hp(1000., 1e9);
     let full = b.actors()[unit].hp();
+    let mut hurt = false;
     b.hooks_mut().on_enemy_attack_start.on(0, false, |b, i, targets| {
         assert_eq!(targets.len(), 1);
         assert!(b.actors()[targets[0]].is_entering());
         b.actor_mut(i).content_mut().insert(Seen(targets[0]));
     });
     while b.actors()[unit].is_entering() {
-        assert_eq!(b.actors()[unit].hp(), full);
         support::step(&mut b).unwrap();
+        hurt |= b.actors()[unit].is_entering() && b.actors()[unit].hp() < full;
     }
+    assert!(hurt);
     assert_eq!(b.actors()[enemy].blocker, Some(unit));
     assert_eq!(b.actors()[enemy].content().get::<Seen>().unwrap().0, unit);
 }
@@ -159,8 +162,9 @@ fn the_entrance_runs_on_through_a_stun_and_leaves_sp_and_healing_alone() {
         support::step(&mut b).unwrap();
     }
     assert!(b.actors()[unit].is_entering());
-    assert!(b.actors()[unit].skill_points() > sp);
+    assert_eq!(b.actors()[unit].skill_points(), sp);
     support::step(&mut b).unwrap();
+    assert_eq!(b.actors()[unit].skill_points(), sp + 1.);
     assert!(!b.actors()[unit].is_entering());
 }
 
@@ -281,10 +285,10 @@ fn weedy_gets_her_cost_back_after_the_entrance() {
         assert_eq!(b.available_dp(0), dp);
     }
     support::step(&mut b).unwrap();
-    assert_eq!(b.available_dp(0), dp + 9.5);
+    assert_eq!(b.available_dp(0), dp + 9.);
 }
 
-/// 机械师 S3: 结构性原理 set down during the skill charges once its entrance is over, not as it lands.
+/// 机械师 S3: 结构性原理 set down during the skill charges once its entrance is over.
 #[test]
 #[ignore = "needs the season data: set SIMCORE_DATA"]
 fn mcnist_summon_charges_after_its_entrance() {

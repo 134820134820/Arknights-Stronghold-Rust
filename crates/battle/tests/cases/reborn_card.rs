@@ -4,11 +4,14 @@ use crate::support;
 
 use serde_json::{Value, json};
 use simcore::pack::Pack;
-use simcore_engine::engine::{Battle, DeathReason, StatusEvent};
+use simcore_engine::engine::{Battle, DeathReason, SpGainOptions, SpSource, StatusEvent};
 use simcore_model::combat::Status;
 
 const SHARK: &str = "chess_char_1_03_a"; // 幽灵鲨: MELEE, egirShip + indomShip
 const JACK: &str = "chess_char_1_12_a"; // 杰克: MELEE, raidShip
+const CAST_IRON: &str = "chess_char_2_21_a"; // 铸铁: MELEE, raidShip
+const ETHAN: &str = "chess_char_3_18_a"; // 伊桑: MELEE, raidShip
+const KAZEMA: &str = "chess_char_3_23_a"; // 风丸: MELEE, dollkeeper
 
 fn operator(uid: u32, id: &str, row: i32, col: i32) -> Value {
     json!({"uid":uid,"kind":"chess","chessId":id,"row":row,"col":col,"dir":"RIGHT","items":[]})
@@ -224,16 +227,14 @@ fn egir_free_revives_are_spent_when_the_card_is_handed_out() {
     assert_eq!(cards, 3);
 }
 
-// 突袭: a revive through the card counts as a revive, so the member jumps.
-#[test]
-#[ignore = "needs the season data: set SIMCORE_DATA"]
-fn raid_member_back_through_the_card_jumps() {
-    let pack = support::pack();
+fn raid_jump_after_revive(id: &str, skill: usize, sp: bool) -> f64 {
     let bonds = json!({
         "raidShip": {"active": true, "tier": 1, "count": 2, "layers": 0},
         "indomShip": {"active": true, "tier": 1, "count": 2, "layers": 0}
     });
-    let mut b = battle(pack, json!([operator(1, JACK, 10, 5)]), bonds, |spec, _| {
+    let mut unit = operator(1, id, 10, 5);
+    unit["skillIndex"] = json!(skill);
+    let mut b = battle(support::pack(), json!([unit]), bonds, |spec, _| {
         spec["spawns"] = json!([{"time":0,"enemyKey":"enemy_1007_slime","count":1,"routeIndex":0}]);
     });
     to(&mut b, 3);
@@ -247,16 +248,34 @@ fn raid_member_back_through_the_card_jumps() {
     to(&mut b, POLL + 1);
     assert!(b.actors()[0].alive && b.actors()[0].revived_by_card());
     assert_eq!(b.actors()[0].tile(), (10, 5));
-    let deadline = b.tick + 30;
-    while b.tick < deadline && b.actors()[0].last_exit_reason() != Some(DeathReason::Raid) {
-        support::step(&mut b).unwrap();
+    let landed = b.actors()[0].deployed_at();
+    if sp {
+        let options = SpGainOptions {
+            ignore_lock: true,
+            silent: true,
+        };
+        b.gain_skill_points(0, 1000., SpSource::Bond, options);
+        assert!(b.actors()[0].charges() > 0);
     }
-    assert_eq!(
-        b.actors()[0].last_exit_reason(),
-        Some(DeathReason::Raid),
-        "jumped"
-    );
+    while b.actors()[0].last_exit_reason() != Some(DeathReason::Raid) {
+        support::step(&mut b).unwrap();
+        assert!(b.time() < landed + 20., "{id} never jumped");
+    }
     assert_eq!(b.actors()[0].tile(), (9, 6), "on the slime's tile");
+    b.time() - landed
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_revived_raid_member_jumps_on_the_clocks_of_a_new_deployment() {
+    for (id, skill, sp, at) in [
+        (ETHAN, 0, false, 2.),
+        (CAST_IRON, 0, true, 2.),
+        (JACK, 0, false, 10.),
+    ] {
+        let after = raid_jump_after_revive(id, skill, sp);
+        assert!((after - at).abs() < 0.1, "{id} jumped {after} s after its return, expected {at} s");
+    }
 }
 
 // When an operator is knocked out, 不屈 at tier 2 gives SP to every operator except the fallen one, even
@@ -355,5 +374,213 @@ fn cocoon_copies_share_one_limit_per_wearer() {
                 to(&mut b, next);
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_retreat_is_answered_like_a_knock_out() {
+    let pack = support::pack();
+    for (bonds, items) in [
+        (indomitable(), json!([])),
+        (json!({}), json!(["chess_item_4_08_e_a"])),
+    ] {
+        for (reason, card) in [
+            (DeathReason::Retreat, true),
+            (DeathReason::Merchant, true),
+            (DeathReason::Raid, false),
+        ] {
+            let mut unit = operator(1, JACK, 10, 5);
+            unit["items"] = items.clone();
+            let mut b = battle(pack, json!([unit]), bonds.clone(), |_, _| {});
+            to(&mut b, 1);
+            let dp = b.available_dp(0);
+            b.retreat(0, reason, false, false);
+            let a = &b.actors()[0];
+            assert_eq!(a.has_reborn_card(), card, "{bonds} {items} {reason:?}");
+            if card {
+                assert_eq!(a.redeployment_at(), b.time());
+                to(&mut b, POLL + 1);
+                assert!(b.actors()[0].alive && b.actors()[0].revived_by_card());
+                assert_eq!(b.available_dp(0), dp);
+            }
+        }
+        // A permanent retreat takes the piece out of the battle.
+        let mut unit = operator(1, JACK, 10, 5);
+        unit["items"] = items.clone();
+        let mut b = battle(pack, json!([unit]), bonds.clone(), |_, _| {});
+        to(&mut b, 1);
+        b.retreat(0, DeathReason::Retreat, true, false);
+        assert!(!b.actors()[0].has_reborn_card());
+    }
+}
+
+#[derive(Debug, Default)]
+struct BondSp(Vec<(usize, f64, f64)>);
+
+/// A 不屈 tier 2 battle that never rolls a card, recording every bond SP gain as (unit, amount, time).
+fn recording_sp(units: Value) -> Battle {
+    let bonds = json!({"indomShip": {"active": true, "tier": 2, "count": 4, "layers": 0}});
+    let mut b = battle(support::pack(), units, bonds, |_, data| {
+        data["effect"]["synergies"]["indomShip"]["buffs"][0]["p"]["base_prob"] = json!(0.);
+    });
+    b.hooks_mut()
+        .on_sp_gain
+        .on(0, false, |b, unit, amount, source, _| {
+            if source == SpSource::Bond {
+                let gain = (unit, *amount, b.time());
+                b.content_mut().get_or_default::<BondSp>().0.push(gain);
+            }
+        });
+    to(&mut b, 1);
+    b
+}
+
+fn taken(b: &mut Battle) -> Vec<(usize, f64, f64)> {
+    std::mem::take(&mut b.content_mut().get_or_default::<BondSp>().0)
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn indomitable_sp_follows_every_exit() {
+    for reason in [
+        DeathReason::Retreat,
+        DeathReason::Merchant,
+        DeathReason::Raid,
+    ] {
+        let mut b = recording_sp(json!([
+            operator(1, SHARK, 10, 5),
+            operator(2, SHARK, 10, 6)
+        ]));
+        b.actor_mut(1).clear_skill_points();
+        b.retreat(0, reason, false, false);
+        assert!(!b.actors()[0].has_reborn_card());
+        let now = b.time();
+        assert_eq!(taken(&mut b), [(1, 5., now)], "{reason:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn a_doll_switch_pays_the_indomitable_sp_and_rolls_nothing() {
+    let mut b = recording_sp(json!([
+        operator(1, KAZEMA, 10, 5),
+        operator(2, SHARK, 10, 6)
+    ]));
+    let start = b.time();
+    assert!(b.enter_doll(0));
+    let mut gains = Vec::new();
+    while b.time() < start + 40. {
+        gains.extend(taken(&mut b));
+        b.actor_mut(1).clear_skill_points();
+        support::step(&mut b).unwrap();
+    }
+    assert!(b.actors()[0].alive && b.actors()[0].last_exit_reason().is_none());
+    assert!(!b.actors()[0].has_reborn_card());
+    assert!(
+        gains.iter().all(|&(unit, sp, _)| (unit, sp) == (1, 5.)),
+        "{gains:?}"
+    );
+    let at: Vec<_> = gains.iter().map(|gain| gain.2 - start).collect();
+    assert_eq!(at.len(), 4, "{at:?}");
+    assert!(at[0] == 0. && (at[1] - 1.).abs() < 0.1, "{at:?}");
+    assert!((at[3] - at[2] - 1.).abs() < 0.1, "{at:?}");
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn an_egir_member_is_revived_on_every_exit_while_the_count_lasts() {
+    let bonds = json!({"egirShip": {"active": true, "tier": 2, "count": 6, "layers": 0}});
+    let mut b = battle(
+        support::pack(),
+        json!([operator(1, SHARK, 10, 5)]),
+        bonds,
+        |_, _| {},
+    );
+    to(&mut b, 1);
+    b.retreat(0, DeathReason::Raid, false, false);
+    assert!(!b.actors()[0].has_reborn_card());
+    assert!(b.redeploy_operator(0, None, None));
+    for (used, reason) in [Some(DeathReason::Retreat), None, None, None]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(b.actors()[0].alive);
+        match reason {
+            Some(reason) => b.retreat(0, reason, false, false),
+            None => b.knock_out(0),
+        }
+        assert_eq!(b.actors()[0].has_reborn_card(), used < 3, "exit {used}");
+        let next = b.tick + POLL;
+        to(&mut b, next);
+    }
+}
+
+// The opening devour's victims fall in deployment order: column by column, and from the higher row down. With four of
+// them, the last one deployed is left without a card.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn egir_opening_revives_go_in_deployment_order() {
+    // Four pairs facing right; the second of each pair is devoured.
+    let units: Vec<_> = [(9, 2), (10, 2), (9, 5), (10, 5)]
+        .into_iter()
+        .zip(0..)
+        .flat_map(|((row, col), i)| {
+            [
+                operator(2 * i + 1, SHARK, row, col),
+                operator(2 * i + 2, SHARK, row, col + 1),
+            ]
+        })
+        .collect();
+    let bonds = json!({"egirShip": {"active": true, "tier": 2, "count": 6, "layers": 0}});
+    let mut b = battle(support::pack(), json!(units), bonds, |_, data| {
+        data["effect"]["synergies"]["egirShip"]["buffs"][0]["p"]["damage_value"] = json!(1e7);
+    });
+    to(&mut b, 1);
+    let cards = [1, 3, 5, 7].map(|i| {
+        assert!(!b.actors()[i].alive, "member {i} was devoured");
+        (b.actors()[i].tile(), b.actors()[i].has_reborn_card())
+    });
+    assert_eq!(
+        cards,
+        [
+            ((9, 3), true),
+            ((10, 3), true),
+            ((9, 6), false),
+            ((10, 6), true)
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn the_encouraged_operator_lands_again_at_once_with_both_revives() {
+    let bonds = json!({"egirShip": {"active": true, "tier": 2, "count": 6, "layers": 0}});
+    let mut b = battle(
+        support::pack(),
+        json!([operator(1, SHARK, 10, 5)]),
+        bonds,
+        |spec, data| {
+            spec["players"][0]["commandMarks"] = json!([{"uid": 1, "tag": "test-encourage"}]);
+            data["effect"]["effects"]["test-encourage"] = json!([
+                {"bbKey": "act3autochess_band12_buff", "p": {"start_dead": 1, "max_respawn_cnt": 2}}
+            ]);
+        },
+    );
+    to(&mut b, 1);
+    let a = &b.actors()[0];
+    assert!(a.alive && a.last_exit_reason() == Some(DeathReason::Raid));
+    assert_eq!(a.tile(), (10, 5));
+    // Two revives of its own, then the three of 阿戈尔.
+    for used in 0..=5 {
+        assert!(b.actors()[0].alive);
+        b.knock_out(0);
+        assert_eq!(
+            b.actors()[0].has_reborn_card(),
+            used < 5,
+            "knock-out {used}"
+        );
+        let next = b.tick + POLL;
+        to(&mut b, next);
     }
 }

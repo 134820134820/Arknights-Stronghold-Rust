@@ -47,7 +47,10 @@ pub(super) const HOOKS: Hooks = Hooks {
         let Some(&Brood(slot)) = battle.actors()[source].content().get::<Brood>() else {
             return;
         };
-        let (x, y) = battle.passable_center(source);
+        let (x, y) = battle.actors()[source].position();
+        let [r0, r1, c0, c1] = battle.battlefield().rect;
+        let x = (x - 0.5).ceil().clamp(c0.into(), c1.into());
+        let y = (y - 0.5).ceil().clamp(r0.into(), r1.into());
         let options = WaveChildSpawn {
             slot,
             ..battle.walking_child()

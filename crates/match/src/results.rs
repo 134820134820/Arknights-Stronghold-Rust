@@ -38,7 +38,7 @@ pub fn assign_titles(gd: &GameData, players: &[&PlayerState], victory: bool) -> 
                 let read = |key| ps.stats.get(key).map_or(0., number);
                 let value = match stat {
                     "activatedLayers" => activated_layers(&ps.bonds),
-                    "lpRemaining" if ps.alive => ps.lp_at_final.unwrap_or(ps.lp).max(0.),
+                    "lpRemaining" if ps.alive => ps.lp.max(0.),
                     "lpRemaining" => 0.,
                     "lpLost" => read("lpLost").max(0.),
                     "fundsSpent" => read("gold"),

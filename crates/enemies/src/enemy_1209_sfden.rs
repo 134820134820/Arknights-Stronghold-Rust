@@ -28,9 +28,40 @@ pub(super) fn read(input: AbilityInput<'_>) -> Veil {
 #[derive(Debug)]
 struct VeiledUntil(f64);
 
+fn veil_area(battle: &mut Battle, source: usize, radius: Option<f64>) {
+    const KEY: &str = "ab:veiled";
+    let (x, y) = battle.actors()[source].position();
+    enemy_stat_aura::lease_on_contact(
+        battle,
+        source,
+        KEY,
+        None,
+        |b, j| {
+            let a = &b.actors()[j];
+            j != source && a.is_enemy() && a.is_alive() && !a.is_hidden()
+                && radius.is_some_and(|r| a.overlaps_circle(x, y, r))
+        },
+        |_, _| true,
+        || {
+            let mut buff = Buff::new(KEY, Value::Null);
+            buff.flags = json!({"stealth": true});
+            buff.stealth_restore = 0.;
+            buff
+        },
+    );
+}
+
 pub(super) const HOOKS: Hooks = Hooks {
     requires_child: true,
     tick_hidden: true,
+    // The veil ends when its source reaches the gate.
+    spawn: Some(|b, source, _| {
+        b.hooks_mut().on_death_context.on_owned(source, 40, false, |b, j, reason, _, _| {
+            if b.hook_owner() == Some(j) && reason == DeathReason::Leak {
+                veil_area(b, j, None);
+            }
+        });
+    }),
     // InvisibleShield needs no target.
     attack_turn: Some(|battle, source, ability, _| {
         let veil = ability.config::<Veil>().unwrap();
@@ -60,58 +91,20 @@ pub(super) const HOOKS: Hooks = Hooks {
         if veil.has_skill {
             tick_skill(actor, "InvisibleShield", veil.initial);
         }
-        if actor.is_hidden()
-            || !actor
-                .content()
-                .get::<VeiledUntil>()
-                .is_some_and(|until| now < until.0 - 1e-9)
-        {
+        let Some(until) = actor.content_mut().get_mut::<VeiledUntil>() else { return };
+        if until.0 == 0. {
             return;
         }
-        let (x, y) = actor.position();
-        for (target, actor) in battle.actors_mut().iter_mut().enumerate() {
-            if target == source
-                || !actor.is_enemy()
-                || !actor.is_alive()
-                || actor.is_hidden()
-                || !actor.overlaps_circle(x, y, veil.radius)
-            {
-                continue;
-            }
-            let mut buff = Buff::new("ab:veiled", Value::Null);
-            buff.left = actor
-                .buffs()
-                .iter()
-                .find(|b| b.key == buff.key)
-                .map_or(0.1, |b| b.left.max(0.1));
-            buff.flags = json!({"stealth": true});
-            buff.stealth_restore = 0.;
-            actor.put(buff);
+        if now >= until.0 - 1e-9 {
+            until.0 = 0.;
         }
+        let active = until.0 > 0. && !actor.is_hidden();
+        veil_area(battle, source, active.then_some(veil.radius));
     }),
     death: Some(|battle, source, ability, _| {
-        let (x, y) = battle.actors()[source].position();
-        for _ in 0..ability.config::<Veil>().unwrap().count {
-            let px = x + (battle.rng_draw() - 0.5);
-            let py = y + (battle.rng_draw() - 0.5);
-            let (px, py) = if battle.ground_at(px, py) {
-                (px, py)
-            } else {
-                (x, y)
-            };
-            let delay = battle.rng_draw() * 0.7;
-            battle.after_effect(delay, true, move |battle| {
-                battle.spawn_child_at(
-                    source,
-                    px,
-                    py,
-                    WaveChildSpawn {
-                        counted: true,
-                        ..Default::default()
-                    },
-                );
-            });
-        }
+        let veil = ability.config::<Veil>().unwrap();
+        veil_area(battle, source, None);
+        super::split::scatter(battle, source, veil.count);
     }),
     ..Hooks::EMPTY
 };

@@ -191,3 +191,24 @@ fn equipment_command_replaces_two_slots_and_promotes_once_per_round() {
     merge(&mut game);
     assert!(game.players[0].offers.is_empty());
 }
+
+// A replaced operator slot thaws while the rest of a frozen shop stays frozen, so only the new card is rerolled.
+#[test]
+#[ignore = "needs the season data: set SIMCORE_DATA"]
+fn swapped_shop_operator_is_not_frozen_with_the_rest_of_the_shop() {
+    let mut game = prep(release().raw().clone(), &["band_transfer"]);
+    game.roll_shop(0, true);
+    game.freeze(0).unwrap();
+    let frozen = |game: &Match| -> Vec<bool> {
+        game.players[0].shop.slots.iter().filter(|s| !s.is_null()).map(|s| s["frozen"] == true).collect()
+    };
+    assert!(frozen(&game).iter().all(|&f| f));
+    let target = game.command_view(0)["targets"][0].clone();
+    assert_eq!(target["slot"], 0, "{target}");
+    game.use_command(0, "aceffect_band_92", &target).unwrap();
+    let after = frozen(&game);
+    assert!(!after[0] && after[1..].iter().all(|&f| f), "{after:?}");
+    game.clear_unfrozen_shop(0);
+    let slots = &game.players[0].shop.slots;
+    assert!(slots[0].is_null() && !slots[1].is_null());
+}

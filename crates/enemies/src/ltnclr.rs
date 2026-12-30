@@ -15,24 +15,21 @@ pub(super) fn read(input: AbilityInput<'_>) -> Boost {
 
 #[derive(Debug, Default)]
 struct Charge {
-    elapsed: f64,
+    elapsed: Beat,
     stacks: f64,
+    /// Its attack is under way.
+    casting: bool,
 }
 
 fn charge(actor: &mut Actor, ability: &EnemyAbility, blocked: bool) {
-    if blocked {
-        return;
-    }
     let Some(boost) = ability.config::<Boost>() else {
         return;
     };
     let dt = actor.dt();
     let state = actor.content_mut().get_or_default::<Charge>();
-    state.elapsed += dt;
-    if state.elapsed + 1e-9 < 0.5 {
+    if !state.elapsed.advance(dt, Cadence::delayed(0.5)) || blocked {
         return;
     }
-    state.elapsed -= 0.5;
     state.stacks = (state.stacks + 1.).min(boost.cap);
     let mut buff = Buff::new(
         "reg:boost",
@@ -42,33 +39,38 @@ fn charge(actor: &mut Actor, ability: &EnemyAbility, blocked: bool) {
     actor.put(buff);
 }
 
-fn after_attack(battle: &mut Battle, source: usize, _: &EnemyAbility, _: &[(usize, u32)]) {
-    if !battle.actors()[source]
-        .content()
-        .get::<Charge>()
-        .is_some_and(|c| c.stacks > 0.)
-    {
-        return;
-    }
-    let actor = &mut battle.actors_mut()[source];
-    actor.content_mut().get_or_default::<Charge>().stacks = 0.;
+fn spend(actor: &mut Actor) {
+    let state = actor.content_mut().get_or_default::<Charge>();
+    state.stacks = 0.;
+    state.casting = false;
     actor.remove("reg:boost");
+}
+
+fn casting(actor: &Actor) -> bool {
+    actor.content().get::<Charge>().is_some_and(|c| c.casting)
 }
 
 pub(super) const HOOKS: Hooks = Hooks {
     tick: Some(|b, i, a| {
+        let now = b.time();
         let actor = b.actor_mut(i);
         let blocked = actor.blocker().is_some();
         charge(actor, a, blocked);
+        if casting(actor) && !actor.in_attack_state(now) {
+            spend(actor);
+        }
     }),
     // Charging continues while the enemy is hidden or waiting on its route.
     before_tick: Some(|actor, a| {
         if actor.is_hidden() {
+            if casting(actor) {
+                spend(actor);
+            }
             let blocked = actor.blocker().is_some();
             charge(actor, a, blocked);
         }
     }),
-    after_attack: Some(after_attack),
+    attack_begins: Some(|b, i, _| b.actor_mut(i).content_mut().get_or_default::<Charge>().casting = true),
     ..Hooks::EMPTY
 };
 
@@ -77,7 +79,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocking_pauses_the_partial_second_and_stacks_cap() {
+    fn a_full_period_blocked_skips_one_stack_and_stacks_cap() {
         let boost = EnemyAbility::new(
             0,
             Boost {
@@ -101,5 +103,17 @@ mod tests {
             charge(&mut actor, &boost, false);
         }
         assert_eq!(actor.attack(), 60.);
+    }
+
+    #[test]
+    fn a_blocked_poll_skips_the_stack_but_does_not_move_the_next_poll() {
+        let boost = EnemyAbility::new(0, Boost { attack: 30., cap: 2. });
+        let mut actor = Actor::default();
+        for _ in 0..14 { charge(&mut actor, &boost, false); }
+        charge(&mut actor, &boost, true);
+        charge(&mut actor, &boost, false);
+        assert!(actor.buffs().is_empty());
+        for _ in 0..14 { charge(&mut actor, &boost, false); }
+        assert_eq!(actor.attack(), 30.);
     }
 }

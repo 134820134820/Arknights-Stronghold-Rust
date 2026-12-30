@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use simcore_engine::engine::{Battle, Buff, RadiusOrder, SkillActivation};
+use simcore_engine::engine::{Battle, Buff, SkillActivation};
 use simcore_engine::engine::{SpGainOptions, SpSource};
 
 const S1: &str = "skchr_pepe_1";
@@ -31,7 +31,9 @@ struct State {
     kills: u32,
     rage: usize,
     tremor: usize,
-    boosted: bool,
+    /// The splash radius of the attack under way, and its module scale once its first hit has counted the targets.
+    reach: f64,
+    boosted: Option<bool>,
 }
 
 pub(super) fn configure(
@@ -93,13 +95,7 @@ fn install_pepe(battle: &mut Battle, i: usize) {
     let hooks = battle.hooks_mut();
     hooks
         .on_damage_taken
-        .on_owned(i, 0, false, |battle, target, event, _| {
-            if battle.hook_owner() != event.source {
-                return;
-            }
-            let Some(i) = event.source else {
-                return;
-            };
+        .from_unit(i, 0, false, |battle, i, target, event, _| {
             let actor = &battle.actors()[i];
             let Some(cfg) = actor.unit_config::<Pepe>() else {
                 return;
@@ -149,7 +145,7 @@ fn install_pepe(battle: &mut Battle, i: usize) {
     let hooks = battle.hooks_mut();
     hooks
         .on_before_attack
-        .on_owned(i, 0, false, |battle, i, targets, _, profile| {
+        .on_owned(i, 0, false, |battle, i, _, _, profile| {
             if battle.hook_owner() != Some(i) {
                 return;
             }
@@ -157,51 +153,42 @@ fn install_pepe(battle: &mut Battle, i: usize) {
             let Some(cfg) = actor.unit_config::<Pepe>() else {
                 return;
             };
-            let (skill, boost, count) = (cfg.skill, cfg.boost, cfg.boost_count);
-            if actor.active && skill == S3 {
+            if actor.active && cfg.skill == S3 {
                 let stacks = actor
                     .content()
                     .get::<State>()
                     .map_or(0, |state| state.tremor);
                 profile.splash_radius = cfg.radius + cfg.reach * stacks as f64;
             }
-            // The elite module evaluates the normal locks first, before S2's random target override.
-            let boosted = boost > 1.
-                && targets.first().is_some_and(|&target| {
-                    battle
-                        .ordered_overlapping_foes(
-                            battle.actors()[target].position(),
-                            profile.splash_radius,
-                            &[],
-                            RadiusOrder::Body,
-                        )
-                        .len()
-                        >= count
-                });
-            battle.actors_mut()[i]
-                .content_mut()
-                .get_or_default::<State>()
-                .boosted = boosted;
+            let state = battle.actors_mut()[i].content_mut().get_or_default::<State>();
+            state.reach = profile.splash_radius;
+            state.boosted = None;
         });
     hooks
         .on_damage_hit
-        .on_owned(i, 0, false, |battle, _, event| {
-            if battle.hook_owner() != event.source {
+        .from_unit(i, 0, false, |battle, i, target, event| {
+            if !event.is_attack() {
                 return;
             }
-            if let Some(actor) = event.source.map(|i| &battle.actors()[i]) {
-                if let Some(cfg) = actor.unit_config::<Pepe>() {
-                    if event.is_attack
-                        && actor
-                            .content()
-                            .get::<State>()
-                            .is_some_and(|state| state.boosted)
-                    {
-                        // When enough enemies are in the attack, apply
-                        // the module's attack bonus before defence.
-                        event.amount *= cfg.boost;
-                    }
-                }
+            let actor = &battle.actors()[i];
+            let Some(cfg) = actor.unit_config::<Pepe>().filter(|cfg| cfg.boost > 1.) else {
+                return;
+            };
+            let (boost, count) = (cfg.boost, cfg.boost_count);
+            let state = actor.content().get::<State>();
+            let reach = state.map_or(cfg.radius, |state| state.reach);
+            let boosted = state.and_then(|state| state.boosted).unwrap_or_else(|| {
+                let splashed = battle
+                    .foes_overlapping_circle(battle.actors()[target].position(), reach)
+                    .into_iter()
+                    .filter(|&j| j != target && !battle.actors()[j].is_flying())
+                    .count();
+                1 + splashed >= count
+            });
+            battle.actors_mut()[i].content_mut().get_or_default::<State>().boosted = Some(boosted);
+            if boosted {
+                // The module's attack bonus comes before defence.
+                event.amount *= boost;
             }
         });
     hooks
@@ -211,7 +198,7 @@ fn install_pepe(battle: &mut Battle, i: usize) {
                 return;
             }
             if let Some(state) = battle.actors_mut()[i].content_mut().get_mut::<State>() {
-                state.boosted = false;
+                state.boosted = None;
             }
         });
     if selected == S1 {
@@ -280,7 +267,7 @@ fn install_pepe(battle: &mut Battle, i: usize) {
         }
     });
     hooks
-        .on_attack_hit
+        .on_attack_buffs
         .on_owned(i, 0, false, |battle, i, target, impact| {
             if battle.hook_owner() != Some(i) {
                 return;

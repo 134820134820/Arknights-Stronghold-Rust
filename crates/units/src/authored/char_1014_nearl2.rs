@@ -18,8 +18,6 @@ struct Nearl {
     stand: f64,
     aspd: f64,
     hp: f64,
-    fallback: f64,
-    fall_stun: f64,
 }
 #[derive(Debug, Clone)]
 struct Sun {
@@ -66,7 +64,6 @@ pub(super) fn configure(
             mods: vec![("defIgnorePct".into(), pierce)],
         });
     }
-    u.profile.blocked_scale = n(tb, "atk_scale", 1.).max(1.);
     s.mods.push(("atkPct".into(), n(bb, "atk", 0.)));
     if mode == 2 {
         s.timed_at_deployment(n(&d["skill"], "duration", 22.));
@@ -94,8 +91,6 @@ pub(super) fn configure(
         stand: n(tb, "value", 0.),
         aspd: n(tb, "attack_speed", 0.),
         hp: n(tb, "hp_ratio", 1.),
-        fallback: n(bb, "value", 0.),
-        fall_stun: n(bb, "value2", 0.),
     }));
     u.board_token = Some(|_, u, d| {
         if u.id != SUN {
@@ -135,7 +130,9 @@ fn burst(
         i
     };
     let amt = b.actors()[owner].s.atk * scale;
-    for j in b.side_units_in_grid(i, Some(area), Some(true), 0, false) {
+    let mut targets = b.side_units_in_grid(i, Some(area), Some(true), 0, false);
+    targets.retain(|&j| !b.actors()[j].is_flying() && b.can_target_with_profile(i, j));
+    for j in targets {
         for _ in 0..count {
             if !b.actors()[j].alive {
                 break;
@@ -143,15 +140,19 @@ fn burst(
             if token && amt <= 0. {
                 continue;
             }
-            let mut d = DamageEvent::new(Some(i), DamageType::True, amt);
+            let mut d = DamageEvent::classified(
+                Some(i), DamageType::True, amt,
+                DamagePath::Melee,
+                AttackType::Normal,
+            );
             d.is_skill = skill;
             d.can_dodge = !token;
             d.tags = if token {
-                vec!["summon", "burst"]
+                ["summon", "burst"].into()
             } else if skill {
-                vec!["skill"]
+                ["skill"].into()
             } else {
-                vec!["talent"]
+                ["talent"].into()
             };
             b.deal_damage(j, d);
         }
@@ -207,9 +208,8 @@ fn install_nearl(b: &mut Battle, owner: usize) {
     b.content_mut().get_or_default::<Last>().track_nearl = true;
     let h = b.hooks_mut();
     if default_skill {
-        h.on_damage_hit.on_owned(owner, 0, false, |b, j, e| {
-            let i = b.hook_owner().unwrap();
-            if e.source != Some(i) || !e.is_attack {
+        h.on_damage_hit.from_unit(owner, 0, false, |b, i, j, e| {
+            if !e.is_attack() {
                 return;
             }
             let a = &b.actors()[i];
@@ -240,15 +240,15 @@ fn install_nearl(b: &mut Battle, owner: usize) {
             }
         });
         h.on_fatal
-            .on_owned(owner, -60, false, |b, i, _, _, prevented| {
+            .on_owned(owner, fatal_order::TALENT, false, |b, i, _, _, outcome| {
                 if b.hook_owner() != Some(i) {
                     return;
                 }
                 let c = b.actors()[i].unit_config::<Nearl>().cloned().unwrap();
-                if *prevented || b.actors()[i].content.get::<Dawn>().is_some_and(|d| d.stood) {
+                if !outcome.is_lethal() || b.actors()[i].content.get::<Dawn>().is_some_and(|d| d.stood) {
                     return;
                 }
-                *prevented = true;
+                outcome.hold();
                 let d = b.actor_mut(i).content_mut().get_or_default::<Dawn>();
                 d.stood = true;
                 let times = d.times.max(1);
@@ -284,44 +284,28 @@ fn install_nearl(b: &mut Battle, owner: usize) {
             return;
         }
         let tiles = b.free_ground_tiles_in_grid(i, &PLUS, true);
-        let mut best = None;
-        let mut dist = f64::INFINITY;
-        for p in tiles {
-            let d = b
-                .actors()
-                .iter()
-                .filter(|a| a.is_enemy() && a.alive && !a.hidden)
-                .map(|a| simcore_engine::math::hypot(a.x - p.1 as f64, a.y - p.0 as f64))
-                .fold(f64::INFINITY, f64::min);
-            if best.is_none() || d < dist - 1e-9 {
-                dist = d;
-                best = Some(p);
-            }
-        }
+        // Sword searches occupied enemy tiles by hatred. Empty tiles use facing order.
+        let mut foes: Vec<_> = b.actors().iter().enumerate()
+            .filter(|(_, a)| a.is_selectable_foe() && tiles.contains(&a.tile()))
+            .map(|(j, _)| j)
+            .collect();
+        b.sort_enemy_targets(i, &mut foes, None);
+        let best = foes.first().map(|&j| b.actors()[j].tile()).or_else(|| {
+            let a = &b.actors()[i];
+            let (r, col) = a.tile();
+            let (fr, fc) = a.front_tile();
+            let (dr, dc) = (fr - r, fc - col);
+            [(dr, dc), (-dr, -dc), (dc, -dr), (-dc, dr)]
+                .into_iter()
+                .map(|(y, x)| (r + y, col + x))
+                .find(|p| tiles.contains(p))
+        });
         let sun = best.and_then(|p| b.spawn_kit_token(i, SUN, p, sword));
         b.actor_mut(i).content_mut().get_or_default::<Dawn>().sun = sun;
         if let Some(j) = sun {
-            let life = b.actors()[i].time_left;
+            let life = b.actors()[i].time_left();
             if life > 0. && life.is_finite() {
                 b.expire_token_after(j, life);
-            }
-        } else {
-            for j in 0.. {
-                let Some(enemy) = b.actors().get(j) else {
-                    break;
-                };
-                if !enemy.is_enemy() || !enemy.alive || enemy.hidden || !b.inside_range(i, j, &PLUS)
-                {
-                    continue;
-                }
-                let mut damage =
-                    DamageEvent::new(Some(i), DamageType::True, b.actors()[i].s.atk * c.fallback);
-                damage.is_skill = true;
-                damage.tags.push("skill");
-                b.deal_damage(j, damage);
-                if c.fall_stun > 0. && b.actors()[j].alive {
-                    b.status(i, j, Status::Stun, c.fall_stun);
-                }
             }
         }
     });

@@ -75,27 +75,12 @@ fn returning_seaborn_is_also_recalled() {
     let id = "token_10017_skadi2_dedant";
     let mut b = field(vec![op("chess_char_6_03_b", 1, 6), token(id, 7)], 12, 1);
     assert!(b.actors()[1].alive);
-    for _ in 0..2050 {
-        step(&mut b, 1);
-        if b.actors()
-            .iter()
-            .skip(b.operator_count())
-            .any(|a| a.alive && a.key() == id)
-        {
-            break;
-        }
-    }
-    let t = b
-        .actors()
-        .iter()
-        .enumerate()
-        .skip(b.operator_count())
-        .find(|(_, a)| a.alive && a.key() == id)
-        .map(|(i, _)| i)
-        .unwrap();
-    assert_eq!(b.actors()[t].summon_owner(), Some(0));
+    step(&mut b, 1000);
+    assert!(!b.actors()[1].alive);
+    step(&mut b, 800);
+    assert!(b.actors()[1].alive);
     exit(&mut b, 0, true);
-    assert!(!b.actors()[t].alive);
+    assert!(!b.actors()[1].alive);
 }
 
 #[test]
